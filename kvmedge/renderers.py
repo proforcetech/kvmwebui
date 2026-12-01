@@ -74,11 +74,13 @@ def nftables(data):
 
 
 def caddyfile(data):
+    """Site blocks only, with no global options, so the same text works as a whole
+    Caddyfile or as a file imported next to other sites in an existing one."""
+    header = "# Websites managed by KVM Edge. Changes here are overwritten.\n"
     if not data["routes"]:
-        return "# No managed domain routes.\n"
+        return header + "# No websites configured.\n"
     guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
-    ingress = data["network"]["ingressAddress"]
-    blocks = [f"{{\n\tdefault_bind {ingress}\n}}\n"]
+    blocks = [header]
     for route in data["routes"]:
         upstream = guests[route["guestId"]]
         blocks.append(f'{route["domain"]} {{\n\treverse_proxy {upstream}:{route["targetPort"]}\n}}\n')

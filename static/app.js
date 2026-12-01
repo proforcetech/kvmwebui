@@ -24,6 +24,8 @@ let active = null;          // the open dialog's behaviour
 let pageValidator = null;   // live validation for the network or setup form
 let keepNotice = false;     // keep the notice across the next navigation
 let loadingRevisions = false;
+let loadingPlan = false;
+let countdown = null;       // ticks the confirm-or-roll-back banner
 
 // ---------- notices
 
@@ -60,10 +62,38 @@ async function refreshContext() {
   if (!view.querySelector("form[data-form]")) render();
 }
 
+// Agent status, and the plan for the latest revision when asked.
+async function refreshDeploy({ plan = false } = {}) {
+  if (plan) loadingPlan = true;
+  try {
+    const previous = store.deploy;
+    store.deploy = await getJSON(`/api/deploy${plan ? "?plan=1" : ""}`);
+    // Keep showing the last plan while a status-only refresh is for the same revision.
+    if (!plan && previous?.plan && previous.revision === store.deploy.revision && !store.deploy.pending) {
+      store.deploy.plan = previous.plan;
+    }
+  } catch {
+    store.deploy ??= null;
+  } finally {
+    if (plan) loadingPlan = false;
+  }
+  syncPending();
+}
+
+function forgetPlan() {
+  if (!store.deploy) return;
+  store.deploy.plan = null;
+  delete store.deploy.planError;
+}
+
+function agentReady() {
+  return Boolean(store.deploy?.agent?.available);
+}
+
 async function load() {
   view.setAttribute("aria-busy", "true");
   try {
-    const [saved, host] = await Promise.allSettled([getJSON("/api/config"), getJSON("/api/host")]);
+    const [saved, host] = await Promise.allSettled([getJSON("/api/config"), getJSON("/api/host"), refreshDeploy()]);
     if (saved.status === "rejected") throw saved.reason;
     store.saved = saved.value;
     store.host = host.status === "fulfilled" ? host.value : null;
@@ -96,10 +126,13 @@ async function loadRevisions() {
 function applySaved(saved, message) {
   store.saved = saved;
   store.revisions = null;
+  forgetPlan();
   render();
-  setNoticeHTML(`${esc(message)} <span class="notice-meta">Revision ${saved.revision} ·
-    <a href="#deploy">export the bundle</a> to apply it on the host.</span>`);
+  setNoticeHTML(`${esc(message)} <span class="notice-meta">Revision ${saved.revision} · ${agentReady()
+    ? '<a href="#deploy">review and apply it</a> when you\'re ready.'
+    : '<a href="#deploy">export the bundle</a> to apply it on the host.'}</span>`);
   refreshContext();
+  refreshDeploy({ plan: currentPage() === "deploy" }).then(() => { if (!view.querySelector("form[data-form]")) render(); });
 }
 
 async function save(config, message = "Saved.") {
@@ -227,7 +260,7 @@ function render() {
   const page = currentPage();
   const setup = store.saved.revision === 0 && page === "overview";
   $("#breadcrumb").textContent = setup ? "Get started" : pages[page];
-  $("#revision").textContent = store.saved.revision ? `Revision ${store.saved.revision}` : "Not saved yet";
+  renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -245,6 +278,125 @@ function render() {
     pageValidator.run();
   }
   if (page === "deploy" && store.revisions === null && !loadingRevisions) loadRevisions();
+  if (page === "deploy" && agentReady() && store.saved.revision && !store.deploy.plan && !store.deploy.planError
+      && !store.deploy.pending && !loadingPlan) {
+    refreshDeploy({ plan: true }).then(() => { if (currentPage() === "deploy") render(); });
+  }
+}
+
+function renderRevisionChip() {
+  const chip = $("#revision");
+  const { revision } = store.saved;
+  chip.className = "revision";
+  if (!revision) {
+    chip.textContent = "Not saved yet";
+    return;
+  }
+  if (!agentReady()) {
+    chip.textContent = `Revision ${revision}`;
+    return;
+  }
+  const { applied, pending } = store.deploy;
+  let state = "Not applied";
+  let tone = "warning";
+  if (pending) [state, tone] = ["Waiting for you to keep it", "warning"];
+  else if (applied?.revision === revision) [state, tone] = ["Applied", "good"];
+  chip.textContent = `Revision ${revision} · ${state}`;
+  chip.classList.add(tone);
+}
+
+// ---------- confirm-or-roll-back banner
+
+function syncPending() {
+  const pending = store.deploy?.pending;
+  const banner = $("#pending");
+  clearInterval(countdown);
+  countdown = null;
+  if (!pending) {
+    banner.hidden = true;
+    banner.innerHTML = "";
+    return;
+  }
+  store.pendingDeadline = Date.now() + pending.secondsLeft * 1000;
+  banner.innerHTML = `<div><strong>Revision ${pending.revision} is live on the host.</strong>
+      Check that your VMs and websites still work, then keep the changes.
+      Otherwise they roll back in <span class="countdown"></span>.</div>
+    <div class="pending-actions">
+      <button class="button" type="button" data-action="rollback">Roll back now</button>
+      <button class="button primary" type="button" data-action="confirm" data-revision="${pending.revision}">Keep changes</button>
+    </div>`;
+  banner.hidden = false;
+  tick();
+  countdown = setInterval(tick, 1000);
+}
+
+function tick() {
+  const left = Math.max(0, Math.round((store.pendingDeadline - Date.now()) / 1000));
+  const label = $("#pending .countdown");
+  if (label) label.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  if (left === 0) {
+    clearInterval(countdown);
+    countdown = null;
+    // Give the agent a moment to finish its rollback, then show the outcome.
+    setTimeout(async () => {
+      await refreshDeploy({ plan: currentPage() === "deploy" });
+      const result = store.deploy?.lastResult;
+      if (result?.kind === "rolled-back") reportOutcome(result.message, true);
+      if (!view.querySelector("form[data-form]")) render();
+    }, 1500);
+  }
+}
+
+// The Deployments page shows the last outcome itself; elsewhere a notice reports it.
+function reportOutcome(message, error = false) {
+  if (currentPage() === "deploy") setNotice();
+  else setNotice(message, error);
+}
+
+async function agentAction(path, body, success) {
+  try {
+    const status = await sendJSON(path, "POST", body);
+    store.deploy = { ...store.deploy, ...status, plan: null };
+    success(status);
+  } catch (error) {
+    setNotice(error.message, true);
+  }
+  await refreshDeploy({ plan: currentPage() === "deploy" });
+  if (!view.querySelector("form[data-form]")) render();
+}
+
+async function apply() {
+  const revision = store.saved.revision;
+  store.applying = true;
+  render();
+  await agentAction("/api/apply", { revision }, status => {
+    // While a change is pending, the banner at the top says what to do next.
+    setNotice(status.pending ? "" : status.lastResult?.message || `Revision ${revision} is applied.`);
+  });
+  store.applying = false;
+  if (!view.querySelector("form[data-form]")) render();
+}
+
+function applyDialog() {
+  const steps = store.deploy?.plan?.steps || [];
+  const disruptive = steps.filter(step => step.disruptive);
+  if (!disruptive.length) {
+    apply();
+    return;
+  }
+  openDialog({
+    title: `Apply revision ${store.saved.revision}?`,
+    body: `<div class="wide"><p>Some of these changes briefly interrupt running VMs:</p>
+      <ul class="linked">${disruptive.map(step => `<li>${esc(step.summary)}${step.affects.length
+        ? ` <em>(${esc(step.affects.join(", "))})</em>` : ""}</li>`).join("")}</ul>
+      <p>If anything stops working, choose <strong>Roll back now</strong>, or wait and it rolls back automatically.</p></div>`,
+    submitLabel: "Apply",
+    submit: async () => {
+      dialog.close();
+      apply();
+      return false;
+    },
+  });
 }
 
 // ---------- form helpers
@@ -502,7 +654,7 @@ function restoreDialog(revision) {
   openDialog({
     title: `Restore revision ${revision}?`,
     body: `<p class="wide">This saves revision ${revision}'s configuration as revision ${store.saved.revision + 1}.
-      Nothing on the host changes until you export and apply the new bundle.</p>`,
+      Nothing on the host changes until you ${agentReady() ? "apply it from Deployments" : "export and apply the new bundle"}.</p>`,
     submitLabel: "Restore",
     submit: async () => {
       try {
@@ -599,6 +751,14 @@ const actions = {
     }
   },
   preview: ({ file }) => preview(file),
+  apply: applyDialog,
+  confirm: ({ revision }) => agentAction("/api/confirm", { revision: Number(revision) },
+    () => setNotice(`Changes kept. Revision ${revision} is applied.`)),
+  rollback: () => agentAction("/api/rollback", {}, status => reportOutcome(status.lastResult?.message || "Rolled back.")),
+  "plan-refresh": () => {
+    forgetPlan();
+    render();
+  },
   restore: ({ revision }) => restoreDialog(Number(revision)),
 };
 

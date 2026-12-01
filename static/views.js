@@ -365,33 +365,111 @@ export function setupPage() {
   </div>`;
 }
 
-function formatTime(value) {
+export function formatTime(value) {
   if (!value) return "Before history was kept";
   return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+const COMPONENTS = { system: "System", firewall: "Firewall", network: "Network", websites: "Websites" };
+
+function changeList(changes) {
+  const marks = { added: "+", removed: "−", changed: "~" };
+  return `<ul class="changes">${changes.map(change => `<li class="${change.kind}">
+    <span aria-hidden="true">${marks[change.kind]}</span><span class="sr-only">${change.kind}:</span> ${esc(change.text)}</li>`).join("")}</ul>`;
 }
 
 function history() {
   if (!store.revisions) return '<p class="muted-pad">Loading history…</p>';
   if (!store.revisions.length) return '<p class="muted-pad">No saved revisions yet.</p>';
-  const marks = { added: "+", removed: "−", changed: "~" };
+  const applied = store.deploy?.applied?.revision;
   return `<ol class="history">${store.revisions.map(entry => `<li>
     <div class="history-head">
       <strong>Revision ${entry.revision}</strong><span>${esc(formatTime(entry.savedAt))}</span>
-      ${entry.revision === store.saved.revision ? '<span class="badge good">Current</span>'
-        : button("Restore", "restore", { revision: entry.revision })}
+      ${entry.revision === applied ? '<span class="badge good">On the host</span>' : ""}
+      ${entry.revision === store.saved.revision ? '<span class="badge neutral push">Latest</span>'
+        : button("Restore", "restore", { revision: entry.revision }, "push")}
     </div>
     ${entry.changes === null ? '<p class="muted">Changes unknown: the revision before it is no longer kept.</p>'
-      : entry.changes.length ? `<ul class="changes">${entry.changes.map(change => `<li class="${change.kind}">
-        <span aria-hidden="true">${marks[change.kind]}</span><span class="sr-only">${change.kind}:</span> ${esc(change.text)}</li>`).join("")}</ul>`
-      : '<p class="muted">No changes.</p>'}
+      : entry.changes.length ? changeList(entry.changes) : '<p class="muted">No changes.</p>'}
   </li>`).join("")}</ol>`;
 }
 
+function stepList(steps) {
+  return `<ol class="steps">${steps.map(step => `<li class="${step.disruptive ? "disruptive" : ""}">
+    <span class="step-tag">${COMPONENTS[step.component] || esc(step.component)}</span>
+    <span>${esc(step.summary)}${step.affects.length
+      ? `<small>Running VMs affected: ${esc(step.affects.join(", "))}</small>` : ""}</span>
+  </li>`).join("")}</ol>`;
+}
+
+function planBody() {
+  const deploy = store.deploy;
+  const revision = store.saved.revision;
+  const applied = deploy.applied;
+  if (!revision) return '<p class="muted-pad">Save a configuration first.</p>';
+  if (deploy.pending) {
+    return `<p class="state-line">Revision ${deploy.pending.revision} is live. Keep it or roll it back using the bar at the top of the page.</p>`;
+  }
+  if (deploy.planError) return `<div class="callout bad">${esc(deploy.planError)}</div>`;
+  if (!deploy.plan) return '<p class="state-line muted">Checking the host…</p>';
+  const { steps, blockers } = deploy.plan;
+  const upToDate = applied?.revision === revision;
+  if (!steps.length && upToDate) {
+    return `<p class="all-good"><span aria-hidden="true">✓</span> The host matches revision ${revision}.</p>`;
+  }
+  const summary = upToDate
+    ? `<div class="callout warn">The host no longer matches revision ${revision}: something was changed outside KVM Edge. Applying puts it back.</div>`
+    : deploy.changes.length
+      ? `<h3>Changes since ${applied ? `revision ${applied.revision}` : "the last apply (none yet)"}</h3>${changeList(deploy.changes)}`
+      : "";
+  return `${summary}
+    ${steps.length ? `<h3>What happens on the host</h3>${stepList(steps)}`
+      : `<p class="state-line">The host already matches. Applying records revision ${revision} as applied.</p>`}
+    ${blockers.length ? `<div class="callout bad"><strong>Fix ${blockers.length === 1 ? "this" : "these"} first:</strong>
+      <ul>${blockers.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
+    <div class="apply-actions">
+      <p>After applying, you have ${deploy.confirmSeconds} seconds to check that everything still works and keep the changes.
+        Otherwise they're rolled back automatically.</p>
+      <button class="button primary" type="button" data-action="apply"${blockers.length || store.applying ? " disabled" : ""}>
+        ${store.applying ? "Applying…" : `Apply revision ${revision}`}</button>
+    </div>`;
+}
+
+function lastResult() {
+  const result = store.deploy?.lastResult;
+  if (!result || !["rolled-back", "failed"].includes(result.kind)) return "";
+  return `<div class="callout ${result.kind === "failed" ? "bad" : "warn"}"><strong>${result.kind === "failed" ? "Apply failed" : "Rolled back"}</strong>
+    · ${esc(formatTime(result.at))}<br>${esc(result.message)}</div>`;
+}
+
+function applyPanel() {
+  const applied = store.deploy.applied;
+  return `${lastResult()}<section class="panel deploy-panel">
+    <div class="panel-head"><div><h2>Apply to this host</h2>
+      <p>${applied ? `Revision ${applied.revision} applied ${esc(formatTime(applied.appliedAt))}` : "Nothing applied yet"}</p></div>
+      ${store.saved.revision ? button("Check again", "plan-refresh") : ""}</div>
+    <div class="apply-body">${planBody()}</div>
+  </section>`;
+}
+
+function agentMissing() {
+  const reason = store.deploy?.agent?.reason;
+  return `<div class="callout">To apply changes from this page instead of exporting files, install the apply agent:
+    run <code>sudo ./install.sh</code> from the KVM Edge checkout on this host.${reason ? `<small class="dns-detail">${esc(reason)}</small>` : ""}</div>`;
+}
+
 export function deployPage() {
-  return `${heading("Deployments", "Review the generated host configuration and export it.",
-      '<a class="button primary" href="/api/bundle">Download config bundle <span aria-hidden="true">↓</span></a>')}
+  const agent = store.deploy?.agent?.available;
+  const download = '<a class="button" href="/api/bundle">Download bundle <span aria-hidden="true">↓</span></a>';
+  return `${agent
+      ? heading("Deployments", "Review what will change on this host, then apply it.")
+      : heading("Deployments", "Review the generated host configuration and export it.",
+        '<a class="button primary" href="/api/bundle">Download config bundle <span aria-hidden="true">↓</span></a>')}
+    ${agent ? applyPanel() : agentMissing()}
     <section class="panel deploy-panel">
-      <div class="panel-head"><div><h2>Revision ${store.saved.revision}</h2><p>Apply these files on the Debian host with the steps in the README.</p></div></div>
+      <div class="panel-head"><div><h2>Generated files</h2><p>${agent
+        ? "What the agent applies for the latest revision. Download them to keep a copy or apply by hand."
+        : "Apply these files on the Debian host with the steps in the README."}</p></div>${agent ? download : ""}</div>
       <div class="artifact-list">
         ${Object.entries(files).map(([file, [service, description]]) => `
           <div class="artifact-row">

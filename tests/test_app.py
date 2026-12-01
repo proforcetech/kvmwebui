@@ -6,8 +6,14 @@ import threading
 import unittest
 from unittest import mock
 
+import grp
+import os
+
 import app
+from kvmedge.agent import Agent, AgentServer
+from kvmedge.applier import Applier
 from kvmedge.store import Store
+from tests.fakes import FakeHost
 from tests.test_model import example_config
 
 
@@ -16,7 +22,13 @@ class AppTests(unittest.TestCase):
     def setUpClass(cls):
         cls.handle = tempfile.TemporaryDirectory()
         cls.server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
-        cls.server.store = Store(Path(cls.handle.name))
+        root = Path(cls.handle.name)
+        cls.server.store = Store(root / "ui")
+        cls.host = FakeHost()
+        cls.agent = Agent(Applier(cls.host, "/nft", "/caddy"), root / "ui", root / "agent.json", 60)
+        cls.agent_server = AgentServer(root / "agent.sock", cls.agent, grp.getgrgid(os.getgid()).gr_name)
+        threading.Thread(target=cls.agent_server.serve_forever, daemon=True).start()
+        cls.server.agent = app.AgentClient(root / "agent.sock")
         cls.port = cls.server.server_port
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -31,6 +43,9 @@ class AppTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.facts.stop()
         cls.quiet.stop()
+        cls.agent.stop()
+        cls.agent_server.shutdown()
+        cls.agent_server.server_close()
         cls.server.shutdown()
         cls.server.server_close()
         cls.handle.cleanup()
@@ -102,6 +117,38 @@ class AppTests(unittest.TestCase):
         status, result = self.call("PUT", "/api/config", {"revision": revision, "config": config})
         self.assertEqual(status, 422)
         self.assertEqual({e["field"] for e in result["errors"]}, {"ip", "domain"})
+
+    def test_apply_confirm_through_the_ui(self):
+        current = self.call("GET", "/api/config")[1]["revision"]
+        saved = self.call("PUT", "/api/config", {"revision": current, "config": example_config()})[1]
+        status, state = self.call("GET", "/api/deploy?plan=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(state["agent"]["available"])
+        self.assertEqual(state["plan"]["revision"], saved["revision"])
+        self.assertTrue(state["plan"]["steps"])
+        status, result = self.call("POST", "/api/apply", {"revision": saved["revision"] + 50})
+        self.assertEqual(status, 409)
+        self.assertIn("no longer the latest", result["error"])
+        status, result = self.call("POST", "/api/apply", {"revision": saved["revision"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["pending"]["revision"], saved["revision"])
+        self.assertNotIn("config", result["pending"])
+        status, result = self.call("POST", "/api/confirm", {"revision": saved["revision"]})
+        self.assertEqual(result["applied"]["revision"], saved["revision"])
+        self.assertNotIn("config", result["applied"])
+        state = self.call("GET", "/api/deploy?plan=1")[1]
+        self.assertEqual(state["changes"], [])
+        self.assertEqual(state["plan"]["steps"], [])
+
+    def test_without_agent_the_ui_falls_back_to_export(self):
+        working = self.server.agent
+        self.server.agent = app.AgentClient(Path(self.handle.name) / "missing.sock")
+        try:
+            state = self.call("GET", "/api/deploy")[1]
+            self.assertFalse(state["agent"]["available"])
+            self.assertEqual(self.call("POST", "/api/rollback", {})[0], 503)
+        finally:
+            self.server.agent = working
 
 
 if __name__ == "__main__":

@@ -1,0 +1,326 @@
+"""Privileged apply agent.
+
+Runs as root and listens on a Unix socket that only the UI's group can open. It
+accepts a small fixed set of commands, reads the saved configuration from the
+UI's state directory itself, validates it again, and never takes configuration
+from the request. Every apply must be confirmed within a time limit, or the
+agent puts the host back the way it was.
+"""
+
+import argparse
+from copy import deepcopy
+from datetime import datetime, timezone
+import grp
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import socketserver
+import stat
+import tempfile
+import threading
+import time
+
+from .applier import ApplyFailed, Applier, Blocked, Desired
+from .host import Host, HostError
+from .model import InvalidConfig, fields, upgrade, validate
+
+
+MAX_REQUEST = 4096
+MAX_CONFIG = 2 * 1024 * 1024
+CONFIRM_SECONDS = 60
+COMMANDS = {
+    "status": (),
+    "plan": (),
+    "apply": ("revision",),
+    "confirm": ("revision",),
+    "rollback": (),
+}
+
+
+class AgentError(RuntimeError):
+    """A problem to report back to the UI."""
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def read_saved(state_dir):
+    """Read the UI's current configuration without trusting the files' owner.
+
+    The UI user owns the state directory, so refuse symlinks, FIFOs, devices, and
+    oversized files rather than following them as root.
+    """
+    path = Path(state_dir) / "config.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError as error:
+        raise AgentError("Nothing has been saved yet. Save a configuration first.") from error
+    except OSError as error:
+        raise AgentError(f"Can't read the saved configuration: {error.strerror}.") from error
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONFIG:
+            raise AgentError("The saved configuration isn't a regular file of a sensible size.")
+        try:
+            saved = json.loads(source.read(MAX_CONFIG + 1))
+            if isinstance(saved, dict):
+                upgrade(saved.get("config"))
+            fields(saved, "revision", "config")
+            if type(saved["revision"]) is not int or saved["revision"] < 1:
+                raise InvalidConfig("Saved revision is invalid.")
+            validate(saved["config"])
+        except (ValueError, RecursionError) as error:
+            raise AgentError(f"The saved configuration is invalid: {error}") from error
+    return saved
+
+
+class AgentState:
+    """Durable record of what is applied and what awaits confirmation."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.data = {"applied": None, "pending": None, "lastResult": None}
+        if self.path.exists():
+            self.data.update(json.loads(self.path.read_text()))
+
+    def save(self):
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, pending = tempfile.mkstemp(dir=self.path.parent, prefix=".state-")
+        try:
+            with os.fdopen(fd, "w") as destination:
+                json.dump(self.data, destination, indent=2)
+                destination.flush()
+                os.fsync(destination.fileno())
+            os.replace(pending, self.path)
+        finally:
+            Path(pending).unlink(missing_ok=True)
+
+
+class Agent:
+    def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time):
+        self.applier = applier
+        self.state_dir = state_dir
+        self.state = AgentState(agent_state)
+        self.confirm_seconds = confirm_seconds
+        self.clock = clock
+        self.lock = threading.RLock()
+        self.timer = None
+
+    # ---------- lifecycle
+
+    def start(self):
+        """An apply left unconfirmed by a restart or crash is rolled back."""
+        with self.lock:
+            if self.state.data["pending"]:
+                self.rollback("the agent restarted before the change was confirmed")
+
+    def stop(self):
+        if self.timer:
+            self.timer.cancel()
+
+    # ---------- protocol
+
+    def handle(self, request):
+        try:
+            if not isinstance(request, dict) or request.get("command") not in COMMANDS:
+                raise AgentError("Unknown command.")
+            command = request["command"]
+            arguments = {key: value for key, value in request.items() if key != "command"}
+            if set(arguments) != set(COMMANDS[command]):
+                raise AgentError(f"{command} takes: {', '.join(COMMANDS[command]) or 'no arguments'}.")
+            if "revision" in arguments and (type(arguments["revision"]) is not int or arguments["revision"] < 1):
+                raise AgentError("Revision must be a positive integer.")
+            return {"ok": True, **getattr(self, command)(**arguments)}
+        except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed) as error:
+            return {"ok": False, "error": str(error), **self.status()}
+
+    # ---------- commands
+
+    def status(self):
+        data = self.state.data
+        pending = data["pending"]
+        return {
+            "applied": data["applied"],
+            "pending": pending and {
+                "revision": pending["revision"],
+                "appliedAt": pending["appliedAt"],
+                "secondsLeft": max(0, round(pending["deadline"] - self.clock())),
+            },
+            "lastResult": data["lastResult"],
+            "confirmSeconds": self.confirm_seconds,
+        }
+
+    def plan(self):
+        with self.lock:
+            saved = read_saved(self.state_dir)
+            plan = self.applier.plan(Desired.from_config(saved["config"]))
+            return {"revision": saved["revision"], **plan.describe()}
+
+    def apply(self, revision):
+        with self.lock:
+            if self.state.data["pending"]:
+                raise AgentError("Keep or roll back the change you just applied before applying another.")
+            saved = read_saved(self.state_dir)
+            if saved["revision"] != revision:
+                raise AgentError(f"Revision {revision} is no longer the latest (revision {saved['revision']} is). "
+                                 "Review the changes again.")
+            desired = Desired.from_config(saved["config"])
+            try:
+                snapshot, steps = self.applier.apply(desired)
+            except ApplyFailed as error:
+                self.record("failed", revision, str(error))
+                raise
+            applied = {"revision": revision, "appliedAt": now(), "config": saved["config"]}
+            if not steps:
+                # The host already matched: nothing to confirm or undo.
+                self.state.data["applied"] = applied
+                self.record("unchanged", revision, "The host already matched this revision.")
+                return self.status()
+            self.state.data["pending"] = {
+                **applied,
+                "deadline": self.clock() + self.confirm_seconds,
+                "snapshot": snapshot.to_dict(),
+                "previous": deepcopy(self.state.data["applied"]),
+                "steps": [step.describe() for step in steps],
+            }
+            self.record("applied", revision, f"Applied {len(steps)} change{'s' if len(steps) != 1 else ''}.")
+            self.arm_timer(revision)
+            return self.status()
+
+    def confirm(self, revision):
+        with self.lock:
+            pending = self.state.data["pending"]
+            if not pending or pending["revision"] != revision:
+                raise AgentError(f"Revision {revision} isn't waiting for confirmation.")
+            self.cancel_timer()
+            self.state.data["applied"] = {key: pending[key] for key in ("revision", "appliedAt", "config")}
+            self.state.data["pending"] = None
+            self.record("confirmed", revision, "Changes kept.")
+            return self.status()
+
+    def rollback(self, reason="you asked to roll back"):
+        with self.lock:
+            pending = self.state.data["pending"]
+            if not pending:
+                raise AgentError("There is no unconfirmed change to roll back.")
+            self.cancel_timer()
+            errors = self.applier.restore(Desired.from_dict(pending["snapshot"]))
+            self.state.data["applied"] = pending["previous"]
+            self.state.data["pending"] = None
+            message = f"Rolled back revision {pending['revision']} because {reason}."
+            if errors:
+                message += " Some parts couldn't be restored: " + " ".join(errors)
+            self.record("rolled-back", pending["revision"], message, errors)
+            return self.status()
+
+    # ---------- helpers
+
+    def record(self, kind, revision, message, errors=()):
+        self.state.data["lastResult"] = {"kind": kind, "revision": revision, "message": message,
+                                         "errors": list(errors), "at": now()}
+        self.state.save()
+
+    def arm_timer(self, revision):
+        self.cancel_timer()
+        self.timer = threading.Timer(self.confirm_seconds, self.expire, args=(revision,))
+        self.timer.daemon = True
+        self.timer.start()
+
+    def cancel_timer(self):
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+
+    def expire(self, revision):
+        with self.lock:
+            pending = self.state.data["pending"]
+            if pending and pending["revision"] == revision:
+                self.rollback("it wasn't confirmed in time")
+
+
+class RequestHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        line = self.rfile.readline(MAX_REQUEST + 1)
+        if len(line) > MAX_REQUEST:
+            response = {"ok": False, "error": "Request too large."}
+        else:
+            try:
+                response = self.server.agent.handle(json.loads(line))
+            except (ValueError, RecursionError):
+                response = {"ok": False, "error": "Malformed request."}
+        self.wfile.write(json.dumps(response).encode() + b"\n")
+
+
+class AgentServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path, agent, group=None):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        previous = os.umask(0o117)  # The socket is never world-accessible, even briefly.
+        try:
+            super().__init__(str(path), RequestHandler)
+        finally:
+            os.umask(previous)
+        if group is not None:
+            try:
+                gid = grp.getgrnam(group).gr_gid
+            except KeyError:
+                path.unlink(missing_ok=True)
+                raise SystemExit(f"Group {group!r} doesn't exist. Run install.sh, or pass --group.") from None
+            os.chown(path, 0 if os.geteuid() == 0 else -1, gid)
+        os.chmod(path, 0o660)
+        self.agent = agent
+
+
+def call(path, request, timeout=180):
+    """Send one request to the agent. Used by the UI and by tests."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(timeout)
+        connection.connect(str(path))
+        connection.sendall(json.dumps(request).encode() + b"\n")
+        reply = b""
+        while not reply.endswith(b"\n"):
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            reply += chunk
+    return json.loads(reply)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="KVM Edge apply agent (runs as root).")
+    parser.add_argument("--socket", default="/run/kvm-edge/agent.sock")
+    parser.add_argument("--group", default="kvm-edge", help="Group allowed to use the socket.")
+    parser.add_argument("--state-dir", default="/var/lib/kvm-edge", help="The UI's state directory.")
+    parser.add_argument("--agent-state", default="/var/lib/kvm-edge-agent/state.json")
+    parser.add_argument("--confirm-seconds", type=int, default=CONFIRM_SECONDS)
+    parser.add_argument("--caddyfile", default="/etc/caddy/Caddyfile")
+    parser.add_argument("--config-dir", default="/etc/kvm-edge")
+    args = parser.parse_args()
+
+    config_dir = Path(args.config_dir)
+    host = Host(caddyfile=args.caddyfile, caddy_dir=config_dir / "caddy")
+    applier = Applier(host, nft_path=str(config_dir / "kvmwebui.nft"),
+                      caddy_path=str(config_dir / "caddy" / "kvm-edge.caddy"))
+    agent = Agent(applier, args.state_dir, args.agent_state, args.confirm_seconds)
+    agent.start()
+    server = AgentServer(args.socket, agent, args.group)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+    print(f"KVM Edge agent listening on {args.socket}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        agent.stop()
+        server.server_close()
+        Path(args.socket).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

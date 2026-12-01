@@ -11,8 +11,8 @@ import re
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import discovery, dns
-from kvmedge.model import InvalidConfig, SECTIONS, fields, upgrade, validate
+from kvmedge import agent as agent_protocol, discovery, dns
+from kvmedge.model import InvalidConfig, SECTIONS, changes, fields, upgrade, validate
 from kvmedge.renderers import ARTIFACTS, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
 
@@ -26,7 +26,53 @@ CONTENT_TYPES = {
 }
 STATIC_FILE = re.compile(r"/([a-z0-9-]+\.(?:js|css))")
 RESTORE = re.compile(r"/api/revisions/([1-9][0-9]{0,8})/restore")
+AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
+    "/api/apply": ("apply", True),
+    "/api/confirm": ("confirm", True),
+    "/api/rollback": ("rollback", False),
+}
 REPLIED = object()  # json_body already sent an error response.
+
+
+class AgentUnavailable(RuntimeError):
+    pass
+
+
+class AgentRefused(RuntimeError):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+class AgentClient:
+    """Talks to the root agent over its Unix socket."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def call(self, command, **arguments):
+        try:
+            reply = agent_protocol.call(self.path, {"command": command, **arguments})
+        except FileNotFoundError as error:
+            raise AgentUnavailable("The apply agent isn't installed or isn't running.") from error
+        except PermissionError as error:
+            raise AgentUnavailable("This UI isn't allowed to use the apply agent's socket.") from error
+        except (OSError, ValueError) as error:
+            raise AgentUnavailable(f"The apply agent didn't answer: {error}") from error
+        if not reply.get("ok"):
+            raise AgentRefused(reply.get("error", "The agent refused the request."), reply)
+        return reply
+
+
+def public_status(status):
+    """Agent status without the full applied configuration."""
+    applied = status.get("applied")
+    return {
+        "applied": applied and {"revision": applied["revision"], "appliedAt": applied["appliedAt"]},
+        "pending": status.get("pending"),
+        "lastResult": status.get("lastResult"),
+        "confirmSeconds": status.get("confirmSeconds"),
+    }
 
 
 def draft_warnings(config):
@@ -94,6 +140,8 @@ class Handler(BaseHTTPRequestHandler):
                     "results": dns.check(domains, dns.expected_address(config["network"]),
                                          refresh="refresh" in query),
                 })
+            if path == "/api/deploy":
+                return self.send_json(HTTPStatus.OK, self.deploy_state(with_plan="plan" in query))
             if path == "/api/revisions":
                 return self.send_json(HTTPStatus.OK, {"revisions": self.server.store.history()})
             if path == "/api/bundle":
@@ -113,6 +161,26 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as error:
             return self.storage_error(error)
         self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+
+    def deploy_state(self, with_plan=False):
+        saved = self.server.store.get()
+        try:
+            status = self.server.agent.call("status")
+        except AgentUnavailable as error:
+            return {"agent": {"available": False, "reason": str(error)}, "revision": saved["revision"]}
+        applied = status.get("applied")
+        result = {
+            "agent": {"available": True},
+            "revision": saved["revision"],
+            **public_status(status),
+            "changes": changes(applied["config"] if applied else None, saved["config"]) if saved["revision"] else [],
+        }
+        if with_plan and saved["revision"]:
+            try:
+                result["plan"] = self.server.agent.call("plan")
+            except (AgentUnavailable, AgentRefused) as error:
+                result["planError"] = str(error)
+        return result
 
     def static(self, filename):
         content_type = CONTENT_TYPES[Path(filename).suffix]
@@ -155,6 +223,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlsplit(self.path).path
         restore = RESTORE.fullmatch(path)
+        if path in AGENT_ACTIONS:
+            payload = self.json_body()
+            if payload is not REPLIED:
+                self.agent_action(path, payload)
+            return
         if path != "/api/validate" and not restore:
             if self.local_host():
                 self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
@@ -167,6 +240,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the current revision."})
             return self.save(lambda: self.server.store.restore(int(restore.group(1)), payload["revision"]))
         self.validate_draft(payload)
+
+    def agent_action(self, path, payload):
+        command, needs_revision = AGENT_ACTIONS[path]
+        arguments = {}
+        if needs_revision:
+            if not isinstance(payload, dict) or type(payload.get("revision")) is not int:
+                return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the revision number."})
+            arguments["revision"] = payload["revision"]
+        try:
+            reply = self.server.agent.call(command, **arguments)
+        except AgentUnavailable as error:
+            return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
+        except AgentRefused as error:
+            return self.send_json(HTTPStatus.CONFLICT, {"error": str(error), **public_status(error.status)})
+        self.send_json(HTTPStatus.OK, public_status(reply))
 
     def validate_draft(self, payload):
         """Report every error and warning for a draft without saving it."""
@@ -203,9 +291,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--state-dir", type=Path, default=ROOT / "state")
+    parser.add_argument("--agent-socket", type=Path, default=Path("/run/kvm-edge/agent.sock"),
+                        help="The apply agent's socket. Without an agent, the UI exports bundles instead.")
     args = parser.parse_args()
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.store = Store(args.state_dir)
+        server.agent = AgentClient(args.agent_socket)
         print(f"KVM Edge listening on http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()

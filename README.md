@@ -1,16 +1,31 @@
 # KVM Edge
 
-KVM Edge is a local web UI for giving KVM guests fixed addresses, forwarding TCP and UDP ports to them, and serving many HTTPS hostnames from one public IP address. It runs on the Debian KVM host, checks its settings against what is actually on that host, and exports a versioned bundle (libvirt network XML, an nftables ruleset, and a Caddyfile) that the administrator applies. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work, including applying changes directly from the UI.
+KVM Edge is a web UI for KVM guest networking on a Debian host. It gives guests fixed addresses, forwards TCP and UDP ports to them, and serves many HTTPS websites from one public IP address. It checks your settings against what's actually on the host, shows exactly what will change, and applies it, with a confirmation step that rolls back automatically if a change locks you out. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
 
-## Run the web UI
+## Install
 
-Run this from the checkout on the Debian host, with Python 3.10 or newer. KVM Edge uses only the Python standard library, so there is nothing to install.
+On the Debian KVM host, from a checkout of this repository:
 
 ```sh
-python3 app.py
+sudo ./install.sh
 ```
 
-The UI listens on `127.0.0.1:8080` only, and never on a network interface. **Reach it from your workstation through an SSH tunnel.** The tunnel reuses your existing SSH login and keys, encrypts the session, and keeps the management UI off the network entirely:
+The installer is safe to rerun, which is also how you upgrade. It:
+
+- installs the packages: `libvirt-daemon-system`, `libvirt-clients`, `nftables`, `iproute2`, and `caddy` (skip Caddy with `--no-caddy` if you only need port forwarding);
+- copies KVM Edge to `/opt/kvm-edge` and creates a `kvm-edge` system user;
+- turns on IPv4 forwarding in `/etc/sysctl.d/90-kvm-edge.conf`;
+- adds one line, `import /etc/kvm-edge/caddy/*.caddy`, to `/etc/caddy/Caddyfile` (after backing it up), so KVM Edge's websites sit alongside any sites you already have;
+- installs and starts three systemd services:
+  - **kvm-edge-ui**: the web UI, run as the unprivileged `kvm-edge` user on `127.0.0.1:8080`;
+  - **kvm-edge-agent**: a small root service that applies changes; only the UI's group can reach its socket at `/run/kvm-edge/agent.sock`;
+  - **kvm-edge-firewall**: reloads KVM Edge's firewall rules at boot, after the host firewall and before VMs start.
+
+If you used KVM Edge from a checkout before, the installer copies your `state/` directory, so your configuration and history carry over. Use `--port` to choose another UI port. `sudo ./install.sh --uninstall` removes the services and program files, keeps your configuration, and lists what it left in place.
+
+## Open the UI
+
+The UI listens on `127.0.0.1` only, and never on a network interface. **Reach it from your workstation through an SSH tunnel.** The tunnel reuses your existing SSH login and keys, encrypts the session, and keeps the management UI off the network entirely:
 
 ```sh
 ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 admin@debian-host
@@ -18,7 +33,15 @@ ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 admin@debian-host
 
 Then open `http://127.0.0.1:8080` on your workstation. Keep the tunnel as your normal way in. Optional LAN or public access with two-factor sign-in is planned, but it adds an exposed service to secure and maintain, so prefer the tunnel even once it exists.
 
-Run KVM Edge as a regular user, not root. Configuration lives in `state/` by default: `state/config.json` holds the current revision and `state/revisions/` keeps the history. Use `--state-dir` for a dedicated data directory and back it up.
+### Without installing
+
+To try KVM Edge or to export files only, run it from the checkout as a regular user. It needs Python 3.10 or newer and only the standard library:
+
+```sh
+python3 app.py
+```
+
+Without the agent, the Deployments page offers the generated files as a download instead of applying them. See [Apply by hand](#apply-by-hand). Configuration lives in `state/` (`--state-dir` changes it): `config.json` holds the current revision and `revisions/` keeps the history.
 
 Run the checks with `python3 -m unittest -v`.
 
@@ -34,15 +57,41 @@ To fill in settings and spot mistakes, the UI runs read-only commands as the use
    - **Website**: give the VM's web server its own hostname, such as `app.example.com` → port 8080 and `docs.example.com` → port 8000 on another VM. Every hostname shares the host's ports 80 and 443, and Caddy obtains HTTPS certificates automatically. Point each hostname's DNS `A` record at your public address. The Domain routes page shows whether each record is correct, and flags stray `AAAA` records.
    - **SSH, Remote Desktop, Minecraft, WireGuard, or Other port**: forward an outside TCP or UDP port to a port on the VM. A free outside port is suggested; for example, a second SSH forward gets 2223 when 2222 is taken.
 4. **Watch for warnings.** Problems are flagged beside the field as you type. They include duplicate addresses, a port the host itself already listens on (such as forwarding 22 away from the host's SSH), an ingress address that isn't on the chosen interface, a subnet that overlaps an existing network, and a VM whose interface is attached to a different network. The Overview collects everything that needs attention.
-5. **Export.** Open **Deployments**, preview the generated files, and download the bundle. Each save is a numbered revision with a summary of what changed. **Restore** saves an earlier configuration as a new revision.
+5. **Apply.** Open **Deployments**. It lists what changed since the last apply and exactly what will happen on the host, then applies it when you choose **Apply**. See [How applying works](#how-applying-works). Every save is a numbered revision with a summary of what changed, and **Restore** saves an earlier configuration as a new revision.
 
 With an upstream router, forward TCP 80 and 443 to the Debian host for Caddy, plus any ports you forward to VMs. Removing a VM also removes its port forwards and websites, after you confirm.
 
 Caddy terminates TLS and forwards plain HTTP to the guest. Ports 80 and 443 (TCP and UDP) are reserved for Caddy while any website exists. The current design uses one IPv4 ingress interface and address, which guest egress also uses. Test incoming ports from another machine, because host-local traffic and guest hairpin NAT are outside this ruleset.
 
-## Apply a bundle on Debian
+## How applying works
 
-Use a dedicated libvirt network created from this app's XML, an available bridge and subnet, and a dedicated Caddy configuration if you enable domain routing. The XML uses libvirt's `open` forwarding mode so the app's nftables table can own forwarding for that bridge. A libvirt network in `nat` mode installs its own forwarding rules and needs a different firewall integration. Keep a management session available while changing host networking.
+When you choose **Apply**, the agent reads the latest saved revision from the UI's state directory and validates it again itself. It doesn't accept configuration from the UI, only "apply revision N". It then compares that revision with what's on the host and makes only the changes needed:
+
+| Change | What happens |
+|---|---|
+| Add, change, or remove a VM reservation | `virsh net-update … ip-dhcp-host --live --config`. The network keeps running. |
+| Port forwards, or a VM's address | The `ip kvmwebui` nftables table is replaced atomically. Nothing else in the firewall is touched. |
+| Websites | `/etc/kvm-edge/caddy/kvm-edge.caddy` is rewritten, Caddy's whole configuration is validated, and Caddy is reloaded. |
+| Subnet, gateway, bridge, or the first reservation | The libvirt network is redefined and restarted. The plan names the running VMs affected and asks before applying. The agent reattaches their interfaces to the bridge afterwards; after a subnet change, guests must renew their DHCP lease. |
+
+The agent checks the generated firewall rules with `nft -c` before changing anything. It stops with an explanation if something would get in the way: Caddy missing while websites are configured, Caddy not importing KVM Edge's sites, or a libvirt network of the same name that KVM Edge didn't create.
+
+**Every apply must be confirmed.** After applying, a bar at the top of every page counts down 60 seconds. Check that your VMs and websites still work, then choose **Keep changes**. If you choose **Roll back now**, or do nothing, the agent puts back the firewall rules, network definition, and Caddy sites exactly as they were before. The same happens if any step fails partway, and if the agent restarts before you confirmed. To return to an older configuration later, restore that revision under **Revision history** and apply it.
+
+The agent keeps its record of what's applied in `/var/lib/kvm-edge-agent/`. Its files on the host are `/etc/kvm-edge/kvmwebui.nft` and `/etc/kvm-edge/caddy/kvm-edge.caddy`. Check the services with `systemctl status kvm-edge-agent kvm-edge-ui` and `journalctl -u kvm-edge-agent`.
+
+### Moving from exported bundles to the agent
+
+If you applied bundles by hand before, the agent takes over in place:
+
+- A libvirt network created from KVM Edge's XML keeps its UUID, so the agent recognises it.
+- The nftables table has the same name and is simply replaced.
+- If you installed an exported `Caddyfile` as `/etc/caddy/Caddyfile`, remove those site blocks before the first apply. Otherwise each hostname would be defined twice, Caddy's validation fails, and the apply rolls back.
+- If you loaded `kvmwebui.nft` from your own nftables configuration, remove that include; `kvm-edge-firewall.service` loads it now.
+
+## Apply by hand
+
+Without the agent, download the bundle from **Deployments** and apply it yourself. Use a dedicated libvirt network created from this app's XML, an available bridge and subnet, and a dedicated Caddy configuration if you enable domain routing. The XML uses libvirt's `open` forwarding mode so the app's nftables table can own forwarding for that bridge. A libvirt network in `nat` mode installs its own forwarding rules and needs a different firewall integration. Keep a management session available while changing host networking.
 
 Install the host packages on Debian. Caddy is optional for port forwarding alone.
 

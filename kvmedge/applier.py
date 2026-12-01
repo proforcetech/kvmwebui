@@ -1,0 +1,319 @@
+"""Turn a saved configuration into the least disruptive set of host changes.
+
+The applier compares what should be on the host (a Desired) with what is there
+now, and produces Steps. Applying and rolling back use the same comparison: a
+rollback is just converging the host back to a snapshot taken before applying.
+"""
+
+from dataclasses import asdict, dataclass, field
+import ipaddress
+from typing import Callable
+
+from .host import host_element, parse_network
+from .renderers import render
+
+
+NFT_PATH = "/etc/kvm-edge/kvmwebui.nft"
+CADDY_PATH = "/etc/kvm-edge/caddy/kvm-edge.caddy"
+STRUCTURE_LABELS = {
+    "forward": "forwarding mode", "bridge": "bridge", "address": "gateway",
+    "prefix": "subnet size", "dhcp": "DHCP",
+}
+
+
+class Blocked(RuntimeError):
+    """The plan can't run until the listed problems are fixed."""
+
+    def __init__(self, blockers):
+        self.blockers = blockers
+        super().__init__(" ".join(blockers))
+
+
+class ApplyFailed(RuntimeError):
+    def __init__(self, step, error, restore_errors):
+        self.step = step
+        self.restore_errors = restore_errors
+        restored = ("The host was restored to how it was before." if not restore_errors
+                    else "Restoring the previous state also failed: " + " ".join(restore_errors))
+        super().__init__(f"{step.summary} failed: {error} {restored}")
+
+
+@dataclass
+class Desired:
+    """Everything KVM Edge manages on the host. None means "should not exist"."""
+
+    network_name: str
+    network: str | None
+    firewall: str | None
+    proxy: str | None
+    network_active: bool = True
+    forwards: int = 0
+    routes: int = 0
+
+    @classmethod
+    def from_config(cls, config):
+        return cls(
+            network_name=config["network"]["name"],
+            network=render(config, "network.xml"),
+            firewall=render(config, "kvmwebui.nft"),
+            proxy=render(config, "Caddyfile"),
+            forwards=len(config["forwards"]),
+            routes=len(config["routes"]),
+        )
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**data)
+
+
+@dataclass
+class Step:
+    component: str
+    summary: str
+    run: Callable[[], None]
+    disruptive: bool = False
+    affects: list = field(default_factory=list)
+
+    def describe(self):
+        return {"component": self.component, "summary": self.summary,
+                "disruptive": self.disruptive, "affects": self.affects}
+
+
+@dataclass
+class Plan:
+    steps: list
+    blockers: list
+    notes: list
+
+    def describe(self):
+        return {"steps": [step.describe() for step in self.steps], "blockers": self.blockers, "notes": self.notes}
+
+
+def plural(count, word):
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+class Applier:
+    def __init__(self, host, nft_path=NFT_PATH, caddy_path=CADDY_PATH):
+        self.host = host
+        self.nft_path = nft_path
+        self.caddy_path = caddy_path
+
+    # ---------- reading the host
+
+    def snapshot(self, network_name):
+        state = self.host.network_state(network_name)
+        return Desired(
+            network_name=network_name,
+            network=state["xml"] if state else None,
+            network_active=bool(state and state["active"]),
+            firewall=self.host.read_file(self.nft_path),
+            proxy=self.host.read_file(self.caddy_path),
+        )
+
+    # ---------- planning
+
+    def plan(self, desired):
+        steps, blockers, notes = [], [], []
+        if desired.firewall is not None and not self.host.ip_forward_enabled():
+            steps.append(Step("system", "Turn on IPv4 forwarding", self.host.enable_ip_forward))
+        self.plan_firewall(desired, steps, blockers)
+        self.plan_network(desired, steps, blockers, notes)
+        self.plan_proxy(desired, steps, blockers)
+        return Plan(steps, blockers, notes)
+
+    def plan_firewall(self, desired, steps, blockers):
+        current = self.host.read_file(self.nft_path)
+        table = self.host.nft_table_exists()
+        if desired.firewall is None:
+            if current is not None or table:
+                steps.append(Step("firewall", "Remove KVM Edge firewall rules", self.remove_firewall))
+            return
+        if current == desired.firewall and table:
+            return
+        try:
+            self.host.nft_check(desired.firewall)
+        except Exception as error:  # noqa: BLE001 - any failure means the rules can't load.
+            blockers.append(f"nftables rejected the generated rules: {error}")
+            return
+        forwards = plural(desired.forwards, "port forward") if desired.forwards else "no port forwards"
+        summary = f"Load firewall rules: NAT for guests and {forwards}"
+        steps.append(Step("firewall", summary, lambda: self.load_firewall(desired.firewall)))
+
+    def load_firewall(self, ruleset):
+        self.host.write_file(self.nft_path, ruleset)
+        self.host.nft_load(self.nft_path)
+
+    def remove_firewall(self):
+        self.host.nft_delete_table()
+        self.host.remove_file(self.nft_path)
+
+    def plan_network(self, desired, steps, blockers, notes):
+        name = desired.network_name
+        have = self.host.network_state(name)
+        if desired.network is None:
+            if have:
+                if have["active"]:
+                    steps.append(Step("network", f"Stop network {name}", lambda: self.host.stop_network(name), True,
+                                      self.affected(name)))
+                steps.append(Step("network", f"Remove network {name}", lambda: self.host.undefine_network(name)))
+            return
+
+        want = parse_network(desired.network)
+        shape = want["structure"]
+        if have is None:
+            subnet = ipaddress.IPv4Network(f"{shape['address']}/{shape['prefix']}", strict=False)
+            steps.append(Step("network", f"Create network {name} on bridge {shape['bridge']} ({subnet})",
+                              lambda: self.create_network(desired)))
+            return
+
+        current = parse_network(have["xml"])
+        if current["uuid"] != want["uuid"]:
+            blockers.append(f"A libvirt network named {name} already exists and wasn't created by KVM Edge. "
+                            "Choose a different network name in Network settings.")
+            return
+
+        changed = [key for key in shape if shape[key] != current["structure"][key]]
+        if changed:
+            reasons = ", ".join(STRUCTURE_LABELS[key] for key in changed)
+            if have["active"] and desired.network_active:
+                affected = self.affected(name)
+                note = " Attached VMs are reconnected automatically." if affected else ""
+                if "address" in changed or "prefix" in changed:
+                    note += " VMs need to renew their DHCP lease to get their new address."
+                steps.append(Step("network", f"Restart network {name} to change its {reasons}.{note}",
+                                  lambda: self.restart_network(desired), True, affected))
+            else:
+                steps.append(Step("network", f"Update network {name} ({reasons})",
+                                  lambda: self.host.define_network(desired.network)))
+                if desired.network_active:
+                    steps.append(Step("network", f"Start network {name}", lambda: self.host.start_network(name)))
+        else:
+            live = have["active"]
+            for summary, operations in self.dhcp_changes(current["hosts"], want["hosts"]):
+                steps.append(Step("network", summary,
+                                  lambda ops=operations: self.update_reservations(name, ops, live)))
+            if desired.network_active and not have["active"]:
+                steps.append(Step("network", f"Start network {name}", lambda: self.host.start_network(name)))
+            if not desired.network_active and have["active"]:
+                steps.append(Step("network", f"Stop network {name}", lambda: self.host.stop_network(name), True,
+                                  self.affected(name)))
+        if desired.network_active and not have["autostart"]:
+            steps.append(Step("network", f"Start network {name} at boot", lambda: self.host.set_autostart(name)))
+
+    @staticmethod
+    def dhcp_changes(current, wanted):
+        """Reservation edits as (summary, [(net-update operation, host XML)]), removals first."""
+        removed, changed, added = [], [], []
+        for mac, host in current.items():
+            old = host_element(mac, host["name"], host["ip"])
+            if mac not in wanted:
+                removed.append((f"Remove the reservation for {host['name'] or mac} ({host['ip']})",
+                                [("delete", old)]))
+            elif wanted[mac] != host:
+                new = wanted[mac]
+                detail = (f"{host['ip']} → {new['ip']}" if host["ip"] != new["ip"]
+                          else f"hostname {host['name']} → {new['name']}")
+                changed.append((f"Change the reservation for {new['name']}: {detail}",
+                                [("delete", old), ("add-last", host_element(mac, new["name"], new["ip"]))]))
+        for mac, host in wanted.items():
+            if mac not in current:
+                added.append((f"Reserve {host['ip']} for {host['name']} ({mac})",
+                              [("add-last", host_element(mac, host["name"], host["ip"]))]))
+        return removed + changed + added
+
+    def update_reservations(self, name, operations, live):
+        for operation, xml in operations:
+            self.host.update_dhcp_host(name, operation, xml, live)
+
+    def affected(self, network):
+        return sorted({nic["domain"] for nic in self.host.running_interfaces(network)})
+
+    def create_network(self, desired):
+        self.host.define_network(desired.network)
+        if desired.network_active:
+            self.host.start_network(desired.network_name)
+            self.host.set_autostart(desired.network_name)
+
+    def restart_network(self, desired):
+        name = desired.network_name
+        interfaces = self.host.running_interfaces(name)
+        self.host.define_network(desired.network)
+        self.host.stop_network(name)
+        self.host.start_network(name)
+        bridge = parse_network(desired.network)["structure"]["bridge"]
+        for nic in interfaces:
+            self.host.attach_tap(nic["tap"], bridge)
+
+    def plan_proxy(self, desired, steps, blockers):
+        current = self.host.read_file(self.caddy_path)
+        if current == desired.proxy or (current is None and not desired.routes):
+            return  # Caddy's import glob is fine with no file until there are websites.
+        installed = self.host.caddy_installed()
+        if desired.routes:
+            if not installed:
+                blockers.append(f"Caddy isn't installed, but {plural(desired.routes, 'website')} need it. "
+                                "Install it with: sudo apt install caddy")
+                return
+            if not self.host.caddy_imports_managed_sites():
+                blockers.append("Caddy doesn't load KVM Edge's websites yet. Add the line "
+                                f"\"import {self.caddy_path.rsplit('/', 1)[0]}/*.caddy\" to the Caddyfile, "
+                                "or rerun install.sh.")
+                return
+        if desired.proxy is None:
+            summary = "Remove KVM Edge websites from Caddy"
+        elif desired.routes:
+            summary = f"Update Caddy with {plural(desired.routes, 'website')} and reload it"
+        else:
+            summary = "Remove all websites from Caddy"
+        steps.append(Step("websites", summary, lambda: self.write_proxy(desired.proxy, current, installed)))
+
+    def write_proxy(self, content, previous, installed):
+        if content is None:
+            self.host.remove_file(self.caddy_path)
+        else:
+            self.host.write_file(self.caddy_path, content)
+        if not installed:
+            return
+        try:
+            self.host.caddy_validate()
+        except Exception:
+            # Leave Caddy's files as they were so its next reload doesn't fail.
+            if previous is None:
+                self.host.remove_file(self.caddy_path)
+            else:
+                self.host.write_file(self.caddy_path, previous)
+            raise
+        self.host.caddy_reload()
+
+    # ---------- applying
+
+    def apply(self, desired):
+        """Apply a Desired. Returns (snapshot, executed steps); restores the snapshot on failure."""
+        plan = self.plan(desired)
+        if plan.blockers:
+            raise Blocked(plan.blockers)
+        snapshot = self.snapshot(desired.network_name)
+        for step in plan.steps:
+            try:
+                step.run()
+            except Exception as error:  # noqa: BLE001 - every failure triggers a restore.
+                raise ApplyFailed(step, error, self.restore(snapshot)) from error
+        return snapshot, plan.steps
+
+    def restore(self, snapshot):
+        """Converge the host back to a snapshot. Returns the errors met, if any."""
+        errors = []
+        try:
+            plan = self.plan(snapshot)
+        except Exception as error:  # noqa: BLE001
+            return [f"Couldn't plan the restore: {error}"]
+        for step in plan.steps:
+            try:
+                step.run()
+            except Exception as error:  # noqa: BLE001 - keep restoring the other parts.
+                errors.append(f"{step.summary}: {error}")
+        return errors
