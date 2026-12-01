@@ -1,0 +1,19 @@
+[Unit]
+Description=KVM Edge firewall rules (nftables table ip kvmwebui)
+Documentation=https://github.com/proforcetech/kvmwebui
+# Reload after the host firewall, which may flush the whole ruleset, and before guests start.
+After=nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+Before=libvirtd.service virtqemud.service libvirt-guests.service
+ConditionPathExists=/etc/kvm-edge/kvmwebui.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/kvm-edge/kvmwebui.nft
+ExecReload=/usr/sbin/nft -f /etc/kvm-edge/kvmwebui.nft
+ExecStop=-/usr/sbin/nft delete table ip kvmwebui
+
+[Install]
+WantedBy=multi-user.target

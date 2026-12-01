@@ -1,0 +1,32 @@
+[Unit]
+Description=KVM Edge web UI (localhost only; reach it through an SSH tunnel)
+Documentation=https://github.com/proforcetech/kvmwebui
+After=network.target kvm-edge-agent.service
+Wants=kvm-edge-agent.service
+
+[Service]
+Type=simple
+User=kvm-edge
+Group=kvm-edge
+Environment=KVM_EDGE_PORT=8080
+EnvironmentFile=-/etc/default/kvm-edge
+ExecStart=/usr/bin/python3 /opt/kvm-edge/app.py --port ${KVM_EDGE_PORT} --state-dir /var/lib/kvm-edge --agent-socket /run/kvm-edge/agent.sock
+StateDirectory=kvm-edge
+StateDirectoryMode=0700
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

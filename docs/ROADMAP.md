@@ -27,16 +27,22 @@ The goal is the most user-friendly way to manage a KVM host's guest networking, 
 - DNS checks for each website show whether its A record points here, and flag stray AAAA records.
 - The Deployments page shows revision history with change summaries and a restore button.
 
-## Phase 2: Apply agent and installer
+## Phase 2: Apply agent and installer (done)
 
-- `kvm-edge-agent` runs as root under systemd on the Unix socket `/run/kvm-edge/agent.sock`, restricted by group, with a fixed command set: `discover`, `status`, `plan`, `apply <revision>`, `confirm`, `rollback`.
-- The agent reads and validates the saved configuration itself and never trusts payloads from the UI.
-- It applies the least disruptive change. A reservation change uses `virsh net-update … ip-dhcp-host --live --config`. Only subnet, bridge, or type changes restart the network, and the UI warns first, naming the running VMs affected.
-- A confirm-or-roll-back timer restores the previous revision unless the UI confirms within 60 seconds.
-- Caddy coexists with existing sites: one `import /etc/kvm-edge/caddy/*.caddy` line, with a per-site `bind` instead of the global `default_bind`.
-- `kvm-edge-firewall.service` reloads the table, ordered `After=nftables.service`, `PartOf=nftables.service`, `Before=libvirtd.service`.
-- `install.sh`, later a `.deb`, sets up the packages, `ip_forward`, the units, the Caddy import, and the service user.
-- The Deployments page becomes "Pending changes", with Apply and Roll back.
+- `kvm-edge-agent` runs as root on `/run/kvm-edge/agent.sock` (mode 0660, group `kvm-edge`). Its commands are `status`, `plan`, `apply <revision>`, `confirm <revision>`, and `rollback`.
+- The agent reads the saved configuration itself, refusing symlinks, FIFOs, and oversized files, and validates it again. Requests carry only a revision number.
+- `kvmedge/applier.py` compares the desired state with the live host and makes the least disruptive changes:
+  - reservations use `virsh net-update --live --config`;
+  - the firewall table is replaced atomically;
+  - Caddy is validated before it's reloaded;
+  - the network restarts only for structural changes, and the agent reattaches running VMs' tap devices afterwards.
+- Rollback converges the host back to a snapshot taken before the apply. This runs on a failed step, on request, when the 60-second confirmation window expires, and when the agent restarts with an unconfirmed change.
+- `install.sh` and three units: `kvm-edge-ui` (sandboxed, unprivileged), `kvm-edge-agent`, and `kvm-edge-firewall` (ordered `After=`/`PartOf=`/`ReloadPropagatedFrom=nftables.service`, `Before=` libvirt).
+- The Deployments page shows the changes since the applied revision, the host steps (disruptive ones flagged, with the running VMs affected), blockers, and Apply. A countdown bar on every page offers Keep or Roll back.
+
+Changes from the original plan:
+- **No `discover` command.** libvirt's read-only socket already gives the unprivileged UI everything it needs.
+- **No per-site `bind` for Caddy sites.** Without a bind, they listen like any other site in the same Caddy, which avoids port conflicts with sites the administrator already has.
 
 ## Phase 3: Network types
 

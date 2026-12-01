@@ -142,6 +142,7 @@ def parse_domain_xml(text):
     for interface in root.findall("devices/interface"):
         mac = interface.find("mac")
         source = interface.find("source")
+        target = interface.find("target")
         if mac is None or not mac.get("address"):
             continue
         interfaces.append({
@@ -149,6 +150,7 @@ def parse_domain_xml(text):
             "type": interface.get("type"),
             "network": source.get("network") if source is not None else None,
             "bridge": source.get("bridge") if source is not None else None,
+            "tap": target.get("dev") if target is not None else None,
         })
     return {"name": root.findtext("name"), "interfaces": interfaces}
 

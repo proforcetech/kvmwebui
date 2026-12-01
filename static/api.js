@@ -7,6 +7,9 @@ export const store = {
   dns: {},          // domain -> DNS check result
   dnsExpected: null,
   revisions: null,  // revision history, loaded on the Deployments page
+  deploy: null,     // apply agent status, pending changes, and (on Deployments) the plan
+  pendingDeadline: 0,
+  applying: false,
 };
 
 export function esc(value) {

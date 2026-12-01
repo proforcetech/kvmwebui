@@ -60,7 +60,7 @@ class ConfigurationTests(unittest.TestCase):
             "id": "4" * 32, "guestId": GUEST_ID, "domain": "docs.example.com", "targetPort": 9090,
         })
         caddy = render(self.data, "Caddyfile")
-        self.assertEqual(caddy.count("default_bind 192.0.2.10"), 1)
+        self.assertNotIn("default_bind", caddy)  # Global options would clash when imported.
         self.assertIn("app.example.com {\n\treverse_proxy 192.168.120.10:8080", caddy)
         self.assertIn("docs.example.com {\n\treverse_proxy 192.168.120.10:9090", caddy)
 

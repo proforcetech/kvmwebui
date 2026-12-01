@@ -1,0 +1,24 @@
+[Unit]
+Description=KVM Edge apply agent
+Documentation=https://github.com/proforcetech/kvmwebui
+After=network-online.target libvirtd.service virtqemud.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/kvm-edge/agent.py --state-dir /var/lib/kvm-edge --socket /run/kvm-edge/agent.sock --group kvm-edge
+RuntimeDirectory=kvm-edge
+RuntimeDirectoryMode=0755
+StateDirectory=kvm-edge-agent
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/kvm-edge-agent
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadWritePaths=/etc/kvm-edge
+
+[Install]
+WantedBy=multi-user.target

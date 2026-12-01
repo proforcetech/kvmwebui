@@ -1,0 +1,213 @@
+"""Operations on the real host: libvirt, nftables, Caddy, and sysctl.
+
+Only the agent (running as root) uses this module. Each method is a thin wrapper
+around one tool so the planning logic in applier.py can be tested with a fake.
+"""
+
+import ipaddress
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from xml.etree import ElementTree as ET
+
+from .discovery import parse_domain_xml
+
+
+LIBVIRT_URI = "qemu:///system"
+NFT_TABLE = ("ip", "kvmwebui")
+TIMEOUT = 90
+PACKAGES = {"virsh": "libvirt-clients", "nft": "nftables", "caddy": "caddy", "ip": "iproute2", "sysctl": "procps"}
+
+
+class HostError(RuntimeError):
+    pass
+
+
+def parse_network(xml):
+    """The parts of a libvirt network definition that KVM Edge manages."""
+    root = ET.fromstring(xml)
+    forward = root.find("forward")
+    bridge = root.find("bridge")
+    ip = next((item for item in root.findall("ip") if item.get("family", "ipv4") == "ipv4"), None)
+    prefix = None
+    hosts = {}
+    if ip is not None:
+        if ip.get("prefix"):
+            prefix = int(ip.get("prefix"))
+        elif ip.get("netmask"):
+            prefix = ipaddress.IPv4Network(f"0.0.0.0/{ip.get('netmask')}").prefixlen
+        for host in ip.findall("dhcp/host"):
+            if host.get("mac"):
+                hosts[host.get("mac").lower()] = {"name": host.get("name"), "ip": host.get("ip")}
+    return {
+        "name": root.findtext("name"),
+        "uuid": (root.findtext("uuid") or "").lower(),
+        "structure": {
+            "forward": forward.get("mode", "nat") if forward is not None else None,
+            "bridge": bridge.get("name") if bridge is not None else None,
+            "address": ip.get("address") if ip is not None else None,
+            "prefix": prefix,
+            "dhcp": bool(hosts),
+        },
+        "hosts": hosts,
+    }
+
+
+def host_element(mac, name, ip):
+    element = ET.Element("host", mac=mac)
+    if name:
+        element.set("name", name)
+    if ip:
+        element.set("ip", ip)
+    return ET.tostring(element, encoding="unicode")
+
+
+class Host:
+    def __init__(self, caddyfile="/etc/caddy/Caddyfile", caddy_dir="/etc/kvm-edge/caddy"):
+        self.caddyfile = Path(caddyfile)
+        self.caddy_dir = Path(caddy_dir)
+
+    # ---------- plumbing
+
+    def run(self, *command, check=True, env=None):
+        if not shutil.which(command[0]):
+            package = PACKAGES.get(command[0], command[0])
+            raise HostError(f"{command[0]} isn't installed. Install it with: sudo apt install {package}")
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT,
+                                    stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C", **(env or {})})
+        except subprocess.TimeoutExpired as error:
+            raise HostError(f"{command[0]} {command[1] if len(command) > 1 else ''} timed out.") from error
+        if check and result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip().splitlines()
+            raise HostError(f"{' '.join(command[:3])} failed: {detail[-1] if detail else 'no output'}")
+        return result
+
+    def virsh(self, *arguments, check=True):
+        return self.run("virsh", "-q", "-c", LIBVIRT_URI, *arguments, check=check)
+
+    def read_file(self, path):
+        try:
+            return Path(path).read_text()
+        except FileNotFoundError:
+            return None
+
+    def write_file(self, path, content):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, pending = tempfile.mkstemp(dir=path.parent, prefix=".kvm-edge-")
+        try:
+            with os.fdopen(fd, "w") as destination:
+                destination.write(content)
+                destination.flush()
+                os.fsync(destination.fileno())
+            os.chmod(pending, 0o644)
+            os.replace(pending, path)
+        finally:
+            Path(pending).unlink(missing_ok=True)
+
+    def remove_file(self, path):
+        Path(path).unlink(missing_ok=True)
+
+    def with_temp_file(self, content, action):
+        fd, path = tempfile.mkstemp(prefix="kvm-edge-")
+        try:
+            with os.fdopen(fd, "w") as destination:
+                destination.write(content)
+            return action(path)
+        finally:
+            os.unlink(path)
+
+    # ---------- libvirt
+
+    def network_state(self, name):
+        """None if the network isn't defined, else its inactive XML and flags."""
+        listing = self.virsh("net-list", "--all", "--name")
+        if name not in {line.strip() for line in listing.stdout.splitlines()}:
+            return None
+        info = {}
+        for line in self.virsh("net-info", name).stdout.splitlines():
+            key, _, value = line.partition(":")
+            info[key.strip().lower()] = value.strip().lower()
+        return {
+            "xml": self.virsh("net-dumpxml", "--inactive", name).stdout,
+            "active": info.get("active") == "yes",
+            "autostart": info.get("autostart") == "yes",
+        }
+
+    def define_network(self, xml):
+        self.with_temp_file(xml, lambda path: self.virsh("net-define", path))
+
+    def undefine_network(self, name):
+        self.virsh("net-undefine", name)
+
+    def start_network(self, name):
+        self.virsh("net-start", name)
+
+    def stop_network(self, name):
+        self.virsh("net-destroy", name)
+
+    def set_autostart(self, name):
+        self.virsh("net-autostart", name)
+
+    def update_dhcp_host(self, name, operation, xml, live):
+        self.virsh("net-update", name, operation, "ip-dhcp-host", xml, *(["--live"] if live else []), "--config")
+
+    def running_interfaces(self, network):
+        """Interfaces of running VMs attached to a network: [{domain, mac, tap}]."""
+        found = []
+        for domain in filter(None, (line.strip() for line in self.virsh("list", "--name").stdout.splitlines())):
+            parsed = parse_domain_xml(self.virsh("dumpxml", domain).stdout)
+            for nic in (parsed or {}).get("interfaces", []):
+                if nic["network"] == network and nic.get("tap"):
+                    found.append({"domain": domain, "mac": nic["mac"], "tap": nic["tap"]})
+        return found
+
+    def attach_tap(self, tap, bridge):
+        self.run("ip", "link", "set", "dev", tap, "master", bridge)
+        self.run("ip", "link", "set", "dev", tap, "up")
+
+    # ---------- nftables
+
+    def nft_check(self, ruleset):
+        self.with_temp_file(ruleset, lambda path: self.run("nft", "-c", "-f", path))
+
+    def nft_load(self, path):
+        self.run("nft", "-f", str(path))
+
+    def nft_table_exists(self):
+        return self.run("nft", "list", "table", *NFT_TABLE, check=False).returncode == 0
+
+    def nft_delete_table(self):
+        if self.nft_table_exists():
+            self.run("nft", "delete", "table", *NFT_TABLE)
+
+    # ---------- Caddy
+
+    def caddy_installed(self):
+        return bool(shutil.which("caddy")) and self.caddyfile.exists()
+
+    def caddy_imports_managed_sites(self):
+        text = self.read_file(self.caddyfile) or ""
+        return any(line.split()[:2] == ["import", f"{self.caddy_dir}/*.caddy"]
+                   for line in text.splitlines() if line.strip())
+
+    def caddy_validate(self):
+        # Validation provisions Caddy's apps; give it a throwaway home so it never
+        # creates root-owned files in the real Caddy data directory.
+        with tempfile.TemporaryDirectory(prefix="kvm-edge-caddy-") as home:
+            self.run("caddy", "validate", "--config", str(self.caddyfile), "--adapter", "caddyfile",
+                     env={"HOME": home, "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config"})
+
+    def caddy_reload(self):
+        self.run("systemctl", "reload", "caddy")
+
+    # ---------- forwarding
+
+    def ip_forward_enabled(self):
+        return (self.read_file("/proc/sys/net/ipv4/ip_forward") or "0").strip() == "1"
+
+    def enable_ip_forward(self):
+        self.run("sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
