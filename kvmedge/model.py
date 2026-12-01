@@ -1,0 +1,305 @@
+"""Desired network state: defaults, upgrades, validation, and change summaries.
+
+Validation reports every problem it can find, each tied to the record and field
+that caused it, so the UI can point at the exact input that needs attention.
+"""
+
+import ipaddress
+import re
+
+
+NETWORK_DEFAULTS = {
+    "name": "kvm-edge",
+    "bridge": "virbr-kvm",
+    "subnet": "192.168.120.0/24",
+    "gateway": "192.168.120.1",
+    "wanInterface": "eth0",
+    "ingressAddress": "",
+    "publicAddress": "",
+}
+DEFAULT_STATE = {
+    "network": NETWORK_DEFAULTS,
+    "guests": [],
+    "forwards": [],
+    "routes": [],
+}
+SECTIONS = ("guests", "forwards", "routes")
+RECORD_FIELDS = {
+    "guests": ("id", "name", "mac", "ip"),
+    "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort"),
+    "routes": ("id", "guestId", "domain", "targetPort"),
+}
+MAX_RECORDS = 512
+
+PRIVATE_SUBNETS = tuple(map(ipaddress.IPv4Network, (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+)))
+NETWORK_NAME = r"[A-Za-z][A-Za-z0-9_-]{0,62}"
+INTERFACE = r"[A-Za-z][A-Za-z0-9_.-]{0,14}"
+MAC = r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"
+DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+HOSTNAME = rf"(?=.{{1,253}}$)(?:{DNS_LABEL}\.)+{DNS_LABEL}"
+ID = r"[0-9a-f]{32}"
+
+
+class InvalidConfig(ValueError):
+    """Raised with one or more problems; each is {section, id, field, message}."""
+
+    def __init__(self, message, section=None, record_id=None, field=None, errors=None):
+        self.errors = errors or [problem(message, section, record_id, field)]
+        super().__init__(self.errors[0]["message"])
+
+
+def problem(message, section=None, record_id=None, field=None):
+    return {"section": section, "id": record_id, "field": field, "message": message}
+
+
+def fields(value, *names, section=None, record_id=None):
+    if not isinstance(value, dict) or value.keys() != set(names):
+        raise InvalidConfig(f"Expected fields: {', '.join(names)}.", section, record_id)
+    return value
+
+
+def match(value, pattern, label):
+    if not isinstance(value, str) or not re.fullmatch(pattern, value, re.ASCII):
+        raise InvalidConfig(f"Invalid {label}.")
+    return value
+
+
+def address(value, label):
+    if not isinstance(value, str):
+        raise InvalidConfig(f"Invalid {label}.")
+    try:
+        return ipaddress.IPv4Address(value)
+    except ValueError as error:
+        raise InvalidConfig(f"Invalid {label}.") from error
+
+
+def port(value, label):
+    if type(value) is not int or not 1 <= value <= 65535:
+        raise InvalidConfig(f"{label} must be between 1 and 65535.")
+    return value
+
+
+def subnet_value(value):
+    try:
+        if not isinstance(value, str) or "/" not in value:
+            raise ValueError
+        subnet = ipaddress.IPv4Network(value)
+        if str(subnet) != value:
+            raise ValueError
+    except ValueError as error:
+        raise InvalidConfig("Enter a subnet in IPv4 CIDR notation, such as 192.168.120.0/24.") from error
+    if not 16 <= subnet.prefixlen <= 30 or not any(subnet.subnet_of(block) for block in PRIVATE_SUBNETS):
+        raise InvalidConfig("Use a private IPv4 subnet with a /16 to /30 prefix.")
+    return subnet
+
+
+def hostname(value):
+    match(value, HOSTNAME, "public hostname")
+    if value.split(".")[-1].isdigit():
+        raise InvalidConfig("Use a DNS hostname for the domain route.")
+    return value
+
+
+class Problems:
+    """Collects problems, recording where each one was found."""
+
+    def __init__(self):
+        self.items = []
+
+    def add(self, message, section=None, record_id=None, field=None):
+        self.items.append(problem(message, section, record_id, field))
+
+    def check(self, location, check, *args):
+        """Run a check; on failure record it at location and return None."""
+        try:
+            return check(*args)
+        except InvalidConfig as error:
+            for item in error.errors:
+                self.add(item["message"], *location)
+            return None
+
+    def raise_if_any(self):
+        if self.items:
+            raise InvalidConfig(None, errors=self.items)
+
+
+def upgrade(config):
+    """Fill in fields added after a configuration was first saved."""
+    if isinstance(config, dict) and isinstance(config.get("network"), dict):
+        config["network"].setdefault("publicAddress", "")
+    return config
+
+
+def records(data, section):
+    value = data[section]
+    if not isinstance(value, list) or len(value) > MAX_RECORDS:
+        raise InvalidConfig(f"Expected a list of up to {MAX_RECORDS} entries.", section)
+    for entry in value:
+        record_id = entry.get("id") if isinstance(entry, dict) else None
+        fields(entry, *RECORD_FIELDS[section], section=section,
+               record_id=record_id if isinstance(record_id, str) else None)
+    return value
+
+
+def validate(data):
+    """Return data unchanged, or raise InvalidConfig listing every problem."""
+    fields(data, "network", *SECTIONS)
+    network = fields(data["network"], *NETWORK_DEFAULTS, section="network")
+    for section in SECTIONS:
+        records(data, section)
+
+    problems = Problems()
+    at = lambda field: ("network", None, field)  # noqa: E731
+    problems.check(at("name"), match, network["name"], NETWORK_NAME, "libvirt network name")
+    bridge = problems.check(at("bridge"), match, network["bridge"], INTERFACE, "bridge interface")
+    wan = problems.check(at("wanInterface"), match, network["wanInterface"], INTERFACE, "ingress interface")
+    if bridge and bridge == wan:
+        problems.add("The bridge and ingress interface must be different.", *at("bridge"))
+    for field, value in (("bridge", bridge), ("wanInterface", wan)):
+        if value == "lo":
+            problems.add("Choose a non-loopback interface.", *at(field))
+
+    subnet = problems.check(at("subnet"), subnet_value, network["subnet"])
+    gateway = problems.check(at("gateway"), address, network["gateway"], "gateway address")
+    if subnet and gateway and (gateway not in subnet
+                               or gateway in (subnet.network_address, subnet.broadcast_address)):
+        problems.add("The gateway must be a usable address inside the guest subnet.", *at("gateway"))
+
+    ingress = None
+    if network["ingressAddress"] != "":
+        ingress = problems.check(at("ingressAddress"), address, network["ingressAddress"], "ingress IPv4 address")
+        if ingress and ((subnet and ingress in subnet) or ingress.is_unspecified or ingress.is_loopback
+                        or ingress.is_multicast or ingress.is_link_local or ingress.is_reserved):
+            problems.add("Use an ingress address outside the guest subnet that the Debian host owns.",
+                         *at("ingressAddress"))
+    if (data["forwards"] or data["routes"]) and network["ingressAddress"] == "":
+        problems.add("Set the ingress IPv4 address in Network settings before adding traffic rules.",
+                     *at("ingressAddress"))
+    if network["publicAddress"] != "":
+        public = problems.check(at("publicAddress"), address, network["publicAddress"], "public IPv4 address")
+        if public and not public.is_global:
+            problems.add("Enter the internet-facing public IPv4 address, or leave this empty.",
+                         *at("publicAddress"))
+
+    # Values that must be unique: value -> ids of every record using it.
+    claims = {}
+
+    def claim(kind, value, location):
+        claims.setdefault((kind, value), []).append(location)
+
+    ids = set()
+
+    def record_id(section, entry):
+        value = problems.check((section, None, "id"), match, entry["id"], ID, "entry ID")
+        if value and value in ids:
+            problems.add("Duplicate entry ID.", section, value, "id")
+        ids.add(value)
+        return value
+
+    guests = set()
+    for guest in data["guests"]:
+        gid = record_id("guests", guest)
+        guests.add(gid)
+        where = lambda field: ("guests", gid, field)  # noqa: E731
+        name = problems.check(where("name"), match, guest["name"], DNS_LABEL, "guest hostname")
+        mac = problems.check(where("mac"), match, guest["mac"], MAC, "MAC address")
+        if mac and (int(mac[:2], 16) & 1 or mac == "00:00:00:00:00:00"):
+            problems.add("Use a nonzero unicast MAC address.", *where("mac"))
+            mac = None
+        ip = problems.check(where("ip"), address, guest["ip"], "guest IPv4 address")
+        if ip and subnet and (ip not in subnet or ip in (subnet.network_address, subnet.broadcast_address)):
+            problems.add("The guest address must be usable inside the guest subnet.", *where("ip"))
+        elif ip and ip == gateway:
+            problems.add("This IP address is the network gateway.", *where("ip"))
+        elif ip:
+            claim("ip", ip, where("ip"))
+        if name:
+            claim("name", name, where("name"))
+        if mac:
+            claim("mac", mac, where("mac"))
+
+    for rule in data["forwards"]:
+        fid = record_id("forwards", rule)
+        where = lambda field: ("forwards", fid, field)  # noqa: E731
+        if rule["guestId"] not in guests:
+            problems.add("Every port forward must reference an existing guest.", *where("guestId"))
+        protocol = problems.check(where("protocol"), match, rule["protocol"], r"tcp|udp", "protocol")
+        external = problems.check(where("externalPort"), port, rule["externalPort"], "Ingress port")
+        problems.check(where("targetPort"), port, rule["targetPort"], "Guest port")
+        if external in (80, 443) and data["routes"]:
+            problems.add("Ports 80 and 443 are reserved for Caddy while domain routes exist.",
+                         *where("externalPort"))
+        elif protocol and external:
+            claim("forward", (protocol, external), where("externalPort"))
+
+    for route in data["routes"]:
+        rid = record_id("routes", route)
+        where = lambda field: ("routes", rid, field)  # noqa: E731
+        if route["guestId"] not in guests:
+            problems.add("Every domain route must reference an existing guest.", *where("guestId"))
+        domain = problems.check(where("domain"), hostname, route["domain"])
+        problems.check(where("targetPort"), port, route["targetPort"], "Guest HTTP port")
+        if domain:
+            claim("domain", domain, where("domain"))
+
+    duplicate = {
+        "ip": "This IP address is already reserved.",
+        "name": "This guest hostname is already reserved.",
+        "mac": "This MAC address already has a reservation.",
+        "forward": "This ingress port and protocol already have a forward.",
+        "domain": "This hostname already has a route.",
+    }
+    for (kind, _), locations in claims.items():
+        if len(locations) > 1:
+            for location in locations:
+                problems.add(duplicate[kind], *location)
+
+    problems.raise_if_any()
+    return data
+
+
+def guest_label(config, guest_id):
+    guest = next((g for g in config.get("guests", []) if g.get("id") == guest_id), None)
+    return guest["name"] if guest else "removed VM"
+
+
+def describe(section, entry, config):
+    if section == "guests":
+        return f"VM {entry['name']} ({entry['ip']}, {entry['mac']})"
+    if section == "forwards":
+        return (f"{entry['protocol'].upper()} {entry['externalPort']} → "
+                f"{guest_label(config, entry['guestId'])}:{entry['targetPort']}")
+    return f"{entry['domain']} → {guest_label(config, entry['guestId'])}:{entry['targetPort']}"
+
+
+NETWORK_LABELS = {
+    "name": "network name", "bridge": "bridge", "subnet": "subnet", "gateway": "gateway",
+    "wanInterface": "ingress interface", "ingressAddress": "ingress address",
+    "publicAddress": "public address",
+}
+
+
+def changes(before, after):
+    """Summarise what changed between two configurations, for people to read."""
+    summary = []
+    if before is None:
+        before = DEFAULT_STATE
+    for key, label in NETWORK_LABELS.items():
+        old, new = before["network"].get(key, ""), after["network"].get(key, "")
+        if old != new:
+            summary.append({"kind": "changed", "text": f"Network {label}: {old or '(empty)'} → {new or '(empty)'}"})
+    for section in SECTIONS:
+        old = {entry["id"]: entry for entry in before[section]}
+        new = {entry["id"]: entry for entry in after[section]}
+        for record_id, entry in new.items():
+            if record_id not in old:
+                summary.append({"kind": "added", "text": describe(section, entry, after)})
+            elif entry != old[record_id]:
+                was, now = describe(section, old[record_id], before), describe(section, entry, after)
+                summary.append({"kind": "changed", "text": f"{was} ⇒ {now}"})
+        for record_id, entry in old.items():
+            if record_id not in new:
+                summary.append({"kind": "removed", "text": describe(section, entry, before)})
+    return summary

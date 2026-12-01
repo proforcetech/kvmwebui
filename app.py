@@ -1,89 +1,40 @@
 #!/usr/bin/env python3
-"""Local management UI. The web process never needs root or libvirt access."""
+"""Local management UI. The web process never needs root or libvirt write access."""
 
 import argparse
-from contextlib import contextmanager
-import fcntl
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
-import os
 from pathlib import Path
-import tempfile
+import re
+from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from config import ARTIFACTS, DEFAULT_STATE, InvalidConfig, fields, render, validate
+from kvmedge import discovery, dns
+from kvmedge.model import InvalidConfig, SECTIONS, fields, upgrade, validate
+from kvmedge.renderers import ARTIFACTS, render
+from kvmedge.store import StaleRevision, Store, UnknownRevision
 
 
 ROOT = Path(__file__).resolve().parent
 MAX_BODY = 512 * 1024
-STATIC = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-    "/style.css": ("style.css", "text/css; charset=utf-8"),
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
 }
+STATIC_FILE = re.compile(r"/([a-z0-9-]+\.(?:js|css))")
+RESTORE = re.compile(r"/api/revisions/([1-9][0-9]{0,8})/restore")
+REPLIED = object()  # json_body already sent an error response.
 
 
-class StaleRevision(ValueError):
-    pass
-
-
-class Store:
-    def __init__(self, directory):
-        self.directory = directory
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    @contextmanager
-    def lock(self, mode):
-        with (self.directory / "config.lock").open("a") as lock:
-            fcntl.flock(lock, mode)
-            yield
-
-    def read(self):
-        path = self.directory / "config.json"
-        try:
-            with path.open() as source:
-                saved = json.load(source)
-        except FileNotFoundError:
-            return {"revision": 0, "config": DEFAULT_STATE}
-        fields(saved, "revision", "config")
-        if type(saved["revision"]) is not int or saved["revision"] < 1:
-            raise InvalidConfig("Saved revision is invalid.")
-        validate(saved["config"])
-        return saved
-
-    def get(self):
-        with self.lock(fcntl.LOCK_SH):
-            return self.read()
-
-    def update(self, payload):
-        fields(payload, "revision", "config")
-        revision = payload["revision"]
-        if type(revision) is not int or revision < 0:
-            raise InvalidConfig("Invalid configuration revision.")
-        validate(payload["config"])
-
-        with self.lock(fcntl.LOCK_EX):
-            if revision != self.read()["revision"]:
-                raise StaleRevision("Another session saved changes. Reload and retry.")
-            saved = {"revision": revision + 1, "config": payload["config"]}
-            fd, pending = tempfile.mkstemp(dir=self.directory, prefix=".config-")
-            try:
-                with os.fdopen(fd, "w") as destination:
-                    json.dump(saved, destination, indent=2)
-                    destination.write("\n")
-                    destination.flush()
-                    os.fsync(destination.fileno())
-                os.replace(pending, self.directory / "config.json")
-                dir_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            finally:
-                Path(pending).unlink(missing_ok=True)
-            return saved
+def draft_warnings(config):
+    """Best-effort hints for a draft that may not be valid yet."""
+    try:
+        return discovery.warnings(config, discovery.host_facts())
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -123,13 +74,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.local_host():
             return
+        url = urlsplit(self.path)
+        path, query = url.path, parse_qs(url.query)
         try:
-            if self.path in STATIC:
-                filename, content_type = STATIC[self.path]
-                return self.respond(HTTPStatus.OK, (ROOT / "static" / filename).read_bytes(), content_type)
-            if self.path == "/api/config":
+            if path == "/":
+                return self.static("index.html")
+            static = STATIC_FILE.fullmatch(path)
+            if static and (ROOT / "static" / static.group(1)).is_file():
+                return self.static(static.group(1))
+            if path == "/api/config":
                 return self.send_json(HTTPStatus.OK, self.server.store.get())
-            if self.path == "/api/bundle":
+            if path == "/api/host":
+                return self.send_json(HTTPStatus.OK, discovery.host_facts(refresh="refresh" in query))
+            if path == "/api/dns":
+                config = self.server.store.get()["config"]
+                domains = [route["domain"] for route in config["routes"]]
+                return self.send_json(HTTPStatus.OK, {
+                    "expected": dns.expected_address(config["network"]),
+                    "results": dns.check(domains, dns.expected_address(config["network"]),
+                                         refresh="refresh" in query),
+                })
+            if path == "/api/revisions":
+                return self.send_json(HTTPStatus.OK, {"revisions": self.server.store.history()})
+            if path == "/api/bundle":
                 saved = self.server.store.get()
                 bundle = BytesIO()
                 with ZipFile(bundle, "w", compression=ZIP_DEFLATED) as archive:
@@ -138,8 +105,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(HTTPStatus.OK, bundle.getvalue(), "application/zip",
                                     f"kvm-edge-r{saved['revision']}.zip")
             prefix = "/api/artifacts/"
-            if self.path.startswith(prefix):
-                name = self.path.removeprefix(prefix)
+            if path.startswith(prefix):
+                name = path.removeprefix(prefix)
                 if name in ARTIFACTS:
                     content = render(self.server.store.get()["config"], name)
                     return self.respond(HTTPStatus.OK, content.encode(), "text/plain; charset=utf-8")
@@ -147,32 +114,83 @@ class Handler(BaseHTTPRequestHandler):
             return self.storage_error(error)
         self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
 
-    def do_PUT(self):
+    def static(self, filename):
+        content_type = CONTENT_TYPES[Path(filename).suffix]
+        self.respond(HTTPStatus.OK, (ROOT / "static" / filename).read_bytes(), content_type)
+
+    def json_body(self):
+        """Check a write request and return its JSON payload, or REPLIED after an error reply."""
         authority = self.local_host()
         if not authority:
-            return
-        if self.path != "/api/config":
-            return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+            return REPLIED
         if self.headers.get_all("Origin") != [f"http://{authority}"]:
-            return self.send_json(HTTPStatus.FORBIDDEN, {"error": "Configuration writes require the local UI origin."})
+            self.send_json(HTTPStatus.FORBIDDEN, {"error": "Configuration writes require the local UI origin."})
+            return REPLIED
         if self.headers.get_content_type() != "application/json":
-            return self.send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Send JSON."})
+            self.send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Send JSON."})
+            return REPLIED
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > 10:
-            return self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Send a valid Content-Length."})
+            self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Send a valid Content-Length."})
+            return REPLIED
         size = int(lengths[0])
         if not 0 < size <= MAX_BODY:
-            return self.send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Invalid request size."})
+            self.send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Invalid request size."})
+            return REPLIED
         try:
-            payload = json.loads(self.rfile.read(size))
+            return json.loads(self.rfile.read(size))
         except (ValueError, RecursionError):
-            return self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Malformed JSON."})
+            self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Malformed JSON."})
+            return REPLIED
+
+    def do_PUT(self):
+        if urlsplit(self.path).path != "/api/config":
+            if self.local_host():
+                self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+            return
+        payload = self.json_body()
+        if payload is not REPLIED:
+            self.save(lambda: self.server.store.update(payload))
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        restore = RESTORE.fullmatch(path)
+        if path != "/api/validate" and not restore:
+            if self.local_host():
+                self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+            return
+        payload = self.json_body()
+        if payload is REPLIED:
+            return
+        if restore:
+            if not isinstance(payload, dict) or "revision" not in payload:
+                return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the current revision."})
+            return self.save(lambda: self.server.store.restore(int(restore.group(1)), payload["revision"]))
+        self.validate_draft(payload)
+
+    def validate_draft(self, payload):
+        """Report every error and warning for a draft without saving it."""
         try:
-            self.send_json(HTTPStatus.OK, self.server.store.update(payload))
+            config = upgrade(fields(payload, "config")["config"])
+            fields(config, "network", *SECTIONS)
         except InvalidConfig as error:
-            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error)})
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "errors": error.errors})
+        try:
+            validate(config)
+            errors = []
+        except InvalidConfig as error:
+            errors = error.errors
+        self.send_json(HTTPStatus.OK, {"errors": errors, "warnings": draft_warnings(config)})
+
+    def save(self, operation):
+        try:
+            self.send_json(HTTPStatus.OK, operation())
+        except InvalidConfig as error:
+            self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "errors": error.errors})
         except StaleRevision as error:
             self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+        except UnknownRevision as error:
+            self.send_json(HTTPStatus.NOT_FOUND, {"error": str(error)})
         except (OSError, ValueError) as error:
             self.storage_error(error)
 

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>KVM Edge</title>
   <link rel="stylesheet" href="/style.css">
-  <script defer src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
   <div class="shell">
@@ -24,7 +24,7 @@
         <a href="#network" data-page="network"><span aria-hidden="true">⌘</span>Network settings</a>
         <a href="#deploy" data-page="deploy"><span aria-hidden="true">↓</span>Deployments</a>
       </nav>
-      <div class="sidebar-foot"><span class="mini-status"></span><div>Local management<small>Desired configuration</small></div></div>
+      <div class="sidebar-foot"><span class="mini-status"></span><div>Local management<small>Reach it through an SSH tunnel</small></div></div>
     </aside>
     <main>
       <header class="topbar">
@@ -38,11 +38,11 @@
     </main>
   </div>
   <dialog id="editor" aria-labelledby="dialog-title">
-    <form id="editor-form">
+    <form id="editor-form" novalidate>
       <div class="dialog-head"><h2 id="dialog-title"></h2><button type="button" class="close" data-action="close" aria-label="Close">×</button></div>
       <div id="dialog-fields" class="form-grid"></div>
       <div id="dialog-error" class="form-error" role="alert" hidden></div>
-      <div class="dialog-actions"><button type="button" class="button" data-action="close">Cancel</button><button class="button primary" id="dialog-submit" type="submit">Save</button></div>
+      <div class="dialog-actions"><button type="button" class="button back" id="dialog-back" data-action="back" hidden><span aria-hidden="true">←</span> Back</button><button type="button" class="button" data-action="close">Cancel</button><button class="button primary" id="dialog-submit" type="submit">Save</button></div>
     </form>
   </dialog>
 </body>

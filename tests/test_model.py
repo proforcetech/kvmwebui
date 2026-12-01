@@ -1,11 +1,9 @@
 from copy import deepcopy
-from pathlib import Path
-import tempfile
 import unittest
 from xml.etree import ElementTree as ET
 
-from app import StaleRevision, Store
-from config import ARTIFACTS, DEFAULT_STATE, InvalidConfig, render, validate
+from kvmedge.model import DEFAULT_STATE, InvalidConfig, changes, upgrade, validate
+from kvmedge.renderers import ARTIFACTS, render
 
 
 GUEST_ID = "0" * 32
@@ -101,17 +99,65 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidConfig, "Set the ingress"):
             validate(self.data)
 
-    def test_store_persists_and_prevents_stale_replacement(self):
-        with tempfile.TemporaryDirectory() as handle:
-            directory = Path(handle)
-            store = Store(directory)
-            payload = {"revision": 0, "config": self.data}
-            saved = store.update(payload)
-            self.assertEqual(saved["revision"], 1)
-            self.assertEqual(Store(directory).get(), saved)
-            with self.assertRaises(StaleRevision):
-                store.update(payload)
-            self.assertEqual(store.get(), saved)
+    def problems(self):
+        with self.assertRaises(InvalidConfig) as caught:
+            validate(self.data)
+        return caught.exception.errors
+
+    def test_reports_every_problem_with_its_location(self):
+        self.data["guests"][0]["mac"] = "not-a-mac"
+        self.data["forwards"][0]["targetPort"] = 0
+        self.data["network"]["gateway"] = "10.0.0.1"
+        found = {(p["section"], p["id"], p["field"]) for p in self.problems()}
+        self.assertEqual(found, {
+            ("guests", GUEST_ID, "mac"),
+            ("forwards", "1" * 32, "targetPort"),
+            ("network", None, "gateway"),
+        })
+
+    def test_duplicates_are_reported_on_every_record_involved(self):
+        self.data["guests"].append({
+            "id": "5" * 32, "name": "db", "mac": "52:54:00:00:00:02", "ip": "192.168.120.10",
+        })
+        located = [(p["id"], p["field"]) for p in self.problems()]
+        self.assertEqual(sorted(located), [(GUEST_ID, "ip"), ("5" * 32, "ip")])
+
+    def test_rejects_udp_on_caddy_ports(self):
+        self.data["forwards"][1]["externalPort"] = 443
+        self.assertIn("reserved for Caddy", self.problems()[0]["message"])
+
+    def test_public_address_must_be_global(self):
+        self.data["network"]["publicAddress"] = "192.168.1.5"
+        self.assertEqual(self.problems()[0]["field"], "publicAddress")
+        self.data["network"]["publicAddress"] = "93.184.215.14"
+        validate(self.data)
+
+    def test_upgrade_adds_public_address_to_older_configurations(self):
+        del self.data["network"]["publicAddress"]
+        with self.assertRaises(InvalidConfig):
+            validate(self.data)
+        validate(upgrade(self.data))
+        self.assertEqual(self.data["network"]["publicAddress"], "")
+
+    def test_structural_errors_name_the_section(self):
+        self.data["routes"][0]["extra"] = True
+        problem = self.problems()[0]
+        self.assertEqual((problem["section"], problem["id"]), ("routes", "3" * 32))
+
+    def test_changes_summarise_additions_edits_and_removals(self):
+        before = deepcopy(self.data)
+        self.data["forwards"][0]["externalPort"] = 2200
+        del self.data["routes"][0]
+        self.data["network"]["subnet"] = "192.168.0.0/16"
+        summary = changes(before, self.data)
+        self.assertIn({"kind": "changed", "text": "Network subnet: 192.168.120.0/24 → 192.168.0.0/16"}, summary)
+        self.assertIn({"kind": "changed", "text": "TCP 2222 → web:22 ⇒ TCP 2200 → web:22"}, summary)
+        self.assertIn({"kind": "removed", "text": "app.example.com → web:8080"}, summary)
+
+    def test_renaming_a_guest_does_not_report_its_rules_as_changed(self):
+        before = deepcopy(self.data)
+        self.data["guests"][0]["name"] = "www"
+        self.assertEqual([c["kind"] for c in changes(before, self.data)], ["changed"])
 
 
 if __name__ == "__main__":

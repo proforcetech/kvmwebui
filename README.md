@@ -1,34 +1,44 @@
 # KVM Edge
 
-KVM Edge is a local web UI for defining DHCP reservations, forwarding TCP and UDP ports, and routing HTTP and HTTPS hostnames to KVM guests on a Debian host. It exports a versioned bundle containing libvirt network XML, an nftables ruleset, and a Caddyfile. The Debian administrator reviews and applies that bundle.
+KVM Edge is a local web UI for giving KVM guests fixed addresses, forwarding TCP and UDP ports to them, and serving many HTTPS hostnames from one public IP address. It runs on the Debian KVM host, checks its settings against what is actually on that host, and exports a versioned bundle (libvirt network XML, an nftables ruleset, and a Caddyfile) that the administrator applies. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work, including applying changes directly from the UI.
 
 ## Run the web UI
 
-Run this from the checkout with Python 3.10 or newer. The app uses the standard library.
+Run this from the checkout on the Debian host, with Python 3.10 or newer. KVM Edge uses only the Python standard library, so there is nothing to install.
 
 ```sh
 python3 app.py
 ```
 
-Open `http://127.0.0.1:8080` on the same machine. For a remote Debian host, forward the application port over SSH from your workstation.
+The UI listens on `127.0.0.1:8080` only, and never on a network interface. **Reach it from your workstation through an SSH tunnel.** The tunnel reuses your existing SSH login and keys, encrypts the session, and keeps the management UI off the network entirely:
 
 ```sh
 ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 admin@debian-host
 ```
 
-The UI uses loopback access as its admin boundary. Run it as a regular user on a trusted machine and keep the administration port private. Configuration lives in `state/config.json` by default. Use `--state-dir` for a dedicated data directory and back it up to retain your revisions and settings. The bundle contains three generated files from the same saved revision.
+Then open `http://127.0.0.1:8080` on your workstation. Keep the tunnel as your normal way in. Optional LAN or public access with two-factor sign-in is planned, but it adds an exposed service to secure and maintain, so prefer the tunnel even once it exists.
 
-Run the repository checks with `python3 -m unittest discover -s tests -v`.
+Run KVM Edge as a regular user, not root. Configuration lives in `state/` by default: `state/config.json` holds the current revision and `state/revisions/` keeps the history. Use `--state-dir` for a dedicated data directory and back it up.
 
-## Configure a guest and inbound traffic
+Run the checks with `python3 -m unittest -v`.
 
-1. In **Network settings**, choose an unused libvirt network name and bridge, an unused private subnet, and a gateway inside it. Set the Debian host ingress interface and the IPv4 address assigned to it. If a router translates a public IP upstream, use the Debian host's address on that interface.
-2. In **Virtual machines**, reserve an IP for each guest interface MAC. Attach that interface to the dedicated libvirt network and configure the guest to use DHCP. The network has no dynamic DHCP pool.
-3. In **Port forwarding**, select a reservation and map a TCP or UDP ingress port to the guest service port. The same port number can have one TCP and one UDP mapping.
-4. In **Domain routes**, map each public hostname to a reserved guest and its HTTP port. For example, `app.example.com` can use `192.168.120.10:8080` and `docs.example.com` can use `192.168.120.11:8000`, both through one public IP. Point each DNS A record at that public IP. With an upstream router, forward TCP 80 and 443 to Debian for Caddy, and forward any additional TCP or UDP ports you intend to expose. Remove stale AAAA records if the names lack working IPv6 service.
-5. Open **Deployments**, inspect the generated files, and download the bundle.
+## What KVM Edge reads from the host
 
-Caddy terminates TLS and forwards HTTP to the guest. Plain TCP and UDP services use port forwarding. Ports 80 and 443 are reserved for Caddy while domain routes exist. The current design uses one IPv4 ingress interface and address, also used for guest egress. Test incoming ports from another machine since host-local traffic and guest hairpin NAT are outside this ruleset.
+To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, addresses, and routes), `ss -tuln` (listening ports), and `virsh -r -c qemu:///system` (libvirt networks and VMs through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver.
+
+## Set up your network and VMs
+
+1. **Get started.** On first launch, KVM Edge proposes settings: the interface with the default route and its address, plus a libvirt network name, bridge, and private subnet that don't collide with anything on the host. Review them and save. If a router forwards traffic to this host from a different public address, enter that address as the **Public IPv4 address**; it's used to check your DNS records.
+2. **Add a VM.** In **Virtual machines**, choose **Add VM**. If libvirt is readable, pick the VM from the list and its name and MAC address fill in. Otherwise paste the MAC from `virsh domiflist VM`, or select **Generate** and use that MAC when you create the VM. The next free address is suggested. In the VM's settings, attach that interface to the KVM Edge network and set the guest to use DHCP. The network has no dynamic pool, so only reserved MACs get addresses.
+3. **Expose a service.** On a VM's card, choose **Expose a service**:
+   - **Website**: give the VM's web server its own hostname, such as `app.example.com` → port 8080 and `docs.example.com` → port 8000 on another VM. Every hostname shares the host's ports 80 and 443, and Caddy obtains HTTPS certificates automatically. Point each hostname's DNS `A` record at your public address. The Domain routes page shows whether each record is correct, and flags stray `AAAA` records.
+   - **SSH, Remote Desktop, Minecraft, WireGuard, or Other port**: forward an outside TCP or UDP port to a port on the VM. A free outside port is suggested; for example, a second SSH forward gets 2223 when 2222 is taken.
+4. **Watch for warnings.** Problems are flagged beside the field as you type. They include duplicate addresses, a port the host itself already listens on (such as forwarding 22 away from the host's SSH), an ingress address that isn't on the chosen interface, a subnet that overlaps an existing network, and a VM whose interface is attached to a different network. The Overview collects everything that needs attention.
+5. **Export.** Open **Deployments**, preview the generated files, and download the bundle. Each save is a numbered revision with a summary of what changed. **Restore** saves an earlier configuration as a new revision.
+
+With an upstream router, forward TCP 80 and 443 to the Debian host for Caddy, plus any ports you forward to VMs. Removing a VM also removes its port forwards and websites, after you confirm.
+
+Caddy terminates TLS and forwards plain HTTP to the guest. Ports 80 and 443 (TCP and UDP) are reserved for Caddy while any website exists. The current design uses one IPv4 ingress interface and address, which guest egress also uses. Test incoming ports from another machine, because host-local traffic and guest hairpin NAT are outside this ruleset.
 
 ## Apply a bundle on Debian
 
