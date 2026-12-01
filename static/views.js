@@ -1,0 +1,408 @@
+// Page rendering. Every value from the configuration or host passes through esc().
+
+import { esc, guestById, store } from "./api.js";
+import { serviceName } from "./net.js";
+
+export const pages = {
+  overview: "Overview",
+  guests: "Virtual machines",
+  forwards: "Port forwarding",
+  routes: "Domain routes",
+  network: "Network settings",
+  deploy: "Deployments",
+};
+
+const files = {
+  "network.xml": ["libvirt", "Virtual network and DHCP reservations"],
+  "kvmwebui.nft": ["nftables", "IPv4 masquerading and port forwarding"],
+  "Caddyfile": ["Caddy", "Hostname routes and automatic HTTPS"],
+};
+
+const DNS_LABELS = {
+  ok: ["DNS ready", "good"], partial: ["Check DNS", "warning"], mismatch: ["Wrong IP", "bad"],
+  missing: ["No DNS record", "bad"], unverified: ["Unverified", "neutral"], unknown: ["Unverified", "neutral"],
+  timeout: ["Lookup timed out", "neutral"],
+};
+
+export function heading(title, description, action = "") {
+  return `<div class="page-heading"><div><h1>${title}</h1><p>${description}</p></div>${action ? `<div class="heading-actions">${action}</div>` : ""}</div>`;
+}
+
+export function button(label, action, data = {}, style = "") {
+  const attributes = Object.entries(data).map(([key, value]) => ` data-${key}="${esc(value)}"`).join("");
+  return `<button class="button ${style}" type="button" data-action="${action}"${attributes}>${label}</button>`;
+}
+
+export function field({ scope, name, label, value = "", type = "text", placeholder = "", hint = "",
+  optional = false, wide = false, list = "", after = "" }) {
+  const id = `f-${scope}-${name}`;
+  const limits = type === "number" ? ' min="1" max="65535" inputmode="numeric"' : ' maxlength="253"';
+  return `<div class="field${wide ? " wide" : ""}" data-field="${name}">
+    <label for="${id}">${label}${optional ? ' <span class="optional">optional</span>' : ""}</label>
+    <div class="input-row"><input id="${id}" name="${name}" type="${type}" value="${esc(value)}"
+      placeholder="${esc(placeholder)}"${limits}${optional ? "" : " data-required"}${list ? ` list="${list}"` : ""}
+      autocomplete="off" spellcheck="false" aria-describedby="${id}-hint ${id}-msg">${after}</div>
+    ${hint ? `<small class="hint" id="${id}-hint">${hint}</small>` : ""}
+    <small class="field-msg" id="${id}-msg" hidden></small>
+  </div>`;
+}
+
+export function selectField({ scope, name, label, options, value, wide = false, hint = "" }) {
+  const id = `f-${scope}-${name}`;
+  return `<div class="field${wide ? " wide" : ""}" data-field="${name}">
+    <label for="${id}">${label}</label>
+    <select id="${id}" name="${name}" aria-describedby="${id}-hint ${id}-msg">
+      ${options.map(([optionValue, text]) => `<option value="${esc(optionValue)}"${optionValue === value ? " selected" : ""}>${esc(text)}</option>`).join("")}
+    </select>
+    ${hint ? `<small class="hint" id="${id}-hint">${hint}</small>` : ""}
+    <small class="field-msg" id="${id}-msg" hidden></small>
+  </div>`;
+}
+
+export function datalist(id, values) {
+  return `<datalist id="${id}">${[...new Set(values)].map(value => `<option value="${esc(value)}"></option>`).join("")}</datalist>`;
+}
+
+export function problemLabel(problem, config = store.saved.config) {
+  const record = problem.section && problem.section !== "network"
+    && config[problem.section]?.find(entry => entry.id === problem.id);
+  if (problem.section === "network") return "Network settings";
+  if (!record) return "";
+  if (problem.section === "guests") return `VM ${record.name}`;
+  if (problem.section === "forwards") return `${record.protocol.toUpperCase()} ${record.externalPort}`;
+  return record.domain;
+}
+
+function warningsFor(section, id) {
+  return store.warnings.filter(item => item.section === section && item.id === id);
+}
+
+function dnsBadge(domain) {
+  const result = store.dns[domain];
+  if (!result) return "";
+  const [label, tone] = DNS_LABELS[result.status] || ["Unknown", "neutral"];
+  return `<span class="badge ${tone}" title="${esc(result.message)}">${label}</span>`;
+}
+
+function libvirtStatus(guest) {
+  const libvirt = store.host?.libvirt;
+  if (!libvirt?.available) return "";
+  const domain = libvirt.domains.find(item => item.interfaces.some(nic => nic.mac === guest.mac));
+  if (!domain) return '<span class="badge neutral" title="No libvirt VM uses this MAC address yet.">Not in libvirt</span>';
+  return domain.running
+    ? `<span class="badge good" title="libvirt VM ${esc(domain.name)}">Running</span>`
+    : `<span class="badge neutral" title="libvirt VM ${esc(domain.name)}">Stopped</span>`;
+}
+
+function emptyState(icon, title, text, action) {
+  return `<div class="empty"><span class="empty-icon" aria-hidden="true">${icon}</span>
+    <strong>${title}</strong><p>${text}</p>${action}</div>`;
+}
+
+function rowActions(kind, id) {
+  return `<td class="row-actions">
+    <button class="text-button" type="button" data-action="edit-rule" data-kind="${kind}" data-id="${esc(id)}">Edit</button>
+    <button class="text-button remove" type="button" data-action="remove-rule" data-kind="${kind}" data-id="${esc(id)}">Remove</button>
+  </td>`;
+}
+
+function inlineWarnings(section, id) {
+  return warningsFor(section, id).map(item => `<p class="inline-warning">${esc(item.message)}</p>`).join("");
+}
+
+function table(columns, rows, empty) {
+  return `<div class="table-wrap"><table>
+    <thead><tr>${columns.map(label => `<th scope="col">${label}</th>`).join("")}<th scope="col" class="sr-only">Actions</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="${columns.length + 1}">${empty}</td></tr>`}</tbody></table></div>`;
+}
+
+function guestName(id) {
+  return esc(guestById(id)?.name || "removed VM");
+}
+
+function attentionItems() {
+  const { config } = store.saved;
+  const items = store.warnings.map(item => ({
+    text: item.message, label: problemLabel(item),
+    href: item.section === "network" ? "#network" : `#${item.section}`,
+  }));
+  for (const route of config.routes) {
+    const result = store.dns[route.domain];
+    if (result && result.status !== "ok") items.push({ text: result.message, label: route.domain, href: "#routes" });
+  }
+  if (!config.network.ingressAddress) {
+    items.unshift({ text: "Set the ingress IPv4 address before adding port forwards or domains.", label: "Network settings", href: "#network" });
+  }
+  return items;
+}
+
+export function overview() {
+  const { config } = store.saved;
+  const { network } = config;
+  const counts = { guests: "Virtual machines", forwards: "Port forwards", routes: "Domain routes" };
+  const icons = { guests: "▤", forwards: "⇄", routes: "◎" };
+  const attention = attentionItems();
+  const dnsTarget = network.publicAddress || network.ingressAddress;
+  return `
+    ${heading("Network overview", "Addressing and inbound traffic for your KVM guests.",
+      button('<span aria-hidden="true">+</span> Add VM', "add-vm", {}, "primary"))}
+    <section class="hero" aria-labelledby="network-name">
+      <div class="hero-content">
+        <span class="hero-label"><i></i> LIBVIRT NETWORK</span>
+        <h2 id="network-name">${esc(network.name)}</h2>
+        <p>Bridge <code>${esc(network.bridge)}</code><span aria-hidden="true">·</span>Subnet <code>${esc(network.subnet)}</code></p>
+        <a class="hero-link" href="#network">Network settings <span aria-hidden="true">→</span></a>
+      </div>
+      <div class="topology" aria-hidden="true">
+        <div class="topo-node input-node"><span>◎</span>Ingress</div>
+        <div class="topo-line"></div>
+        <div class="topo-node bridge-node"><span>⇄</span>KVM bridge</div>
+        <div class="topo-fan"><i></i><i></i><i></i></div>
+        <div class="topo-vms"><span>▤</span><span>▤</span><span>▤</span></div>
+      </div>
+    </section>
+    <div class="metrics">
+      ${Object.entries(counts).map(([kind, label]) => `<a class="metric" href="#${kind}">
+        <span class="metric-icon ${kind}" aria-hidden="true">${icons[kind]}</span>
+        <span><strong>${config[kind].length}</strong><span>${label}</span></span>
+        <span class="metric-arrow" aria-hidden="true">→</span>
+      </a>`).join("")}
+    </div>
+    <div class="overview-grid">
+      <section class="panel">
+        <div class="panel-head"><div><h2>Needs attention</h2><p>Likely problems found on this host and in DNS</p></div></div>
+        ${attention.length ? `<ul class="attention">${attention.map(item => `<li>
+          <a href="${item.href}">${esc(item.label)}</a><p>${esc(item.text)}</p></li>`).join("")}</ul>`
+          : '<p class="all-good"><span aria-hidden="true">✓</span> Nothing needs attention right now.</p>'}
+      </section>
+      <section class="panel">
+        <div class="panel-head"><div><h2>Ingress</h2><p>Where outside traffic arrives</p></div></div>
+        <dl class="details">
+          <div><dt>Host interface</dt><dd><code>${esc(network.wanInterface)}</code></dd></div>
+          <div><dt>Ingress IPv4</dt><dd>${network.ingressAddress ? `<code>${esc(network.ingressAddress)}</code>` : '<span class="badge warning">Not set</span>'}</dd></div>
+          <div><dt>DNS records point to</dt><dd>${dnsTarget ? `<code>${esc(dnsTarget)}</code>` : "—"}</dd></div>
+          <div><dt>Guest gateway</dt><dd><code>${esc(network.gateway)}</code></dd></div>
+        </dl>
+        <div class="panel-foot"><a href="#network">Edit ingress <span aria-hidden="true">→</span></a></div>
+      </section>
+    </div>`;
+}
+
+function serviceList(guest) {
+  const { config } = store.saved;
+  const forwards = config.forwards.filter(rule => rule.guestId === guest.id);
+  const routes = config.routes.filter(route => route.guestId === guest.id);
+  if (!forwards.length && !routes.length) return '<p class="no-services">Nothing exposed yet.</p>';
+  return `<ul class="services">
+    ${routes.map(route => `<li>
+      <span class="pill web">HTTPS</span>
+      <span class="service-main"><strong>${esc(route.domain)}</strong> → port ${esc(route.targetPort)}</span>
+      ${dnsBadge(route.domain)}
+      <span class="service-actions">
+        <button class="text-button" type="button" data-action="edit-rule" data-kind="routes" data-id="${esc(route.id)}">Edit</button>
+        <button class="text-button remove" type="button" data-action="remove-rule" data-kind="routes" data-id="${esc(route.id)}">Remove</button>
+      </span>
+      ${inlineWarnings("routes", route.id)}
+    </li>`).join("")}
+    ${forwards.map(rule => `<li>
+      <span class="pill">${esc(rule.protocol.toUpperCase())}</span>
+      <span class="service-main"><strong>${esc(rule.externalPort)}</strong> → ${esc(rule.targetPort)}
+        ${serviceName(rule) ? `<span class="service-name">${esc(serviceName(rule))}</span>` : ""}</span>
+      <span class="service-actions">
+        <button class="text-button" type="button" data-action="edit-rule" data-kind="forwards" data-id="${esc(rule.id)}">Edit</button>
+        <button class="text-button remove" type="button" data-action="remove-rule" data-kind="forwards" data-id="${esc(rule.id)}">Remove</button>
+      </span>
+      ${inlineWarnings("forwards", rule.id)}
+    </li>`).join("")}
+  </ul>`;
+}
+
+export function guestsPage() {
+  const { guests } = store.saved.config;
+  const add = button('<span aria-hidden="true">+</span> Add VM', "add-vm", {}, "primary");
+  const cards = guests.map(guest => `<article class="vm-card">
+    <header>
+      <div><h2>${esc(guest.name)}</h2>
+        <p><code>${esc(guest.ip)}</code><span aria-hidden="true">·</span><code>${esc(guest.mac)}</code></p></div>
+      ${libvirtStatus(guest)}
+    </header>
+    ${inlineWarnings("guests", guest.id)}
+    ${serviceList(guest)}
+    <footer>
+      ${button('<span aria-hidden="true">+</span> Expose a service', "expose", { guest: guest.id }, "primary")}
+      <span>
+        <button class="text-button" type="button" data-action="edit-vm" data-id="${esc(guest.id)}">Edit</button>
+        <button class="text-button remove" type="button" data-action="remove-vm" data-id="${esc(guest.id)}">Remove</button>
+      </span>
+    </footer>
+  </article>`).join("");
+  return `${heading("Virtual machines", "Each VM gets a fixed address. Expose its services as ports or websites.", guests.length ? add : "")}
+    ${cards ? `<div class="vm-grid">${cards}</div>` : `<section class="panel">${emptyState("▤", "No VMs yet",
+      "Add a VM to give it a fixed address on this network. Then you can expose its services.", add)}</section>`}`;
+}
+
+export function forwardsPage() {
+  const { forwards } = store.saved.config;
+  const add = button('<span aria-hidden="true">+</span> Add port forward', "expose", { mode: "ports" }, "primary");
+  const rows = forwards.map(rule => `<tr>
+    <td><span class="pill">${esc(rule.protocol.toUpperCase())}</span></td>
+    <td><code>${esc(rule.externalPort)}</code></td>
+    <td>${guestName(rule.guestId)}</td>
+    <td><code>${esc(rule.targetPort)}</code>${serviceName(rule) ? ` <span class="service-name">${esc(serviceName(rule))}</span>` : ""}
+      ${inlineWarnings("forwards", rule.id)}</td>
+    ${rowActions("forwards", rule.id)}
+  </tr>`).join("");
+  return `${heading("Port forwarding", "Send outside TCP or UDP connections on a host port to a VM.", add)}
+    <section class="panel">${table(["Protocol", "Outside port", "Virtual machine", "VM port"], rows,
+      emptyState("⇄", "No port forwards yet", "Forward a port for SSH, game servers, VPNs, or anything that isn't a website.", add))}</section>`;
+}
+
+export function routesPage() {
+  const { routes, network } = store.saved.config;
+  const add = button('<span aria-hidden="true">+</span> Add website', "expose", { service: "web" }, "primary");
+  const target = network.publicAddress || network.ingressAddress;
+  const rows = routes.map(route => {
+    const result = store.dns[route.domain];
+    return `<tr>
+      <td><strong>${esc(route.domain)}</strong>${inlineWarnings("routes", route.id)}</td>
+      <td>${guestName(route.guestId)}</td>
+      <td><code>${esc(route.targetPort)}</code></td>
+      <td>${dnsBadge(route.domain)}${result && result.status !== "ok" ? `<small class="dns-detail">${esc(result.message)}</small>` : ""}</td>
+      ${rowActions("routes", route.id)}
+    </tr>`;
+  }).join("");
+  return `${heading("Domain routes", "Serve many websites from one public IP. Caddy handles HTTPS certificates automatically.",
+      `${routes.length ? button("Check DNS again", "dns-refresh") : ""}${add}`)}
+    ${target ? `<div class="callout"><strong>DNS:</strong> create an <code>A</code> record for each hostname pointing to
+      <code>${esc(target)}</code>. ${network.publicAddress ? "" : "If a router forwards traffic to this host from a different public address, enter it in <a href=\"#network\">Network settings</a>."}</div>` : ""}
+    <section class="panel">${table(["Hostname", "Virtual machine", "VM HTTP port", "DNS"], rows,
+      emptyState("◎", "No websites yet", "Give a VM's web server its own hostname. Many hostnames can share this host's ports 80 and 443.", add))}</section>`;
+}
+
+function detectionPanel() {
+  const host = store.host;
+  if (!host) return "";
+  if (!host.available) return '<div class="callout">Couldn\'t read this host\'s network settings, so enter them yourself.</div>';
+  const route = host.defaultRoute;
+  if (!route) return "";
+  return `<div class="callout detect">
+    <span>Detected on this host: default route through <code>${esc(route.interface)}</code>${route.address ? ` with address <code>${esc(route.address)}</code>` : ""}.</span>
+    ${button("Use detected values", "use-detected")}
+  </div>`;
+}
+
+function interfaceLists(host) {
+  const interfaces = (host?.interfaces || []).filter(item => !item.loopback);
+  return datalist("interfaces", interfaces.map(item => item.name))
+    + datalist("addresses", interfaces.flatMap(item => item.addresses.map(address => address.split("/")[0])));
+}
+
+export function networkFields(scope, network) {
+  return {
+    ingress: `
+      ${field({ scope, name: "wanInterface", label: "Ingress interface", value: network.wanInterface, list: "interfaces",
+        hint: "The host interface that receives outside traffic, usually the one with the default route." })}
+      ${field({ scope, name: "ingressAddress", label: "Ingress IPv4 address", value: network.ingressAddress, list: "addresses",
+        hint: "The address on that interface. Behind a home router, this is the host's LAN address." })}
+      ${field({ scope, name: "publicAddress", label: "Public IPv4 address", value: network.publicAddress, optional: true, wide: true,
+        hint: "Only if a router forwards to this host from a different public address. Used to check your DNS records." })}`,
+    guest: `
+      ${field({ scope, name: "name", label: "libvirt network name", value: network.name })}
+      ${field({ scope, name: "bridge", label: "Bridge interface", value: network.bridge })}
+      ${field({ scope, name: "subnet", label: "Guest subnet", value: network.subnet, placeholder: "192.168.120.0/24" })}
+      ${field({ scope, name: "gateway", label: "Guest gateway", value: network.gateway, placeholder: "192.168.120.1",
+        hint: "The host's address on the guest network." })}`,
+  };
+}
+
+export function networkPage() {
+  const { network } = store.saved.config;
+  const parts = networkFields("net", network);
+  return `${heading("Network settings", "The libvirt network your VMs join, and the host interface outside traffic arrives on.")}
+    <form id="network-form" class="panel config-form" novalidate data-form="network">
+      <section>
+        <h2>Ingress</h2>
+        ${detectionPanel()}
+        <div class="form-grid">${parts.ingress}</div>
+      </section>
+      <section>
+        <h2>Guest network</h2>
+        <div class="form-grid">${parts.guest}</div>
+      </section>
+      <div class="form-error" role="alert" hidden></div>
+      <div class="config-actions">${button("Re-detect host settings", "host-refresh")}<button class="button primary" type="submit">Save network settings</button></div>
+      ${interfaceLists(store.host)}
+    </form>`;
+}
+
+export function setupPage() {
+  const suggestion = store.host?.suggestion || {};
+  const network = { ...store.saved.config.network };
+  for (const [key, value] of Object.entries(suggestion)) if (value) network[key] = value;
+  const parts = networkFields("setup", network);
+  const detected = store.host?.available;
+  return `<div class="setup">
+    ${heading("Welcome to KVM Edge", detected
+      ? "We checked this host and filled in settings that fit it. Review them, then save."
+      : "Enter the host's network details to get started.")}
+    <form id="setup-form" class="panel config-form" novalidate data-form="network">
+      <section>
+        <h2><span class="step" aria-hidden="true">1</span>Where outside traffic arrives</h2>
+        <div class="form-grid">${parts.ingress}</div>
+      </section>
+      <section>
+        <h2><span class="step" aria-hidden="true">2</span>Network for your VMs</h2>
+        <p class="section-note">VMs get private addresses on a new libvirt network. KVM Edge handles NAT so they can reach the internet${detected ? ", and the subnet below doesn't overlap anything already on this host" : ""}.</p>
+        <details${detected ? "" : " open"}>
+          <summary><code>${esc(network.name)}</code> · <code>${esc(network.bridge)}</code> · <code>${esc(network.subnet)}</code> <span>Change</span></summary>
+          <div class="form-grid">${parts.guest}</div>
+        </details>
+      </section>
+      <div class="form-error" role="alert" hidden></div>
+      <div class="config-actions"><button class="button primary" type="submit">Save and continue <span aria-hidden="true">→</span></button></div>
+      ${interfaceLists(store.host)}
+    </form>
+  </div>`;
+}
+
+function formatTime(value) {
+  if (!value) return "Before history was kept";
+  return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function history() {
+  if (!store.revisions) return '<p class="muted-pad">Loading history…</p>';
+  if (!store.revisions.length) return '<p class="muted-pad">No saved revisions yet.</p>';
+  const marks = { added: "+", removed: "−", changed: "~" };
+  return `<ol class="history">${store.revisions.map(entry => `<li>
+    <div class="history-head">
+      <strong>Revision ${entry.revision}</strong><span>${esc(formatTime(entry.savedAt))}</span>
+      ${entry.revision === store.saved.revision ? '<span class="badge good">Current</span>'
+        : button("Restore", "restore", { revision: entry.revision })}
+    </div>
+    ${entry.changes === null ? '<p class="muted">Changes unknown: the revision before it is no longer kept.</p>'
+      : entry.changes.length ? `<ul class="changes">${entry.changes.map(change => `<li class="${change.kind}">
+        <span aria-hidden="true">${marks[change.kind]}</span><span class="sr-only">${change.kind}:</span> ${esc(change.text)}</li>`).join("")}</ul>`
+      : '<p class="muted">No changes.</p>'}
+  </li>`).join("")}</ol>`;
+}
+
+export function deployPage() {
+  return `${heading("Deployments", "Review the generated host configuration and export it.",
+      '<a class="button primary" href="/api/bundle">Download config bundle <span aria-hidden="true">↓</span></a>')}
+    <section class="panel deploy-panel">
+      <div class="panel-head"><div><h2>Revision ${store.saved.revision}</h2><p>Apply these files on the Debian host with the steps in the README.</p></div></div>
+      <div class="artifact-list">
+        ${Object.entries(files).map(([file, [service, description]]) => `
+          <div class="artifact-row">
+            <div><strong>${service}</strong><p>${description}</p><code>${file}</code></div>
+            ${button("Preview", "preview", { file })}
+          </div>`).join("")}
+      </div>
+      <div id="preview" class="preview" hidden></div>
+    </section>
+    <section class="panel deploy-panel">
+      <div class="panel-head"><div><h2>Revision history</h2><p>Every save is kept. Restoring saves an earlier configuration as a new revision.</p></div></div>
+      ${history()}
+    </section>`;
+}

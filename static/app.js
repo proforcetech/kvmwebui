@@ -1,81 +1,75 @@
-"use strict";
+// Controller: loading, routing, dialogs, and live validation.
 
-const view = document.querySelector("#view");
-const notice = document.querySelector("#notice");
-const editor = document.querySelector("#editor");
-const editorForm = document.querySelector("#editor-form");
-const editorError = document.querySelector("#dialog-error");
-let state;
-let activeEditor;
+import { esc, getJSON, guestById, request, sendJSON, store } from "./api.js";
+import {
+  SERVICES, firstHost, hostListening, isPrivate, newId, nextFreeIp, nextFreePort, normalizeDomain, normalizeMac,
+  randomMac, toHostname,
+} from "./net.js";
+import {
+  deployPage, field, forwardsPage, guestsPage, networkPage, overview, pages, problemLabel, routesPage,
+  selectField, setupPage,
+} from "./views.js";
 
-const pages = {
-  overview: "Overview",
-  guests: "Virtual machines",
-  forwards: "Port forwarding",
-  routes: "Domain routes",
-  network: "Network settings",
-  deploy: "Deployments",
-};
+const $ = selector => document.querySelector(selector);
+const view = $("#view");
+const notice = $("#notice");
+const dialog = $("#editor");
+const dialogForm = $("#editor-form");
+const dialogFields = $("#dialog-fields");
+const dialogError = $("#dialog-error");
+const dialogSubmit = $("#dialog-submit");
+const dialogBack = $("#dialog-back");
 
-const collections = {
-  guests: {
-    singular: "reservation",
-    action: "Add reservation",
-    icon: "▤",
-    description: "Assign stable IPv4 addresses to VM interfaces using libvirt DHCP.",
-    empty: "Reserve an address using the MAC address of a VM’s network interface.",
-    columns: ["Virtual machine", "MAC address", "Reserved IP"],
-  },
-  forwards: {
-    singular: "port forward",
-    action: "Add port forward",
-    icon: "⇄",
-    description: "Send incoming TCP or UDP connections to a reserved VM address.",
-    empty: "Add a forward to expose a service through a specific ingress port.",
-    columns: ["Protocol", "Ingress port", "Virtual machine", "Guest port"],
-  },
-  routes: {
-    singular: "domain route",
-    action: "Add domain route",
-    icon: "◎",
-    description: "Serve multiple hostnames on one ingress IP using Caddy and HTTPS.",
-    empty: "Add a hostname and choose the VM that serves its HTTP traffic.",
-    columns: ["Public hostname", "Virtual machine", "Guest HTTP port"],
-  },
-};
+let active = null;          // the open dialog's behaviour
+let pageValidator = null;   // live validation for the network or setup form
+let keepNotice = false;     // keep the notice across the next navigation
+let loadingRevisions = false;
 
-const files = {
-  "network.xml": ["libvirt", "Virtual network and DHCP reservations"],
-  "kvmwebui.nft": ["nftables", "IPv4 masquerading and port forwarding"],
-  "Caddyfile": ["Caddy", "Hostname routes and automatic HTTPS"],
-};
+// ---------- notices
 
-function escapeHTML(value) {
-  return String(value).replace(/[&<>"']/g, char => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  })[char]);
-}
-
-async function request(path, options) {
-  const response = await fetch(path, options);
-  if (!response.ok) {
-    const answer = await response.json().catch(() => ({}));
-    throw new Error(answer.error || "The request failed.", { cause: response.status });
-  }
-  return response;
-}
-
-function setNotice(message = "", error = false) {
-  notice.textContent = message;
+function setNoticeHTML(html = "", error = false) {
+  notice.innerHTML = html;
   notice.classList.toggle("error", error);
-  notice.hidden = !message;
+  notice.hidden = !html;
+}
+
+function setNotice(text = "", error = false) {
+  setNoticeHTML(esc(text), error);
+}
+
+// ---------- loading
+
+async function refreshWarnings() {
+  const result = await sendJSON("/api/validate", "POST", { config: store.saved.config });
+  store.warnings = result.warnings;
+}
+
+async function refreshDns(force = false) {
+  if (!store.saved.config.routes.length) {
+    store.dns = {};
+    return;
+  }
+  const result = await getJSON(`/api/dns${force ? "?refresh=1" : ""}`);
+  store.dns = Object.fromEntries(result.results.map(item => [item.domain, item]));
+  store.dnsExpected = result.expected;
+}
+
+async function refreshContext() {
+  await Promise.allSettled([refreshWarnings(), refreshDns()]);
+  // Re-rendering a form would discard typing and focus; forms validate themselves.
+  if (!view.querySelector("form[data-form]")) render();
 }
 
 async function load() {
+  view.setAttribute("aria-busy", "true");
   try {
-    state = await (await request("/api/config")).json();
+    const [saved, host] = await Promise.allSettled([getJSON("/api/config"), getJSON("/api/host")]);
+    if (saved.status === "rejected") throw saved.reason;
+    store.saved = saved.value;
+    store.host = host.status === "fulfilled" ? host.value : null;
     setNotice();
     render();
+    refreshContext();
   } catch (error) {
     view.innerHTML = '<button class="button" type="button" data-action="reload">Retry connection</button>';
     setNotice(error.message, true);
@@ -84,317 +78,607 @@ async function load() {
   }
 }
 
-async function save(config) {
-  const response = await request("/api/config", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ revision: state.revision, config }),
-  });
-  state = await response.json();
+async function loadRevisions() {
+  loadingRevisions = true;
+  try {
+    store.revisions = (await getJSON("/api/revisions")).revisions;
+  } catch (error) {
+    store.revisions = [];
+    setNotice(error.message, true);
+  } finally {
+    loadingRevisions = false;
+  }
+  if (currentPage() === "deploy") render();
+}
+
+// ---------- saving
+
+function applySaved(saved, message) {
+  store.saved = saved;
+  store.revisions = null;
   render();
-  setNotice("Configuration saved. Export a bundle when you’re ready to apply it.");
+  setNoticeHTML(`${esc(message)} <span class="notice-meta">Revision ${saved.revision} ·
+    <a href="#deploy">export the bundle</a> to apply it on the host.</span>`);
+  refreshContext();
 }
 
-function addButton(kind) {
-  return `<button class="button primary" type="button" data-action="add" data-kind="${kind}"><span aria-hidden="true">+</span> ${collections[kind].action}</button>`;
+async function save(config, message = "Saved.") {
+  const saved = await sendJSON("/api/config", "PUT", { revision: store.saved.revision, config });
+  applySaved(saved, message);
 }
 
-function heading(title, description, action = "") {
-  return `<div class="page-heading"><div><h1>${title}</h1><p>${description}</p></div>${action}</div>`;
+function failure(box, error) {
+  box.innerHTML = `<p>${esc(error.message)}</p>${error.status === 409
+    ? '<button class="button" type="button" data-action="reload">Reload latest</button>' : ""}`;
+  box.hidden = false;
 }
 
-function guestName(id) {
-  return state.config.guests.find(guest => guest.id === id)?.name || "";
+function requiredMissing(root) {
+  return [...root.querySelectorAll("[data-required]")].some(input => !input.value.trim());
 }
 
-function rowCells(kind, entry) {
-  const value = escapeHTML;
-  if (kind === "guests") {
-    return [`<strong>${value(entry.name)}</strong>`, `<code>${value(entry.mac)}</code>`,
-      `<code>${value(entry.ip)}</code>`];
+// Save a draft, showing any problems next to the inputs that caused them.
+async function submitDraft(root, draft, message) {
+  if (requiredMissing(root)) {
+    showProblems(root, {}, { ...draft, touched: null });
+    return false;
   }
-  if (kind === "forwards") {
-    return [`<span class="pill">${value(entry.protocol.toUpperCase())}</span>`,
-      `<code>${value(entry.externalPort)}</code>`, value(guestName(entry.guestId)),
-      `<code>${value(entry.targetPort)}</code>`];
+  try {
+    await save(draft.config, message);
+    return true;
+  } catch (error) {
+    if (error.errors?.length) showProblems(root, { errors: error.errors }, { ...draft, touched: null });
+    else failure(draft.box, error);
+    return false;
   }
-  return [`<strong>${value(entry.domain)}</strong>`, value(guestName(entry.guestId)),
-    `<code>${value(entry.targetPort)}</code>`];
 }
 
-function table(kind, limit) {
-  const { columns, empty, icon } = collections[kind];
-  const records = state.config[kind].slice(0, limit);
-  const rows = records.map(entry => `<tr>
-    ${rowCells(kind, entry).map(cell => `<td>${cell}</td>`).join("")}
-    <td class="row-actions">
-      <button class="text-button" type="button" data-action="edit" data-kind="${kind}" data-id="${escapeHTML(entry.id)}">Edit</button>
-      <button class="text-button remove" type="button" data-action="delete" data-kind="${kind}" data-id="${escapeHTML(entry.id)}">Remove</button>
-    </td>
-  </tr>`).join("");
-  const emptyRow = `<tr><td colspan="${columns.length + 1}"><div class="empty">
-    <span class="empty-icon" aria-hidden="true">${icon}</span>
-    <strong>No ${kind === "guests" ? "VM reservations" : pages[kind].toLowerCase()} yet</strong>
-    <p>${empty}</p>
-    ${addButton(kind)}
-  </div></td></tr>`;
-  return `<div class="table-wrap"><table><thead><tr>${columns.map(label => `<th scope="col">${label}</th>`).join("")}<th scope="col" class="sr-only">Actions</th></tr></thead>
-    <tbody>${rows || emptyRow}</tbody></table></div>`;
+// ---------- problems shown beside fields
+
+function slot(root, name) {
+  return root.querySelector(`[data-field="${CSS.escape(name)}"]`);
 }
 
-function overview() {
-  const { network } = state.config;
-  const labels = { guests: "VM reservations", forwards: "Port forwards", routes: "Domain routes" };
-  return `
-    ${heading("Network overview", "Manage addressing and inbound traffic for your KVM guests.", addButton("guests"))}
-    <section class="hero" aria-labelledby="network-name">
-      <div class="hero-content">
-        <span class="hero-label"><i></i> LIBVIRT NETWORK</span>
-        <h2 id="network-name">${escapeHTML(network.name)}</h2>
-        <p>Bridge <code>${escapeHTML(network.bridge)}</code><span aria-hidden="true">·</span>Subnet <code>${escapeHTML(network.subnet)}</code></p>
-        <a class="hero-link" href="#network">Network settings <span aria-hidden="true">→</span></a>
-      </div>
-      <div class="topology" aria-hidden="true">
-        <div class="topo-node input-node"><span>◎</span>Ingress</div>
-        <div class="topo-line"></div>
-        <div class="topo-node bridge-node"><span>⇄</span>KVM bridge</div>
-        <div class="topo-fan"><i></i><i></i><i></i></div>
-        <div class="topo-vms"><span>▤</span><span>▤</span><span>▤</span></div>
-      </div>
-    </section>
-    <div class="metrics">
-      ${Object.entries(labels).map(([kind, label]) => `<a class="metric" href="#${kind}">
-        <span class="metric-icon ${kind}" aria-hidden="true">${collections[kind].icon}</span>
-        <span><strong>${state.config[kind].length}</strong><span>${label}</span></span>
-        <span class="metric-arrow" aria-hidden="true">→</span>
-      </a>`).join("")}
-    </div>
-    <div class="overview-grid">
-      <section class="panel">
-        <div class="panel-head"><div><h2>Virtual machines</h2><p>DHCP reservations by VM interface</p></div><a href="#guests">View all <span aria-hidden="true">→</span></a></div>
-        ${table("guests", 5)}
-      </section>
-      <section class="panel">
-        <div class="panel-head"><div><h2>Ingress</h2><p>Debian host network settings</p></div></div>
-        <dl class="details">
-          <div><dt>Host interface</dt><dd><code>${escapeHTML(network.wanInterface)}</code></dd></div>
-          <div><dt>Ingress IPv4</dt><dd>${network.ingressAddress ? `<code>${escapeHTML(network.ingressAddress)}</code>` : '<span class="pill warning">Unconfigured</span>'}</dd></div>
-          <div><dt>Guest gateway</dt><dd><code>${escapeHTML(network.gateway)}</code></dd></div>
-        </dl>
-        <div class="panel-foot"><a href="#network">Configure ingress <span aria-hidden="true">→</span></a></div>
-      </section>
-    </div>`;
+function setFieldMessage(target, messages, tone) {
+  const message = target.querySelector(".field-msg");
+  message.textContent = [...new Set(messages)].join(" ");
+  message.className = `field-msg ${tone}`;
+  message.hidden = false;
+  if (tone === "error") {
+    target.querySelector("input, select")?.setAttribute("aria-invalid", "true");
+    const details = target.closest("details");
+    if (details) details.open = true;
+  }
 }
 
-function input(name, label, value, options = {}) {
-  const { type = "text", placeholder = "", optional = false, hint = "" } = options;
-  const limits = type === "number" ? ' min="1" max="65535"' : ' maxlength="253"';
-  const id = `field-${label.toLowerCase().replaceAll(" ", "-")}`;
-  return `<div class="field"><label for="${id}">${label}</label>
-    <input id="${id}" name="${name}" type="${type}" value="${escapeHTML(value ?? "")}" placeholder="${placeholder}"${limits} ${optional ? "" : "required"} ${hint ? `aria-describedby="${id}-hint"` : ""} autocomplete="off">
-    ${hint ? `<small id="${id}-hint">${hint}</small>` : ""}
-  </div>`;
+// Show errors and warnings for one draft. With `touched`, errors only appear on
+// inputs the person has already used, so a fresh form isn't covered in red.
+function showProblems(root, { errors = [], warnings = [] }, { section, ids = [], touched = null, box, config }) {
+  for (const message of root.querySelectorAll(".field-msg")) message.hidden = true;
+  for (const input of root.querySelectorAll("[aria-invalid]")) input.removeAttribute("aria-invalid");
+  const fieldErrors = new Map();
+  const fieldWarnings = new Map();
+  let general = [];
+  const add = (map, name, message) => map.set(name, [...(map.get(name) || []), message]);
+  const mine = problem => problem.section === section
+    && (section === "network" || ids.includes(problem.id)) && problem.field && slot(root, problem.field);
+
+  for (const input of root.querySelectorAll("[data-required]")) {
+    if (!input.value.trim()) add(fieldErrors, input.name, "Required.");
+  }
+  for (const problem of errors) {
+    if (!mine(problem)) general.push(problem);
+    else if (!fieldErrors.get(problem.field)?.includes("Required.")) add(fieldErrors, problem.field, problem.message);
+  }
+  for (const problem of warnings) if (mine(problem)) add(fieldWarnings, problem.field, problem.message);
+  // A duplicate is reported on both records; the copy beside the field is enough.
+  const besideFields = new Set([...fieldErrors.values()].flat());
+  general = general.filter(problem => !besideFields.has(problem.message));
+
+  const shown = name => !touched || touched.has(name);
+  for (const [name, messages] of fieldErrors) if (shown(name)) setFieldMessage(slot(root, name), messages, "error");
+  for (const [name, messages] of fieldWarnings) {
+    if (!(fieldErrors.has(name) && shown(name))) setFieldMessage(slot(root, name), messages, "warning");
+  }
+  box.hidden = !general.length;
+  box.innerHTML = general.map(problem => {
+    const label = problemLabel(problem, config);
+    return `<p>${label ? `<strong>${esc(label)}:</strong> ` : ""}${esc(problem.message)}</p>`;
+  }).join("");
 }
 
-function networkPage() {
-  const network = state.config.network;
-  return `${heading("Network settings", "Identify the libvirt network and the Debian interface that receives external traffic.")}
-    <form id="network-form" class="panel config-form">
-      <section>
-        <h2>Virtual network</h2>
-        <div class="form-grid">
-          ${input("name", "libvirt network name", network.name)}
-          ${input("bridge", "Bridge interface", network.bridge)}
-          ${input("subnet", "Guest subnet", network.subnet, { placeholder: "192.168.120.0/24" })}
-          ${input("gateway", "Guest gateway", network.gateway, { placeholder: "192.168.120.1" })}
-        </div>
-      </section>
-      <section>
-        <h2>Ingress settings</h2>
-        <div class="form-grid">
-          ${input("wanInterface", "Ingress interface", network.wanInterface, { hint: "Use the Debian interface that receives external traffic." })}
-          ${input("ingressAddress", "Ingress IPv4 address", network.ingressAddress, { optional: true, hint: "Use the address assigned to that interface, including behind upstream NAT." })}
-        </div>
-      </section>
-      <div class="config-actions"><button class="button primary" type="submit">Save network settings</button></div>
-    </form>`;
+function liveValidator(root, build) {
+  let sequence = 0;
+  let timer = null;
+  const touched = new Set();
+  async function run() {
+    const ticket = ++sequence;
+    const draft = build();
+    try {
+      const result = await sendJSON("/api/validate", "POST", { config: draft.config });
+      if (ticket === sequence && root.isConnected) showProblems(root, result, { ...draft, touched });
+    } catch {
+      // Live hints are a convenience; saving reports any problem as well.
+    }
+  }
+  return {
+    run,
+    schedule(name) {
+      if (name) touched.add(name);
+      sequence += 1;  // Any answer still in flight describes an older draft.
+      clearTimeout(timer);
+      timer = setTimeout(run, 300);
+    },
+    cancel() {
+      sequence += 1;
+      clearTimeout(timer);
+    },
+  };
 }
 
-function deployPage() {
-  return `${heading("Deployments", "Inspect and export the desired configuration for your Debian host.",
-    '<a class="button primary" href="/api/bundle">Download config bundle <span aria-hidden="true">↓</span></a>')}
-    <section class="panel deploy-panel">
-      <div class="panel-head"><div><h2>Revision ${state.revision}</h2><p>Apply these files on the Debian host using the repository deployment guide.</p></div>
-      <span class="pill">Desired state</span></div>
-      <div class="artifact-list">
-        ${Object.entries(files).map(([file, [service, description]]) => `
-          <div class="artifact-row">
-            <div><strong>${service}</strong><p>${description}</p><code>${file}</code></div>
-            <button class="button" type="button" data-action="preview" data-file="${file}">Preview</button>
-          </div>`).join("")}
-      </div>
-      <div id="preview" class="preview" hidden></div>
-    </section>`;
+// ---------- rendering
+
+function currentPage() {
+  const requested = location.hash.slice(1);
+  return Object.hasOwn(pages, requested) ? requested : "overview";
 }
 
 function render() {
-  const requested = location.hash.slice(1);
-  const page = Object.hasOwn(pages, requested) ? requested : "overview";
-  document.querySelector("#breadcrumb").textContent = pages[page];
-  document.querySelector("#revision").textContent = `Revision ${state.revision}`;
+  const page = currentPage();
+  const setup = store.saved.revision === 0 && page === "overview";
+  $("#breadcrumb").textContent = setup ? "Get started" : pages[page];
+  $("#revision").textContent = store.saved.revision ? `Revision ${store.saved.revision}` : "Not saved yet";
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   });
-  if (page === "overview") view.innerHTML = overview();
-  else if (page === "network") view.innerHTML = networkPage();
-  else if (page === "deploy") view.innerHTML = deployPage();
-  else view.innerHTML = `${heading(pages[page], collections[page].description, addButton(page))}
-    <section class="panel">${table(page)}</section>`;
+  pageValidator?.cancel();
+  pageValidator = null;
+  const renderers = {
+    overview: setup ? setupPage : overview,
+    guests: guestsPage, forwards: forwardsPage, routes: routesPage, network: networkPage, deploy: deployPage,
+  };
+  view.innerHTML = renderers[page]();
+  const form = view.querySelector("form[data-form]");
+  if (form) {
+    pageValidator = liveValidator(form, () => networkDraft(form));
+    pageValidator.run();
+  }
+  if (page === "deploy" && store.revisions === null && !loadingRevisions) loadRevisions();
 }
 
-function guestSelect(id) {
-  const options = state.config.guests.map(guest => `<option value="${escapeHTML(guest.id)}" ${guest.id === id ? "selected" : ""}>${escapeHTML(guest.name)} · ${escapeHTML(guest.ip)}</option>`);
-  return `<div class="field wide"><label for="field-guest">Virtual machine</label><select id="field-guest" name="guestId" required>
-    <option value="">Select a reservation</option>${options.join("")}</select></div>`;
+// ---------- form helpers
+
+function value(root, name) {
+  return root.querySelector(`[name="${CSS.escape(name)}"]`)?.value.trim() ?? "";
 }
 
-function showEditor(kind, id, deleting = false) {
-  const entry = state.config[kind].find(item => item.id === id) || {};
-  const { singular } = collections[kind];
-  if (!id && kind !== "guests") {
-    if (!state.config.guests.length || !state.config.network.ingressAddress) {
-      setNotice("Add a VM reservation and set the ingress IPv4 address before creating traffic rules.", true);
-      return;
-    }
+function number(root, name) {
+  const text = value(root, name);
+  return text === "" ? null : Number(text);
+}
+
+// Replace the records with ids in `replacing` by `entries`, keeping their place in the list.
+function withEntries(section, entries, replacing = []) {
+  const config = structuredClone(store.saved.config);
+  const position = config[section].findIndex(entry => replacing.includes(entry.id));
+  const kept = config[section].filter(entry => !replacing.includes(entry.id));
+  kept.splice(position < 0 ? kept.length : position, 0, ...entries);
+  config[section] = kept;
+  return config;
+}
+
+function networkDraft(form) {
+  const network = {};
+  for (const key of Object.keys(store.saved.config.network)) network[key] = value(form, key);
+  const config = { ...store.saved.config, network };
+  return { config, section: "network", ids: [], box: form.querySelector(".form-error") };
+}
+
+// Keep the gateway on the subnet's first host while the subnet is being edited.
+function followGateway(form, subnetInput) {
+  const gateway = form.querySelector('[name="gateway"]');
+  const previous = subnetInput.dataset.previous ?? subnetInput.defaultValue;
+  if (gateway && (!gateway.value.trim() || gateway.value.trim() === firstHost(previous))) {
+    const next = firstHost(subnetInput.value);
+    if (next) gateway.value = next;
+  }
+  subnetInput.dataset.previous = subnetInput.value;
+}
+
+// ---------- dialogs
+
+function openDialog({ title, body, submitLabel = "Save", danger = false, build = null, submit = null,
+  message = null, back = null, context = {} }) {
+  $("#dialog-title").textContent = title;
+  dialogFields.innerHTML = body;
+  dialogError.hidden = true;
+  dialogSubmit.hidden = !(build || submit);
+  dialogSubmit.textContent = submitLabel;
+  dialogSubmit.classList.toggle("danger", danger);
+  dialogBack.hidden = !back;
+  active = { build, back, context, validator: build ? liveValidator(dialogFields, build) : null };
+  active.submit = submit || (build && (() => {
+    active.validator.cancel();
+    const draft = build();
+    return submitDraft(dialogFields, draft, message ? message(draft) : "Saved.");
+  }));
+  if (!dialog.open) dialog.showModal();
+  (dialogFields.querySelector("input, select, .tile") || dialogSubmit).focus();
+  active.validator?.run();
+}
+
+function confirmDialog({ title, body, submitLabel, config, message }) {
+  openDialog({
+    title, body, submitLabel, danger: true,
+    submit: () => submitDraft(dialogFields, { config, section: null, ids: [], box: dialogError }, message),
+  });
+}
+
+function libvirtCandidates(exceptId) {
+  const reserved = new Set(store.saved.config.guests.filter(guest => guest.id !== exceptId).map(guest => guest.mac));
+  return (store.host?.libvirt?.domains || []).flatMap(domain => domain.interfaces
+    .filter(nic => !reserved.has(nic.mac))
+    .map(nic => ({ domain: domain.name, ...nic })));
+}
+
+function vmDialog(id) {
+  const { config } = store.saved;
+  const guest = id ? guestById(id) : null;
+  const guestId = id || newId();
+  const candidates = id ? [] : libvirtCandidates(id);
+  const suggestedIp = guest?.ip || nextFreeIp(config.network.subnet, config.network.gateway, config.guests.map(g => g.ip));
+  const picker = candidates.length ? selectField({
+    scope: "vm", name: "libvirt", label: "Pick a VM from libvirt", wide: true, value: "",
+    options: [["", "Choose a VM, or fill in the fields below"], ...candidates.map((nic, index) => [String(index),
+      `${nic.domain} — ${nic.mac}${nic.network ? ` (on ${nic.network})` : nic.bridge ? ` (on ${nic.bridge})` : ""}`])],
+    hint: "Fills in the hostname and MAC address for you.",
+  }) : "";
+  const body = `${picker}
+    ${field({ scope: "vm", name: "name", label: "Hostname", value: guest?.name, placeholder: "app-server", wide: true,
+      hint: "Lowercase letters, numbers, and hyphens. Spaces are converted for you." })}
+    ${field({ scope: "vm", name: "mac", label: "MAC address", value: guest?.mac, placeholder: "52:54:00:12:34:56",
+      after: '<button class="button" type="button" data-action="generate-mac">Generate</button>',
+      hint: "Find it with <code>virsh domiflist VM</code>, or generate one to use when you create the VM." })}
+    ${field({ scope: "vm", name: "ip", label: "Fixed IPv4 address", value: suggestedIp, placeholder: "192.168.120.10",
+      hint: guest ? `Inside <code>${esc(config.network.subnet)}</code>.` : `The next free address in <code>${esc(config.network.subnet)}</code>.` })}
+    <p class="wide dialog-note">In the VM's settings, attach this network interface to <code>${esc(config.network.name)}</code>
+      and set the guest operating system to use DHCP.</p>`;
+  openDialog({
+    title: guest ? `Edit ${guest.name}` : "Add a VM",
+    body,
+    context: { candidates },
+    build: () => {
+      const entry = {
+        id: guestId,
+        name: toHostname(value(dialogFields, "name")),
+        mac: normalizeMac(value(dialogFields, "mac")),
+        ip: value(dialogFields, "ip"),
+      };
+      return { config: withEntries("guests", [entry], [guestId]), section: "guests", ids: [guestId], box: dialogError, entry };
+    },
+    message: draft => guest ? `Saved ${draft.entry.name}.` : `Added ${draft.entry.name}. Next, expose a service on it.`,
+  });
+}
+
+function removeVmDialog(id) {
+  const { config } = store.saved;
+  const guest = guestById(id);
+  const forwards = config.forwards.filter(rule => rule.guestId === id);
+  const routes = config.routes.filter(route => route.guestId === id);
+  const linked = [
+    ...routes.map(route => `Website <strong>${esc(route.domain)}</strong>`),
+    ...forwards.map(rule => `${esc(rule.protocol.toUpperCase())} port <strong>${esc(rule.externalPort)}</strong>`),
+  ];
+  const next = structuredClone(config);
+  next.guests = next.guests.filter(item => item.id !== id);
+  next.forwards = next.forwards.filter(rule => rule.guestId !== id);
+  next.routes = next.routes.filter(route => route.guestId !== id);
+  confirmDialog({
+    title: `Remove ${guest.name}?`,
+    body: `<div class="wide"><p>This removes the address reservation for <strong>${esc(guest.name)}</strong>
+      (<code>${esc(guest.ip)}</code>). The VM itself isn't touched.</p>
+      ${linked.length ? `<p>It also removes:</p><ul class="linked">${linked.map(item => `<li>${item}</li>`).join("")}</ul>` : ""}</div>`,
+    submitLabel: linked.length ? `Remove VM and ${linked.length} rule${linked.length > 1 ? "s" : ""}` : "Remove VM",
+    config: next,
+    message: `Removed ${guest.name}.`,
+  });
+}
+
+function removeRuleDialog(kind, id) {
+  const config = structuredClone(store.saved.config);
+  const entry = config[kind].find(item => item.id === id);
+  config[kind] = config[kind].filter(item => item.id !== id);
+  const label = kind === "routes" ? entry.domain : `${entry.protocol.toUpperCase()} port ${entry.externalPort}`;
+  confirmDialog({
+    title: `Remove ${label}?`,
+    body: `<p class="wide">Outside traffic for <strong>${esc(label)}</strong> will no longer reach
+      ${esc(guestById(entry.guestId)?.name || "the VM")} once you apply the new configuration.</p>`,
+    submitLabel: "Remove",
+    config,
+    message: `Removed ${label}.`,
+  });
+}
+
+function canExpose() {
+  const { config } = store.saved;
+  if (!config.guests.length) {
+    setNotice("Add a VM first, then expose its services.");
+    vmDialog();
+    return false;
+  }
+  if (!config.network.ingressAddress) {
+    setNoticeHTML('Set the ingress IPv4 address in <a href="#network">Network settings</a> before exposing services.', true);
+    return false;
+  }
+  return true;
+}
+
+function exposeDialog(context = {}) {
+  if (!canExpose()) return;
+  const guest = context.guestId && guestById(context.guestId);
+  const keys = Object.keys(SERVICES).filter(key => context.mode !== "ports" || key !== "web");
+  openDialog({
+    title: guest ? `Expose a service on ${guest.name}` : "Expose a service",
+    context,
+    body: `<p class="wide dialog-lead">What should people be able to reach from outside?</p>
+      <div class="tiles wide">${keys.map(key => `<button type="button" class="tile" data-action="pick-service" data-service="${key}">
+        <span class="tile-icon" aria-hidden="true">${SERVICES[key].icon}</span>
+        <strong>${SERVICES[key].label}</strong><small>${SERVICES[key].detail}</small></button>`).join("")}</div>`,
+  });
+}
+
+function exposeForm({ guestId = "", service, editKind = null, editId = null, back = null }) {
+  if (!editKind && !canExpose()) return;
+  const { config } = store.saved;
+  const { network } = config;
+  const entry = editKind ? config[editKind].find(item => item.id === editId) : null;
+  if (editKind) service = editKind === "routes" ? "web" : "custom";
+  const preset = SERVICES[service];
+  const target = network.publicAddress || network.ingressAddress;
+  const chosenGuest = entry?.guestId || guestId || (config.guests.length === 1 ? config.guests[0].id : "");
+  const vmSelect = selectField({
+    scope: "svc", name: "guestId", label: "Virtual machine", wide: true, value: chosenGuest,
+    options: [["", "Choose a VM"], ...config.guests.map(guest => [guest.id, `${guest.name} · ${guest.ip}`])],
+  });
+
+  if (service === "web") {
+    const routeId = editId || newId();
+    openDialog({
+      title: entry ? `Edit ${entry.domain}` : "Add a website",
+      back,
+      body: `${vmSelect}
+        ${field({ scope: "svc", name: "domain", label: "Hostname", value: entry?.domain, wide: true,
+          placeholder: "app.example.com", hint: "You can paste a full URL; only the hostname is kept." })}
+        ${field({ scope: "svc", name: "targetPort", label: "VM web server port", type: "number", value: entry?.targetPort ?? 80,
+          hint: "The plain-HTTP port the VM listens on. Caddy adds HTTPS in front of it." })}
+        <div class="callout wide">After saving, create a DNS <code>A</code> record pointing the hostname to
+          ${isPrivate(target) ? `your public IPv4 address (your router should forward ports 80 and 443 to <code>${esc(target)}</code>)`
+            : `<code>${esc(target)}</code>`}. Caddy gets the HTTPS certificate once DNS resolves.</div>`,
+      build: () => {
+        const route = {
+          id: routeId, guestId: value(dialogFields, "guestId"),
+          domain: normalizeDomain(value(dialogFields, "domain")), targetPort: number(dialogFields, "targetPort"),
+        };
+        return { config: withEntries("routes", [route], [routeId]), section: "routes", ids: [routeId], box: dialogError, route };
+      },
+      message: draft => `Saved ${draft.route.domain}.`,
+    });
+    return;
   }
 
-  let form;
-  if (deleting) {
-    const name = entry.name || entry.domain || `${entry.protocol.toUpperCase()} ${entry.externalPort}`;
-    const linkedRules = kind === "guests" && [...state.config.forwards, ...state.config.routes]
-      .some(rule => rule.guestId === id);
-    form = `<p class="wide">Remove <strong>${escapeHTML(name)}</strong> from the desired configuration?${linkedRules ? " Remove its port forwards and domain routes first." : ""}</p>`;
-  } else if (kind === "guests") {
-    form = input("name", "VM hostname", entry.name, { placeholder: "app-server" })
-      + input("mac", "Interface MAC address", entry.mac, { placeholder: "52:54:00:12:34:56" })
-      + input("ip", "Reserved IPv4 address", entry.ip, { placeholder: "192.168.120.10" });
-  } else if (kind === "forwards") {
-    form = guestSelect(entry.guestId)
-      + `<div class="field wide"><label for="field-protocol">Protocol</label><select id="field-protocol" name="protocol">
-      <option value="tcp">TCP</option><option value="udp" ${entry.protocol === "udp" ? "selected" : ""}>UDP</option>
-      </select></div>`
-      + input("externalPort", "Ingress port", entry.externalPort, { type: "number", placeholder: "2222" })
-      + input("targetPort", "Guest port", entry.targetPort, { type: "number", placeholder: "22" });
-  } else {
-    form = guestSelect(entry.guestId)
-      + input("domain", "Public hostname", entry.domain, { placeholder: "app.example.com" })
-      + input("targetPort", "Guest HTTP port", entry.targetPort, { type: "number", placeholder: "8080" });
-  }
-
-  activeEditor = { kind, id, deleting };
-  document.querySelector("#dialog-title").textContent = `${deleting ? "Remove" : id ? "Edit" : "Add"} ${singular}`;
-  document.querySelector("#dialog-fields").innerHTML = form;
-  const submit = document.querySelector("#dialog-submit");
-  submit.textContent = deleting ? "Remove" : "Save";
-  submit.classList.toggle("danger", deleting);
-  editorError.hidden = true;
-  editor.showModal();
+  const listening = hostListening(store.host, network.ingressAddress);
+  const external = entry?.externalPort
+    ?? (preset.externalPort ? nextFreePort(preset.externalPort, [preset.protocol], config, listening) : "");
+  const ids = editId ? [editId] : [newId(), newId()];
+  const protocolField = service === "custom"
+    ? selectField({
+      scope: "svc", name: "protocol", label: "Protocol", wide: true, value: entry?.protocol || "tcp",
+      options: [["tcp", "TCP"], ["udp", "UDP"], ...(entry ? [] : [["both", "TCP and UDP"]])],
+    })
+    : `<p class="wide fixed-protocol">Protocol <span class="pill">${preset.protocol.toUpperCase()}</span></p>`;
+  openDialog({
+    title: entry ? `Edit ${entry.protocol.toUpperCase()} port ${entry.externalPort}` : `Expose ${preset.label}`,
+    back,
+    body: `${vmSelect}${protocolField}
+      ${field({ scope: "svc", name: "externalPort", label: "Outside port", type: "number", value: external,
+        hint: `People connect to <code>${esc(target)}</code> on this port.${preset.externalPort && external !== preset.externalPort
+          ? ` ${preset.externalPort} is taken, so the next free port is suggested.` : ""}` })}
+      ${field({ scope: "svc", name: "targetPort", label: "Port on the VM", type: "number", value: entry?.targetPort ?? preset.guestPort ?? "" })}`,
+    build: () => {
+      const choice = service === "custom" ? value(dialogFields, "protocol") : preset.protocol;
+      const protocols = choice === "both" ? ["tcp", "udp"] : [choice];
+      const rules = protocols.map((protocol, index) => ({
+        id: ids[index], guestId: value(dialogFields, "guestId"), protocol,
+        externalPort: number(dialogFields, "externalPort"), targetPort: number(dialogFields, "targetPort"),
+      }));
+      return { config: withEntries("forwards", rules, ids), section: "forwards", ids, box: dialogError, rules };
+    },
+    message: draft => `Forwarding ${draft.rules.map(rule => rule.protocol.toUpperCase()).join(" and ")} port ${draft.rules[0].externalPort}.`,
+  });
 }
 
-function formValues(form) {
-  return Object.fromEntries([...new FormData(form)].map(([name, value]) => [name, value.trim()]));
+function restoreDialog(revision) {
+  openDialog({
+    title: `Restore revision ${revision}?`,
+    body: `<p class="wide">This saves revision ${revision}'s configuration as revision ${store.saved.revision + 1}.
+      Nothing on the host changes until you export and apply the new bundle.</p>`,
+    submitLabel: "Restore",
+    submit: async () => {
+      try {
+        const saved = await sendJSON(`/api/revisions/${revision}/restore`, "POST", { revision: store.saved.revision });
+        applySaved(saved, `Restored revision ${revision}.`);
+        return true;
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
 }
 
-document.addEventListener("click", async event => {
-  const button = event.target.closest("[data-action]");
-  if (!button) return;
-  const { action, kind, id, file } = button.dataset;
-  if (action === "reload") return load();
-  if (action === "close") return editor.close();
-  if (action === "add" || action === "edit" || action === "delete") {
-    return showEditor(kind, id, action === "delete");
+async function preview(file) {
+  const target = view.querySelector("#preview");
+  const buttons = view.querySelectorAll('[data-action="preview"]');
+  buttons.forEach(item => { item.disabled = true; });
+  try {
+    const contents = await (await request(`/api/artifacts/${encodeURIComponent(file)}`)).text();
+    const title = document.createElement("h3");
+    title.textContent = file;
+    const code = document.createElement("pre");
+    code.textContent = contents;
+    target.replaceChildren(title, code);
+    target.hidden = false;
+  } catch (error) {
+    setNotice(error.message, true);
+  } finally {
+    buttons.forEach(item => { item.disabled = false; });
   }
-  if (action === "preview") {
-    const preview = view.querySelector("#preview");
-    for (const item of view.querySelectorAll('[data-action="preview"]')) item.disabled = true;
+}
+
+async function refreshHostPreservingForm() {
+  const form = view.querySelector("form[data-form]");
+  const values = form ? Object.fromEntries(new FormData(form)) : {};
+  try {
+    store.host = await getJSON("/api/host?refresh=1");
+  } catch (error) {
+    setNotice(error.message, true);
+    return;
+  }
+  render();
+  const next = view.querySelector("form[data-form]");
+  for (const [name, saved] of Object.entries(values)) {
+    const input = next?.querySelector(`[name="${CSS.escape(name)}"]`);
+    if (input) input.value = saved;
+  }
+  pageValidator?.run();
+  setNotice("Host settings detected again.");
+}
+
+function useDetected() {
+  const form = view.querySelector("form[data-form]");
+  const route = store.host?.defaultRoute;
+  if (!form || !route) return;
+  form.querySelector('[name="wanInterface"]').value = route.interface;
+  if (route.address) form.querySelector('[name="ingressAddress"]').value = route.address;
+  pageValidator?.schedule("wanInterface");
+  pageValidator?.schedule("ingressAddress");
+}
+
+// ---------- events
+
+const actions = {
+  reload: () => { dialog.close(); load(); },
+  close: () => dialog.close(),
+  back: () => active?.back?.(),
+  "add-vm": () => vmDialog(),
+  "edit-vm": ({ id }) => vmDialog(id),
+  "remove-vm": ({ id }) => removeVmDialog(id),
+  expose: ({ guest, service, mode }) => {
+    if (service) exposeForm({ guestId: guest, service });
+    else exposeDialog({ guestId: guest, mode });
+  },
+  "pick-service": ({ service }) => {
+    const context = active.context;
+    exposeForm({ guestId: context.guestId, service, back: () => exposeDialog(context) });
+  },
+  "edit-rule": ({ kind, id }) => exposeForm({ editKind: kind, editId: id }),
+  "remove-rule": ({ kind, id }) => removeRuleDialog(kind, id),
+  "generate-mac": () => {
+    dialogFields.querySelector('[name="mac"]').value = randomMac();
+    active.validator?.schedule("mac");
+  },
+  "use-detected": useDetected,
+  "host-refresh": refreshHostPreservingForm,
+  "dns-refresh": async () => {
     try {
-      const response = await request(`/api/artifacts/${file}`);
-      const contents = await response.text();
-      preview.replaceChildren();
-      const title = document.createElement("h3");
-      title.textContent = file;
-      const code = document.createElement("pre");
-      code.textContent = contents;
-      preview.append(title, code);
-      preview.hidden = false;
+      await refreshDns(true);
+      render();
     } catch (error) {
       setNotice(error.message, true);
-    } finally {
-      for (const item of view.querySelectorAll('[data-action="preview"]')) item.disabled = false;
     }
+  },
+  preview: ({ file }) => preview(file),
+  restore: ({ revision }) => restoreDialog(Number(revision)),
+};
+
+document.addEventListener("click", event => {
+  const target = event.target.closest("[data-action]");
+  if (target && Object.hasOwn(actions, target.dataset.action)) actions[target.dataset.action](target.dataset);
+});
+
+dialogFields.addEventListener("input", event => active?.validator?.schedule(event.target.name));
+
+dialogFields.addEventListener("change", event => {
+  const input = event.target;
+  const tidy = { name: toHostname, mac: normalizeMac, domain: normalizeDomain };
+  if (tidy[input.name] && input.value.trim()) input.value = tidy[input.name](input.value);
+  if (input.name === "libvirt" && input.value !== "") {
+    const nic = active.context.candidates[Number(input.value)];
+    dialogFields.querySelector('[name="name"]').value = toHostname(nic.domain);
+    dialogFields.querySelector('[name="mac"]').value = nic.mac;
+    active.validator.schedule("name");
+    active.validator.schedule("mac");
+    return;
   }
+  active?.validator?.schedule(input.name);
 });
 
-editor.addEventListener("cancel", event => {
-  if (editorForm.getAttribute("aria-busy") === "true") event.preventDefault();
+dialog.addEventListener("cancel", event => {
+  if (dialogForm.getAttribute("aria-busy") === "true") event.preventDefault();
 });
 
-editorForm.addEventListener("submit", async event => {
+dialog.addEventListener("close", () => {
+  active?.validator?.cancel();
+  active = null;
+});
+
+dialogForm.addEventListener("submit", async event => {
   event.preventDefault();
-  if (editorForm.getAttribute("aria-busy") === "true") return;
-  const { kind, id, deleting } = activeEditor;
-  const config = structuredClone(state.config);
-
-  editorError.hidden = true;
-  editorForm.setAttribute("aria-busy", "true");
-  const controls = [...editorForm.querySelectorAll("button")];
-  controls.forEach(button => { button.disabled = true; });
+  if (!active?.submit || dialogForm.getAttribute("aria-busy") === "true") return;
+  dialogForm.setAttribute("aria-busy", "true");
+  const controls = [...dialogForm.querySelectorAll("button")];
+  controls.forEach(item => { item.disabled = true; });
   try {
-    if (deleting) {
-      if (kind === "guests" && [...config.forwards, ...config.routes].some(rule => rule.guestId === id)) {
-        throw new Error("Remove the port forwards and domain routes linked to this reservation first.");
-      }
-      config[kind] = config[kind].filter(entry => entry.id !== id);
-    } else {
-      const entry = formValues(editorForm);
-      entry.id = id || crypto.randomUUID().replaceAll("-", "");
-      for (const key of ["domain", "name", "mac"]) if (key in entry) entry[key] = entry[key].toLowerCase();
-      for (const key of ["externalPort", "targetPort"]) if (key in entry) entry[key] = Number(entry[key]);
-      if (id) config[kind] = config[kind].map(item => item.id === id ? entry : item);
-      else config[kind].push(entry);
-    }
-    await save(config);
-    editor.close();
-  } catch (error) {
-    editorError.textContent = error.message;
-    editorError.hidden = false;
+    if (await active.submit()) dialog.close();
   } finally {
-    editorForm.removeAttribute("aria-busy");
-    controls.forEach(button => { button.disabled = false; });
+    dialogForm.removeAttribute("aria-busy");
+    controls.forEach(item => { item.disabled = false; });
   }
+});
+
+view.addEventListener("input", event => {
+  const form = event.target.closest("form[data-form]");
+  if (!form || !pageValidator) return;
+  if (event.target.name === "subnet") followGateway(form, event.target);
+  pageValidator.schedule(event.target.name);
 });
 
 view.addEventListener("submit", async event => {
-  const form = event.target.closest("#network-form");
+  const form = event.target.closest("form[data-form]");
   if (!form) return;
   event.preventDefault();
   const submit = form.querySelector('[type="submit"]');
   if (submit.disabled) return;
   submit.disabled = true;
+  pageValidator?.cancel();
+  const setup = form.id === "setup-form";
   try {
-    await save({ ...state.config, network: formValues(form) });
-  } catch (error) {
-    setNotice(error.message, true);
+    const message = setup ? "Network saved. Next, add your first VM." : "Network settings saved.";
+    if (await submitDraft(form, networkDraft(form), message) && setup) {
+      keepNotice = true;
+      location.hash = "#guests";
+    }
   } finally {
-    submit.disabled = false;
+    if (submit.isConnected) submit.disabled = false;
   }
 });
 
 window.addEventListener("hashchange", () => {
-  if (state) {
-    setNotice();
-    render();
-  }
+  if (!store.saved) return;
+  if (keepNotice) keepNotice = false;
+  else setNotice();
+  render();
 });
+
 load();

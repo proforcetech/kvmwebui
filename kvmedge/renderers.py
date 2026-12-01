@@ -1,0 +1,94 @@
+"""Render validated desired state into libvirt, nftables, and Caddy configuration."""
+
+import ipaddress
+import uuid
+from xml.etree import ElementTree as ET
+
+from .model import validate
+
+
+ARTIFACTS = ("network.xml", "kvmwebui.nft", "Caddyfile")
+
+
+def libvirt_xml(data):
+    network = data["network"]
+    root = ET.Element("network")
+    ET.SubElement(root, "name").text = network["name"]
+    # libvirt matches redefinitions to the existing network UUID.
+    identifier = uuid.uuid5(uuid.NAMESPACE_URL, f"urn:kvmwebui:network:{network['name']}")
+    ET.SubElement(root, "uuid").text = str(identifier)
+    ET.SubElement(root, "forward", mode="open")
+    ET.SubElement(root, "bridge", name=network["bridge"], stp="on", delay="0")
+    subnet = ipaddress.IPv4Network(network["subnet"])
+    ip = ET.SubElement(root, "ip", address=network["gateway"], prefix=str(subnet.prefixlen))
+    if data["guests"]:
+        dhcp = ET.SubElement(ip, "dhcp")
+        for guest in data["guests"]:
+            ET.SubElement(dhcp, "host", mac=guest["mac"], name=guest["name"], ip=guest["ip"])
+    ET.indent(root)
+    return ET.tostring(root, encoding="unicode") + "\n"
+
+
+def nftables(data):
+    network = data["network"]
+    wan, bridge = network["wanInterface"], network["bridge"]
+    subnet, ingress = network["subnet"], network["ingressAddress"]
+    guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
+    incoming = []
+    allowed = []
+    for rule in data["forwards"]:
+        protocol, external, target = rule["protocol"], rule["externalPort"], rule["targetPort"]
+        ip = guests[rule["guestId"]]
+        incoming.append(
+            f'    iifname "{wan}" ip daddr {ingress} {protocol} dport {external} dnat to {ip}:{target}\n'
+        )
+        allowed.append(
+            f'    iifname "{wan}" oifname "{bridge}" ip daddr {ip} {protocol} dport {target} '
+            f'ct status dnat ct original ip daddr {ingress} ct original proto-dst {external} accept\n'
+        )
+
+    return (
+        "# Replace only the table owned by KVM Edge. Load with nft -f.\n"
+        "add table ip kvmwebui\n"
+        "delete table ip kvmwebui\n"
+        "table ip kvmwebui {\n"
+        "  chain prerouting {\n"
+        "    type nat hook prerouting priority dstnat; policy accept;\n"
+        + "".join(incoming)
+        + "  }\n"
+        "  chain forward {\n"
+        "    type filter hook forward priority filter; policy accept;\n"
+        f'    iifname "{bridge}" ip saddr != {subnet} drop\n'
+        f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} ct state {{ new, established, related }} accept\n'
+        f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} ct state {{ established, related }} accept\n'
+        + "".join(allowed)
+        + f'    iifname "{bridge}" drop\n'
+        f'    oifname "{bridge}" drop\n'
+        "  }\n"
+        "  chain postrouting {\n"
+        "    type nat hook postrouting priority srcnat; policy accept;\n"
+        f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} masquerade\n'
+        "  }\n"
+        "}\n"
+    )
+
+
+def caddyfile(data):
+    if not data["routes"]:
+        return "# No managed domain routes.\n"
+    guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
+    ingress = data["network"]["ingressAddress"]
+    blocks = [f"{{\n\tdefault_bind {ingress}\n}}\n"]
+    for route in data["routes"]:
+        upstream = guests[route["guestId"]]
+        blocks.append(f'{route["domain"]} {{\n\treverse_proxy {upstream}:{route["targetPort"]}\n}}\n')
+    return "\n".join(blocks)
+
+
+def render(data, name):
+    validate(data)
+    return {
+        "network.xml": libvirt_xml,
+        "kvmwebui.nft": nftables,
+        "Caddyfile": caddyfile,
+    }[name](data)
