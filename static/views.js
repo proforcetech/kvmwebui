@@ -12,11 +12,35 @@ export const pages = {
   deploy: "Deployments",
 };
 
-const files = {
-  "network.xml": ["libvirt", "Virtual network and DHCP reservations"],
-  "kvmwebui.nft": ["nftables", "IPv4 masquerading and port forwarding"],
-  "Caddyfile": ["Caddy", "Hostname routes and automatic HTTPS"],
+export const NETWORK_TYPES = {
+  nat: {
+    label: "NAT", icon: "⇄",
+    detail: "VMs share this host's address to reach the internet. Expose them with port forwards and websites.",
+  },
+  isolated: {
+    label: "Isolated", icon: "◇",
+    detail: "VMs reach only this host and each other, with no internet access. Websites still work through Caddy.",
+  },
+  bridged: {
+    label: "Bridged to LAN", icon: "≡",
+    detail: "VMs join your LAN and get addresses from your router. Needs a bridge on this host, such as br0.",
+  },
 };
+
+export function networkType() {
+  return store.saved.config.network.type || "nat";
+}
+
+function files() {
+  const type = networkType();
+  return {
+    "network.xml": ["libvirt", type === "bridged" ? "Virtual network on the host bridge"
+      : "Virtual network and DHCP reservations"],
+    "kvmwebui.nft": ["nftables", type === "nat" ? "IPv4 masquerading and port forwarding"
+      : `Not needed for ${type === "bridged" ? "a bridged" : "an isolated"} network; loading it removes KVM Edge's rules`],
+    "Caddyfile": ["Caddy", "Hostname routes and automatic HTTPS"],
+  };
+}
 
 const DNS_LABELS = {
   ok: ["DNS ready", "good"], partial: ["Check DNS", "warning"], mismatch: ["Wrong IP", "bad"],
@@ -34,10 +58,10 @@ export function button(label, action, data = {}, style = "") {
 }
 
 export function field({ scope, name, label, value = "", type = "text", placeholder = "", hint = "",
-  optional = false, wide = false, list = "", after = "" }) {
+  optional = false, wide = false, list = "", after = "", only = "" }) {
   const id = `f-${scope}-${name}`;
   const limits = type === "number" ? ' min="1" max="65535" inputmode="numeric"' : ' maxlength="253"';
-  return `<div class="field${wide ? " wide" : ""}" data-field="${name}">
+  return `<div class="field${wide ? " wide" : ""}" data-field="${name}"${only ? ` data-only="${only}"` : ""}>
     <label for="${id}">${label}${optional ? ' <span class="optional">optional</span>' : ""}</label>
     <div class="input-row"><input id="${id}" name="${name}" type="${type}" value="${esc(value)}"
       placeholder="${esc(placeholder)}"${limits}${optional ? "" : " data-required"}${list ? ` list="${list}"` : ""}
@@ -143,20 +167,21 @@ export function overview() {
   const icons = { guests: "▤", forwards: "⇄", routes: "◎" };
   const attention = attentionItems();
   const dnsTarget = network.publicAddress || network.ingressAddress;
+  const type = networkType();
   return `
     ${heading("Network overview", "Addressing and inbound traffic for your KVM guests.",
       button('<span aria-hidden="true">+</span> Add VM', "add-vm", {}, "primary"))}
     <section class="hero" aria-labelledby="network-name">
       <div class="hero-content">
-        <span class="hero-label"><i></i> LIBVIRT NETWORK</span>
+        <span class="hero-label"><i></i> LIBVIRT NETWORK · ${esc(NETWORK_TYPES[type].label.toUpperCase())}</span>
         <h2 id="network-name">${esc(network.name)}</h2>
-        <p>Bridge <code>${esc(network.bridge)}</code><span aria-hidden="true">·</span>Subnet <code>${esc(network.subnet)}</code></p>
+        <p>${type === "bridged" ? "Host bridge" : "Bridge"} <code>${esc(network.bridge)}</code><span aria-hidden="true">·</span>${type === "bridged" ? "LAN" : "Subnet"} <code>${esc(network.subnet)}</code></p>
         <a class="hero-link" href="#network">Network settings <span aria-hidden="true">→</span></a>
       </div>
       <div class="topology" aria-hidden="true">
         <div class="topo-node input-node"><span>◎</span>Ingress</div>
         <div class="topo-line"></div>
-        <div class="topo-node bridge-node"><span>⇄</span>KVM bridge</div>
+        <div class="topo-node bridge-node"><span>${NETWORK_TYPES[type].icon}</span>${type === "bridged" ? "LAN bridge" : "KVM bridge"}</div>
         <div class="topo-fan"><i></i><i></i><i></i></div>
         <div class="topo-vms"><span>▤</span><span>▤</span><span>▤</span></div>
       </div>
@@ -181,7 +206,7 @@ export function overview() {
           <div><dt>Host interface</dt><dd><code>${esc(network.wanInterface)}</code></dd></div>
           <div><dt>Ingress IPv4</dt><dd>${network.ingressAddress ? `<code>${esc(network.ingressAddress)}</code>` : '<span class="badge warning">Not set</span>'}</dd></div>
           <div><dt>DNS records point to</dt><dd>${dnsTarget ? `<code>${esc(dnsTarget)}</code>` : "—"}</dd></div>
-          <div><dt>Guest gateway</dt><dd><code>${esc(network.gateway)}</code></dd></div>
+          <div><dt>Guest gateway</dt><dd>${type === "bridged" ? "Your LAN's router" : `<code>${esc(network.gateway)}</code>`}</dd></div>
         </dl>
         <div class="panel-foot"><a href="#network">Edit ingress <span aria-hidden="true">→</span></a></div>
       </section>
@@ -236,13 +261,27 @@ export function guestsPage() {
       </span>
     </footer>
   </article>`).join("");
-  return `${heading("Virtual machines", "Each VM gets a fixed address. Expose its services as ports or websites.", guests.length ? add : "")}
+  const description = {
+    nat: "Each VM gets a fixed address. Expose its services as ports or websites.",
+    isolated: "Each VM gets a fixed address on the isolated network. Expose its web servers as websites.",
+    bridged: "Record each VM's LAN address so its websites can reach it. Your router hands out the addresses.",
+  }[networkType()];
+  return `${heading("Virtual machines", description, guests.length ? add : "")}
     ${cards ? `<div class="vm-grid">${cards}</div>` : `<section class="panel">${emptyState("▤", "No VMs yet",
-      "Add a VM to give it a fixed address on this network. Then you can expose its services.", add)}</section>`}`;
+      networkType() === "bridged" ? "Add a VM with the address it uses on your LAN. Then you can give its web server a hostname."
+        : "Add a VM to give it a fixed address on this network. Then you can expose its services.", add)}</section>`}`;
 }
 
 export function forwardsPage() {
   const { forwards } = store.saved.config;
+  const type = networkType();
+  if (type !== "nat") {
+    return `${heading("Port forwarding", "Send outside TCP or UDP connections on a host port to a VM.")}
+      <section class="panel">${emptyState("⇄", "Port forwarding needs a NAT network", type === "bridged"
+        ? "Your VMs are on the LAN directly, with their own addresses. Forward ports to them on your router instead."
+        : "VMs on an isolated network can't be reached from outside. Websites still work through Caddy.",
+      '<a class="button" href="#network">Change the network type</a>')}</section>`;
+  }
   const add = button('<span aria-hidden="true">+</span> Add port forward', "expose", { mode: "ports" }, "primary");
   const rows = forwards.map(rule => `<tr>
     <td><span class="pill">${esc(rule.protocol.toUpperCase())}</span></td>
@@ -297,7 +336,34 @@ function interfaceLists(host) {
     + datalist("addresses", interfaces.flatMap(item => item.addresses.map(address => address.split("/")[0])));
 }
 
-export function networkFields(scope, network) {
+function typeChoice(scope, value) {
+  return `<fieldset class="type-choice wide" data-field="type">
+    <legend>Network type</legend>
+    <div class="type-options">${Object.entries(NETWORK_TYPES).map(([type, info]) => `<label class="type-option">
+      <input type="radio" name="type" value="${type}"${type === value ? " checked" : ""} id="f-${scope}-type-${type}">
+      <span class="tile-icon" aria-hidden="true">${info.icon}</span>
+      <strong>${info.label}</strong><small>${info.detail}</small>
+    </label>`).join("")}</div>
+    <small class="field-msg" id="f-${scope}-type-msg" hidden></small>
+  </fieldset>`;
+}
+
+// Text that differs by network type; CSS shows the part matching the form's data-type.
+function byType(lan, own) {
+  return `<span data-only="bridged">${lan}</span><span data-only="nat isolated">${own}</span>`;
+}
+
+function bridgeHint(host) {
+  const bridges = host?.bridges || [];
+  const lan = bridges.length
+    ? `Found on this host: ${bridges.map(item => `<code>${esc(item.name)}</code>${item.members.length
+      ? ` (${esc(item.members.join(", "))})` : ""}`).join(", ")}.`
+    : "No bridge found on this host yet. See <em>Bridged networks</em> in the README to create one.";
+  return byType(`An existing bridge that contains the host's LAN interface. ${lan}`,
+    "A new bridge that libvirt creates for this network.");
+}
+
+export function networkFields(scope, network, host = store.host) {
   return {
     ingress: `
       ${field({ scope, name: "wanInterface", label: "Ingress interface", value: network.wanInterface, list: "interfaces",
@@ -306,20 +372,28 @@ export function networkFields(scope, network) {
         hint: "The address on that interface. Behind a home router, this is the host's LAN address." })}
       ${field({ scope, name: "publicAddress", label: "Public IPv4 address", value: network.publicAddress, optional: true, wide: true,
         hint: "Only if a router forwards to this host from a different public address. Used to check your DNS records." })}`,
+    type: typeChoice(scope, network.type || "nat"),
     guest: `
       ${field({ scope, name: "name", label: "libvirt network name", value: network.name })}
-      ${field({ scope, name: "bridge", label: "Bridge interface", value: network.bridge })}
-      ${field({ scope, name: "subnet", label: "Guest subnet", value: network.subnet, placeholder: "192.168.120.0/24" })}
+      ${field({ scope, name: "bridge", label: byType("Host bridge", "Bridge interface"), value: network.bridge,
+        list: network.type === "bridged" ? "bridges" : "", hint: bridgeHint(host) })}
+      ${field({ scope, name: "subnet", label: byType("LAN subnet", "Guest subnet"), value: network.subnet,
+        placeholder: network.type === "bridged" ? "192.168.1.0/24" : "192.168.120.0/24",
+        hint: byType("The subnet your router uses. VM addresses must be inside it.", "Private addresses for your VMs.") })}
       ${field({ scope, name: "gateway", label: "Guest gateway", value: network.gateway, placeholder: "192.168.120.1",
-        hint: "The host's address on the guest network." })}`,
+        hint: "The host's address on the guest network.", only: "nat isolated" })}`,
   };
+}
+
+function typeLists(host) {
+  return datalist("bridges", (host?.bridges || []).map(item => item.name));
 }
 
 export function networkPage() {
   const { network } = store.saved.config;
   const parts = networkFields("net", network);
   return `${heading("Network settings", "The libvirt network your VMs join, and the host interface outside traffic arrives on.")}
-    <form id="network-form" class="panel config-form" novalidate data-form="network">
+    <form id="network-form" class="panel config-form" novalidate data-form="network" data-type="${esc(network.type || "nat")}">
       <section>
         <h2>Ingress</h2>
         ${detectionPanel()}
@@ -327,11 +401,16 @@ export function networkPage() {
       </section>
       <section>
         <h2>Guest network</h2>
-        <div class="form-grid">${parts.guest}</div>
+        <div class="form-grid">${parts.type}${parts.guest}</div>
+        <div id="readdress" class="readdress" hidden>
+          <h3>New addresses for your VMs</h3>
+          <p class="section-note"></p>
+          <div class="form-grid"></div>
+        </div>
       </section>
       <div class="form-error" role="alert" hidden></div>
       <div class="config-actions">${button("Re-detect host settings", "host-refresh")}<button class="button primary" type="submit">Save network settings</button></div>
-      ${interfaceLists(store.host)}
+      ${interfaceLists(store.host)}${typeLists(store.host)}
     </form>`;
 }
 
@@ -345,22 +424,27 @@ export function setupPage() {
     ${heading("Welcome to KVM Edge", detected
       ? "We checked this host and filled in settings that fit it. Review them, then save."
       : "Enter the host's network details to get started.")}
-    <form id="setup-form" class="panel config-form" novalidate data-form="network">
+    <form id="setup-form" class="panel config-form" novalidate data-form="network" data-type="${esc(network.type || "nat")}">
       <section>
         <h2><span class="step" aria-hidden="true">1</span>Where outside traffic arrives</h2>
         <div class="form-grid">${parts.ingress}</div>
       </section>
       <section>
         <h2><span class="step" aria-hidden="true">2</span>Network for your VMs</h2>
-        <p class="section-note">VMs get private addresses on a new libvirt network. KVM Edge handles NAT so they can reach the internet${detected ? ", and the subnet below doesn't overlap anything already on this host" : ""}.</p>
-        <details${detected ? "" : " open"}>
+        <div class="form-grid">${parts.type}</div>
+        <p class="section-note">
+          <span data-only="nat">VMs get private addresses on a new libvirt network. KVM Edge handles NAT so they can reach the internet${detected ? ", and the subnet below doesn't overlap anything already on this host" : ""}.</span>
+          <span data-only="isolated">VMs get private addresses on a new libvirt network that has no route to the internet${detected ? ". The subnet below doesn't overlap anything already on this host" : ""}.</span>
+          <span data-only="bridged">VMs join the host bridge below and get LAN addresses from your router. Check the bridge and subnet.</span>
+        </p>
+        <details${detected && network.type !== "bridged" ? "" : " open"}>
           <summary><code>${esc(network.name)}</code> · <code>${esc(network.bridge)}</code> · <code>${esc(network.subnet)}</code> <span>Change</span></summary>
           <div class="form-grid">${parts.guest}</div>
         </details>
       </section>
       <div class="form-error" role="alert" hidden></div>
       <div class="config-actions"><button class="button primary" type="submit">Save and continue <span aria-hidden="true">→</span></button></div>
-      ${interfaceLists(store.host)}
+      ${interfaceLists(store.host)}${typeLists(store.host)}
     </form>
   </div>`;
 }
@@ -471,7 +555,7 @@ export function deployPage() {
         ? "What the agent applies for the latest revision. Download them to keep a copy or apply by hand."
         : "Apply these files on the Debian host with the steps in the README."}</p></div>${agent ? download : ""}</div>
       <div class="artifact-list">
-        ${Object.entries(files).map(([file, [service, description]]) => `
+        ${Object.entries(files()).map(([file, [service, description]]) => `
           <div class="artifact-row">
             <div><strong>${service}</strong><p>${description}</p><code>${file}</code></div>
             ${button("Preview", "preview", { file })}

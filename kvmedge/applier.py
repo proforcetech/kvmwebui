@@ -16,7 +16,7 @@ from .renderers import render
 NFT_PATH = "/etc/kvm-edge/kvmwebui.nft"
 CADDY_PATH = "/etc/kvm-edge/caddy/kvm-edge.caddy"
 STRUCTURE_LABELS = {
-    "forward": "forwarding mode", "bridge": "bridge", "address": "gateway",
+    "forward": "network type", "bridge": "bridge", "address": "gateway",
     "prefix": "subnet size", "dhcp": "DHCP",
 }
 
@@ -52,10 +52,12 @@ class Desired:
 
     @classmethod
     def from_config(cls, config):
+        nat = config["network"]["type"] == "nat"
         return cls(
             network_name=config["network"]["name"],
             network=render(config, "network.xml"),
-            firewall=render(config, "kvmwebui.nft"),
+            # Only NAT needs KVM Edge's firewall table; other types remove it.
+            firewall=render(config, "kvmwebui.nft") if nat else None,
             proxy=render(config, "Caddyfile"),
             forwards=len(config["forwards"]),
             routes=len(config["routes"]),
@@ -94,6 +96,15 @@ class Plan:
 
 def plural(count, word):
     return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def network_summary(shape):
+    """How a parsed network structure reads to people, for step summaries."""
+    if shape["forward"] == "bridge":
+        return f"bridged to the LAN through host bridge {shape['bridge']}"
+    subnet = ipaddress.IPv4Network(f"{shape['address']}/{shape['prefix']}", strict=False)
+    kind = "NAT" if shape["forward"] == "open" else "isolated" if shape["forward"] is None else shape["forward"]
+    return f"{kind}, on bridge {shape['bridge']} ({subnet})"
 
 
 class Applier:
@@ -164,9 +175,17 @@ class Applier:
 
         want = parse_network(desired.network)
         shape = want["structure"]
+        if shape["forward"] == "bridge":
+            kind = self.host.link_kind(shape["bridge"])
+            if kind is None:
+                blockers.append(f"This host has no bridge named {shape['bridge']}. Create it first "
+                                "(see \"Bridged networks\" in the README), or pick an existing bridge "
+                                "in Network settings.")
+            elif kind != "bridge":
+                blockers.append(f"{shape['bridge']} is a network interface, not a bridge. VMs can only join "
+                                "a bridge. Create one that contains it (see \"Bridged networks\" in the README).")
         if have is None:
-            subnet = ipaddress.IPv4Network(f"{shape['address']}/{shape['prefix']}", strict=False)
-            steps.append(Step("network", f"Create network {name} on bridge {shape['bridge']} ({subnet})",
+            steps.append(Step("network", f"Create network {name}: {network_summary(shape)}",
                               lambda: self.create_network(desired)))
             return
 
@@ -182,7 +201,8 @@ class Applier:
             if have["active"] and desired.network_active:
                 affected = self.affected(name)
                 note = " Attached VMs are reconnected automatically." if affected else ""
-                if "address" in changed or "prefix" in changed:
+                to_or_from_lan = "bridge" in (shape["forward"], current["structure"]["forward"])
+                if "address" in changed or "prefix" in changed or ("forward" in changed and to_or_from_lan):
                     note += " VMs need to renew their DHCP lease to get their new address."
                 steps.append(Step("network", f"Restart network {name} to change its {reasons}.{note}",
                                   lambda: self.restart_network(desired), True, affected))

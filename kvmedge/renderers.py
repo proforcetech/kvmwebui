@@ -4,7 +4,7 @@ import ipaddress
 import uuid
 from xml.etree import ElementTree as ET
 
-from .model import validate
+from .model import TYPE_LABELS, validate
 
 
 ARTIFACTS = ("network.xml", "kvmwebui.nft", "Caddyfile")
@@ -12,25 +12,42 @@ ARTIFACTS = ("network.xml", "kvmwebui.nft", "Caddyfile")
 
 def libvirt_xml(data):
     network = data["network"]
+    kind = network["type"]
     root = ET.Element("network")
     ET.SubElement(root, "name").text = network["name"]
     # libvirt matches redefinitions to the existing network UUID.
     identifier = uuid.uuid5(uuid.NAMESPACE_URL, f"urn:kvmwebui:network:{network['name']}")
     ET.SubElement(root, "uuid").text = str(identifier)
-    ET.SubElement(root, "forward", mode="open")
-    ET.SubElement(root, "bridge", name=network["bridge"], stp="on", delay="0")
-    subnet = ipaddress.IPv4Network(network["subnet"])
-    ip = ET.SubElement(root, "ip", address=network["gateway"], prefix=str(subnet.prefixlen))
-    if data["guests"]:
-        dhcp = ET.SubElement(ip, "dhcp")
-        for guest in data["guests"]:
-            ET.SubElement(dhcp, "host", mac=guest["mac"], name=guest["name"], ip=guest["ip"])
+    if kind == "bridged":
+        # VMs join an existing host bridge; the LAN's router hands out addresses.
+        ET.SubElement(root, "forward", mode="bridge")
+        ET.SubElement(root, "bridge", name=network["bridge"])
+    else:
+        # NAT uses "open" so libvirt adds no firewall rules and KVM Edge's own
+        # table decides. Isolated has no <forward>, and libvirt itself blocks
+        # traffic between the guests and anything but this host.
+        if kind == "nat":
+            ET.SubElement(root, "forward", mode="open")
+        ET.SubElement(root, "bridge", name=network["bridge"], stp="on", delay="0")
+        subnet = ipaddress.IPv4Network(network["subnet"])
+        ip = ET.SubElement(root, "ip", address=network["gateway"], prefix=str(subnet.prefixlen))
+        if data["guests"]:
+            dhcp = ET.SubElement(ip, "dhcp")
+            for guest in data["guests"]:
+                ET.SubElement(dhcp, "host", mac=guest["mac"], name=guest["name"], ip=guest["ip"])
     ET.indent(root)
     return ET.tostring(root, encoding="unicode") + "\n"
 
 
 def nftables(data):
     network = data["network"]
+    if network["type"] != "nat":
+        return (
+            f"# A {TYPE_LABELS[network['type']]} network needs no rules from KVM Edge.\n"
+            "# Loading this file with nft -f removes KVM Edge's table if it exists.\n"
+            "add table ip kvmwebui\n"
+            "delete table ip kvmwebui\n"
+        )
     wan, bridge = network["wanInterface"], network["bridge"]
     subnet, ingress = network["subnet"], network["ingressAddress"]
     guests = {guest["id"]: guest["ip"] for guest in data["guests"]}

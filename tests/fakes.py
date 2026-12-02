@@ -19,6 +19,7 @@ class FakeHost:
         self.attached = []          # (tap, bridge)
         self.calls = []
         self.fail_on = None         # method name that raises HostError
+        self.links = {"br0": "bridge", "eth0": "device"}  # name -> kind
 
     def _call(self, name, *details):
         self.calls.append((name, *details))
@@ -85,6 +86,9 @@ class FakeHost:
 
     def running_interfaces(self, network):
         return list(self.interfaces.get(network, []))
+
+    def link_kind(self, name):
+        return self.links.get(name)
 
     def attach_tap(self, tap, bridge):
         self._call("attach_tap", tap, bridge)

@@ -5,6 +5,7 @@ around one tool so the planning logic in applier.py can be tested with a fake.
 """
 
 import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
@@ -164,6 +165,19 @@ class Host:
                 if nic["network"] == network and nic.get("tap"):
                     found.append({"domain": domain, "mac": nic["mac"], "tap": nic["tap"]})
         return found
+
+    def link_kind(self, name):
+        """None if no such interface, "bridge" for a bridge, "device" for a plain interface."""
+        result = self.run("ip", "-j", "-d", "link", "show", "dev", name, check=False)
+        if result.returncode != 0:
+            return None
+        try:
+            links = json.loads(result.stdout or "[]")
+        except ValueError:
+            return None
+        if not links:
+            return None
+        return (links[0].get("linkinfo") or {}).get("info_kind") or "device"
 
     def attach_tap(self, tap, bridge):
         self.run("ip", "link", "set", "dev", tap, "master", bridge)

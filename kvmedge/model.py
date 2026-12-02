@@ -8,7 +8,10 @@ import ipaddress
 import re
 
 
+NETWORK_TYPES = ("nat", "isolated", "bridged")
+TYPE_LABELS = {"nat": "NAT", "isolated": "isolated", "bridged": "bridged to the LAN"}
 NETWORK_DEFAULTS = {
+    "type": "nat",
     "name": "kvm-edge",
     "bridge": "virbr-kvm",
     "subnet": "192.168.120.0/24",
@@ -81,7 +84,8 @@ def port(value, label):
     return value
 
 
-def subnet_value(value):
+def subnet_value(value, bridged=False):
+    example = "192.168.1.0/24" if bridged else "192.168.120.0/24"
     try:
         if not isinstance(value, str) or "/" not in value:
             raise ValueError
@@ -89,10 +93,22 @@ def subnet_value(value):
         if str(subnet) != value:
             raise ValueError
     except ValueError as error:
-        raise InvalidConfig("Enter a subnet in IPv4 CIDR notation, such as 192.168.120.0/24.") from error
-    if not 16 <= subnet.prefixlen <= 30 or not any(subnet.subnet_of(block) for block in PRIVATE_SUBNETS):
+        raise InvalidConfig(f"Enter a subnet in IPv4 CIDR notation, such as {example}.") from error
+    if bridged:
+        # The LAN is whatever it is: often private, sometimes a provider's public block.
+        first = subnet.network_address
+        if (not 8 <= subnet.prefixlen <= 30 or first.is_loopback or first.is_multicast
+                or first.is_link_local or first.is_reserved or first.is_unspecified):
+            raise InvalidConfig("Enter the LAN's IPv4 subnet with a /8 to /30 prefix, such as 192.168.1.0/24.")
+    elif not 16 <= subnet.prefixlen <= 30 or not any(subnet.subnet_of(block) for block in PRIVATE_SUBNETS):
         raise InvalidConfig("Use a private IPv4 subnet with a /16 to /30 prefix.")
     return subnet
+
+
+def choice(value, options, label):
+    if value not in options:
+        raise InvalidConfig(f"Choose a {label}: {', '.join(options)}.")
+    return value
 
 
 def hostname(value):
@@ -129,6 +145,7 @@ def upgrade(config):
     """Fill in fields added after a configuration was first saved."""
     if isinstance(config, dict) and isinstance(config.get("network"), dict):
         config["network"].setdefault("publicAddress", "")
+        config["network"].setdefault("type", "nat")
     return config
 
 
@@ -152,28 +169,45 @@ def validate(data):
 
     problems = Problems()
     at = lambda field: ("network", None, field)  # noqa: E731
+    kind = problems.check(at("type"), choice, network["type"], NETWORK_TYPES, "network type")
+    bridged = kind == "bridged"
     problems.check(at("name"), match, network["name"], NETWORK_NAME, "libvirt network name")
     bridge = problems.check(at("bridge"), match, network["bridge"], INTERFACE, "bridge interface")
     wan = problems.check(at("wanInterface"), match, network["wanInterface"], INTERFACE, "ingress interface")
-    if bridge and bridge == wan:
+    # A bridged host usually receives outside traffic on the bridge itself.
+    if bridge and bridge == wan and not bridged:
         problems.add("The bridge and ingress interface must be different.", *at("bridge"))
     for field, value in (("bridge", bridge), ("wanInterface", wan)):
         if value == "lo":
             problems.add("Choose a non-loopback interface.", *at(field))
 
-    subnet = problems.check(at("subnet"), subnet_value, network["subnet"])
-    gateway = problems.check(at("gateway"), address, network["gateway"], "gateway address")
-    if subnet and gateway and (gateway not in subnet
-                               or gateway in (subnet.network_address, subnet.broadcast_address)):
-        problems.add("The gateway must be a usable address inside the guest subnet.", *at("gateway"))
+    subnet = problems.check(at("subnet"), subnet_value, network["subnet"], bridged)
+    gateway = None
+    if bridged:
+        # The LAN's router is the guests' gateway; KVM Edge doesn't use this value.
+        if not isinstance(network["gateway"], str):
+            problems.add("Invalid gateway address.", *at("gateway"))
+    else:
+        gateway = problems.check(at("gateway"), address, network["gateway"], "gateway address")
+        if subnet and gateway and (gateway not in subnet
+                                   or gateway in (subnet.network_address, subnet.broadcast_address)):
+            problems.add("The gateway must be a usable address inside the guest subnet.", *at("gateway"))
 
     ingress = None
     if network["ingressAddress"] != "":
         ingress = problems.check(at("ingressAddress"), address, network["ingressAddress"], "ingress IPv4 address")
-        if ingress and ((subnet and ingress in subnet) or ingress.is_unspecified or ingress.is_loopback
-                        or ingress.is_multicast or ingress.is_link_local or ingress.is_reserved):
-            problems.add("Use an ingress address outside the guest subnet that the Debian host owns.",
+        if ingress and ((subnet and ingress in subnet and not bridged) or ingress.is_unspecified
+                        or ingress.is_loopback or ingress.is_multicast or ingress.is_link_local
+                        or ingress.is_reserved):
+            problems.add("Use an address that this host owns." if bridged else
+                         "Use an ingress address outside the guest subnet that the Debian host owns.",
                          *at("ingressAddress"))
+    if data["forwards"] and kind in ("isolated", "bridged"):
+        count = len(data["forwards"])
+        reason = ("VMs on an isolated network can't be reached from outside" if kind == "isolated"
+                  else "VMs on a bridged network are on your LAN, so forward ports on your router instead")
+        problems.add(f"Port forwards need a NAT network: {reason}. Remove the {count} port "
+                     f"forward{'s' if count != 1 else ''} first, or keep NAT.", *at("type"))
     if (data["forwards"] or data["routes"]) and network["ingressAddress"] == "":
         problems.add("Set the ingress IPv4 address in Network settings before adding traffic rules.",
                      *at("ingressAddress"))
@@ -210,9 +244,12 @@ def validate(data):
             mac = None
         ip = problems.check(where("ip"), address, guest["ip"], "guest IPv4 address")
         if ip and subnet and (ip not in subnet or ip in (subnet.network_address, subnet.broadcast_address)):
-            problems.add("The guest address must be usable inside the guest subnet.", *where("ip"))
+            problems.add(f"The address must be usable inside the {'LAN' if bridged else 'guest'} subnet "
+                         f"({subnet}).", *where("ip"))
         elif ip and ip == gateway:
             problems.add("This IP address is the network gateway.", *where("ip"))
+        elif ip and ip == ingress:
+            problems.add("This is the host's own address.", *where("ip"))
         elif ip:
             claim("ip", ip, where("ip"))
         if name:
@@ -275,7 +312,7 @@ def describe(section, entry, config):
 
 
 NETWORK_LABELS = {
-    "name": "network name", "bridge": "bridge", "subnet": "subnet", "gateway": "gateway",
+    "type": "type", "name": "network name", "bridge": "bridge", "subnet": "subnet", "gateway": "gateway",
     "wanInterface": "ingress interface", "ingressAddress": "ingress address",
     "publicAddress": "public address",
 }
@@ -288,6 +325,10 @@ def changes(before, after):
         before = DEFAULT_STATE
     for key, label in NETWORK_LABELS.items():
         old, new = before["network"].get(key, ""), after["network"].get(key, "")
+        if key == "type":
+            old, new = TYPE_LABELS.get(old or "nat", old), TYPE_LABELS.get(new, new)
+        elif key == "gateway" and after["network"].get("type") == "bridged":
+            continue  # Not used on a bridged network.
         if old != new:
             summary.append({"kind": "changed", "text": f"Network {label}: {old or '(empty)'} → {new or '(empty)'}"})
     for section in SECTIONS:

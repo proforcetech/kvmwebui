@@ -1,6 +1,6 @@
 # KVM Edge
 
-KVM Edge is a web UI for KVM guest networking on a Debian host. It gives guests fixed addresses, forwards TCP and UDP ports to them, and serves many HTTPS websites from one public IP address. It checks your settings against what's actually on the host, shows exactly what will change, and applies it, with a confirmation step that rolls back automatically if a change locks you out. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
+KVM Edge is a web UI for KVM guest networking on a Debian host. It sets up a NAT, isolated, or bridged network for your VMs, gives guests fixed addresses, forwards TCP and UDP ports to them, and serves many HTTPS websites from one public IP address. It checks your settings against what's actually on the host, shows exactly what will change, and applies it, with a confirmation step that rolls back automatically if a change locks you out. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
 
 ## Install
 
@@ -47,12 +47,12 @@ Run the checks with `python3 -m unittest -v`.
 
 ## What KVM Edge reads from the host
 
-To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, addresses, and routes), `ss -tuln` (listening ports), and `virsh -r -c qemu:///system` (libvirt networks and VMs through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver.
+To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, and routes), `ss -tuln` (listening ports), and `virsh -r -c qemu:///system` (libvirt networks and VMs through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver.
 
 ## Set up your network and VMs
 
-1. **Get started.** On first launch, KVM Edge proposes settings: the interface with the default route and its address, plus a libvirt network name, bridge, and private subnet that don't collide with anything on the host. Review them and save. If a router forwards traffic to this host from a different public address, enter that address as the **Public IPv4 address**; it's used to check your DNS records.
-2. **Add a VM.** In **Virtual machines**, choose **Add VM**. If libvirt is readable, pick the VM from the list and its name and MAC address fill in. Otherwise paste the MAC from `virsh domiflist VM`, or select **Generate** and use that MAC when you create the VM. The next free address is suggested. In the VM's settings, attach that interface to the KVM Edge network and set the guest to use DHCP. The network has no dynamic pool, so only reserved MACs get addresses.
+1. **Get started.** On first launch, KVM Edge proposes settings: the interface with the default route and its address, plus a libvirt network name, bridge, and private subnet that don't collide with anything on the host. Choose a [network type](#network-types) (NAT unless you have a reason not to), review the settings, and save. If a router forwards traffic to this host from a different public address, enter that address as the **Public IPv4 address**; it's used to check your DNS records.
+2. **Add a VM.** In **Virtual machines**, choose **Add VM**. If libvirt is readable, pick the VM from the list and its name and MAC address fill in. Otherwise paste the MAC from `virsh domiflist VM`, or select **Generate** and use that MAC when you create the VM. The next free address is suggested. In the VM's settings, attach that interface to the KVM Edge network and set the guest to use DHCP. The network has no dynamic pool, so only reserved MACs get addresses. On a bridged network, enter the address the VM uses on your LAN instead.
 3. **Expose a service.** On a VM's card, choose **Expose a service**:
    - **Website**: give the VM's web server its own hostname, such as `app.example.com` → port 8080 and `docs.example.com` → port 8000 on another VM. Every hostname shares the host's ports 80 and 443, and Caddy obtains HTTPS certificates automatically. Point each hostname's DNS `A` record at your public address. The Domain routes page shows whether each record is correct, and flags stray `AAAA` records.
    - **SSH, Remote Desktop, Minecraft, WireGuard, or Other port**: forward an outside TCP or UDP port to a port on the VM. A free outside port is suggested; for example, a second SSH forward gets 2223 when 2222 is taken.
@@ -63,6 +63,68 @@ With an upstream router, forward TCP 80 and 443 to the Debian host for Caddy, pl
 
 Caddy terminates TLS and forwards plain HTTP to the guest. Ports 80 and 443 (TCP and UDP) are reserved for Caddy while any website exists. The current design uses one IPv4 ingress interface and address, which guest egress also uses. Test incoming ports from another machine, because host-local traffic and guest hairpin NAT are outside this ruleset.
 
+## Network types
+
+Choose the type under **Network settings**. You can change it later; KVM Edge asks for new VM addresses in the same form when the old ones no longer fit, and applying restarts the network.
+
+| Type | VMs reach the internet | Outside reaches VMs through | Addresses come from |
+|---|---|---|---|
+| **NAT** (default) | Yes, sharing the host's address | Port forwards and websites | KVM Edge's DHCP reservations on a private subnet |
+| **Isolated** | No; only this host and each other | Websites only (Caddy runs on the host) | KVM Edge's DHCP reservations on a private subnet |
+| **Bridged to LAN** | Yes, directly on your LAN | Websites, or port forwards on your router | Your LAN's router, or static settings in each VM |
+
+- **NAT** is the right choice for most hosts, and the only type with port forwarding. KVM Edge's own nftables table does the NAT, and libvirt adds no rules.
+- **Isolated** suits VMs that should never talk to the internet, such as a database behind a website. libvirt blocks traffic between the bridge and anything but the host, so KVM Edge removes its firewall table.
+- **Bridged to LAN** puts VMs on your physical network as if each were its own machine. KVM Edge creates a libvirt network on an existing host bridge and doesn't hand out addresses: for each VM, record the LAN address it uses, and reserve that address in your router (or set it statically in the VM) so websites keep working. Port forwarding is turned off because the VMs aren't behind this host.
+
+### Bridged networks
+
+A bridged network needs a bridge on the host that contains its wired LAN interface. KVM Edge doesn't create it, because moving the host's address onto a bridge can cut off your SSH session, and how it's configured depends on the host's network manager. Network settings lists the bridges it finds, with the interfaces in each.
+
+Wi-Fi interfaces can't join a bridge. Many hosting providers drop traffic from MAC addresses they don't know, so check whether yours needs a virtual MAC for each VM.
+
+On a Debian server that uses `/etc/network/interfaces` (ifupdown), with `eno1` as the wired interface:
+
+```sh
+sudo apt install bridge-utils
+sudo cp /etc/network/interfaces /etc/network/interfaces.before-bridge
+```
+
+Then change the `eno1` section of `/etc/network/interfaces` to:
+
+```
+# The wired interface joins the bridge and has no address of its own.
+iface eno1 inet manual
+
+auto br0
+iface br0 inet dhcp
+    bridge_ports eno1
+    bridge_stp off
+    bridge_fd 0
+```
+
+For a static address, use `iface br0 inet static` with your existing `address` and `gateway` lines. The bridge normally takes `eno1`'s MAC address, so a DHCP reservation for the host keeps working.
+
+Arrange an automatic undo before applying it, in case the host drops off the network:
+
+```sh
+sudo systemd-run --on-active=5min --unit=undo-bridge sh -c \
+  'cp /etc/network/interfaces.before-bridge /etc/network/interfaces && systemctl restart networking'
+sudo systemctl restart networking
+# Reconnect over SSH. If it works, cancel the undo:
+sudo systemctl stop undo-bridge.timer
+```
+
+With NetworkManager instead:
+
+```sh
+sudo nmcli connection add type bridge ifname br0 con-name br0 stp no
+sudo nmcli connection add type bridge-slave ifname eno1 master br0
+sudo nmcli connection up br0
+```
+
+If Docker runs on the host, it loads `br_netfilter` and sets the firewall's forward policy to drop, which also blocks bridged VMs. Allow the bridge with `sudo iptables -I DOCKER-USER -i br0 -o br0 -j ACCEPT`, made persistent in your firewall configuration.
+
 ## How applying works
 
 When you choose **Apply**, the agent reads the latest saved revision from the UI's state directory and validates it again itself. It doesn't accept configuration from the UI, only "apply revision N". It then compares that revision with what's on the host and makes only the changes needed:
@@ -72,9 +134,9 @@ When you choose **Apply**, the agent reads the latest saved revision from the UI
 | Add, change, or remove a VM reservation | `virsh net-update … ip-dhcp-host --live --config`. The network keeps running. |
 | Port forwards, or a VM's address | The `ip kvmwebui` nftables table is replaced atomically. Nothing else in the firewall is touched. |
 | Websites | `/etc/kvm-edge/caddy/kvm-edge.caddy` is rewritten, Caddy's whole configuration is validated, and Caddy is reloaded. |
-| Subnet, gateway, bridge, or the first reservation | The libvirt network is redefined and restarted. The plan names the running VMs affected and asks before applying. The agent reattaches their interfaces to the bridge afterwards; after a subnet change, guests must renew their DHCP lease. |
+| Network type, subnet, gateway, bridge, or the first reservation | The libvirt network is redefined and restarted. The plan names the running VMs affected and asks before applying. The agent reattaches their interfaces to the bridge afterwards; after a subnet change, guests must renew their DHCP lease. |
 
-The agent checks the generated firewall rules with `nft -c` before changing anything. It stops with an explanation if something would get in the way: Caddy missing while websites are configured, Caddy not importing KVM Edge's sites, or a libvirt network of the same name that KVM Edge didn't create.
+The agent checks the generated firewall rules with `nft -c` before changing anything. It stops with an explanation if something would get in the way: Caddy missing while websites are configured, Caddy not importing KVM Edge's sites, a libvirt network of the same name that KVM Edge didn't create, or a bridged network whose host bridge doesn't exist. Isolated and bridged networks need no KVM Edge firewall rules, so switching to one removes the `ip kvmwebui` table.
 
 **Every apply must be confirmed.** After applying, a bar at the top of every page counts down 60 seconds. Check that your VMs and websites still work, then choose **Keep changes**. If you choose **Roll back now**, or do nothing, the agent puts back the firewall rules, network definition, and Caddy sites exactly as they were before. The same happens if any step fails partway, and if the agent restarts before you confirmed. To return to an older configuration later, restore that revision under **Revision history** and apply it.
 
@@ -91,7 +153,7 @@ If you applied bundles by hand before, the agent takes over in place:
 
 ## Apply by hand
 
-Without the agent, download the bundle from **Deployments** and apply it yourself. Use a dedicated libvirt network created from this app's XML, an available bridge and subnet, and a dedicated Caddy configuration if you enable domain routing. The XML uses libvirt's `open` forwarding mode so the app's nftables table can own forwarding for that bridge. A libvirt network in `nat` mode installs its own forwarding rules and needs a different firewall integration. Keep a management session available while changing host networking.
+Without the agent, download the bundle from **Deployments** and apply it yourself. Use a dedicated libvirt network created from this app's XML, an available bridge and subnet, and a dedicated Caddy configuration if you enable domain routing. For a NAT network, the XML uses libvirt's `open` forwarding mode so the app's nftables table can own forwarding for that bridge. Isolated and bridged networks need no table; their `kvmwebui.nft` only removes it. A libvirt network in `nat` mode installs its own forwarding rules and needs a different firewall integration. Keep a management session available while changing host networking.
 
 Install the host packages on Debian. Caddy is optional for port forwarding alone.
 
