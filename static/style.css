@@ -217,6 +217,25 @@ details[open] summary span { visibility: hidden; }
 .tile-icon { grid-row: 1 / 3; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 8px; background: #eaf0ff; color: #2957c8; font-weight: 800; }
 .tile strong { font-size: 13px; }
 .tile small { color: var(--muted); font-size: 11px; line-height: 1.35; }
+.form-grid + .section-note { margin-top: 14px; }
+.readdress { margin-top: 20px; padding-top: 18px; border-top: 1px dashed var(--line); }
+.readdress h3 { font-size: 14px; margin-bottom: 6px; }
+.readdress .section-note { margin-bottom: 14px; }
+/* Network type: radio cards, and text or fields that only apply to some types. */
+.type-choice { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 7px; }
+.type-choice legend { font-size: 13px; font-weight: 650; padding: 0; margin-bottom: 7px; }
+.type-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
+.type-option { position: relative; display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto; column-gap: 10px; align-content: start; padding: 11px; border: 1px solid var(--line); border-radius: 9px; background: #fff; cursor: pointer; }
+.type-option:hover { border-color: #9fb8f2; background: #f7f9ff; }
+.type-option:has(input:checked) { border-color: #2957c8; background: #f3f6ff; box-shadow: 0 0 0 1px #2957c8; }
+.type-option:has(input:focus-visible) { outline: 3px solid #9fb8f2; outline-offset: 2px; }
+.type-option input { position: absolute; opacity: 0; pointer-events: none; }
+.type-option strong { font-size: 13px; }
+.type-option small { color: var(--muted); font-size: 11px; font-weight: 450; line-height: 1.4; }
+.type-choice .field-msg { font-size: 12px; font-weight: 450; line-height: 1.45; }
+form[data-type="nat"] [data-only]:not([data-only~="nat"]),
+form[data-type="isolated"] [data-only]:not([data-only~="isolated"]),
+form[data-type="bridged"] [data-only]:not([data-only~="bridged"]) { display: none; }
 .fixed-protocol { display: flex; align-items: center; gap: 8px; font-size: 13px !important; font-weight: 650; }
 .linked { margin: 6px 0 10px; padding-left: 20px; font-size: 13px; line-height: 1.7; }
 .notice a { color: inherit; font-weight: 750; text-decoration: underline; }
@@ -274,6 +293,6 @@ details[open] summary span { visibility: hidden; }
   .metric strong { font-size: 20px; }
   .metric strong + span { font-size: 11px; }
   .hero { padding: 18px; min-height: 160px; }
-  .form-grid, .tiles { grid-template-columns: 1fr; }
+  .form-grid, .tiles, .type-options { grid-template-columns: 1fr; }
   .vm-grid { grid-template-columns: 1fr; }
 }

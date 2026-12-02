@@ -61,6 +61,15 @@ class HostTests(unittest.TestCase):
         self.assertEqual(host.running_interfaces("kvm-edge"),
                          [{"domain": "web", "mac": "52:54:00:00:00:01", "tap": "vnet7"}])
 
+    def test_link_kind(self):
+        host = ScriptedHost({
+            "ip -j -d link show dev br0": '[{"ifname":"br0","linkinfo":{"info_kind":"bridge"}}]',
+            "ip -j -d link show dev eno1": '[{"ifname":"eno1"}]',
+        })
+        self.assertEqual(host.link_kind("br0"), "bridge")
+        self.assertEqual(host.link_kind("eno1"), "device")
+        self.assertIsNone(host.link_kind("missing"))  # Empty output, as when ip fails.
+
     def test_detects_caddy_import_line(self):
         with tempfile.TemporaryDirectory() as handle:
             caddyfile = Path(handle) / "Caddyfile"

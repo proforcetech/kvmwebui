@@ -7,7 +7,7 @@ The goal is the most user-friendly way to manage a KVM host's guest networking, 
 - **Apply changes directly.** A small root agent will apply configuration on the host, so routine changes need no exported files. The export bundle stays available as an advanced fallback.
 - **Python standard library only.** No pip dependencies, so installation stays a checkout or a package.
 - **SSH tunnel first.** Documentation recommends the SSH tunnel as the normal way to reach the UI, because it exposes no port. LAN or public access will be an opt-in mode that supports two-factor sign-in (TOTP), and the docs strongly encourage enabling it.
-- **Network types:** NAT, isolated, and bridged first; routed later. Adopting an existing libvirt NAT network comes after that, because libvirt's own firewall rules complicate it.
+- **Network types:** NAT, isolated, and bridged first (done in Phase 3); routed later. Adopting an existing libvirt NAT network comes after that, because libvirt's own firewall rules complicate it.
 
 ## Phase 0: Groundwork (done)
 
@@ -44,9 +44,22 @@ Changes from the original plan:
 - **No `discover` command.** libvirt's read-only socket already gives the unprivileged UI everything it needs.
 - **No per-site `bind` for Caddy sites.** Without a bind, they listen like any other site in the same Caddy, which avoids port conflicts with sites the administrator already has.
 
-## Phase 3: Network types
+## Phase 3: Network types (done)
 
-NAT (the current behaviour) first, then isolated and bridged to the LAN. Routed comes later, with the upstream static route shown in the UI.
+- `network.type` is `nat` (the default, and what older configurations become), `isolated`, or `bridged`.
+- **Isolated** is a libvirt network with no `<forward>`, so libvirt itself confines the guests to the host. Reservations and websites work as on NAT. Port forwards are rejected, and KVM Edge's firewall table is removed.
+- **Bridged** is `<forward mode='bridge'/>` on an existing host bridge, with no addressing or DHCP. The subnet is the LAN's (any unicast /8 to /30), the gateway field is ignored, the bridge may also be the ingress interface, and each VM's address is the one it uses on the LAN. Port forwards are rejected.
+- Discovery reads link types with `ip -d` and lists usable bridges (not libvirt's own, not tap devices), physical members first. Warnings cover a missing bridge, a plain interface used as a bridge, a bridge with no physical member, a VM using one of the host's addresses, and a NAT bridge name already taken by a host interface.
+- The applier blocks a bridged plan when the host bridge is missing or isn't a bridge. A type change restarts the network and moves running VMs' taps to the new bridge; rollback moves them back.
+- Network settings and first-run setup offer the type as three cards. Fields and wording follow the type, and values typed for NAT/isolated or bridged addressing are kept when switching back and forth.
+- When the type or subnet changes so that VMs' addresses no longer fit, the network form asks for their new addresses (suggesting the same host number on private subnets, nothing on a LAN), so the network and VMs change in one save.
+- The README documents each type and how to create a host bridge with ifupdown or NetworkManager, with an automatic undo.
+
+Deliberately left out: creating the host bridge from the UI (it can cut off the session and depends on the host's network manager), and macvtap, which hides the host from its guests and so would break websites.
+
+## Phase 3b: Routed networks
+
+Routed networks, with the upstream static route shown in the UI.
 
 ## Phase 4: Live status and remote access
 
