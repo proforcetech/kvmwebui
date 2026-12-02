@@ -6,7 +6,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /opt/kvm-edge/agent.py --state-dir /var/lib/kvm-edge --socket /run/kvm-edge/agent.sock --group kvm-edge
+Environment=KVM_EDGE_PORT=8080
+EnvironmentFile=-/etc/default/kvm-edge
+ExecStart=/usr/bin/python3 /opt/kvm-edge/agent.py --state-dir /var/lib/kvm-edge --socket /run/kvm-edge/agent.sock --group kvm-edge --ui-port ${KVM_EDGE_PORT}
 RuntimeDirectory=kvm-edge
 RuntimeDirectoryMode=0755
 StateDirectory=kvm-edge-agent

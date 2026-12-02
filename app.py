@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
-"""Local management UI. The web process never needs root or libvirt write access."""
+"""KVM Edge web UI. The web process never needs root or libvirt write access.
+
+It only listens on localhost. People reach it through an SSH tunnel, or, when
+remote access is turned on, through Caddy, which proxies a hostname or LAN
+address to it. Remote requests are only answered once a sign-in account exists,
+and once one does, every request needs a signed-in session.
+"""
 
 import argparse
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 from pathlib import Path
 import re
+import sys
+import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, discovery, dns
-from kvmedge.model import InvalidConfig, SECTIONS, changes, fields, upgrade, validate
+from kvmedge import agent as agent_protocol, discovery, dns, health, qr
+from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
+from kvmedge.model import InvalidConfig, TOP_LEVEL, access_url, changes, fields, upgrade, validate
 from kvmedge.renderers import ARTIFACTS, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
 
@@ -31,7 +42,12 @@ AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
     "/api/confirm": ("confirm", True),
     "/api/rollback": ("rollback", False),
 }
+# Reachable without a signed-in session; each handler checks what it allows.
+OPEN_PATHS = {"/api/session", "/api/session/verify", "/api/session/end", "/api/account/begin", "/api/account"}
+COOKIE = "kvmedge_session"
 REPLIED = object()  # json_body already sent an error response.
+STATUS_SECONDS = 20
+REMOTE_HOSTS_SECONDS = 5
 
 
 class AgentUnavailable(RuntimeError):
@@ -75,6 +91,42 @@ def public_status(status):
     }
 
 
+class StatusCache:
+    """Live status is slow to gather, so share one recent result between requests."""
+
+    def __init__(self, gather, seconds=STATUS_SECONDS, clock=time.monotonic):
+        self.gather = gather
+        self.seconds = seconds
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.value, self.key, self.at = None, None, 0.0
+
+    def get(self, key, refresh=False):
+        with self.lock:
+            if refresh or self.value is None or key != self.key or self.clock() - self.at > self.seconds:
+                self.value, self.key, self.at = self.gather(), key, self.clock()
+            return self.value
+
+
+def agent_drift(agent):
+    """Host changes made outside KVM Edge since the applied revision, if the agent can tell."""
+    try:
+        reply = agent.call("drift")
+    except (AgentUnavailable, AgentRefused):
+        return None
+    if reply.get("revision") is None:
+        return None
+    return {"revision": reply["revision"], "steps": [step["summary"] for step in reply["steps"]]}
+
+
+def live_status(server):
+    saved = server.store.get()
+    status = health.check(saved["config"], discovery.host_facts(refresh=True))
+    status["revision"] = saved["revision"]
+    status["drift"] = agent_drift(server.agent)
+    return status
+
+
 def draft_warnings(config):
     """Best-effort hints for a draft that may not be valid yet."""
     try:
@@ -83,8 +135,62 @@ def draft_warnings(config):
         return []
 
 
+def remote_authorities(access):
+    """Host header values that remote access through Caddy arrives with."""
+    if access.get("mode") == "hostname" and access.get("hostname"):
+        return {access["hostname"], f"{access['hostname']}:443"}
+    if access.get("mode") == "address" and access.get("address"):
+        authority = f"{access['address']}:{access['port']}"
+        return {authority, access["address"]} if access["port"] == 443 else {authority}
+    return set()
+
+
+class RemoteHosts:
+    """Host names remote access may arrive with: those in the saved revision, and those
+    in the revision applied on the host, which is what Caddy actually serves. Without
+    the second, saving "off" through remote access would cut you off before you could
+    apply it."""
+
+    def __init__(self, server, seconds=REMOTE_HOSTS_SECONDS, clock=time.monotonic):
+        self.server = server
+        self.seconds = seconds
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.applied, self.at = set(), None
+
+    def get(self):
+        hosts = set()
+        try:
+            hosts |= remote_authorities(self.server.store.get()["config"]["access"])
+        except (OSError, ValueError, KeyError):
+            pass
+        with self.lock:
+            if self.at is None or self.clock() - self.at > self.seconds:
+                self.applied, self.at = self.read_applied(), self.clock()
+            return hosts | self.applied
+
+    def read_applied(self):
+        try:
+            applied = self.server.agent.call("status").get("applied")
+        except (AgentUnavailable, AgentRefused):
+            return set()
+        return remote_authorities(upgrade(applied["config"]).get("access", {})) if applied else set()
+
+
+def setup(server, state_dir, agent_socket):
+    server.store = Store(state_dir)
+    server.agent = AgentClient(agent_socket)
+    server.status = StatusCache(lambda: live_status(server))
+    server.accounts = Accounts(Path(state_dir) / "auth.json")
+    server.sessions = Sessions()
+    server.throttle = Throttle()
+    server.remote_hosts = RemoteHosts(server)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "KVMEdge"
+
+    # ---------- responses
 
     def respond(self, status, body, content_type, filename=None):
         self.send_response(status)
@@ -98,6 +204,8 @@ class Handler(BaseHTTPRequestHandler):
             "default-src 'none'; style-src 'self'; script-src 'self'; "
             "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         )
+        for cookie in getattr(self, "set_cookies", []):
+            self.send_header("Set-Cookie", cookie)
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.end_headers()
@@ -106,28 +214,79 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, data):
         self.respond(status, json.dumps(data).encode(), "application/json; charset=utf-8")
 
-    def local_host(self):
+    # ---------- who is asking
+
+    def begin(self, path, method):
+        """Check the Host header, and the session where one is needed. False after an error reply."""
+        self.set_cookies = []
+        self.remote = False
         port = self.server.server_port
-        authorities = ("127.0.0.1", "localhost") if port == 80 else (
-            f"127.0.0.1:{port}", f"localhost:{port}",
-        )
+        local = ("127.0.0.1", "localhost") if port == 80 else (f"127.0.0.1:{port}", f"localhost:{port}")
         hosts = self.headers.get_all("Host", [])
-        if len(hosts) != 1 or hosts[0] not in authorities:
+        if len(hosts) != 1:
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Use the local server address."})
+            return False
+        self.authority = hosts[0]
+        if self.authority not in local:
+            if self.authority.lower() not in self.server.remote_hosts.get():
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Use the local server address."})
+                return False
+            if not self.server.accounts.ready():
+                self.send_json(HTTPStatus.FORBIDDEN, {
+                    "error": "Remote access needs a sign-in account with two-factor sign-in. "
+                             "Create one through the SSH tunnel first."})
+                return False
+            self.remote = True
+        if path in OPEN_PATHS or (method == "GET" and (path == "/" or STATIC_FILE.fullmatch(path))):
+            return True
+        if not self.server.accounts.exists() or self.session("full"):
+            return True
+        self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in to continue.", "signIn": True})
+        return False
+
+    def origin(self):
+        return f"{'https' if self.remote else 'http'}://{self.authority}"
+
+    def client(self):
+        """Who is guessing passwords, for throttling. Caddy puts the visitor's address last."""
+        if not self.remote:
+            return "local"
+        forwarded = self.headers.get("X-Forwarded-For", "")
+        return forwarded.rsplit(",", 1)[-1].strip() or "remote"
+
+    def token(self):
+        try:
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
             return None
-        return hosts[0]
+        return cookies[COOKIE].value if COOKIE in cookies else None
+
+    def session(self, stage=None):
+        session = self.server.sessions.get(self.token())
+        return session if session and (stage is None or session["stage"] == stage) else None
+
+    def set_session(self, token):
+        secure = "; Secure" if self.remote else ""
+        if token:
+            self.set_cookies.append(f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict{secure}")
+        else:
+            self.set_cookies.append(f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure}")
+
+    # ---------- reading
 
     def do_GET(self):
-        if not self.local_host():
-            return
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query)
+        if not self.begin(path, "GET"):
+            return
         try:
             if path == "/":
                 return self.static("index.html")
             static = STATIC_FILE.fullmatch(path)
             if static and (ROOT / "static" / static.group(1)).is_file():
                 return self.static(static.group(1))
+            if path == "/api/session":
+                return self.send_json(HTTPStatus.OK, self.session_state())
             if path == "/api/config":
                 return self.send_json(HTTPStatus.OK, self.server.store.get())
             if path == "/api/host":
@@ -135,11 +294,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/dns":
                 config = self.server.store.get()["config"]
                 domains = [route["domain"] for route in config["routes"]]
+                if config["access"]["mode"] == "hostname":
+                    domains.append(config["access"]["hostname"])
                 return self.send_json(HTTPStatus.OK, {
                     "expected": dns.expected_address(config["network"]),
                     "results": dns.check(domains, dns.expected_address(config["network"]),
                                          refresh="refresh" in query),
                 })
+            if path == "/api/status":
+                saved = self.server.store.get()
+                return self.send_json(HTTPStatus.OK, self.server.status.get(saved["revision"], "refresh" in query))
             if path == "/api/deploy":
                 return self.send_json(HTTPStatus.OK, self.deploy_state(with_plan="plan" in query))
             if path == "/api/revisions":
@@ -149,18 +313,36 @@ class Handler(BaseHTTPRequestHandler):
                 bundle = BytesIO()
                 with ZipFile(bundle, "w", compression=ZIP_DEFLATED) as archive:
                     for name in ARTIFACTS:
-                        archive.writestr(name, render(saved["config"], name))
+                        archive.writestr(name, render(saved["config"], name, self.server.server_port))
                 return self.respond(HTTPStatus.OK, bundle.getvalue(), "application/zip",
                                     f"kvm-edge-r{saved['revision']}.zip")
             prefix = "/api/artifacts/"
             if path.startswith(prefix):
                 name = path.removeprefix(prefix)
                 if name in ARTIFACTS:
-                    content = render(self.server.store.get()["config"], name)
+                    content = render(self.server.store.get()["config"], name, self.server.server_port)
                     return self.respond(HTTPStatus.OK, content.encode(), "text/plain; charset=utf-8")
         except (OSError, ValueError) as error:
             return self.storage_error(error)
         self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+
+    def session_state(self):
+        account = self.server.accounts.summary()
+        session = self.session()
+        signed_in = account is None or bool(session and session["stage"] == "full")
+        try:
+            url = access_url(self.server.store.get()["config"]["access"])
+        except (OSError, ValueError, KeyError):
+            url = None
+        return {
+            "account": account is not None,
+            "signedIn": signed_in,
+            "stage": "second-factor" if account and session and session["stage"] == "password" else None,
+            "remote": self.remote,
+            "accessUrl": url,
+            **({"username": account["username"], "totp": account["totp"],
+                "recoveryLeft": account["recoveryLeft"]} if account and signed_in else {}),
+        }
 
     def deploy_state(self, with_plan=False):
         saved = self.server.store.get()
@@ -186,13 +368,12 @@ class Handler(BaseHTTPRequestHandler):
         content_type = CONTENT_TYPES[Path(filename).suffix]
         self.respond(HTTPStatus.OK, (ROOT / "static" / filename).read_bytes(), content_type)
 
+    # ---------- writing
+
     def json_body(self):
         """Check a write request and return its JSON payload, or REPLIED after an error reply."""
-        authority = self.local_host()
-        if not authority:
-            return REPLIED
-        if self.headers.get_all("Origin") != [f"http://{authority}"]:
-            self.send_json(HTTPStatus.FORBIDDEN, {"error": "Configuration writes require the local UI origin."})
+        if self.headers.get_all("Origin") != [self.origin()]:
+            self.send_json(HTTPStatus.FORBIDDEN, {"error": "Configuration writes require the UI's own origin."})
             return REPLIED
         if self.headers.get_content_type() != "application/json":
             self.send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Send JSON."})
@@ -212,29 +393,47 @@ class Handler(BaseHTTPRequestHandler):
             return REPLIED
 
     def do_PUT(self):
-        if urlsplit(self.path).path != "/api/config":
-            if self.local_host():
-                self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
-            return
-        payload = self.json_body()
-        if payload is not REPLIED:
-            self.save(lambda: self.server.store.update(payload))
-
-    def do_POST(self):
         path = urlsplit(self.path).path
-        restore = RESTORE.fullmatch(path)
-        if path in AGENT_ACTIONS:
-            payload = self.json_body()
-            if payload is not REPLIED:
-                self.agent_action(path, payload)
+        if not self.begin(path, "PUT"):
             return
-        if path != "/api/validate" and not restore:
-            if self.local_host():
-                self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
-            return
+        if path != "/api/config":
+            return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
         payload = self.json_body()
         if payload is REPLIED:
             return
+        try:
+            remote_wanted = payload["config"]["access"]["mode"] != "off"
+        except (KeyError, TypeError):
+            remote_wanted = False
+        if remote_wanted and not self.server.accounts.ready():
+            message = "Create a sign-in account, with two-factor sign-in, before turning on remote access."
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message, "errors": [
+                {"section": "access", "id": None, "field": "mode", "message": message}]})
+        self.save(lambda: self.server.store.update(payload))
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        if not self.begin(path, "POST"):
+            return
+        restore = RESTORE.fullmatch(path)
+        known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path == "/api/validate"
+                 or restore)
+        if not known:
+            return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+        payload = self.json_body()
+        if payload is REPLIED:
+            return
+        if path in AGENT_ACTIONS:
+            return self.agent_action(path, payload)
+        if path in ACCOUNT_ACTIONS:
+            if not isinstance(payload, dict):
+                return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object."})
+            try:
+                return getattr(self, ACCOUNT_ACTIONS[path])(payload)
+            except AuthError as error:
+                return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "field": error.field})
+            except (OSError, ValueError) as error:
+                return self.storage_error(error)
         if restore:
             if not isinstance(payload, dict) or "revision" not in payload:
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the current revision."})
@@ -260,7 +459,7 @@ class Handler(BaseHTTPRequestHandler):
         """Report every error and warning for a draft without saving it."""
         try:
             config = upgrade(fields(payload, "config")["config"])
-            fields(config, "network", *SECTIONS)
+            fields(config, *TOP_LEVEL)
         except InvalidConfig as error:
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "errors": error.errors})
         try:
@@ -286,17 +485,179 @@ class Handler(BaseHTTPRequestHandler):
         self.log_error("Configuration unavailable: %s", error)
         self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Configuration storage is unavailable."})
 
+    # ---------- signing in
+
+    def throttled(self):
+        wait = self.server.throttle.wait(self.client())
+        if wait:
+            minutes = max(1, round(wait / 60))
+            self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {
+                "error": f"Too many attempts. Try again in {minutes} minute{'s' if minutes != 1 else ''}."})
+        return bool(wait)
+
+    def sign_in(self, payload):
+        if self.throttled():
+            return
+        accounts = self.server.accounts
+        if not accounts.check_password(payload.get("username"), payload.get("password")):
+            self.server.throttle.failed(self.client())
+            return self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "That username or password isn't right."})
+        # Every account has two-factor sign-in, so a password alone never signs in.
+        self.server.sessions.revoke(self.token())
+        self.set_session(self.server.sessions.create("password"))
+        self.send_json(HTTPStatus.OK, {"stage": "second-factor"})
+
+    def verify(self, payload):
+        if not self.session("password"):
+            return self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in again: that took too long.",
+                                                           "signIn": True})
+        if self.throttled():
+            return
+        used = self.server.accounts.check_second_factor(str(payload.get("code", "")))
+        if not used:
+            self.server.throttle.failed(self.client())
+            return self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "That code isn't right. Enter the code your "
+                                                           "authenticator app shows now, or a recovery code."})
+        self.server.throttle.succeeded(self.client())
+        self.set_session(self.server.sessions.promote(self.token()))
+        left = self.server.accounts.summary()["recoveryLeft"]
+        self.send_json(HTTPStatus.OK, {"signedIn": True, "usedRecovery": used == "recovery", "recoveryLeft": left})
+
+    def sign_out(self, payload):
+        self.server.sessions.revoke(self.token())
+        self.set_session(None)
+        self.send_json(HTTPStatus.OK, {"signedIn": False})
+
+    def new_account_allowed(self):
+        if self.server.accounts.exists():
+            self.send_json(HTTPStatus.CONFLICT, {"error": "An account already exists."})
+            return False
+        if self.remote:
+            self.send_json(HTTPStatus.FORBIDDEN, {"error": "Create the account through the SSH tunnel."})
+            return False
+        return True
+
+    def begin_account(self, payload):
+        """Check the username and password, and hand out an authenticator secret to set up."""
+        if not self.new_account_allowed():
+            return
+        if payload.get("password") != payload.get("confirm"):
+            raise AuthError("The passwords don't match.", "confirm")
+        username = self.server.accounts.check_new(payload.get("username"), payload.get("password"))
+        self.send_json(HTTPStatus.OK, self.totp_setup(new_secret(), username))
+
+    def create_account(self, payload):
+        """Create the account once the authenticator app has produced a valid code."""
+        if not self.new_account_allowed():
+            return
+        if payload.get("password") != payload.get("confirm"):
+            raise AuthError("The passwords don't match.", "confirm")
+        codes = self.server.accounts.create(payload.get("username"), payload.get("password"),
+                                            payload.get("secret"), str(payload.get("code", "")))
+        self.server.sessions.revoke_all()
+        self.set_session(self.server.sessions.create("full"))
+        self.send_json(HTTPStatus.OK, {**self.session_state_after(), "recoveryCodes": codes})
+
+    @staticmethod
+    def totp_setup(secret, username):
+        uri = totp_uri(secret, username)
+        return {"secret": secret, "uri": uri, "qr": qr.svg(uri)}
+
+    def session_state_after(self):
+        """Session state for the reply that also sets a new cookie."""
+        account = self.server.accounts.summary()
+        return {"account": account is not None, "signedIn": True, "stage": None, "remote": self.remote,
+                **({"username": account["username"], "totp": account["totp"],
+                    "recoveryLeft": account["recoveryLeft"]} if account else {})}
+
+    def require_signed_in(self):
+        if not self.server.accounts.exists():
+            raise AuthError("Create an account first.")
+
+    def change_password(self, payload):
+        self.require_signed_in()
+        if payload.get("newPassword") != payload.get("confirm"):
+            raise AuthError("The new passwords don't match.", "confirm")
+        self.server.accounts.change_password(payload.get("password"), payload.get("newPassword"))
+        self.rotate_session()
+        self.send_json(HTTPStatus.OK, self.session_state_after())
+
+    def rotate_session(self):
+        """After a security change, sign out every other browser and renew this one's cookie."""
+        self.server.sessions.revoke_all()
+        self.set_session(self.server.sessions.create("full"))
+
+    def start_new_phone(self, payload):
+        """Step one of moving two-factor sign-in to a new phone: a new secret to scan."""
+        self.require_signed_in()
+        self.server.accounts.check_password_only(payload.get("password"))
+        secret = new_secret()
+        self.session()["pendingSecret"] = secret
+        self.send_json(HTTPStatus.OK, self.totp_setup(secret, self.server.accounts.summary()["username"]))
+
+    def finish_new_phone(self, payload):
+        self.require_signed_in()
+        session = self.session()
+        if not session.get("pendingSecret"):
+            raise AuthError("Start again.")
+        codes = self.server.accounts.replace_totp(session["pendingSecret"], str(payload.get("code", "")))
+        self.rotate_session()
+        self.send_json(HTTPStatus.OK, {**self.session_state_after(), "recoveryCodes": codes})
+
+    def recovery_codes(self, payload):
+        self.require_signed_in()
+        codes = self.server.accounts.replace_recovery_codes(payload.get("password"))
+        self.send_json(HTTPStatus.OK, {**self.session_state_after(), "recoveryCodes": codes})
+
+    def delete_account(self, payload):
+        self.require_signed_in()
+        if self.server.store.get()["config"]["access"]["mode"] != "off":
+            raise AuthError("Turn off remote access first, so KVM Edge isn't reachable without signing in.")
+        self.server.accounts.delete(payload.get("password"))
+        self.server.sessions.revoke_all()
+        self.set_session(None)
+        self.send_json(HTTPStatus.OK, {"account": False, "signedIn": True, "stage": None, "remote": self.remote})
+
+
+ACCOUNT_ACTIONS = {  # path -> Handler method
+    "/api/session": "sign_in",
+    "/api/session/verify": "verify",
+    "/api/session/end": "sign_out",
+    "/api/account/begin": "begin_account",
+    "/api/account": "create_account",
+    "/api/account/password": "change_password",
+    "/api/account/totp/start": "start_new_phone",
+    "/api/account/totp/finish": "finish_new_phone",
+    "/api/account/recovery": "recovery_codes",
+    "/api/account/delete": "delete_account",
+}
+
+
+def reset_sign_in(state_dir):
+    path = Path(state_dir) / "auth.json"
+    if not path.exists():
+        print(f"There's no sign-in account in {state_dir}.")
+        return
+    path.unlink()
+    print("The sign-in account was removed. KVM Edge now answers only on its local address, without sign-in,\n"
+          "until you create a new account. Restart the UI to end existing sessions:\n"
+          "    sudo systemctl restart kvm-edge-ui")
+
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--state-dir", type=Path, default=ROOT / "state")
     parser.add_argument("--agent-socket", type=Path, default=Path("/run/kvm-edge/agent.sock"),
                         help="The apply agent's socket. Without an agent, the UI exports bundles instead.")
+    parser.add_argument("--reset-sign-in", action="store_true",
+                        help="Remove the sign-in account (if you've lost your password or authenticator) and exit.")
     args = parser.parse_args()
+    if args.reset_sign_in:
+        reset_sign_in(args.state_dir)
+        return
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.store = Store(args.state_dir)
-        server.agent = AgentClient(args.agent_socket)
+        setup(server, args.state_dir, args.agent_socket)
         print(f"KVM Edge listening on http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()
@@ -305,4 +666,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

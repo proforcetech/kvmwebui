@@ -6,8 +6,8 @@ import {
   normalizeMac, parseCidr, randomMac, toHostname,
 } from "./net.js";
 import {
-  deployPage, field, forwardsPage, guestsPage, networkPage, networkType, overview, pages, problemLabel, routesPage,
-  selectField, setupPage, upstreamVia,
+  accessPage, deployPage, drift, field, forwardsPage, guestsPage, networkPage, networkType, overview, pages, problemLabel, routesPage,
+  recoveryCodesBody, selectField, setupPage, signInPage, totpSetupBody, upstreamVia,
 } from "./views.js";
 
 const $ = selector => document.querySelector(selector);
@@ -57,6 +57,35 @@ async function refreshDns(force = false) {
   store.dnsExpected = result.expected;
 }
 
+const STATUS_EVERY = 60_000;
+let statusTimer = null;
+let checkingStatus = false;
+let statusQueued = false;
+
+// Live status takes a few seconds to gather, so it never holds up the page.
+async function refreshStatus(force = false) {
+  if (!store.saved?.revision) return;
+  if (checkingStatus) {
+    statusQueued ||= force;  // Check again afterwards: something changed since this one started.
+    return;
+  }
+  checkingStatus = true;
+  clearTimeout(statusTimer);
+  try {
+    store.status = await getJSON(`/api/status${force ? "?refresh=1" : ""}`);
+  } catch {
+    store.status = null;
+  } finally {
+    checkingStatus = false;
+    statusTimer = setTimeout(() => { if (!document.hidden) refreshStatus(); }, STATUS_EVERY);
+  }
+  if (!view.querySelector("form[data-form]")) render();
+  if (statusQueued) {
+    statusQueued = false;
+    refreshStatus(true);
+  }
+}
+
 async function refreshContext() {
   await Promise.allSettled([refreshWarnings(), refreshDns()]);
   // Re-rendering a form would discard typing and focus; forms validate themselves.
@@ -94,6 +123,12 @@ function agentReady() {
 async function load() {
   view.setAttribute("aria-busy", "true");
   try {
+    store.session = await getJSON("/api/session");
+    if (!store.session.signedIn) {
+      showSignIn(store.session.stage);
+      return;
+    }
+    document.body.classList.remove("signed-out");
     const [saved, host] = await Promise.allSettled([getJSON("/api/config"), getJSON("/api/host"), refreshDeploy()]);
     if (saved.status === "rejected") throw saved.reason;
     store.saved = saved.value;
@@ -101,6 +136,7 @@ async function load() {
     setNotice();
     render();
     refreshContext();
+    refreshStatus();
   } catch (error) {
     view.innerHTML = '<button class="button" type="button" data-action="reload">Retry connection</button>';
     setNotice(error.message, true);
@@ -133,6 +169,7 @@ function applySaved(saved, message) {
     ? '<a href="#deploy">review and apply it</a> when you\'re ready.'
     : '<a href="#deploy">export the bundle</a> to apply it on the host.'}</span>`);
   refreshContext();
+  refreshStatus();
   refreshDeploy({ plan: currentPage() === "deploy" }).then(() => { if (!view.querySelector("form[data-form]")) render(); });
 }
 
@@ -204,7 +241,7 @@ function showProblems(root, { errors = [], warnings = [] }, { section, ids = [],
   // The input a problem belongs to, if this form has it. The network form can
   // also hold new addresses for VMs, as guest-ip-<id>.
   const inputFor = problem => {
-    if (problem.section === section && (section === "network" || ids.includes(problem.id))
+    if (problem.section === section && (["network", "access"].includes(section) || ids.includes(problem.id))
         && problem.field && slot(root, problem.field)) return problem.field;
     const readdress = `guest-ip-${problem.id}`;
     if (section === "network" && problem.section === "guests" && problem.field === "ip" && slot(root, readdress)) {
@@ -291,12 +328,15 @@ function render() {
   typeMemory = {};
   const renderers = {
     overview: setup ? setupPage : overview,
-    guests: guestsPage, forwards: forwardsPage, routes: routesPage, network: networkPage, deploy: deployPage,
+    guests: guestsPage, forwards: forwardsPage, routes: routesPage, network: networkPage, access: accessPage,
+    deploy: deployPage,
   };
   view.innerHTML = renderers[page]();
+  renderSidebarFoot();
   const form = view.querySelector("form[data-form]");
   if (form) {
-    pageValidator = liveValidator(form, () => networkDraft(form));
+    const drafts = { network: networkDraft, access: accessDraft };
+    pageValidator = liveValidator(form, () => drafts[form.dataset.form](form));
     pageValidator.run();
   }
   if (page === "deploy" && store.revisions === null && !loadingRevisions) loadRevisions();
@@ -322,6 +362,7 @@ function renderRevisionChip() {
   let state = "Not applied";
   let tone = "warning";
   if (pending) [state, tone] = ["Waiting for you to keep it", "warning"];
+  else if (applied?.revision === revision && drift()) [state, tone] = ["Changed outside KVM Edge", "warning"];
   else if (applied?.revision === revision) [state, tone] = ["Applied", "good"];
   chip.textContent = `Revision ${revision} · ${state}`;
   chip.classList.add(tone);
@@ -385,6 +426,7 @@ async function agentAction(path, body, success) {
   }
   await refreshDeploy({ plan: currentPage() === "deploy" });
   if (!view.querySelector("form[data-form]")) render();
+  refreshStatus(true);
 }
 
 async function apply() {
@@ -402,15 +444,25 @@ async function apply() {
 function applyDialog() {
   const steps = store.deploy?.plan?.steps || [];
   const disruptive = steps.filter(step => step.disruptive);
-  if (!disruptive.length) {
+  // Through remote access, a change to remote access cuts this page off before it can be kept.
+  const leaving = store.session?.remote && store.session.accessUrl !== location.origin;
+  if (!disruptive.length && !leaving) {
     apply();
     return;
   }
+  const seconds = store.deploy?.confirmSeconds || 60;
+  const elsewhere = store.session?.accessUrl
+    ? `open <code>${esc(store.session.accessUrl)}</code>, sign in, and keep it there, or use the SSH tunnel`
+    : "keep it through the SSH tunnel";
   openDialog({
     title: `Apply revision ${store.saved.revision}?`,
-    body: `<div class="wide"><p>Some of these changes briefly interrupt running VMs:</p>
+    body: `<div class="wide">
+      ${leaving ? `<div class="callout warn"><strong>This page will lose its connection.</strong> You're using remote access at
+        <code>${esc(location.origin)}</code>, and this revision ${store.session.accessUrl ? "moves" : "turns off"} remote access.
+        To keep the change, ${elsewhere} within ${seconds} seconds. Otherwise it rolls back by itself.</div>` : ""}
+      ${disruptive.length ? `<p>Some of these changes briefly interrupt running VMs:</p>
       <ul class="linked">${disruptive.map(step => `<li>${esc(step.summary)}${step.affects.length
-        ? ` <em>(${esc(step.affects.join(", "))})</em>` : ""}</li>`).join("")}</ul>
+        ? ` <em>(${esc(step.affects.join(", "))})</em>` : ""}</li>`).join("")}</ul>` : ""}
       <p>If anything stops working, choose <strong>Roll back now</strong>, or wait and it rolls back automatically.</p></div>`,
     submitLabel: "Apply",
     submit: async () => {
@@ -453,6 +505,16 @@ function networkDraft(form) {
   });
   const config = { ...store.saved.config, network, guests };
   return { config, section: "network", ids: [], box: form.querySelector(".form-error") };
+}
+
+function accessDraft(form) {
+  const access = {
+    mode: form.querySelector('[name="mode"]:checked')?.value || "off",
+    hostname: value(form, "hostname").toLowerCase(),
+    address: value(form, "address"),
+    port: number(form, "port"),
+  };
+  return { config: { ...store.saved.config, access }, section: "access", ids: [], box: form.querySelector(".form-error") };
 }
 
 // Keep the gateway on the subnet's first host while the subnet is being edited.
@@ -914,6 +976,165 @@ function useDetected() {
   pageValidator?.schedule("ingressAddress");
 }
 
+// ---------- signing in and the account
+
+function showSignIn(stage) {
+  document.body.classList.add("signed-out");
+  clearTimeout(statusTimer);
+  clearInterval(countdown);
+  if (dialog.open) dialog.close();
+  $("#pending").hidden = true;
+  setNotice();
+  pageValidator?.cancel();
+  pageValidator = null;
+  view.innerHTML = signInPage(stage);
+  view.querySelector("input")?.focus();
+}
+
+// A request found the session gone: ask to sign in again, keeping nothing on screen.
+window.addEventListener("kvmedge:sign-in", () => {
+  if (document.body.classList.contains("signed-out")) return;
+  store.session = { ...store.session, signedIn: false, stage: null };
+  showSignIn(null);
+});
+
+async function submitSignIn(form) {
+  const box = form.querySelector(".form-error");
+  const submit = form.querySelector('[type="submit"]');
+  box.hidden = true;
+  submit.disabled = true;
+  let message = "";
+  try {
+    if (form.dataset.stage === "password") {
+      const result = await sendJSON("/api/session", "POST", {
+        username: value(form, "username"), password: form.querySelector('[name="password"]').value,
+      });
+      if (result.stage === "second-factor") {
+        showSignIn("second-factor");
+        return;
+      }
+    } else {
+      const result = await sendJSON("/api/session/verify", "POST", { code: value(form, "code") });
+      if (result.usedRecovery) {
+        message = `You used a recovery code. ${result.recoveryLeft} left; make new ones under Remote access if you're running low.`;
+      }
+    }
+    await load();
+    if (message) setNotice(message);
+  } catch (error) {
+    if (form.isConnected) failure(box, error);
+  } finally {
+    if (submit.isConnected) submit.disabled = false;
+  }
+}
+
+async function signOut() {
+  await sendJSON("/api/session/end", "POST", {}).catch(() => {});
+  await load();
+}
+
+async function refreshSession() {
+  try {
+    store.session = await getJSON("/api/session");
+  } catch {
+    return;
+  }
+  if (!view.querySelector("form[data-form]")) render();
+  else renderSidebarFoot();
+}
+
+function renderSidebarFoot() {
+  const foot = $("#sidebar-foot");
+  const session = store.session;
+  if (!session?.account) {
+    foot.innerHTML = '<span class="mini-status"></span><div>Local management<small>Reach it through an SSH tunnel</small></div>';
+    return;
+  }
+  foot.innerHTML = `<span class="mini-status${session.accessUrl ? " remote" : ""}"></span>
+    <div>${esc(session.username)}<small>${session.accessUrl ? "Remote access on" : "Through an SSH tunnel"}</small></div>
+    <button class="text-button" type="button" data-action="sign-out">Sign out</button>`;
+}
+
+// Show a server's complaint beside the field it's about, or at the top otherwise.
+function accountFailure(root, box, error) {
+  const target = error.field && slot(root, error.field);
+  if (target) setFieldMessage(target, [error.message], "error");
+  else failure(box, error);
+}
+
+// Creating the account: check the username and password, then set up the
+// authenticator. The account only exists once the app's code works.
+async function createAccount(form) {
+  const box = form.querySelector(".form-error");
+  const submit = form.querySelector('[type="submit"]');
+  for (const message of form.querySelectorAll(".field-msg")) message.hidden = true;
+  box.hidden = true;
+  submit.disabled = true;
+  const password = name => form.querySelector(`[name="${name}"]`).value;
+  const credentials = { username: value(form, "username"), password: password("password"), confirm: password("confirm") };
+  let setup;
+  try {
+    setup = await sendJSON("/api/account/begin", "POST", credentials);
+  } catch (error) {
+    accountFailure(form, box, error);
+    return;
+  } finally {
+    if (submit.isConnected) submit.disabled = false;
+  }
+  totpDialog({
+    setup, title: "Set up two-factor sign-in", submitLabel: "Create account",
+    send: code => sendJSON("/api/account", "POST", { ...credentials, secret: setup.secret, code }),
+    message: "Account created. You're signed in.",
+  });
+}
+
+// Scan the QR code and enter a code; then show the new recovery codes.
+function totpDialog({ setup, title, submitLabel, send, message }) {
+  openDialog({
+    title, submitLabel, body: totpSetupBody(setup),
+    submit: async () => {
+      for (const item of dialogFields.querySelectorAll(".field-msg")) item.hidden = true;
+      try {
+        const result = await send(value(dialogFields, "code"));
+        await refreshSession();
+        render();
+        showRecoveryCodes(result.recoveryCodes);
+        setNotice(message);
+      } catch (error) {
+        accountFailure(dialogFields, dialogError, error);
+      }
+      return false;
+    },
+  });
+}
+
+function accountDialog({ title, submitLabel, path, fields, intro, done, danger = false, keepOpen = false }) {
+  openDialog({
+    title, submitLabel, danger,
+    body: `<p class="wide">${intro}</p>${fields.map(([name, label, autocomplete]) => field({
+      scope: "acct", name, label, type: "password", wide: true, autocomplete })).join("")}`,
+    submit: async () => {
+      for (const message of dialogFields.querySelectorAll(".field-msg")) message.hidden = true;
+      const body = Object.fromEntries(fields.map(([name]) => [name, dialogFields.querySelector(`[name="${name}"]`).value]));
+      try {
+        const result = await sendJSON(path, "POST", body);
+        await refreshSession();
+        render();
+        done(result);
+        return !(keepOpen || result.recoveryCodes);  // The next step reuses the dialog.
+      } catch (error) {
+        accountFailure(dialogFields, dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+function showRecoveryCodes(codes) {
+  openDialog({ title: "Save your recovery codes", submitLabel: "I've saved them", body: recoveryCodesBody(codes),
+    submit: () => true });
+}
+
 // ---------- events
 
 const actions = {
@@ -939,6 +1160,10 @@ const actions = {
   },
   "use-detected": useDetected,
   "host-refresh": refreshHostPreservingForm,
+  "status-refresh": async () => {
+    await Promise.allSettled([refreshDns(true), refreshStatus(true)]);
+    if (!view.querySelector("form[data-form]")) render();
+  },
   "dns-refresh": async () => {
     try {
       await refreshDns(true);
@@ -957,6 +1182,50 @@ const actions = {
     render();
   },
   restore: ({ revision }) => restoreDialog(Number(revision)),
+  "sign-out": signOut,
+  "sign-in-restart": async () => {
+    await sendJSON("/api/session/end", "POST", {}).catch(() => {});
+    showSignIn(null);
+  },
+  "change-password": () => accountDialog({
+    title: "Change password", submitLabel: "Change password", path: "/api/account/password",
+    fields: [["password", "Current password", "current-password"], ["newPassword", "New password", "new-password"],
+      ["confirm", "New password again", "new-password"]],
+    intro: "Other browsers signed in to KVM Edge will be signed out.",
+    done: () => setNotice("Password changed."),
+  }),
+  "delete-account": () => accountDialog({
+    title: "Remove the account?", submitLabel: "Remove account", danger: true, path: "/api/account/delete",
+    fields: [["password", "Password", "current-password"]],
+    intro: "KVM Edge goes back to answering only on its local address, without sign-in.",
+    done: () => setNotice("Account removed."),
+  }),
+  "totp-move": () => accountDialog({
+    title: "Move to a new phone", submitLabel: "Continue", path: "/api/account/totp/start",
+    fields: [["password", "Password", "current-password"]],
+    intro: "Set up KVM Edge in the authenticator app on your new phone. Until you finish, your current phone keeps working.",
+    keepOpen: true,
+    done: setup => totpDialog({
+      setup, title: "Move to a new phone", submitLabel: "Switch phones",
+      send: code => sendJSON("/api/account/totp/finish", "POST", { code }),
+      message: "Two-factor sign-in moved to your new phone. Your old phone's codes and the old recovery codes no longer work.",
+    }),
+  }),
+  "recovery-codes": () => accountDialog({
+    title: "New recovery codes", submitLabel: "Make new codes", path: "/api/account/recovery",
+    fields: [["password", "Password", "current-password"]],
+    intro: "Your current recovery codes stop working.",
+    done: result => showRecoveryCodes(result.recoveryCodes),
+  }),
+  "copy-codes": async ({ codes }) => {
+    const target = dialogFields.querySelector('[data-action="copy-codes"]');
+    try {
+      await navigator.clipboard.writeText(codes);
+      target.textContent = "Copied";
+    } catch {
+      target.textContent = "Select and copy them yourself";
+    }
+  },
 };
 
 document.addEventListener("click", event => {
@@ -1011,6 +1280,11 @@ view.addEventListener("input", event => {
     switchType(form, event.target.value);
     return;
   }
+  if (form.dataset.form === "access") {
+    if (event.target.name === "mode") form.dataset.type = event.target.value;
+    pageValidator.schedule(event.target.name);
+    return;
+  }
   if (event.target.name === "subnet") followGateway(form, event.target);
   if (event.target.name === "bridge") followBridge(form, event.target);
   if (["subnet", "gateway", "bridge"].includes(event.target.name)) updateReaddress(form);
@@ -1019,6 +1293,16 @@ view.addEventListener("input", event => {
 });
 
 view.addEventListener("submit", async event => {
+  if (event.target.id === "sign-in-form") {
+    event.preventDefault();
+    submitSignIn(event.target);
+    return;
+  }
+  if (event.target.dataset.account === "create") {
+    event.preventDefault();
+    createAccount(event.target);
+    return;
+  }
   const form = event.target.closest("form[data-form]");
   if (!form) return;
   event.preventDefault();
@@ -1026,6 +1310,17 @@ view.addEventListener("submit", async event => {
   if (submit.disabled) return;
   submit.disabled = true;
   pageValidator?.cancel();
+  if (form.dataset.form === "access") {
+    try {
+      if (await submitDraft(form, accessDraft(form), "Remote access saved.")) {
+        await refreshSession();
+        render();  // The session knows the new address.
+      }
+    } finally {
+      if (submit.isConnected) submit.disabled = false;
+    }
+    return;
+  }
   const setup = form.id === "setup-form";
   try {
     const message = setup ? "Network saved. Next, add your first VM." : "Network settings saved.";
@@ -1043,6 +1338,12 @@ window.addEventListener("hashchange", () => {
   if (keepNotice) keepNotice = false;
   else setNotice();
   render();
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && store.saved && Date.now() - Date.parse(store.status?.checkedAt || 0) > STATUS_EVERY) {
+    refreshStatus();
+  }
 });
 
 load();

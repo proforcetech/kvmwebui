@@ -364,6 +364,13 @@ def warnings(config, facts):
             warn(f"VM {domain} has this interface on {source}, not {network['name']}. "
                  f"Attach it to {network['name']} so the reservation applies.", "guests", guest["id"], "mac")
 
+    access = config.get("access", {})
+    if facts.get("available") and access.get("mode") == "address" and access.get("address"):
+        owned = {a.split("/")[0] for i in facts.get("interfaces", []) for a in i["addresses"]}
+        if access["address"] not in owned:
+            warn(f"{access['address']} isn't one of this host's addresses, so Caddy can't serve KVM Edge there. "
+                 f"This host has: {', '.join(sorted(owned)) or 'no IPv4 address'}.", "access", None, "address")
+
     wildcard = {"0.0.0.0", "*", "::", network["ingressAddress"]}
     listening = {(item["protocol"], item["port"]) for item in facts.get("listening", [])
                  if item["address"] in wildcard}

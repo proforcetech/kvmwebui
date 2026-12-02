@@ -7,6 +7,9 @@ from xml.etree import ElementTree as ET
 from .model import TYPE_LABELS, validate
 
 
+DEFAULT_UI_PORT = 8080
+
+
 ARTIFACTS = ("network.xml", "kvmwebui.nft", "Caddyfile")
 
 
@@ -104,24 +107,32 @@ def nftables(data):
     )
 
 
-def caddyfile(data):
+def caddyfile(data, ui_port=DEFAULT_UI_PORT):
     """Site blocks only, with no global options, so the same text works as a whole
     Caddyfile or as a file imported next to other sites in an existing one."""
     header = "# Websites managed by KVM Edge. Changes here are overwritten.\n"
-    if not data["routes"]:
+    access = data["access"]
+    if not data["routes"] and access["mode"] == "off":
         return header + "# No websites configured.\n"
     guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
     blocks = [header]
     for route in data["routes"]:
         upstream = guests[route["guestId"]]
         blocks.append(f'{route["domain"]} {{\n\treverse_proxy {upstream}:{route["targetPort"]}\n}}\n')
+    if access["mode"] != "off":
+        # KVM Edge's own UI. It still only listens on localhost, and requires sign-in
+        # for every request that arrives this way.
+        if access["mode"] == "hostname":
+            site, tls = access["hostname"], ""
+        else:
+            site, tls = f"https://{access['address']}:{access['port']}", "\ttls internal\n"
+        blocks.append(f"# Remote access to KVM Edge, with sign-in.\n{site} {{\n{tls}"
+                      f"\treverse_proxy 127.0.0.1:{ui_port}\n}}\n")
     return "\n".join(blocks)
 
 
-def render(data, name):
+def render(data, name, ui_port=DEFAULT_UI_PORT):
     validate(data)
-    return {
-        "network.xml": libvirt_xml,
-        "kvmwebui.nft": nftables,
-        "Caddyfile": caddyfile,
-    }[name](data)
+    if name == "Caddyfile":
+        return caddyfile(data, ui_port)
+    return {"network.xml": libvirt_xml, "kvmwebui.nft": nftables}[name](data)

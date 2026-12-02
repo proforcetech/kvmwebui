@@ -1,0 +1,253 @@
+"""Live status: whether VMs, port forwards, and websites actually answer.
+
+Everything here runs unprivileged in the UI process. A VM counts as answering
+when the host's neighbour table shows its MAC at its address after a connection
+attempt. Port forwards are checked by connecting to the VM's port directly,
+because the host can't send traffic through its own port forwards. Websites are
+checked twice: the VM's web server over plain HTTP, the way Caddy reaches it,
+and the certificate Caddy presents for the hostname.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import re
+import shutil
+import socket
+import ssl
+import time
+
+from .discovery import run, run_json
+
+
+CONNECT_TIMEOUT = 2.0
+PRESENCE_TIMEOUT = 1.0
+TLS_TIMEOUT = 4.0
+ANSWERING = {"REACHABLE", "STALE", "DELAY", "PROBE", "PERMANENT", "NOARP"}
+SEVERITY = {"bad": 3, "warning": 2, "neutral": 1, "ok": 0}
+
+
+def result(status, message, **extra):
+    return {"status": status, "message": message, **extra}
+
+
+def worst(*results):
+    return max(results, key=lambda item: SEVERITY[item["status"]])
+
+
+# ---------- probes (each returns quickly and never raises)
+
+def probe_tcp(ip, port, timeout=CONNECT_TIMEOUT):
+    """'open', 'refused', 'timeout', or 'unreachable'."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return "open"
+    except ConnectionRefusedError:
+        return "refused"
+    except TimeoutError:
+        return "timeout"
+    except OSError:
+        return "unreachable"
+
+
+def probe_http(ip, port, domain, timeout=CONNECT_TIMEOUT):
+    request = (f"HEAD / HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: KVM-Edge-status\r\n"
+               "Connection: close\r\n\r\n").encode()
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as connection:
+            connection.sendall(request)
+            answer = connection.recv(256)
+    except ConnectionRefusedError:
+        return result("bad", f"Nothing listens on port {port} in the VM.", label="Not listening")
+    except TimeoutError:
+        return result("warning", f"Port {port} in the VM doesn't answer. Check the VM's firewall.", label="No answer")
+    except OSError:
+        return result("bad", f"Can't reach the VM at {ip}.", label="Unreachable")
+    status = re.match(rb"HTTP/\d(?:\.\d)? (\d{3})", answer)
+    if status:
+        code = int(status.group(1))
+        if code >= 500:
+            return result("warning", f"The web server answers with an error (HTTP {code}).", label=f"HTTP {code}")
+        return result("ok", f"The web server answers (HTTP {code}).", label=f"HTTP {code}")
+    if answer[:1] == b"\x15":  # A TLS alert: the port expects HTTPS.
+        return result("warning", f"Port {port} expects HTTPS, but Caddy sends plain HTTP to the VM. "
+                                 "Point the website at the VM's plain HTTP port.", label="Expects HTTPS")
+    return result("warning", f"Port {port} answers, but not with HTTP.", label="Not HTTP")
+
+
+def probe_certificate(address, domain, port=443, timeout=TLS_TIMEOUT, clock=time.time):
+    context = ssl.create_default_context()
+    try:
+        with socket.create_connection((address, port), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=domain) as tls:
+                certificate = tls.getpeercert()
+    except ssl.SSLCertVerificationError as error:
+        return result("bad", f"Browsers won't trust the certificate: {error.verify_message.rstrip('.')}.",
+                      label="Untrusted certificate")
+    except ssl.SSLError:
+        return result("warning", "No certificate yet. Caddy gets one automatically once the hostname's DNS "
+                                 "points here and ports 80 and 443 reach this host.", label="No certificate yet")
+    except ConnectionRefusedError:
+        return result("bad", "Nothing listens on port 443. Check that Caddy is running.", label="HTTPS down")
+    except OSError:
+        return result("warning", f"Couldn't connect to port 443 on {address}.", label="HTTPS unchecked")
+    expires = ssl.cert_time_to_seconds(certificate["notAfter"])
+    lifetime = expires - ssl.cert_time_to_seconds(certificate["notBefore"])
+    issuer = dict(pair for entry in certificate.get("issuer", ()) for pair in entry)
+    issued_by = issuer.get("organizationName") or issuer.get("commonName") or "an unknown issuer"
+    remaining = expires - clock()
+    date = datetime.fromtimestamp(expires, timezone.utc).strftime("%Y-%m-%d")
+    extra = {"expires": date, "issuer": issued_by}
+    if remaining <= 0:
+        return result("bad", f"The certificate expired on {date}.", label="Certificate expired", **extra)
+    days = int(remaining // 86400)
+    message = f"Valid until {date} ({days} day{'s' if days != 1 else ''} left), from {issued_by}."
+    # Caddy renews when a third of the lifetime is left, so this little means renewal is failing.
+    if remaining < lifetime / 6:
+        return result("warning", message + " Caddy should have renewed it by now; check journalctl -u caddy.",
+                      label="Renewal overdue", **extra)
+    return result("ok", message, label="HTTPS ready", **extra)
+
+
+def read_neighbors():
+    """The host's IPv4 neighbour table, as {ip: (mac, state)}."""
+    table = {}
+    for entry in run_json("ip", "-j", "-4", "neigh", "show") or []:
+        if isinstance(entry, dict) and entry.get("dst"):
+            states = entry.get("state") or []
+            table[entry["dst"]] = ((entry.get("lladdr") or "").lower(), states[0] if states else "")
+    return table
+
+
+def caddy_state():
+    if not shutil.which("caddy"):
+        return "missing"
+    output = run("systemctl", "is-active", "caddy")
+    return (output or "inactive").strip()
+
+
+# ---------- interpreting the probes
+
+def guest_result(guest, domain, neighbor, libvirt_known, network):
+    ip = guest["ip"]
+    if libvirt_known and domain is None:
+        return result("neutral", "No libvirt VM uses this MAC address.", label="Not in libvirt")
+    if domain is not None and not domain["running"]:
+        return result("neutral", "Shut off.", label="Shut off")
+    mac, state = neighbor or ("", "")
+    if mac and mac != guest["mac"] and state in ANSWERING:
+        return result("bad", f"Another device ({mac}) answers at {ip}. Two machines are using this address.",
+                      label="Address in use")
+    if mac == guest["mac"] and state in ANSWERING:
+        return result("ok", f"Answering at {ip}.", label="Running")
+    if domain is None:
+        return result("neutral", f"Not answering at {ip}, and libvirt can't be read to tell whether it's running.",
+                      label="Not answering")
+    hint = ("uses this address on your LAN" if network["type"] == "bridged"
+            else f"is attached to {network['name']} and uses DHCP")
+    return result("warning", f"Running, but not answering at {ip}. Check that the VM {hint}.",
+                  label="Not answering")
+
+
+def forward_result(rule, outcome):
+    port = rule["targetPort"]
+    return {
+        "open": result("ok", f"The VM answers on port {port}.", label="Answering"),
+        "refused": result("bad", f"Nothing listens on port {port} in the VM.", label="Not listening"),
+        "timeout": result("warning", f"Port {port} in the VM doesn't answer. Check the VM's firewall.",
+                          label="No answer"),
+        "unreachable": result("bad", f"Can't reach the VM at {rule['ip']}.", label="Unreachable"),
+    }[outcome]
+
+
+def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_certificate,
+          neighbors=read_neighbors, caddy=caddy_state, clock=time.time):
+    """Check every VM, port forward, and website in a configuration."""
+    network = config["network"]
+    guests = {guest["id"]: guest for guest in config["guests"]}
+    libvirt = facts.get("libvirt") or {}
+    libvirt_known = bool(libvirt.get("available"))
+    domains = {}
+    for domain in libvirt.get("domains", []):
+        for nic in domain["interfaces"]:
+            domains[nic["mac"]] = domain
+
+    def stopped(guest):
+        domain = domains.get(guest["mac"])
+        return (libvirt_known and domain is None) or (domain is not None and not domain["running"])
+
+    def first_port(guest):
+        ports = [r["targetPort"] for r in config["forwards"] if r["guestId"] == guest["id"] and r["protocol"] == "tcp"]
+        ports += [r["targetPort"] for r in config["routes"] if r["guestId"] == guest["id"]]
+        return ports[0] if ports else 22  # Any port: the attempt alone makes the VM answer ARP.
+
+    caddy_address = network["ingressAddress"] or "127.0.0.1"
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        presence = [pool.submit(tcp, guest["ip"], first_port(guest), PRESENCE_TIMEOUT)
+                    for guest in guests.values() if not stopped(guest)]
+        forwards = {}
+        for rule in config["forwards"]:
+            guest = guests[rule["guestId"]]
+            if rule["protocol"] == "udp":
+                forwards[rule["id"]] = result("neutral", "UDP services can't be checked from here.",
+                                              label="Not checked")
+            elif stopped(guest):
+                forwards[rule["id"]] = result("neutral", "The VM is shut off.", label="VM off")
+            else:
+                forwards[rule["id"]] = pool.submit(tcp, guest["ip"], rule["targetPort"])
+        upstreams, certificates = {}, {}
+        for route in config["routes"]:
+            guest = guests[route["guestId"]]
+            upstreams[route["id"]] = (result("neutral", "The VM is shut off.", label="VM off") if stopped(guest)
+                                      else pool.submit(http, guest["ip"], route["targetPort"], route["domain"]))
+            certificates[route["id"]] = pool.submit(certificate, caddy_address, route["domain"])
+        caddy_future = pool.submit(caddy) if config["routes"] else None
+        for future in presence:
+            future.result()
+        table = neighbors()
+
+        def settle(value):
+            return value.result() if hasattr(value, "result") else value
+
+        forward_results = {}
+        for rule in config["forwards"]:
+            value = settle(forwards[rule["id"]])
+            ip = guests[rule["guestId"]]["ip"]
+            forward_results[rule["id"]] = value if isinstance(value, dict) else forward_result({**rule, "ip": ip}, value)
+        route_results = {}
+        for route in config["routes"]:
+            upstream, cert = settle(upstreams[route["id"]]), settle(certificates[route["id"]])
+            route_results[route["id"]] = {**worst(upstream, cert), "upstream": upstream, "certificate": cert}
+        caddy_status = settle(caddy_future) if caddy_future else None
+
+    guest_results = {
+        gid: guest_result(guest, domains.get(guest["mac"]), table.get(guest["ip"]), libvirt_known, network)
+        for gid, guest in guests.items()
+    }
+    # A port that times out on a VM that doesn't answer at all says nothing about the port.
+    silent = {gid for gid, item in guest_results.items() if item.get("label") == "Not answering"}
+    unanswered = ("No answer", "Unreachable")
+    for rule in config["forwards"]:
+        if rule["guestId"] in silent and forward_results[rule["id"]].get("label") in unanswered:
+            forward_results[rule["id"]] = result("warning", f"Can't check port {rule['targetPort']}: the VM itself "
+                                                            "isn't answering.", label="VM not answering")
+    for route in config["routes"]:
+        upstream, cert = route_results[route["id"]]["upstream"], route_results[route["id"]]["certificate"]
+        if route["guestId"] in silent and upstream.get("label") in unanswered:
+            upstream = result("warning", "Can't check the web server: the VM itself isn't answering.",
+                              label="VM not answering")
+            route_results[route["id"]] = {**worst(upstream, cert), "upstream": upstream, "certificate": cert}
+    services = {}
+    if caddy_status is not None:
+        services["caddy"] = {
+            "active": result("ok", "Caddy is running."),
+            "missing": result("bad", "Caddy isn't installed, so websites can't be served. Install it with: "
+                                     "sudo apt install caddy"),
+        }.get(caddy_status, result("bad", f"Caddy isn't running ({caddy_status}). Start it with: "
+                                          "sudo systemctl start caddy"))
+    return {
+        "checkedAt": datetime.fromtimestamp(clock(), timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "guests": guest_results,
+        "forwards": forward_results,
+        "routes": route_results,
+        "services": services,
+    }

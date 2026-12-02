@@ -8,6 +8,8 @@ export const store = {
   dnsExpected: null,
   revisions: null,  // revision history, loaded on the Deployments page
   deploy: null,     // apply agent status, pending changes, and (on Deployments) the plan
+  status: null,     // live status: whether VMs and services answer, and drift from the applied revision
+  session: null,    // { account, signedIn, stage, remote, accessUrl, username, totp, recoveryLeft }
   pendingDeadline: 0,
   applying: false,
 };
@@ -19,10 +21,11 @@ export function esc(value) {
 }
 
 export class RequestError extends Error {
-  constructor(message, status, errors = []) {
+  constructor(message, status, errors = [], field = null) {
     super(message);
     this.status = status;
     this.errors = errors;
+    this.field = field;
   }
 }
 
@@ -35,7 +38,9 @@ export async function request(path, options = {}) {
   }
   if (!response.ok) {
     const answer = await response.json().catch(() => ({}));
-    throw new RequestError(answer.error || "The request failed.", response.status, answer.errors || []);
+    // The session ended (or this browser never signed in): app.js shows the sign-in page.
+    if (response.status === 401 && answer.signIn) window.dispatchEvent(new Event("kvmedge:sign-in"));
+    throw new RequestError(answer.error || "The request failed.", response.status, answer.errors || [], answer.field);
   }
   return response;
 }

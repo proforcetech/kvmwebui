@@ -9,6 +9,7 @@ export const pages = {
   forwards: "Port forwarding",
   routes: "Domain routes",
   network: "Network settings",
+  access: "Remote access",
   deploy: "Deployments",
 };
 
@@ -68,14 +69,14 @@ export function button(label, action, data = {}, style = "") {
 }
 
 export function field({ scope, name, label, value = "", type = "text", placeholder = "", hint = "",
-  optional = false, wide = false, list = "", after = "", only = "" }) {
+  optional = false, wide = false, list = "", after = "", only = "", autocomplete = "off" }) {
   const id = `f-${scope}-${name}`;
   const limits = type === "number" ? ' min="1" max="65535" inputmode="numeric"' : ' maxlength="253"';
   return `<div class="field${wide ? " wide" : ""}" data-field="${name}"${only ? ` data-only="${only}"` : ""}>
     <label for="${id}">${label}${optional ? ' <span class="optional">optional</span>' : ""}</label>
     <div class="input-row"><input id="${id}" name="${name}" type="${type}" value="${esc(value)}"
       placeholder="${esc(placeholder)}"${limits}${optional ? "" : " data-required"}${list ? ` list="${list}"` : ""}
-      autocomplete="off" spellcheck="false" aria-describedby="${id}-hint ${id}-msg">${after}</div>
+      autocomplete="${autocomplete}" spellcheck="false" aria-describedby="${id}-hint ${id}-msg">${after}</div>
     ${hint ? `<small class="hint" id="${id}-hint">${hint}</small>` : ""}
     <small class="field-msg" id="${id}-msg" hidden></small>
   </div>`;
@@ -128,6 +129,38 @@ function libvirtStatus(guest) {
     : `<span class="badge neutral" title="libvirt VM ${esc(domain.name)}">Stopped</span>`;
 }
 
+// ---------- live status
+
+const TONES = { ok: "good", warning: "warning", bad: "bad", neutral: "neutral" };
+
+function live(section, id) {
+  return store.status?.[section]?.[id];
+}
+
+function liveBadge(result) {
+  return result ? `<span class="badge ${TONES[result.status]}" title="${esc(result.message)}">${esc(result.label)}</span>` : "";
+}
+
+// The full explanation, shown under an item only when something is wrong.
+function liveNote(result) {
+  return result && (result.status === "warning" || result.status === "bad")
+    ? `<p class="live-note ${result.status}">${esc(result.message)}</p>` : "";
+}
+
+function guestBadge(guest) {
+  return live("guests", guest.id) ? liveBadge(live("guests", guest.id)) : libvirtStatus(guest);
+}
+
+function routeNotes(route) {
+  const result = live("routes", route.id);
+  return result ? liveNote(result.upstream) + liveNote(result.certificate) : "";
+}
+
+export function drift() {
+  const result = store.status?.drift;
+  return result?.steps.length && result.revision === store.deploy?.applied?.revision ? result : null;
+}
+
 function emptyState(icon, title, text, action) {
   return `<div class="empty"><span class="empty-icon" aria-hidden="true">${icon}</span>
     <strong>${title}</strong><p>${text}</p>${action}</div>`;
@@ -163,6 +196,32 @@ function attentionItems() {
   for (const route of config.routes) {
     const result = store.dns[route.domain];
     if (result && result.status !== "ok") items.push({ text: result.message, label: route.domain, href: "#routes" });
+  }
+  const status = store.status;
+  if (status) {
+    const wrong = result => result && ["warning", "bad"].includes(result.status);
+    for (const guest of config.guests) {
+      if (wrong(live("guests", guest.id))) items.push({ text: live("guests", guest.id).message, label: `VM ${guest.name}`, href: "#guests" });
+    }
+    for (const rule of config.forwards) {
+      if (wrong(live("forwards", rule.id))) {
+        items.push({ text: live("forwards", rule.id).message, label: `${rule.protocol.toUpperCase()} ${rule.externalPort}`, href: "#forwards" });
+      }
+    }
+    for (const route of config.routes) {
+      const result = live("routes", route.id);
+      for (const part of [result?.upstream, result?.certificate]) {
+        if (wrong(part)) items.push({ text: part.message, label: route.domain, href: "#routes" });
+      }
+    }
+    if (wrong(status.services?.caddy)) items.unshift({ text: status.services.caddy.message, label: "Caddy", href: "#routes" });
+  }
+  const changed = drift();
+  if (changed) {
+    items.unshift({
+      label: "Changed outside KVM Edge", href: "#deploy",
+      text: `The host no longer matches revision ${changed.revision}: ${changed.steps.length === 1 ? "1 thing differs" : `${changed.steps.length} things differ`}. Apply it again to put ${changed.steps.length === 1 ? "it" : "them"} back.`,
+    });
   }
   if (!config.network.ingressAddress) {
     items.unshift({ text: "Set the ingress IPv4 address before adding port forwards or domains.", label: "Network settings", href: "#network" });
@@ -205,7 +264,9 @@ export function overview() {
     </div>
     <div class="overview-grid">
       <section class="panel">
-        <div class="panel-head"><div><h2>Needs attention</h2><p>Likely problems found on this host and in DNS</p></div></div>
+        <div class="panel-head"><div><h2>Needs attention</h2><p>${store.status
+          ? `Checked ${esc(formatClock(store.status.checkedAt))}: settings, DNS, and whether VMs and services answer`
+          : "Likely problems found on this host and in DNS"}</p></div>${button("Check now", "status-refresh", {}, "small")}</div>
         ${attention.length ? `<ul class="attention">${attention.map(item => `<li>
           <a href="${item.href}">${esc(item.label)}</a><p>${esc(item.text)}</p></li>`).join("")}</ul>`
           : '<p class="all-good"><span aria-hidden="true">✓</span> Nothing needs attention right now.</p>'}
@@ -217,6 +278,7 @@ export function overview() {
           <div><dt>Ingress IPv4</dt><dd>${network.ingressAddress ? `<code>${esc(network.ingressAddress)}</code>` : '<span class="badge warning">Not set</span>'}</dd></div>
           <div><dt>DNS records point to</dt><dd>${dnsTarget ? `<code>${esc(dnsTarget)}</code>` : "—"}</dd></div>
           <div><dt>Guest gateway</dt><dd>${type === "bridged" ? "Your LAN's router" : `<code>${esc(network.gateway)}</code>`}</dd></div>
+          <div><dt>KVM Edge remote access</dt><dd>${store.session?.accessUrl ? `<code>${esc(store.session.accessUrl)}</code>` : '<a href="#access">Off</a>'}</dd></div>
           ${type === "routed" ? `<div><dt>Upstream route</dt><dd><code>${esc(network.subnet)}</code> → <code>${esc(upstreamVia(network))}</code></dd></div>
           <div><dt>Incoming connections</dt><dd>${network.inbound === "closed" ? "Only replies and port forwards" : "Allowed"}</dd></div>` : ""}
         </dl>
@@ -234,22 +296,23 @@ function serviceList(guest) {
     ${routes.map(route => `<li>
       <span class="pill web">HTTPS</span>
       <span class="service-main"><strong>${esc(route.domain)}</strong> → port ${esc(route.targetPort)}</span>
-      ${dnsBadge(route.domain)}
+      ${dnsBadge(route.domain)}${liveBadge(live("routes", route.id)?.certificate)}
       <span class="service-actions">
         <button class="text-button" type="button" data-action="edit-rule" data-kind="routes" data-id="${esc(route.id)}">Edit</button>
         <button class="text-button remove" type="button" data-action="remove-rule" data-kind="routes" data-id="${esc(route.id)}">Remove</button>
       </span>
-      ${inlineWarnings("routes", route.id)}
+      ${inlineWarnings("routes", route.id)}${routeNotes(route)}
     </li>`).join("")}
     ${forwards.map(rule => `<li>
       <span class="pill">${esc(rule.protocol.toUpperCase())}</span>
       <span class="service-main"><strong>${esc(rule.externalPort)}</strong> → ${esc(rule.targetPort)}
         ${serviceName(rule) ? `<span class="service-name">${esc(serviceName(rule))}</span>` : ""}</span>
+      ${liveBadge(live("forwards", rule.id))}
       <span class="service-actions">
         <button class="text-button" type="button" data-action="edit-rule" data-kind="forwards" data-id="${esc(rule.id)}">Edit</button>
         <button class="text-button remove" type="button" data-action="remove-rule" data-kind="forwards" data-id="${esc(rule.id)}">Remove</button>
       </span>
-      ${inlineWarnings("forwards", rule.id)}
+      ${inlineWarnings("forwards", rule.id)}${liveNote(live("forwards", rule.id))}
     </li>`).join("")}
   </ul>`;
 }
@@ -261,9 +324,9 @@ export function guestsPage() {
     <header>
       <div><h2>${esc(guest.name)}</h2>
         <p><code>${esc(guest.ip)}</code><span aria-hidden="true">·</span><code>${esc(guest.mac)}</code></p></div>
-      ${libvirtStatus(guest)}
+      ${guestBadge(guest)}
     </header>
-    ${inlineWarnings("guests", guest.id)}
+    ${inlineWarnings("guests", guest.id)}${liveNote(live("guests", guest.id)) ? `<div class="vm-note">${liveNote(live("guests", guest.id))}</div>` : ""}
     ${serviceList(guest)}
     <footer>
       ${button('<span aria-hidden="true">+</span> Expose a service', "expose", { guest: guest.id }, "primary")}
@@ -301,7 +364,8 @@ export function forwardsPage() {
     <td><code>${esc(rule.externalPort)}</code></td>
     <td>${guestName(rule.guestId)}</td>
     <td><code>${esc(rule.targetPort)}</code>${serviceName(rule) ? ` <span class="service-name">${esc(serviceName(rule))}</span>` : ""}
-      ${inlineWarnings("forwards", rule.id)}</td>
+      ${inlineWarnings("forwards", rule.id)}${liveNote(live("forwards", rule.id))}</td>
+    <td>${liveBadge(live("forwards", rule.id)) || '<span class="muted">—</span>'}</td>
     ${rowActions("forwards", rule.id)}
   </tr>`).join("");
   const routed = type !== "routed" ? ""
@@ -309,7 +373,7 @@ export function forwardsPage() {
       ? `<div class="callout">Only replies and port forwards reach VMs on this routed network. To let outside hosts connect to VMs at their own addresses, allow incoming connections in <a href="#network">Network settings</a>.</div>`
       : `<div class="callout">VMs on this routed network are also reachable directly at their own addresses. A port forward is only needed to reach a VM through this host's address.</div>`;
   return `${heading("Port forwarding", "Send outside TCP or UDP connections on a host port to a VM.", add)}
-    ${routed}<section class="panel">${table(["Protocol", "Outside port", "Virtual machine", "VM port"], rows,
+    ${routed}<section class="panel">${table(["Protocol", "Outside port", "Virtual machine", "VM port", "Status"], rows,
       emptyState("⇄", "No port forwards yet", "Forward a port for SSH, game servers, VPNs, or anything that isn't a website.", add))}</section>`;
 }
 
@@ -320,10 +384,11 @@ export function routesPage() {
   const rows = routes.map(route => {
     const result = store.dns[route.domain];
     return `<tr>
-      <td><strong>${esc(route.domain)}</strong>${inlineWarnings("routes", route.id)}</td>
+      <td><strong>${esc(route.domain)}</strong>${inlineWarnings("routes", route.id)}${routeNotes(route)}</td>
       <td>${guestName(route.guestId)}</td>
       <td><code>${esc(route.targetPort)}</code></td>
       <td>${dnsBadge(route.domain)}${result && result.status !== "ok" ? `<small class="dns-detail">${esc(result.message)}</small>` : ""}</td>
+      <td>${liveBadge(live("routes", route.id)?.certificate) || '<span class="muted">—</span>'}</td>
       ${rowActions("routes", route.id)}
     </tr>`;
   }).join("");
@@ -331,7 +396,7 @@ export function routesPage() {
       `${routes.length ? button("Check DNS again", "dns-refresh") : ""}${add}`)}
     ${target ? `<div class="callout"><strong>DNS:</strong> create an <code>A</code> record for each hostname pointing to
       <code>${esc(target)}</code>. ${network.publicAddress ? "" : "If a router forwards traffic to this host from a different public address, enter it in <a href=\"#network\">Network settings</a>."}</div>` : ""}
-    <section class="panel">${table(["Hostname", "Virtual machine", "VM HTTP port", "DNS"], rows,
+    <section class="panel">${table(["Hostname", "Virtual machine", "VM HTTP port", "DNS", "HTTPS"], rows,
       emptyState("◎", "No websites yet", "Give a VM's web server its own hostname. Many hostnames can share this host's ports 80 and 443.", add))}</section>`;
 }
 
@@ -493,6 +558,148 @@ export function setupPage() {
       ${interfaceLists(store.host)}${typeLists(store.host)}
     </form>
   </div>`;
+}
+
+// ---------- sign-in and remote access
+
+const ACCESS_MODES = {
+  off: {
+    label: "Off", icon: "⊘",
+    detail: "Only through an SSH tunnel, which opens no port. Recommended when it's enough.",
+  },
+  hostname: {
+    label: "Public hostname", icon: "◎",
+    detail: "Such as https://kvm.example.com, with a free certificate from Let's Encrypt. Needs a DNS record and ports 80 and 443.",
+  },
+  address: {
+    label: "LAN address", icon: "≡",
+    detail: "Such as https://192.168.1.5:8443, with Caddy's own certificate. Your browser warns until you trust it.",
+  },
+};
+
+export function signInPage(stage) {
+  const second = stage === "second-factor";
+  return `<div class="sign-in">
+    <div class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><span>KVM Edge<small>Virtual network manager</small></span></div>
+    <form id="sign-in-form" class="panel" novalidate data-stage="${second ? "code" : "password"}">
+      <h1>${second ? "Two-factor sign-in" : "Sign in"}</h1>
+      <p>${second ? "Enter the 6-digit code your authenticator app shows for KVM Edge." : "Sign in to manage this host's VM networking."}</p>
+      <div class="form-grid">
+        ${second
+          ? field({ scope: "signin", name: "code", label: "Code", wide: true, placeholder: "123 456", autocomplete: "one-time-code",
+            hint: "Lost your phone? Enter one of your recovery codes instead." })
+          : `${field({ scope: "signin", name: "username", label: "Username", wide: true, autocomplete: "username" })}
+            ${field({ scope: "signin", name: "password", label: "Password", type: "password", wide: true, autocomplete: "current-password" })}`}
+      </div>
+      <div class="form-error" role="alert" hidden></div>
+      <div class="config-actions">${second ? button("Start over", "sign-in-restart") : ""}<button class="button primary" type="submit">${second ? "Verify" : "Sign in"}</button></div>
+    </form>
+  </div>`;
+}
+
+function accountSection(session) {
+  if (!session.account) {
+    return `<section>
+      <h2>Sign-in</h2>
+      <p class="section-note">Anyone who can reach KVM Edge can change this host's networking, so remote access needs an account.
+        Once you create one, KVM Edge asks you to sign in every time, including through the SSH tunnel. Signing in takes your
+        password and a code from an authenticator app on your phone, such as Google Authenticator, Microsoft Authenticator,
+        1Password, or Bitwarden; you'll set that up next.</p>
+      <form id="account-form" data-account="create" novalidate>
+        <div class="form-grid">
+          ${field({ scope: "account", name: "username", label: "Username", value: "admin", autocomplete: "username" })}
+          <div></div>
+          ${field({ scope: "account", name: "password", label: "Password", type: "password", autocomplete: "new-password",
+            hint: "At least 10 characters. A few unrelated words work well." })}
+          ${field({ scope: "account", name: "confirm", label: "Password again", type: "password", autocomplete: "new-password" })}
+        </div>
+        <div class="form-error" role="alert" hidden></div>
+        <div class="section-actions"><button class="button primary" type="submit">Continue</button></div>
+      </form>
+    </section>`;
+  }
+  const remoteOn = store.saved.config.access.mode !== "off";
+  return `<section>
+    <h2>Sign-in</h2>
+    <p class="section-note">Signed in as <strong>${esc(session.username)}</strong>. Every visit needs this account, including through the SSH tunnel.</p>
+    <div class="section-actions">
+      ${button("Change password", "change-password")}
+      ${button("Sign out", "sign-out")}
+      ${remoteOn ? "" : button("Remove account", "delete-account", {}, "danger-text")}
+    </div>
+  </section>
+  <section>
+    <h2>Two-factor sign-in <span class="badge good">On</span></h2>
+    <p class="section-note">Signing in needs your password and a code from your authenticator app, so a leaked password isn't enough.
+      ${session.recoveryLeft} recovery code${session.recoveryLeft === 1 ? "" : "s"} left for when you don't have your phone.</p>
+    ${session.recoveryLeft <= 2 ? '<div class="callout warn">You\'re running out of recovery codes. Make new ones and save them.</div>' : ""}
+    <div class="section-actions">${button("New recovery codes", "recovery-codes")}${button("Move to a new phone", "totp-move")}</div>
+  </section>`;
+}
+
+export function accessPage() {
+  const session = store.session || { account: false };
+  const { access } = store.saved.config;
+  const addresses = (store.host?.interfaces || []).filter(item => !item.loopback)
+    .flatMap(item => item.addresses.map(address => address.split("/")[0]));
+  const dns = access.mode === "hostname" ? store.dns[access.hostname] : null;
+  const url = session.accessUrl;
+  return `${heading("Remote access", "Sign-in for KVM Edge, and whether it can be reached from other machines.")}
+    <div class="panel config-form access-page">
+      ${accountSection(session)}
+      <section>
+        <h2>Remote access</h2>
+        <p class="section-note">The SSH tunnel is the safest way in, because it opens no port. Remote access serves KVM Edge through
+          Caddy instead, so you can use it from a browser without SSH. KVM Edge itself keeps listening only on this host.</p>
+        ${url ? `<div class="callout">${store.deploy?.applied?.revision === store.saved.revision ? "KVM Edge is reachable" : "After you apply it, KVM Edge will be reachable"} at
+          <code>${esc(url)}</code>.${dns ? ` ${dnsBadge(access.hostname)}` : ""}</div>` : ""}
+        <form id="access-form" novalidate data-form="access" data-type="${esc(access.mode)}">
+          <fieldset class="plain"${session.account ? "" : " disabled"}>
+            ${session.account ? "" : '<p class="callout">Create an account above first.</p>'}
+            <div class="form-grid">
+              ${cardChoice({ scope: "access", name: "mode", legend: "Reach KVM Edge", options: ACCESS_MODES, value: access.mode, extra: " access-modes" })}
+              ${field({ scope: "access", name: "hostname", label: "Hostname", value: access.hostname, placeholder: "kvm.example.com",
+                wide: true, only: "hostname", hint: `Point its DNS <code>A</code> record at <code>${esc(store.saved.config.network.publicAddress || store.saved.config.network.ingressAddress || "this host's public address")}</code>, and forward TCP 80 and 443 to this host if it's behind a router.` })}
+              ${field({ scope: "access", name: "address", label: "Address", value: access.address, list: "access-addresses",
+                placeholder: "192.168.1.5", only: "address", hint: "One of this host's addresses, usually its LAN address." })}
+              ${field({ scope: "access", name: "port", label: "Port", value: access.port, type: "number", only: "address",
+                hint: "Allow it in the host's firewall if it has one." })}
+            </div>
+            <div class="form-error" role="alert" hidden></div>
+            <div class="section-actions"><button class="button primary" type="submit">Save remote access</button></div>
+          </fieldset>
+          ${datalist("access-addresses", addresses)}
+        </form>
+      </section>
+    </div>`;
+}
+
+export function totpSetupBody(setup) {
+  const grouped = setup.secret.match(/.{1,4}/g).join(" ");
+  return `<div class="wide totp-setup">
+      <div class="qr-frame">${setup.qr}</div>
+      <div>
+        <ol class="steps-plain">
+          <li>Open your authenticator app and add an account.</li>
+          <li>Scan this QR code. If you can't, enter this key instead: <code class="secret">${esc(grouped)}</code></li>
+          <li>Enter the 6-digit code the app shows for KVM Edge.</li>
+        </ol>
+      </div>
+    </div>
+    ${field({ scope: "totp", name: "code", label: "Code from the app", placeholder: "123 456", autocomplete: "one-time-code", wide: true })}`;
+}
+
+export function recoveryCodesBody(codes) {
+  return `<div class="wide">
+    <p>If you lose your phone, each of these codes lets you sign in once. Save them somewhere safe now, such as your password manager:
+      they won't be shown again.</p>
+    <ul class="recovery-codes">${codes.map(code => `<li><code>${esc(code)}</code></li>`).join("")}</ul>
+    ${button("Copy codes", "copy-codes", { codes: codes.join("\n") })}
+  </div>`;
+}
+
+export function formatClock(value) {
+  return new Date(value).toLocaleTimeString(undefined, { timeStyle: "short" });
 }
 
 export function formatTime(value) {

@@ -11,7 +11,7 @@ from typing import Callable
 
 from .host import host_element, parse_network
 from .model import TYPE_LABELS
-from .renderers import render
+from .renderers import DEFAULT_UI_PORT, render
 
 
 NFT_PATH = "/etc/kvm-edge/kvmwebui.nft"
@@ -54,9 +54,15 @@ class Desired:
     kind: str = ""
     inbound: str = ""
     upstream_route: str = ""
+    remote_access: bool = False
+
+    @property
+    def sites(self):
+        """Sites Caddy serves for KVM Edge: websites, plus remote access to the UI."""
+        return self.routes + (1 if self.remote_access else 0)
 
     @classmethod
-    def from_config(cls, config):
+    def from_config(cls, config, ui_port=DEFAULT_UI_PORT):
         network = config["network"]
         kind = network["type"]
         route = ""
@@ -68,12 +74,13 @@ class Desired:
             network=render(config, "network.xml"),
             # NAT and routed networks need KVM Edge's firewall table; other types remove it.
             firewall=render(config, "kvmwebui.nft") if kind in ("nat", "routed") else None,
-            proxy=render(config, "Caddyfile"),
+            proxy=render(config, "Caddyfile", ui_port),
             forwards=len(config["forwards"]),
             routes=len(config["routes"]),
             kind=kind,
             inbound=network["inbound"] if kind == "routed" else "",
             upstream_route=route,
+            remote_access=config["access"]["mode"] != "off",
         )
 
     def to_dict(self):
@@ -301,12 +308,16 @@ class Applier:
 
     def plan_proxy(self, desired, steps, blockers):
         current = self.host.read_file(self.caddy_path)
-        if current == desired.proxy or (current is None and not desired.routes):
+        if current == desired.proxy or (current is None and not desired.sites):
             return  # Caddy's import glob is fine with no file until there are websites.
         installed = self.host.caddy_installed()
-        if desired.routes:
+        if desired.sites:
             if not installed:
-                blockers.append(f"Caddy isn't installed, but {plural(desired.routes, 'website')} need it. "
+                needs = plural(desired.routes, "website") if desired.routes else "Remote access"
+                if desired.routes and desired.remote_access:
+                    needs += " and remote access"
+                verb = "need" if desired.routes else "needs"
+                blockers.append(f"Caddy isn't installed, but {needs} {verb} it. "
                                 "Install it with: sudo apt install caddy")
                 return
             if not self.host.caddy_imports_managed_sites():
@@ -314,10 +325,13 @@ class Applier:
                                 f"\"import {self.caddy_path.rsplit('/', 1)[0]}/*.caddy\" to the Caddyfile, "
                                 "or rerun install.sh.")
                 return
+        remote = " and remote access to KVM Edge" if desired.remote_access else ""
         if desired.proxy is None:
             summary = "Remove KVM Edge websites from Caddy"
         elif desired.routes:
-            summary = f"Update Caddy with {plural(desired.routes, 'website')} and reload it"
+            summary = f"Update Caddy with {plural(desired.routes, 'website')}{remote} and reload it"
+        elif desired.remote_access:
+            summary = "Update Caddy with remote access to KVM Edge and reload it"
         else:
             summary = "Remove all websites from Caddy"
         steps.append(Step("websites", summary, lambda: self.write_proxy(desired.proxy, current, installed)))
