@@ -24,13 +24,19 @@ NETWORK_DEFAULTS = {
     "ingressAddress": "",
     "publicAddress": "",
 }
+# Remote access to KVM Edge itself, served by Caddy: off, a public hostname with a
+# certificate from Let's Encrypt, or a LAN address with Caddy's own certificate.
+ACCESS_MODES = ("off", "hostname", "address")
+ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443}
 DEFAULT_STATE = {
     "network": NETWORK_DEFAULTS,
+    "access": ACCESS_DEFAULTS,
     "guests": [],
     "forwards": [],
     "routes": [],
 }
 SECTIONS = ("guests", "forwards", "routes")
+TOP_LEVEL = ("network", "access", *SECTIONS)
 RECORD_FIELDS = {
     "guests": ("id", "name", "mac", "ip"),
     "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort"),
@@ -158,6 +164,8 @@ def upgrade(config):
         config["network"].setdefault("publicAddress", "")
         config["network"].setdefault("type", "nat")
         config["network"].setdefault("inbound", "open")
+    if isinstance(config, dict):
+        config.setdefault("access", dict(ACCESS_DEFAULTS))
     return config
 
 
@@ -174,8 +182,9 @@ def records(data, section):
 
 def validate(data):
     """Return data unchanged, or raise InvalidConfig listing every problem."""
-    fields(data, "network", *SECTIONS)
+    fields(data, *TOP_LEVEL)
     network = fields(data["network"], *NETWORK_DEFAULTS, section="network")
+    access = fields(data["access"], *ACCESS_DEFAULTS, section="access")
     for section in SECTIONS:
         records(data, section)
 
@@ -278,9 +287,9 @@ def validate(data):
         protocol = problems.check(where("protocol"), match, rule["protocol"], r"tcp|udp", "protocol")
         external = problems.check(where("externalPort"), port, rule["externalPort"], "Ingress port")
         problems.check(where("targetPort"), port, rule["targetPort"], "Guest port")
-        if external in (80, 443) and data["routes"]:
-            problems.add("Ports 80 and 443 are reserved for Caddy while domain routes exist.",
-                         *where("externalPort"))
+        if external in (80, 443) and (data["routes"] or access["mode"] == "hostname"):
+            problems.add("Ports 80 and 443 are reserved for Caddy while websites or remote access by "
+                         "hostname exist.", *where("externalPort"))
         elif protocol and external:
             claim("forward", (protocol, external), where("externalPort"))
 
@@ -293,6 +302,8 @@ def validate(data):
         problems.check(where("targetPort"), port, route["targetPort"], "Guest HTTP port")
         if domain:
             claim("domain", domain, where("domain"))
+
+    validate_access(access, data, problems)
 
     duplicate = {
         "ip": "This IP address is already reserved.",
@@ -308,6 +319,38 @@ def validate(data):
 
     problems.raise_if_any()
     return data
+
+
+def validate_access(access, data, problems):
+    at = lambda field: ("access", None, field)  # noqa: E731
+    mode = problems.check(at("mode"), choice, access["mode"], ACCESS_MODES, "remote access setting")
+    for field in ("hostname", "address"):
+        if not isinstance(access[field], str):
+            problems.add(f"Invalid {field}.", *at(field))
+    port_value = problems.check(at("port"), port, access["port"], "Port")
+    if mode == "hostname":
+        domain = problems.check(at("hostname"), hostname, access["hostname"])
+        if domain and domain in {route["domain"] for route in data["routes"]}:
+            problems.add("This hostname is already one of your websites. Use its own hostname, "
+                         "such as kvm.example.com.", *at("hostname"))
+    elif mode == "address":
+        ip = problems.check(at("address"), address, access["address"], "IPv4 address")
+        if ip and (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_reserved):
+            problems.add("Use one of this host's own addresses, such as its LAN address.", *at("address"))
+        if port_value == 80:
+            problems.add("Caddy uses port 80 for itself. Use another port, such as 8443.", *at("port"))
+        elif port_value and any(rule["protocol"] == "tcp" and rule["externalPort"] == port_value
+                                for rule in data["forwards"]):
+            problems.add(f"A port forward already uses TCP {port_value}. Choose another port.", *at("port"))
+
+
+def access_url(access):
+    """Where remote access to KVM Edge is served, or None when it's off."""
+    if access.get("mode") == "hostname":
+        return f"https://{access['hostname']}"
+    if access.get("mode") == "address":
+        return f"https://{access['address']}" + ("" if access["port"] == 443 else f":{access['port']}")
+    return None
 
 
 def guest_label(config, guest_id):
@@ -348,6 +391,9 @@ def changes(before, after):
             continue  # Not used on a bridged network.
         if old != new:
             summary.append({"kind": "changed", "text": f"Network {label}: {old or '(empty)'} → {new or '(empty)'}"})
+    was, now = access_url(before.get("access", {})), access_url(after.get("access", {}))
+    if was != now:
+        summary.append({"kind": "changed", "text": f"Remote access: {was or 'off'} → {now or 'off'}"})
     for section in SECTIONS:
         old = {entry["id"]: entry for entry in before[section]}
         new = {entry["id"]: entry for entry in after[section]}

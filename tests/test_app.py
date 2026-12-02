@@ -12,7 +12,6 @@ import os
 import app
 from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
-from kvmedge.store import Store
 from tests.fakes import FakeHost
 from tests.test_model import example_config
 
@@ -23,12 +22,11 @@ class AppTests(unittest.TestCase):
         cls.handle = tempfile.TemporaryDirectory()
         cls.server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         root = Path(cls.handle.name)
-        cls.server.store = Store(root / "ui")
         cls.host = FakeHost()
         cls.agent = Agent(Applier(cls.host, "/nft", "/caddy"), root / "ui", root / "agent.json", 60)
         cls.agent_server = AgentServer(root / "agent.sock", cls.agent, grp.getgrgid(os.getgid()).gr_name)
         threading.Thread(target=cls.agent_server.serve_forever, daemon=True).start()
-        cls.server.agent = app.AgentClient(root / "agent.sock")
+        app.setup(cls.server, root / "ui", root / "agent.sock")
         cls.port = cls.server.server_port
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -139,6 +137,24 @@ class AppTests(unittest.TestCase):
         state = self.call("GET", "/api/deploy?plan=1")[1]
         self.assertEqual(state["changes"], [])
         self.assertEqual(state["plan"]["steps"], [])
+
+    def test_live_status_is_cached_and_includes_drift(self):
+        calls = []
+
+        def check(config, facts):
+            calls.append(config)
+            return {"guests": {}, "forwards": {}, "routes": {}, "services": {}}
+
+        with mock.patch("kvmedge.health.check", side_effect=check):
+            self.server.status.value = None
+            status, first = self.call("GET", "/api/status")
+            self.assertEqual(status, 200)
+            self.assertIn("drift", first)
+            self.assertEqual(first["revision"], self.call("GET", "/api/config")[1]["revision"])
+            self.call("GET", "/api/status")
+            self.assertEqual(len(calls), 1)  # Served from the cache.
+            self.call("GET", "/api/status?refresh=1")
+            self.assertEqual(len(calls), 2)
 
     def test_without_agent_the_ui_falls_back_to_export(self):
         working = self.server.agent

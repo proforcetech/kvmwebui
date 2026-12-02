@@ -6,7 +6,7 @@ The goal is the most user-friendly way to manage a KVM host's guest networking, 
 
 - **Apply changes directly.** A small root agent will apply configuration on the host, so routine changes need no exported files. The export bundle stays available as an advanced fallback.
 - **Python standard library only.** No pip dependencies, so installation stays a checkout or a package.
-- **SSH tunnel first.** Documentation recommends the SSH tunnel as the normal way to reach the UI, because it exposes no port. LAN or public access will be an opt-in mode that supports two-factor sign-in (TOTP), and the docs strongly encourage enabling it.
+- **SSH tunnel first.** Documentation recommends the SSH tunnel as the normal way to reach the UI, because it exposes no port. LAN or public access is an opt-in mode (Phase 4). Once an account exists, sign-in is required everywhere, including through the tunnel, and every account has two-factor sign-in (TOTP).
 - **Network types:** NAT, isolated, and bridged first (done in Phase 3), then routed (done in Phase 3b). Adopting an existing libvirt NAT network comes after that, because libvirt's own firewall rules complicate it.
 
 ## Phase 0: Groundwork (done)
@@ -67,10 +67,23 @@ Deliberately left out: creating the host bridge from the UI (it can cut off the 
 
 Deliberately left out: proxy ARP for single extra addresses on the provider's LAN, and masquerading only internet-bound traffic for routers that don't NAT a routed subnet. NAT covers the second case.
 
-## Phase 4: Live status and remote access
+## Phase 4: Live status and remote access (done)
 
-- Per-VM and per-rule health, drift detection against the applied revision, and certificate status.
-- Opt-in LAN or public access served through Caddy, with sign-in and TOTP two-factor authentication, strongly encouraged in the UI and docs. This needs wider `Host` and `Origin` checks in `app.py`.
+Live status (`kvmedge/health.py`, `GET /api/status`, cached for 20 seconds and polled every minute while the page is visible):
+- A VM answers when the neighbour table shows its own MAC at its address after a connection attempt; another MAC there means an address conflict. Shut-off VMs aren't probed.
+- TCP port forwards are checked against the VM's port directly; when the VM itself doesn't answer, its ports say so rather than blaming the VM's firewall. UDP is reported as not checkable.
+- Websites get a plain HTTP request to the VM (as Caddy sends it), and a verified TLS handshake through Caddy on the host with the hostname as SNI, reporting expiry, trust problems, a missing certificate, or a renewal that's overdue (less than a sixth of the lifetime left). Caddy's service state is checked while websites exist.
+- Drift: a new agent command, `drift`, plans the applied revision (upgraded if it predates newer fields) against the host. Any step means something changed outside KVM Edge, which the revision badge, the Overview, and Deployments show.
+
+Sign-in and remote access (`kvmedge/auth.py`, `kvmedge/qr.py`):
+- One account in `auth.json` (0600): scrypt password hash, TOTP secret (RFC 6238, one step of drift, no reuse of a step), and SHA-256 hashes of eight single-use recovery codes. Two-factor sign-in is required: the account is created only once its authenticator produces a valid code, a password alone never signs in, and it can be moved to a new phone but not turned off.
+- Sessions live only in memory, never on disk, so a restart signs everyone out: HttpOnly, SameSite=Strict, Secure over HTTPS, renewed on every privilege change, 5 minutes for a half-finished two-factor sign-in, 12 hours idle, 7 days at most. Failed sign-ins are throttled per client (5 per 15 minutes, using the address Caddy forwards) and overall (30).
+- Without an account, behaviour is unchanged: local Host only, no sign-in. With one, every API request needs a full session, through the tunnel too. Remote Hosts are accepted only when they match remote access in the saved or the applied revision, and only while an account with two-factor sign-in exists. Writes must carry the matching `Origin` (https for remote).
+- `access` in the configuration: `off`, `hostname` (Let's Encrypt), or `address` + `port` (Caddy's internal CA). The agent renders a Caddy site that proxies to the UI's port (`--ui-port`, from `/etc/default/kvm-edge`), so remote access goes through the same plan, apply, and confirm-or-roll-back as everything else.
+- The QR code for authenticator setup comes from a small standard-library encoder (byte mode, level M, versions 1 to 10), checked module for module against Project Nayuki's reference implementation, including mask choice.
+- `app.py --reset-sign-in` removes the account for anyone locked out.
+
+Deliberately left out: more than one account or roles, WebAuthn/passkeys, and HSTS (it would stop browsers from accepting Caddy's own certificate for LAN access).
 
 ## Phase 5: Extras
 

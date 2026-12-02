@@ -25,6 +25,7 @@ import time
 from .applier import ApplyFailed, Applier, Blocked, Desired
 from .host import Host, HostError
 from .model import InvalidConfig, fields, upgrade, validate
+from .renderers import DEFAULT_UI_PORT
 
 
 MAX_REQUEST = 4096
@@ -33,6 +34,7 @@ CONFIRM_SECONDS = 60
 COMMANDS = {
     "status": (),
     "plan": (),
+    "drift": (),
     "apply": ("revision",),
     "confirm": ("revision",),
     "rollback": (),
@@ -100,8 +102,10 @@ class AgentState:
 
 
 class Agent:
-    def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time):
+    def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
+                 ui_port=DEFAULT_UI_PORT):
         self.applier = applier
+        self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
         self.confirm_seconds = confirm_seconds
@@ -156,8 +160,21 @@ class Agent:
     def plan(self):
         with self.lock:
             saved = read_saved(self.state_dir)
-            plan = self.applier.plan(Desired.from_config(saved["config"]))
+            plan = self.applier.plan(Desired.from_config(saved["config"], self.ui_port))
             return {"revision": saved["revision"], **plan.describe()}
+
+    def drift(self):
+        """What would have to change for the host to match the applied revision again.
+
+        Anything listed was changed outside KVM Edge since that revision was applied.
+        """
+        with self.lock:
+            applied = self.state.data["applied"]
+            if not applied or self.state.data["pending"]:
+                return {"revision": None, "steps": []}
+            config = upgrade(deepcopy(applied["config"]))  # Applied before newer fields existed.
+            plan = self.applier.plan(Desired.from_config(config, self.ui_port))
+            return {"revision": applied["revision"], "steps": [step.describe() for step in plan.steps]}
 
     def apply(self, revision):
         with self.lock:
@@ -167,7 +184,7 @@ class Agent:
             if saved["revision"] != revision:
                 raise AgentError(f"Revision {revision} is no longer the latest (revision {saved['revision']} is). "
                                  "Review the changes again.")
-            desired = Desired.from_config(saved["config"])
+            desired = Desired.from_config(saved["config"], self.ui_port)
             try:
                 snapshot, steps = self.applier.apply(desired)
             except ApplyFailed as error:
@@ -301,13 +318,15 @@ def main():
     parser.add_argument("--confirm-seconds", type=int, default=CONFIRM_SECONDS)
     parser.add_argument("--caddyfile", default="/etc/caddy/Caddyfile")
     parser.add_argument("--config-dir", default="/etc/kvm-edge")
+    parser.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT,
+                        help="The UI's local port, which Caddy proxies to for remote access.")
     args = parser.parse_args()
 
     config_dir = Path(args.config_dir)
     host = Host(caddyfile=args.caddyfile, caddy_dir=config_dir / "caddy")
     applier = Applier(host, nft_path=str(config_dir / "kvmwebui.nft"),
                       caddy_path=str(config_dir / "caddy" / "kvm-edge.caddy"))
-    agent = Agent(applier, args.state_dir, args.agent_state, args.confirm_seconds)
+    agent = Agent(applier, args.state_dir, args.agent_state, args.confirm_seconds, ui_port=args.ui_port)
     agent.start()
     server = AgentServer(args.socket, agent, args.group)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())

@@ -1,6 +1,6 @@
 # KVM Edge
 
-KVM Edge is a web UI for KVM guest networking on a Debian host. It sets up a NAT, isolated, routed, or bridged network for your VMs, gives guests fixed addresses, forwards TCP and UDP ports to them, and serves many HTTPS websites from one public IP address. It checks your settings against what's actually on the host, shows exactly what will change, and applies it, with a confirmation step that rolls back automatically if a change locks you out. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
+KVM Edge is a web UI for KVM guest networking on a Debian host. It sets up a NAT, isolated, routed, or bridged network for your VMs, gives guests fixed addresses, forwards TCP and UDP ports to them, and serves many HTTPS websites from one public IP address. It checks your settings against what's actually on the host, shows exactly what will change, and applies it, with a confirmation step that rolls back automatically if a change locks you out. Afterwards it keeps checking that your VMs, port forwards, and websites answer, and tells you if someone changed the host behind its back. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
 
 ## Install
 
@@ -31,7 +31,7 @@ The UI listens on `127.0.0.1` only, and never on a network interface. **Reach it
 ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 admin@debian-host
 ```
 
-Then open `http://127.0.0.1:8080` on your workstation. Keep the tunnel as your normal way in. Optional LAN or public access with two-factor sign-in is planned, but it adds an exposed service to secure and maintain, so prefer the tunnel even once it exists.
+Then open `http://127.0.0.1:8080` on your workstation. Keep the tunnel as your normal way in. [Remote access](#sign-in-and-remote-access) lets you skip SSH, but it adds an exposed service to secure and maintain, so prefer the tunnel when it's enough.
 
 ### Without installing
 
@@ -45,9 +45,45 @@ Without the agent, the Deployments page offers the generated files as a download
 
 Run the checks with `python3 -m unittest -v`.
 
+## Sign-in and remote access
+
+Out of the box KVM Edge has no accounts: it only answers on `127.0.0.1`, so whoever can open the SSH tunnel can use it. Under **Remote access** you can add sign-in, and then reach KVM Edge from a browser without SSH.
+
+1. **Create an account,** through the tunnel. Two-factor sign-in is part of every account: after choosing a username and password, scan the QR code with an authenticator app on your phone (Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden, and so on) and enter the code it shows. The account only exists once that code works.
+2. **Save the eight recovery codes** somewhere safe, such as your password manager. Each one signs you in once if you don't have your phone. From now on, every visit needs your password and a code, including through the tunnel, which also keeps out other users of the host.
+3. **Choose how to reach it,** then save and apply as usual:
+   - **Public hostname**, such as `https://kvm.example.com`. Caddy gets a certificate from Let's Encrypt. Create a DNS `A` record pointing at this host (the page checks it), and make sure TCP 80 and 443 reach the host.
+   - **LAN address**, such as `https://192.168.1.5:8443`, for use inside your network only. Caddy uses a certificate from its own local authority, so browsers warn until you trust it: copy `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt` to your workstation and add it to the system's or browser's trusted certificates. Allow the port in the host's firewall if it has one.
+
+KVM Edge itself still listens only on `127.0.0.1`; Caddy proxies the hostname or address to it. Requests that arrive that way are refused until an account exists. Sign-in is rate-limited, and changing your password or moving to a new phone signs out every other browser. Sessions are kept only in the UI's memory, never on disk: they end after 12 hours without use (7 days at most), and restarting the UI signs everyone out. The account lives in `/var/lib/kvm-edge/auth.json`, readable only by the `kvm-edge` user; it's never part of a revision or a downloaded bundle.
+
+Applying a change that turns off or moves remote access cuts off a browser that's using it, before you can keep the change. The apply dialog warns you: keep it from the new address or through the SSH tunnel, or it rolls back by itself.
+
+**New phone?** Under Remote access, choose **Move to a new phone**; your old phone keeps working until the new one has produced a code. Two-factor sign-in can't be turned off.
+
+**Locked out?** If you lose your password, or your phone and your recovery codes, remove the account on the host and restart the UI:
+
+```sh
+sudo -u kvm-edge python3 /opt/kvm-edge/app.py --state-dir /var/lib/kvm-edge --reset-sign-in
+sudo systemctl restart kvm-edge-ui
+```
+
+KVM Edge then answers only through the tunnel again, without sign-in, until you create a new account. Remote access stays configured but refuses every request in the meantime.
+
+## Live status
+
+While you use KVM Edge, it checks every minute (or when you choose **Check now** on the Overview):
+
+- **VMs:** whether each one is running in libvirt and answers at its address with its own MAC, which also catches two machines using the same address.
+- **Port forwards:** whether the VM accepts connections on the forwarded TCP port. The check goes to the VM directly, because a host can't use its own port forwards; test from another machine to check the whole path. UDP can't be checked this way.
+- **Websites:** whether the VM's web server answers plain HTTP, the way Caddy reaches it, and the certificate Caddy presents for the hostname: valid, not trusted, missing, or due for renewal. It also notices when Caddy isn't running.
+- **Changes made outside KVM Edge:** the agent compares the host with the applied revision, for example after someone flushes the firewall or edits the libvirt network by hand. The revision badge and the Overview say so, and Deployments lists what differs; applying again puts it back.
+
+Problems show beside each VM, port forward, and website, and on the Overview under **Needs attention**. These checks run as the UI's unprivileged user and only open connections; they change nothing.
+
 ## What KVM Edge reads from the host
 
-To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, and routes), `ss -tuln` (listening ports), and `virsh -r -c qemu:///system` (libvirt networks and VMs through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver.
+To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, and `virsh -r -c qemu:///system` (libvirt networks and VMs through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver.
 
 ## Set up your network and VMs
 
@@ -146,7 +182,7 @@ When you choose **Apply**, the agent reads the latest saved revision from the UI
 |---|---|
 | Add, change, or remove a VM reservation | `virsh net-update … ip-dhcp-host --live --config`. The network keeps running. |
 | Port forwards, a VM's address, switching between NAT and routed, or a routed network's incoming connections | The `ip kvmwebui` nftables table is replaced atomically. Nothing else in the firewall is touched. |
-| Websites | `/etc/kvm-edge/caddy/kvm-edge.caddy` is rewritten, Caddy's whole configuration is validated, and Caddy is reloaded. |
+| Websites, or remote access | `/etc/kvm-edge/caddy/kvm-edge.caddy` is rewritten, Caddy's whole configuration is validated, and Caddy is reloaded. |
 | Network type, subnet, gateway, bridge, or the first reservation | The libvirt network is redefined and restarted. The plan names the running VMs affected and asks before applying. The agent reattaches their interfaces to the bridge afterwards; after a subnet change, guests must renew their DHCP lease. |
 
 The agent checks the generated firewall rules with `nft -c` before changing anything. It stops with an explanation if something would get in the way: Caddy missing while websites are configured, Caddy not importing KVM Edge's sites, a libvirt network of the same name that KVM Edge didn't create, or a bridged network whose host bridge doesn't exist. Isolated and bridged networks need no KVM Edge firewall rules, so switching to one removes the `ip kvmwebui` table.
