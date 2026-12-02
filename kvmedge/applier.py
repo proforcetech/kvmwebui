@@ -10,6 +10,7 @@ import ipaddress
 from typing import Callable
 
 from .host import host_element, parse_network
+from .model import TYPE_LABELS
 from .renderers import render
 
 
@@ -49,18 +50,30 @@ class Desired:
     network_active: bool = True
     forwards: int = 0
     routes: int = 0
+    # From the configuration, for wording only; a snapshot of the host leaves them empty.
+    kind: str = ""
+    inbound: str = ""
+    upstream_route: str = ""
 
     @classmethod
     def from_config(cls, config):
-        nat = config["network"]["type"] == "nat"
+        network = config["network"]
+        kind = network["type"]
+        route = ""
+        if kind == "routed":
+            via = network["ingressAddress"] or f"this host's address on {network['wanInterface']}"
+            route = f"{network['subnet']} via {via}"
         return cls(
-            network_name=config["network"]["name"],
+            network_name=network["name"],
             network=render(config, "network.xml"),
-            # Only NAT needs KVM Edge's firewall table; other types remove it.
-            firewall=render(config, "kvmwebui.nft") if nat else None,
+            # NAT and routed networks need KVM Edge's firewall table; other types remove it.
+            firewall=render(config, "kvmwebui.nft") if kind in ("nat", "routed") else None,
             proxy=render(config, "Caddyfile"),
             forwards=len(config["forwards"]),
             routes=len(config["routes"]),
+            kind=kind,
+            inbound=network["inbound"] if kind == "routed" else "",
+            upstream_route=route,
         )
 
     def to_dict(self):
@@ -98,13 +111,30 @@ def plural(count, word):
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
-def network_summary(shape):
+def network_summary(shape, kind=""):
     """How a parsed network structure reads to people, for step summaries."""
     if shape["forward"] == "bridge":
         return f"bridged to the LAN through host bridge {shape['bridge']}"
     subnet = ipaddress.IPv4Network(f"{shape['address']}/{shape['prefix']}", strict=False)
-    kind = "NAT" if shape["forward"] == "open" else "isolated" if shape["forward"] is None else shape["forward"]
-    return f"{kind}, on bridge {shape['bridge']} ({subnet})"
+    if shape["forward"] is None:
+        label = "isolated"
+    elif shape["forward"] == "open":
+        # NAT and routed look the same to libvirt; only KVM Edge's firewall differs.
+        label = TYPE_LABELS[kind] if kind in ("nat", "routed") else "NAT or routed"
+    else:
+        label = shape["forward"]
+    return f"{label}, on bridge {shape['bridge']} ({subnet})"
+
+
+def firewall_summary(desired):
+    forwards = plural(desired.forwards, "port forward") if desired.forwards else "no port forwards"
+    if desired.kind == "routed":
+        inbound = ("incoming connections allowed" if desired.inbound == "open"
+                   else "only replies and port forwards let in")
+        return f"Load firewall rules: routing for guests ({inbound}) and {forwards}"
+    if desired.kind == "nat":
+        return f"Load firewall rules: NAT for guests and {forwards}"
+    return "Load KVM Edge's previous firewall rules"
 
 
 class Applier:
@@ -134,6 +164,9 @@ class Applier:
         self.plan_firewall(desired, steps, blockers)
         self.plan_network(desired, steps, blockers, notes)
         self.plan_proxy(desired, steps, blockers)
+        if desired.upstream_route and any(step.component in ("firewall", "network") for step in steps):
+            notes.append(f"Outside traffic reaches these VMs, and their replies get back, only if your router "
+                         f"or provider routes {desired.upstream_route}.")
         return Plan(steps, blockers, notes)
 
     def plan_firewall(self, desired, steps, blockers):
@@ -150,9 +183,7 @@ class Applier:
         except Exception as error:  # noqa: BLE001 - any failure means the rules can't load.
             blockers.append(f"nftables rejected the generated rules: {error}")
             return
-        forwards = plural(desired.forwards, "port forward") if desired.forwards else "no port forwards"
-        summary = f"Load firewall rules: NAT for guests and {forwards}"
-        steps.append(Step("firewall", summary, lambda: self.load_firewall(desired.firewall)))
+        steps.append(Step("firewall", firewall_summary(desired), lambda: self.load_firewall(desired.firewall)))
 
     def load_firewall(self, ruleset):
         self.host.write_file(self.nft_path, ruleset)
@@ -185,7 +216,7 @@ class Applier:
                 blockers.append(f"{shape['bridge']} is a network interface, not a bridge. VMs can only join "
                                 "a bridge. Create one that contains it (see \"Bridged networks\" in the README).")
         if have is None:
-            steps.append(Step("network", f"Create network {name}: {network_summary(shape)}",
+            steps.append(Step("network", f"Create network {name}: {network_summary(shape, desired.kind)}",
                               lambda: self.create_network(desired)))
             return
 

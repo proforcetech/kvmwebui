@@ -55,7 +55,7 @@ class ValidationTests(unittest.TestCase):
 
     def test_unknown_type_is_rejected_at_the_field(self):
         config = example_config()
-        config["network"]["type"] = "routed"
+        config["network"]["type"] = "macvtap"
         self.assertIn("Choose a network type", errors(config)[("network", "type")])
 
     def test_port_forwards_need_nat(self):

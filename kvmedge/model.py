@@ -8,10 +8,14 @@ import ipaddress
 import re
 
 
-NETWORK_TYPES = ("nat", "isolated", "bridged")
-TYPE_LABELS = {"nat": "NAT", "isolated": "isolated", "bridged": "bridged to the LAN"}
+NETWORK_TYPES = ("nat", "isolated", "routed", "bridged")
+TYPE_LABELS = {"nat": "NAT", "isolated": "isolated", "routed": "routed", "bridged": "bridged to the LAN"}
+# Which unsolicited incoming connections a routed network lets through to its VMs.
+INBOUND = ("open", "closed")
+INBOUND_LABELS = {"open": "allowed", "closed": "only replies and port forwards"}
 NETWORK_DEFAULTS = {
     "type": "nat",
+    "inbound": "open",
     "name": "kvm-edge",
     "bridge": "virbr-kvm",
     "subnet": "192.168.120.0/24",
@@ -84,7 +88,8 @@ def port(value, label):
     return value
 
 
-def subnet_value(value, bridged=False):
+def subnet_value(value, kind="nat"):
+    bridged = kind == "bridged"
     example = "192.168.1.0/24" if bridged else "192.168.120.0/24"
     try:
         if not isinstance(value, str) or "/" not in value:
@@ -94,12 +99,18 @@ def subnet_value(value, bridged=False):
             raise ValueError
     except ValueError as error:
         raise InvalidConfig(f"Enter a subnet in IPv4 CIDR notation, such as {example}.") from error
+    first = subnet.network_address
+    unicast = not (first.is_loopback or first.is_multicast or first.is_link_local
+                   or first.is_reserved or first.is_unspecified)
     if bridged:
         # The LAN is whatever it is: often private, sometimes a provider's public block.
-        first = subnet.network_address
-        if (not 8 <= subnet.prefixlen <= 30 or first.is_loopback or first.is_multicast
-                or first.is_link_local or first.is_reserved or first.is_unspecified):
+        if not 8 <= subnet.prefixlen <= 30 or not unicast:
             raise InvalidConfig("Enter the LAN's IPv4 subnet with a /8 to /30 prefix, such as 192.168.1.0/24.")
+    elif kind == "routed":
+        # Often a provider's extra public block, such as a /29 routed to this host.
+        if not 16 <= subnet.prefixlen <= 30 or not unicast:
+            raise InvalidConfig("Use a unicast IPv4 subnet with a /16 to /30 prefix, "
+                                "such as 192.168.120.0/24 or a block your provider routes to this host.")
     elif not 16 <= subnet.prefixlen <= 30 or not any(subnet.subnet_of(block) for block in PRIVATE_SUBNETS):
         raise InvalidConfig("Use a private IPv4 subnet with a /16 to /30 prefix.")
     return subnet
@@ -146,6 +157,7 @@ def upgrade(config):
     if isinstance(config, dict) and isinstance(config.get("network"), dict):
         config["network"].setdefault("publicAddress", "")
         config["network"].setdefault("type", "nat")
+        config["network"].setdefault("inbound", "open")
     return config
 
 
@@ -171,6 +183,7 @@ def validate(data):
     at = lambda field: ("network", None, field)  # noqa: E731
     kind = problems.check(at("type"), choice, network["type"], NETWORK_TYPES, "network type")
     bridged = kind == "bridged"
+    problems.check(at("inbound"), choice, network["inbound"], INBOUND, "setting for incoming connections")
     problems.check(at("name"), match, network["name"], NETWORK_NAME, "libvirt network name")
     bridge = problems.check(at("bridge"), match, network["bridge"], INTERFACE, "bridge interface")
     wan = problems.check(at("wanInterface"), match, network["wanInterface"], INTERFACE, "ingress interface")
@@ -181,7 +194,7 @@ def validate(data):
         if value == "lo":
             problems.add("Choose a non-loopback interface.", *at(field))
 
-    subnet = problems.check(at("subnet"), subnet_value, network["subnet"], bridged)
+    subnet = problems.check(at("subnet"), subnet_value, network["subnet"], kind)
     gateway = None
     if bridged:
         # The LAN's router is the guests' gateway; KVM Edge doesn't use this value.
@@ -206,8 +219,8 @@ def validate(data):
         count = len(data["forwards"])
         reason = ("VMs on an isolated network can't be reached from outside" if kind == "isolated"
                   else "VMs on a bridged network are on your LAN, so forward ports on your router instead")
-        problems.add(f"Port forwards need a NAT network: {reason}. Remove the {count} port "
-                     f"forward{'s' if count != 1 else ''} first, or keep NAT.", *at("type"))
+        problems.add(f"Port forwards need a NAT or routed network: {reason}. Remove the {count} port "
+                     f"forward{'s' if count != 1 else ''} first, or choose NAT or routed.", *at("type"))
     if (data["forwards"] or data["routes"]) and network["ingressAddress"] == "":
         problems.add("Set the ingress IPv4 address in Network settings before adding traffic rules.",
                      *at("ingressAddress"))
@@ -312,7 +325,7 @@ def describe(section, entry, config):
 
 
 NETWORK_LABELS = {
-    "type": "type", "name": "network name", "bridge": "bridge", "subnet": "subnet", "gateway": "gateway",
+    "type": "type", "inbound": "incoming connections", "name": "network name", "bridge": "bridge", "subnet": "subnet", "gateway": "gateway",
     "wanInterface": "ingress interface", "ingressAddress": "ingress address",
     "publicAddress": "public address",
 }
@@ -327,6 +340,10 @@ def changes(before, after):
         old, new = before["network"].get(key, ""), after["network"].get(key, "")
         if key == "type":
             old, new = TYPE_LABELS.get(old or "nat", old), TYPE_LABELS.get(new, new)
+        elif key == "inbound":
+            if after["network"].get("type") != "routed":
+                continue  # Only a routed network lets unsolicited connections in.
+            old, new = INBOUND_LABELS.get(old or "open", old), INBOUND_LABELS.get(new, new)
         elif key == "gateway" and after["network"].get("type") == "bridged":
             continue  # Not used on a bridged network.
         if old != new:

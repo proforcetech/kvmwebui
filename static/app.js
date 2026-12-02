@@ -7,7 +7,7 @@ import {
 } from "./net.js";
 import {
   deployPage, field, forwardsPage, guestsPage, networkPage, networkType, overview, pages, problemLabel, routesPage,
-  selectField, setupPage,
+  selectField, setupPage, upstreamVia,
 } from "./views.js";
 
 const $ = selector => document.querySelector(selector);
@@ -446,6 +446,7 @@ function networkDraft(form) {
   const network = {};
   for (const key of Object.keys(store.saved.config.network)) network[key] = value(form, key);
   network.type = form.querySelector('[name="type"]:checked')?.value || "nat";
+  network.inbound = form.querySelector('[name="inbound"]:checked')?.value || "open";
   const guests = store.saved.config.guests.map(guest => {
     const input = form.querySelector(`[name="guest-ip-${guest.id}"]`);
     return input ? { ...guest, ip: input.value.trim() } : guest;
@@ -518,8 +519,11 @@ function switchType(form, type) {
       }
     }
     if (after === "lan") form.querySelector("details")?.setAttribute("open", "");
-    for (const name of names) pageValidator?.schedule(name);
   }
+  // Which subnets and bridges are allowed depends on the type, so check them again.
+  for (const name of ["bridge", "subnet", "gateway"]) pageValidator?.schedule(name);
+  // A routed subnet is often a block from a provider, so show where to enter it.
+  if (type === "routed") form.querySelector("details")?.setAttribute("open", "");
   refreshSummary(form);
   updateReaddress(form);
   pageValidator?.schedule("type");
@@ -585,12 +589,20 @@ function followBridge(form, bridgeInput) {
   }
 }
 
-// The setup page's collapsed summary of the network's name, bridge, and subnet.
+// The setup page's collapsed summary of the network's name, bridge, and subnet,
+// and the upstream route a routed network needs.
 function refreshSummary(form) {
   const codes = form.querySelectorAll("details summary code");
   ["name", "bridge", "subnet"].forEach((name, index) => {
     if (codes[index]) codes[index].textContent = value(form, name);
   });
+  const route = form.querySelector(".route-hint");
+  if (route) {
+    route.querySelector('[data-route="subnet"]').textContent = value(form, "subnet") || "the guest subnet";
+    route.querySelector('[data-route="via"]').textContent = upstreamVia({
+      ingressAddress: value(form, "ingressAddress"), wanInterface: value(form, "wanInterface") || "its ingress interface",
+    });
+  }
 }
 
 // ---------- dialogs
@@ -646,7 +658,8 @@ function vmDialog(id) {
   const note = bridged
     ? `In the VM's settings, attach this network interface to <code>${esc(config.network.name)}</code>. It joins your LAN through <code>${esc(config.network.bridge)}</code>.`
     : `In the VM's settings, attach this network interface to <code>${esc(config.network.name)}</code>
-      and set the guest operating system to use DHCP.${type === "isolated" ? " The VM won't have internet access." : ""}`;
+      and set the guest operating system to use DHCP.${type === "isolated" ? " The VM won't have internet access."
+        : type === "routed" ? " Outside hosts reach it directly at this address." : ""}`;
   const picker = candidates.length ? selectField({
     scope: "vm", name: "libvirt", label: "Pick a VM from libvirt", wide: true, value: "",
     options: [["", "Choose a VM, or fill in the fields below"], ...candidates.map((nic, index) => [String(index),
@@ -734,8 +747,8 @@ function canExpose() {
 
 function exposeDialog(context = {}) {
   if (!canExpose()) return;
-  if (networkType() !== "nat") {
-    // Without NAT, websites are the only way in from outside.
+  if (!["nat", "routed"].includes(networkType())) {
+    // Without NAT or routing, websites are the only way in from outside.
     exposeForm({ guestId: context.guestId, service: "web" });
     return;
   }
@@ -876,8 +889,10 @@ async function refreshHostPreservingForm() {
       if (input) input.value = values[name];
     }
   };
-  const names = Object.keys(values).filter(name => name !== "type");
+  const names = Object.keys(values).filter(name => name !== "type" && name !== "inbound");
   restore(names.filter(name => !name.startsWith("guest-ip-")));
+  const inbound = values.inbound && next?.querySelector(`[name="inbound"][value="${CSS.escape(values.inbound)}"]`);
+  if (inbound) inbound.checked = true;
   if (next && values.type) {
     showType(next, values.type);
     refreshSummary(next);
@@ -894,6 +909,7 @@ function useDetected() {
   if (!form || !route) return;
   form.querySelector('[name="wanInterface"]').value = route.interface;
   if (route.address) form.querySelector('[name="ingressAddress"]').value = route.address;
+  refreshSummary(form);
   pageValidator?.schedule("wanInterface");
   pageValidator?.schedule("ingressAddress");
 }
