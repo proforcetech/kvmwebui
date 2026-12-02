@@ -23,10 +23,11 @@ def libvirt_xml(data):
         ET.SubElement(root, "forward", mode="bridge")
         ET.SubElement(root, "bridge", name=network["bridge"])
     else:
-        # NAT uses "open" so libvirt adds no firewall rules and KVM Edge's own
-        # table decides. Isolated has no <forward>, and libvirt itself blocks
-        # traffic between the guests and anything but this host.
-        if kind == "nat":
+        # NAT and routed use "open" so libvirt adds no firewall rules and KVM
+        # Edge's own table decides; switching between them only swaps that
+        # table. Isolated has no <forward>, and libvirt itself blocks traffic
+        # between the guests and anything but this host.
+        if kind in ("nat", "routed"):
             ET.SubElement(root, "forward", mode="open")
         ET.SubElement(root, "bridge", name=network["bridge"], stp="on", delay="0")
         subnet = ipaddress.IPv4Network(network["subnet"])
@@ -41,13 +42,14 @@ def libvirt_xml(data):
 
 def nftables(data):
     network = data["network"]
-    if network["type"] != "nat":
+    if network["type"] not in ("nat", "routed"):
         return (
             f"# A {TYPE_LABELS[network['type']]} network needs no rules from KVM Edge.\n"
             "# Loading this file with nft -f removes KVM Edge's table if it exists.\n"
             "add table ip kvmwebui\n"
             "delete table ip kvmwebui\n"
         )
+    routed = network["type"] == "routed"
     wan, bridge = network["wanInterface"], network["bridge"]
     subnet, ingress = network["subnet"], network["ingressAddress"]
     guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
@@ -64,6 +66,20 @@ def nftables(data):
             f'ct status dnat ct original ip daddr {ingress} ct original proto-dst {external} accept\n'
         )
 
+    if routed:
+        # Guests keep their own addresses, so nothing is masqueraded. Outside
+        # hosts reach them directly once the upstream router sends the subnet here.
+        inbound = (f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} accept\n'
+                   if network["inbound"] == "open" else "")
+        postrouting = ""
+    else:
+        inbound = ""
+        postrouting = (
+            "  chain postrouting {\n"
+            "    type nat hook postrouting priority srcnat; policy accept;\n"
+            f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} masquerade\n'
+            "  }\n"
+        )
     return (
         "# Replace only the table owned by KVM Edge. Load with nft -f.\n"
         "add table ip kvmwebui\n"
@@ -78,15 +94,13 @@ def nftables(data):
         f'    iifname "{bridge}" ip saddr != {subnet} drop\n'
         f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} ct state {{ new, established, related }} accept\n'
         f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} ct state {{ established, related }} accept\n'
+        + inbound
         + "".join(allowed)
         + f'    iifname "{bridge}" drop\n'
         f'    oifname "{bridge}" drop\n'
         "  }\n"
-        "  chain postrouting {\n"
-        "    type nat hook postrouting priority srcnat; policy accept;\n"
-        f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} masquerade\n'
-        "  }\n"
-        "}\n"
+        + postrouting
+        + "}\n"
     )
 
 

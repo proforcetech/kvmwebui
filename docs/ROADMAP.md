@@ -7,7 +7,7 @@ The goal is the most user-friendly way to manage a KVM host's guest networking, 
 - **Apply changes directly.** A small root agent will apply configuration on the host, so routine changes need no exported files. The export bundle stays available as an advanced fallback.
 - **Python standard library only.** No pip dependencies, so installation stays a checkout or a package.
 - **SSH tunnel first.** Documentation recommends the SSH tunnel as the normal way to reach the UI, because it exposes no port. LAN or public access will be an opt-in mode that supports two-factor sign-in (TOTP), and the docs strongly encourage enabling it.
-- **Network types:** NAT, isolated, and bridged first (done in Phase 3); routed later. Adopting an existing libvirt NAT network comes after that, because libvirt's own firewall rules complicate it.
+- **Network types:** NAT, isolated, and bridged first (done in Phase 3), then routed (done in Phase 3b). Adopting an existing libvirt NAT network comes after that, because libvirt's own firewall rules complicate it.
 
 ## Phase 0: Groundwork (done)
 
@@ -57,9 +57,15 @@ Changes from the original plan:
 
 Deliberately left out: creating the host bridge from the UI (it can cut off the session and depends on the host's network manager), and macvtap, which hides the host from its guests and so would break websites.
 
-## Phase 3b: Routed networks
+## Phase 3b: Routed networks (done)
 
-Routed networks, with the upstream static route shown in the UI.
+- `network.type` can be `routed`. Its subnet may be private or public (any unicast /16 to /30), for a provider's extra block, and the gateway, DHCP reservations, and ingress rules work as on NAT.
+- The libvirt XML is the same as NAT's (`<forward mode='open'/>`), so libvirt adds no rules. KVM Edge's table forwards the subnet without masquerading, and switching between NAT and routed only replaces that table, with no network restart.
+- `network.inbound` (`open` by default, or `closed`) decides whether outside hosts can start connections to VMs at their own addresses, or only replies and port forwards get in. Port forwards work on routed networks.
+- Network settings, first-run setup, and the Overview show the upstream route the router or provider needs (`subnet → ingress address`), updated as you type. The Deployments page shows plan notes, starting with that route reminder whenever an apply touches a routed network's firewall or definition.
+- Changing the type re-checks the bridge, subnet, and gateway, so a subnet that's fine for routed but not for NAT is flagged straight away.
+
+Deliberately left out: proxy ARP for single extra addresses on the provider's LAN, and masquerading only internet-bound traffic for routers that don't NAT a routed subnet. NAT covers the second case.
 
 ## Phase 4: Live status and remote access
 

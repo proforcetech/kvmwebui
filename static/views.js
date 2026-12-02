@@ -21,6 +21,10 @@ export const NETWORK_TYPES = {
     label: "Isolated", icon: "◇",
     detail: "VMs reach only this host and each other, with no internet access. Websites still work through Caddy.",
   },
+  routed: {
+    label: "Routed", icon: "↗",
+    detail: "VMs keep their own addresses and are reached directly, without NAT. Your router or provider routes the subnet to this host.",
+  },
   bridged: {
     label: "Bridged to LAN", icon: "≡",
     detail: "VMs join your LAN and get addresses from your router. Needs a bridge on this host, such as br0.",
@@ -31,12 +35,18 @@ export function networkType() {
   return store.saved.config.network.type || "nat";
 }
 
+// Where the upstream router must send a routed network's subnet.
+export function upstreamVia(network) {
+  return network.ingressAddress || `this host's address on ${network.wanInterface}`;
+}
+
 function files() {
   const type = networkType();
   return {
     "network.xml": ["libvirt", type === "bridged" ? "Virtual network on the host bridge"
       : "Virtual network and DHCP reservations"],
     "kvmwebui.nft": ["nftables", type === "nat" ? "IPv4 masquerading and port forwarding"
+      : type === "routed" ? "Forwarding for the routed subnet, and port forwarding"
       : `Not needed for ${type === "bridged" ? "a bridged" : "an isolated"} network; loading it removes KVM Edge's rules`],
     "Caddyfile": ["Caddy", "Hostname routes and automatic HTTPS"],
   };
@@ -207,6 +217,8 @@ export function overview() {
           <div><dt>Ingress IPv4</dt><dd>${network.ingressAddress ? `<code>${esc(network.ingressAddress)}</code>` : '<span class="badge warning">Not set</span>'}</dd></div>
           <div><dt>DNS records point to</dt><dd>${dnsTarget ? `<code>${esc(dnsTarget)}</code>` : "—"}</dd></div>
           <div><dt>Guest gateway</dt><dd>${type === "bridged" ? "Your LAN's router" : `<code>${esc(network.gateway)}</code>`}</dd></div>
+          ${type === "routed" ? `<div><dt>Upstream route</dt><dd><code>${esc(network.subnet)}</code> → <code>${esc(upstreamVia(network))}</code></dd></div>
+          <div><dt>Incoming connections</dt><dd>${network.inbound === "closed" ? "Only replies and port forwards" : "Allowed"}</dd></div>` : ""}
         </dl>
         <div class="panel-foot"><a href="#network">Edit ingress <span aria-hidden="true">→</span></a></div>
       </section>
@@ -264,6 +276,7 @@ export function guestsPage() {
   const description = {
     nat: "Each VM gets a fixed address. Expose its services as ports or websites.",
     isolated: "Each VM gets a fixed address on the isolated network. Expose its web servers as websites.",
+    routed: "Each VM gets a fixed address that outside hosts reach directly. Expose its services as ports or websites.",
     bridged: "Record each VM's LAN address so its websites can reach it. Your router hands out the addresses.",
   }[networkType()];
   return `${heading("Virtual machines", description, guests.length ? add : "")}
@@ -275,9 +288,9 @@ export function guestsPage() {
 export function forwardsPage() {
   const { forwards } = store.saved.config;
   const type = networkType();
-  if (type !== "nat") {
+  if (type !== "nat" && type !== "routed") {
     return `${heading("Port forwarding", "Send outside TCP or UDP connections on a host port to a VM.")}
-      <section class="panel">${emptyState("⇄", "Port forwarding needs a NAT network", type === "bridged"
+      <section class="panel">${emptyState("⇄", "Port forwarding needs a NAT or routed network", type === "bridged"
         ? "Your VMs are on the LAN directly, with their own addresses. Forward ports to them on your router instead."
         : "VMs on an isolated network can't be reached from outside. Websites still work through Caddy.",
       '<a class="button" href="#network">Change the network type</a>')}</section>`;
@@ -291,8 +304,12 @@ export function forwardsPage() {
       ${inlineWarnings("forwards", rule.id)}</td>
     ${rowActions("forwards", rule.id)}
   </tr>`).join("");
+  const routed = type !== "routed" ? ""
+    : store.saved.config.network.inbound === "closed"
+      ? `<div class="callout">Only replies and port forwards reach VMs on this routed network. To let outside hosts connect to VMs at their own addresses, allow incoming connections in <a href="#network">Network settings</a>.</div>`
+      : `<div class="callout">VMs on this routed network are also reachable directly at their own addresses. A port forward is only needed to reach a VM through this host's address.</div>`;
   return `${heading("Port forwarding", "Send outside TCP or UDP connections on a host port to a VM.", add)}
-    <section class="panel">${table(["Protocol", "Outside port", "Virtual machine", "VM port"], rows,
+    ${routed}<section class="panel">${table(["Protocol", "Outside port", "Virtual machine", "VM port"], rows,
       emptyState("⇄", "No port forwards yet", "Forward a port for SSH, game servers, VPNs, or anything that isn't a website.", add))}</section>`;
 }
 
@@ -336,21 +353,42 @@ function interfaceLists(host) {
     + datalist("addresses", interfaces.flatMap(item => item.addresses.map(address => address.split("/")[0])));
 }
 
-function typeChoice(scope, value) {
-  return `<fieldset class="type-choice wide" data-field="type">
-    <legend>Network type</legend>
-    <div class="type-options">${Object.entries(NETWORK_TYPES).map(([type, info]) => `<label class="type-option">
-      <input type="radio" name="type" value="${type}"${type === value ? " checked" : ""} id="f-${scope}-type-${type}">
+// A set of radio cards. `only` limits it to some network types.
+function cardChoice({ scope, name, legend, options, value, only = "", extra = "" }) {
+  return `<fieldset class="type-choice wide${extra}" data-field="${name}"${only ? ` data-only="${only}"` : ""}>
+    <legend>${legend}</legend>
+    <div class="type-options">${Object.entries(options).map(([key, info]) => `<label class="type-option">
+      <input type="radio" name="${name}" value="${key}"${key === value ? " checked" : ""} id="f-${scope}-${name}-${key}">
       <span class="tile-icon" aria-hidden="true">${info.icon}</span>
       <strong>${info.label}</strong><small>${info.detail}</small>
     </label>`).join("")}</div>
-    <small class="field-msg" id="f-${scope}-type-msg" hidden></small>
+    <small class="field-msg" id="f-${scope}-${name}-msg" hidden></small>
   </fieldset>`;
 }
 
+const INBOUND = {
+  open: {
+    label: "Allow", icon: "✓",
+    detail: "Anyone who can reach the subnet can connect to the VMs. Protect each VM with its own firewall.",
+  },
+  closed: {
+    label: "Only replies and port forwards", icon: "⊘",
+    detail: "VMs can connect out, but nothing outside can start a connection to them except through port forwards.",
+  },
+};
+
 // Text that differs by network type; CSS shows the part matching the form's data-type.
-function byType(lan, own) {
-  return `<span data-only="bridged">${lan}</span><span data-only="nat isolated">${own}</span>`;
+function byType(lan, own, routed = own) {
+  return `<span data-only="bridged">${lan}</span><span data-only="nat isolated">${own}</span><span data-only="routed">${routed}</span>`;
+}
+
+// What the upstream router needs for a routed network. app.js keeps the values current.
+function routeHint(network) {
+  return `<div class="callout route-hint" data-only="routed">
+    <strong>Route on your router:</strong> send <code data-route="subnet">${esc(network.subnet)}</code> to this host at
+    <code data-route="via">${esc(upstreamVia(network))}</code>. On a home router this is a static route; a hosting provider
+    sets it up when it assigns you the block. Without it, the VMs can't be reached and their replies get lost.
+  </div>`;
 }
 
 function bridgeHint(host) {
@@ -372,16 +410,21 @@ export function networkFields(scope, network, host = store.host) {
         hint: "The address on that interface. Behind a home router, this is the host's LAN address." })}
       ${field({ scope, name: "publicAddress", label: "Public IPv4 address", value: network.publicAddress, optional: true, wide: true,
         hint: "Only if a router forwards to this host from a different public address. Used to check your DNS records." })}`,
-    type: typeChoice(scope, network.type || "nat"),
+    type: cardChoice({ scope, name: "type", legend: "Network type", options: NETWORK_TYPES, value: network.type || "nat",
+      extra: " network-types" }),
+    inbound: cardChoice({ scope, name: "inbound", legend: "Incoming connections to VMs", options: INBOUND,
+      value: network.inbound || "open", only: "routed" }),
+    route: routeHint(network),
     guest: `
       ${field({ scope, name: "name", label: "libvirt network name", value: network.name })}
       ${field({ scope, name: "bridge", label: byType("Host bridge", "Bridge interface"), value: network.bridge,
         list: network.type === "bridged" ? "bridges" : "", hint: bridgeHint(host) })}
       ${field({ scope, name: "subnet", label: byType("LAN subnet", "Guest subnet"), value: network.subnet,
         placeholder: network.type === "bridged" ? "192.168.1.0/24" : "192.168.120.0/24",
-        hint: byType("The subnet your router uses. VM addresses must be inside it.", "Private addresses for your VMs.") })}
+        hint: byType("The subnet your router uses. VM addresses must be inside it.", "Private addresses for your VMs.",
+          "Addresses for your VMs: a private subnet, or a block your provider routes to this host.") })}
       ${field({ scope, name: "gateway", label: "Guest gateway", value: network.gateway, placeholder: "192.168.120.1",
-        hint: "The host's address on the guest network.", only: "nat isolated" })}`,
+        hint: "The host's address on the guest network.", only: "nat isolated routed" })}`,
   };
 }
 
@@ -401,7 +444,8 @@ export function networkPage() {
       </section>
       <section>
         <h2>Guest network</h2>
-        <div class="form-grid">${parts.type}${parts.guest}</div>
+        <div class="form-grid">${parts.type}${parts.inbound}${parts.guest}</div>
+        ${parts.route}
         <div id="readdress" class="readdress" hidden>
           <h3>New addresses for your VMs</h3>
           <p class="section-note"></p>
@@ -431,16 +475,18 @@ export function setupPage() {
       </section>
       <section>
         <h2><span class="step" aria-hidden="true">2</span>Network for your VMs</h2>
-        <div class="form-grid">${parts.type}</div>
+        <div class="form-grid">${parts.type}${parts.inbound}</div>
         <p class="section-note">
           <span data-only="nat">VMs get private addresses on a new libvirt network. KVM Edge handles NAT so they can reach the internet${detected ? ", and the subnet below doesn't overlap anything already on this host" : ""}.</span>
           <span data-only="isolated">VMs get private addresses on a new libvirt network that has no route to the internet${detected ? ". The subnet below doesn't overlap anything already on this host" : ""}.</span>
+          <span data-only="routed">VMs get their own addresses on a new libvirt network, routed through this host without NAT. Change the subnet below if your provider gave you a block.</span>
           <span data-only="bridged">VMs join the host bridge below and get LAN addresses from your router. Check the bridge and subnet.</span>
         </p>
-        <details${detected && network.type !== "bridged" ? "" : " open"}>
+        <details${detected && ["nat", "isolated"].includes(network.type || "nat") ? "" : " open"}>
           <summary><code>${esc(network.name)}</code> · <code>${esc(network.bridge)}</code> · <code>${esc(network.subnet)}</code> <span>Change</span></summary>
           <div class="form-grid">${parts.guest}</div>
         </details>
+        ${parts.route}
       </section>
       <div class="form-error" role="alert" hidden></div>
       <div class="config-actions"><button class="button primary" type="submit">Save and continue <span aria-hidden="true">→</span></button></div>
@@ -496,7 +542,7 @@ function planBody() {
   }
   if (deploy.planError) return `<div class="callout bad">${esc(deploy.planError)}</div>`;
   if (!deploy.plan) return '<p class="state-line muted">Checking the host…</p>';
-  const { steps, blockers } = deploy.plan;
+  const { steps, blockers, notes = [] } = deploy.plan;
   const upToDate = applied?.revision === revision;
   if (!steps.length && upToDate) {
     return `<p class="all-good"><span aria-hidden="true">✓</span> The host matches revision ${revision}.</p>`;
@@ -509,6 +555,7 @@ function planBody() {
   return `${summary}
     ${steps.length ? `<h3>What happens on the host</h3>${stepList(steps)}`
       : `<p class="state-line">The host already matches. Applying records revision ${revision} as applied.</p>`}
+    ${notes.length && steps.length ? notes.map(note => `<div class="callout">${esc(note)}</div>`).join("") : ""}
     ${blockers.length ? `<div class="callout bad"><strong>Fix ${blockers.length === 1 ? "this" : "these"} first:</strong>
       <ul>${blockers.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
     <div class="apply-actions">
