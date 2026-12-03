@@ -1,7 +1,7 @@
 // Page rendering. Every value from the configuration or host passes through esc().
 
 import { esc, guestById, store } from "./api.js";
-import { serviceName } from "./net.js";
+import { serviceName, wwwAlias } from "./net.js";
 
 export const pages = {
   overview: "Overview",
@@ -94,6 +94,16 @@ export function selectField({ scope, name, label, options, value, wide = false, 
   </div>`;
 }
 
+export function checkField({ scope, name, label, checked = false, hint = "", only = "" }) {
+  const id = `f-${scope}-${name}`;
+  return `<div class="field check wide" data-field="${name}"${only ? ` data-only="${only}"` : ""}>
+    <label for="${id}"><input id="${id}" name="${name}" type="checkbox"${checked ? " checked" : ""}
+      aria-describedby="${id}-hint ${id}-msg"><span>${label}</span></label>
+    ${hint ? `<small class="hint" id="${id}-hint">${hint}</small>` : ""}
+    <small class="field-msg" id="${id}-msg" hidden></small>
+  </div>`;
+}
+
 export function datalist(id, values) {
   return `<datalist id="${id}">${[...new Set(values)].map(value => `<option value="${esc(value)}"></option>`).join("")}</datalist>`;
 }
@@ -156,6 +166,22 @@ function routeNotes(route) {
   return result ? liveNote(result.upstream) + liveNote(result.certificate) : "";
 }
 
+// The redirect name a website also answers on, if it has one.
+function routeAlias(route) {
+  return route.redirectWww ? wwwAlias(route.domain) : null;
+}
+
+// What's set beyond the hostname and port, as small tags.
+function routeOptions(route) {
+  const alias = routeAlias(route);
+  const tags = [
+    alias && `<span class="option-tag">Redirects from ${esc(alias)} ${dnsBadge(alias)}</span>`,
+    route.basicAuth && `<span class="option-tag" title="Visitors sign in as ${esc(route.basicAuth.username)}">Password</span>`,
+    route.upstreamHttps && '<span class="option-tag" title="Caddy connects to the VM over HTTPS">HTTPS to the VM</span>',
+  ].filter(Boolean);
+  return tags.length ? `<span class="option-tags">${tags.join("")}</span>` : "";
+}
+
 export function drift() {
   const result = store.status?.drift;
   return result?.steps.length && result.revision === store.deploy?.applied?.revision ? result : null;
@@ -193,9 +219,9 @@ function attentionItems() {
     text: item.message, label: problemLabel(item),
     href: item.section === "network" ? "#network" : `#${item.section}`,
   }));
-  for (const route of config.routes) {
-    const result = store.dns[route.domain];
-    if (result && result.status !== "ok") items.push({ text: result.message, label: route.domain, href: "#routes" });
+  for (const name of config.routes.flatMap(route => [route.domain, routeAlias(route)]).filter(Boolean)) {
+    const result = store.dns[name];
+    if (result && result.status !== "ok") items.push({ text: result.message, label: name, href: "#routes" });
   }
   const status = store.status;
   if (status) {
@@ -295,7 +321,7 @@ function serviceList(guest) {
   return `<ul class="services">
     ${routes.map(route => `<li>
       <span class="pill web">HTTPS</span>
-      <span class="service-main"><strong>${esc(route.domain)}</strong> → port ${esc(route.targetPort)}</span>
+      <span class="service-main"><strong>${esc(route.domain)}</strong> → port ${esc(route.targetPort)}${routeOptions(route)}</span>
       ${dnsBadge(route.domain)}${liveBadge(live("routes", route.id)?.certificate)}
       <span class="service-actions">
         <button class="text-button" type="button" data-action="edit-rule" data-kind="routes" data-id="${esc(route.id)}">Edit</button>
@@ -384,7 +410,7 @@ export function routesPage() {
   const rows = routes.map(route => {
     const result = store.dns[route.domain];
     return `<tr>
-      <td><strong>${esc(route.domain)}</strong>${inlineWarnings("routes", route.id)}${routeNotes(route)}</td>
+      <td><strong>${esc(route.domain)}</strong>${routeOptions(route)}${inlineWarnings("routes", route.id)}${routeNotes(route)}</td>
       <td>${guestName(route.guestId)}</td>
       <td><code>${esc(route.targetPort)}</code></td>
       <td>${dnsBadge(route.domain)}${result && result.status !== "ok" ? `<small class="dns-detail">${esc(result.message)}</small>` : ""}</td>
@@ -396,7 +422,7 @@ export function routesPage() {
       `${routes.length ? button("Check DNS again", "dns-refresh") : ""}${add}`)}
     ${target ? `<div class="callout"><strong>DNS:</strong> create an <code>A</code> record for each hostname pointing to
       <code>${esc(target)}</code>. ${network.publicAddress ? "" : "If a router forwards traffic to this host from a different public address, enter it in <a href=\"#network\">Network settings</a>."}</div>` : ""}
-    <section class="panel">${table(["Hostname", "Virtual machine", "VM HTTP port", "DNS", "HTTPS"], rows,
+    <section class="panel">${table(["Hostname", "Virtual machine", "VM port", "DNS", "HTTPS"], rows,
       emptyState("◎", "No websites yet", "Give a VM's web server its own hostname. Many hostnames can share this host's ports 80 and 443.", add))}</section>`;
 }
 

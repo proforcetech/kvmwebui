@@ -4,8 +4,9 @@ Everything here runs unprivileged in the UI process. A VM counts as answering
 when the host's neighbour table shows its MAC at its address after a connection
 attempt. Port forwards are checked by connecting to the VM's port directly,
 because the host can't send traffic through its own port forwards. Websites are
-checked twice: the VM's web server over plain HTTP, the way Caddy reaches it,
-and the certificate Caddy presents for the hostname.
+checked twice: the VM's web server the way Caddy reaches it (plain HTTP, or
+HTTPS without checking the VM's certificate), and the certificate Caddy
+presents for the hostname.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -49,13 +50,25 @@ def probe_tcp(ip, port, timeout=CONNECT_TIMEOUT):
         return "unreachable"
 
 
-def probe_http(ip, port, domain, timeout=CONNECT_TIMEOUT):
+def probe_http(ip, port, domain, https=False, timeout=CONNECT_TIMEOUT):
     request = (f"HEAD / HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: KVM-Edge-status\r\n"
                "Connection: close\r\n\r\n").encode()
     try:
-        with socket.create_connection((ip, port), timeout=timeout) as connection:
-            connection.sendall(request)
-            answer = connection.recv(256)
+        with socket.create_connection((ip, port), timeout=timeout) as raw:
+            if https:
+                # As Caddy does for these websites: encrypted, whatever certificate the VM has.
+                context = ssl.create_default_context()
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                with context.wrap_socket(raw, server_hostname=domain) as connection:
+                    connection.sendall(request)
+                    answer = connection.recv(256)
+            else:
+                raw.sendall(request)
+                answer = raw.recv(256)
+    except ssl.SSLError:
+        return result("warning", f"Port {port} in the VM doesn't answer HTTPS. If it serves plain HTTP, turn off "
+                                 "\u201cThe VM serves HTTPS\u201d for this website.", label="Not HTTPS")
     except ConnectionRefusedError:
         return result("bad", f"Nothing listens on port {port} in the VM.", label="Not listening")
     except TimeoutError:
@@ -69,8 +82,9 @@ def probe_http(ip, port, domain, timeout=CONNECT_TIMEOUT):
             return result("warning", f"The web server answers with an error (HTTP {code}).", label=f"HTTP {code}")
         return result("ok", f"The web server answers (HTTP {code}).", label=f"HTTP {code}")
     if answer[:1] == b"\x15":  # A TLS alert: the port expects HTTPS.
-        return result("warning", f"Port {port} expects HTTPS, but Caddy sends plain HTTP to the VM. "
-                                 "Point the website at the VM's plain HTTP port.", label="Expects HTTPS")
+        return result("warning", f"Port {port} expects HTTPS, but Caddy sends plain HTTP to the VM. Turn on "
+                                 "\u201cThe VM serves HTTPS\u201d for this website, or use the VM's plain HTTP port.",
+                      label="Expects HTTPS")
     return result("warning", f"Port {port} answers, but not with HTTP.", label="Not HTTP")
 
 
@@ -198,7 +212,8 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
         for route in config["routes"]:
             guest = guests[route["guestId"]]
             upstreams[route["id"]] = (result("neutral", "The VM is shut off.", label="VM off") if stopped(guest)
-                                      else pool.submit(http, guest["ip"], route["targetPort"], route["domain"]))
+                                      else pool.submit(http, guest["ip"], route["targetPort"], route["domain"],
+                                                  route.get("upstreamHttps", False)))
             certificates[route["id"]] = pool.submit(certificate, caddy_address, route["domain"])
         caddy_future = pool.submit(caddy) if config["routes"] else None
         for future in presence:

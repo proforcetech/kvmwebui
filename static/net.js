@@ -73,6 +73,13 @@ export function normalizeDomain(text) {
     .replace(/\.+$/, "");
 }
 
+// The other name a website can redirect from: example.com and www.example.com
+// each redirect from the other. Matches www_alias in kvmedge/model.py.
+export function wwwAlias(domain) {
+  const alias = domain.startsWith("www.") ? domain.slice(4) : `www.${domain}`;
+  return alias.includes(".") && /^[a-z0-9.-]+$/.test(alias) ? alias : null;
+}
+
 export function newId() {
   return [...crypto.getRandomValues(new Uint8Array(16))]
     .map(byte => byte.toString(16).padStart(2, "0")).join("");

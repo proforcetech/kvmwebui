@@ -95,7 +95,7 @@ h1 { font-size: clamp(27px, 3vw, 36px); line-height: 1.15; letter-spacing: -.049
 .panel-head a, .panel-foot a { font-size: 12px; font-weight: 700; white-space: nowrap; }
 .table-wrap { position: relative; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
-th { text-transform: uppercase; font-size: 10px; font-weight: 750; letter-spacing: .065em; color: #525f76; background: #f7f9fd; border-block: 1px solid var(--line); }
+th { text-transform: uppercase; font-size: 10px; font-weight: 750; letter-spacing: .065em; color: #525f76; background: #f7f9fd; border-block: 1px solid var(--line); white-space: nowrap; overflow-wrap: normal; }
 th, td { padding: 11px 14px; overflow-wrap: anywhere; }
 td { border-bottom: 1px solid var(--line); }
 tr:last-child td { border-bottom: 0; }
@@ -146,6 +146,15 @@ dialog .form-grid p { font-size: 14px; line-height: 1.55; }
 .input-row { display: flex; gap: 6px; }
 .input-row input { flex: 1; min-width: 0; }
 .field-msg { font-weight: 550; line-height: 1.45; }
+.field.check label { display: flex; align-items: center; gap: 9px; cursor: pointer; }
+.field.check input { width: 17px; height: 17px; min-height: 0; margin: 0; padding: 0; accent-color: var(--accent); flex: none; }
+.field.check small.hint { padding-left: 26px; }
+.website-options .form-grid { gap: 14px; }
+.website-options summary small { color: var(--muted); font-weight: 450; }
+.auth-fields { padding-left: 26px; }
+.option-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.option-tag { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; color: #3b4c69; background: #eef2f9; border: 1px solid #dbe3f0; border-radius: 999px; padding: 2px 8px; }
+.option-tag .badge { font-size: 10.5px; padding: 0 6px; }
 .field-msg.error { color: #a42533; }
 .field-msg.warning { color: #815322; }
 .field [aria-invalid="true"] { border-color: #d4495a; box-shadow: 0 0 0 3px #d4495a1f; }

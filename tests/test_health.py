@@ -33,7 +33,7 @@ class FakeProbes:
         self.calls.append(("tcp", ip, port))
         return self.ports.get(port, "open")
 
-    def http(self, ip, port, domain):
+    def http(self, ip, port, domain, https=False):
         self.calls.append(("http", ip, port, domain))
         return health.result("ok", "The web server answers (HTTP 200).")
 
@@ -95,7 +95,7 @@ class CheckTests(unittest.TestCase):
 
     def test_ports_on_a_silent_vm_blame_the_vm(self):
         probes = FakeProbes(ports={22: "timeout"}, neighbor=None)
-        probes.http = lambda ip, port, domain: health.result("warning", "timeout", label="No answer")
+        probes.http = lambda ip, port, domain, https: health.result("warning", "timeout", label="No answer")
         status = probes.check(example_config(), facts())
         rule = example_config()["forwards"][0]
         self.assertEqual(status["forwards"][rule["id"]]["label"], "VM not answering")

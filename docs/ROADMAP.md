@@ -85,6 +85,19 @@ Sign-in and remote access (`kvmedge/auth.py`, `kvmedge/qr.py`):
 
 Deliberately left out: more than one account or roles, WebAuthn/passkeys, and HSTS (it would stop browsers from accepting Caddy's own certificate for LAN access).
 
-## Phase 5: Extras
+## Phase 5a: Website options and hairpin NAT (done)
 
-Per-route options (HTTPS upstreams, `www` redirects, basic auth), hairpin NAT, multiple networks, and IPv6.
+Each website (`routes` entry) gained three options, upgraded to off for older configurations:
+- `upstreamHttps`: Caddy connects to the VM over HTTPS with `tls_insecure_skip_verify` and the hostname as SNI, for web servers that only offer HTTPS with a self-signed certificate. Live status probes the VM the same way, and suggests the option when a plain-HTTP probe meets a TLS alert (or the reverse).
+- `redirectWww`: the other name (`www.example.com` for `example.com`, and the reverse) gets a Caddy site that redirects permanently. It's claimed like a hostname, so it can't clash with another website or remote access, and it gets its own DNS check.
+- `basicAuth`: `null` or `{username, passwordHash}`, rendered as Caddy's `basicauth` (the older name that Debian's Caddy 2.6 accepts; 2.8 and later still do, with a deprecation warning). The browser sends a typed password once; the UI checks the whole draft, then has `caddy hash-password` produce a bcrypt hash over stdin, and only the hash is stored. Live validation checks the password without hashing it. Editing a website keeps the existing hash unless a new password is typed.
+
+Hairpin NAT, always on for NAT and routed networks:
+- Port forwards also apply to traffic from the bridge and from the host itself (an `output` chain), at the ingress address and at the public address when one is set. VM-to-VM forwards are masqueraded so replies come back through the host.
+- With a public address and websites, traffic from VMs and the host to the public address's ports 80 and 443 goes to Caddy on the host.
+- Traffic between VMs on the bridge is accepted explicitly: with `br_netfilter` loaded, as Docker does, it passes through the forward hook and was dropped before.
+- Checked with real traffic in network namespaces, with and without `br_netfilter`. With it, a VM can't reach its own port forward through the host's address, because the bridge won't send a frame back out the port it came from; the README says so.
+
+## Phase 5b and later
+
+Multiple networks, and IPv6.

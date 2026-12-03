@@ -75,8 +75,12 @@ class RenderingTests(unittest.TestCase):
 
     def test_open_routed_firewall_lets_connections_in_without_masquerading(self):
         rules = render(routed(), "kvmwebui.nft")
-        self.assertNotIn("masquerade", rules)
-        self.assertNotIn("postrouting", rules)
+        self.assertNotIn('oifname "eth0" ip saddr 192.168.120.0/24 counter masquerade', rules)
+        # Only port forwards from one VM to another are masqueraded.
+        self.assertIn('iifname "virbr-kvm" oifname "virbr-kvm" ct status dnat counter masquerade', rules)
+        config = routed()
+        config["forwards"] = []
+        self.assertNotIn("postrouting", render(config, "kvmwebui.nft"))
         self.assertIn('iifname "eth0" oifname "virbr-kvm" ip daddr 192.168.120.0/24 counter accept\n', rules)
         self.assertIn("dnat to 192.168.120.10:22", rules)  # Port forwards still work.
         self.assertLess(rules.index("ip daddr 192.168.120.0/24 counter accept"), rules.index('oifname "virbr-kvm" counter drop'))
@@ -86,7 +90,7 @@ class RenderingTests(unittest.TestCase):
         self.assertNotIn("ip daddr 192.168.120.0/24 counter accept", rules)
         self.assertIn("ct state { established, related } counter accept", rules)
         self.assertIn("ct status dnat", rules)
-        self.assertNotIn("masquerade", rules)
+        self.assertNotIn('oifname "eth0" ip saddr 192.168.120.0/24 counter masquerade', rules)
 
     def test_nat_firewall_unchanged(self):
         rules = render(example_config(), "kvmwebui.nft")
@@ -122,9 +126,10 @@ class ApplyTests(unittest.TestCase):
         self.assertIn("only replies and port forwards let in", plan["steps"][0]["summary"])
         self.assertTrue(plan["notes"])
         snapshot, _ = self.applier.apply(Desired.from_config(routed(inbound="closed")))
-        self.assertNotIn("masquerade", self.host.files[NFT])
+        outbound = 'oifname "eth0" ip saddr 192.168.120.0/24 counter masquerade'
+        self.assertNotIn(outbound, self.host.files[NFT])
         self.assertEqual(self.applier.restore(snapshot), [])
-        self.assertIn("masquerade", self.host.files[NFT])
+        self.assertIn(outbound, self.host.files[NFT])
         self.assertEqual(self.plan(example_config())["steps"], [])
 
     def test_no_route_note_when_nothing_on_the_host_changes(self):

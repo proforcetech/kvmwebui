@@ -40,8 +40,10 @@ TOP_LEVEL = ("network", "access", *SECTIONS)
 RECORD_FIELDS = {
     "guests": ("id", "name", "mac", "ip"),
     "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort"),
-    "routes": ("id", "guestId", "domain", "targetPort"),
+    "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth"),
 }
+# Per-website options, added after routes first existed.
+ROUTE_DEFAULTS = {"upstreamHttps": False, "redirectWww": False, "basicAuth": None}
 MAX_RECORDS = 512
 
 PRIVATE_SUBNETS = tuple(map(ipaddress.IPv4Network, (
@@ -53,6 +55,12 @@ MAC = r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"
 DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 HOSTNAME = rf"(?=.{{1,253}}$)(?:{DNS_LABEL}\.)+{DNS_LABEL}"
 ID = r"[0-9a-f]{32}"
+# A website's password protection: Caddy's basicauth, which takes a bcrypt hash.
+SITE_USER = r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}"
+BCRYPT_HASH = r"\$2[aby]\$(?:0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{53}"
+SITE_PASSWORD_MIN, SITE_PASSWORD_MAX = 8, 72  # bcrypt ignores everything past 72 bytes.
+# Stands in for a hash while a draft is only being checked; never saved.
+UNHASHED = "$2a$14$" + "." * 53
 
 
 class InvalidConfig(ValueError):
@@ -166,7 +174,57 @@ def upgrade(config):
         config["network"].setdefault("inbound", "open")
     if isinstance(config, dict):
         config.setdefault("access", dict(ACCESS_DEFAULTS))
+        if isinstance(config.get("routes"), list):
+            for route in config["routes"]:
+                if isinstance(route, dict):
+                    for key, value in ROUTE_DEFAULTS.items():
+                        route.setdefault(key, value)
     return config
+
+
+def www_alias(domain):
+    """The other name a website can redirect from: example.com and www.example.com
+    each redirect from the other. None when there's no such name."""
+    alias = domain[4:] if domain.startswith("www.") else f"www.{domain}"
+    if "." not in alias or not re.fullmatch(HOSTNAME, alias, re.ASCII):
+        return None
+    return alias
+
+
+def check_site_password(password):
+    if not isinstance(password, str) or len(password.encode()) < SITE_PASSWORD_MIN:
+        raise InvalidConfig(f"Use at least {SITE_PASSWORD_MIN} characters.")
+    if len(password.encode()) > SITE_PASSWORD_MAX:
+        raise InvalidConfig(f"Use at most {SITE_PASSWORD_MAX} bytes; longer passwords aren't fully checked.")
+    if any(ord(character) < 32 or ord(character) == 127 for character in password):
+        raise InvalidConfig("Passwords can't contain control characters such as line breaks.")
+    return password
+
+
+def new_site_passwords(config):
+    """Each website whose draft carries a newly typed password, as (route, basicAuth)."""
+    routes = config.get("routes") if isinstance(config, dict) else None
+    found = []
+    for route in routes if isinstance(routes, list) else []:
+        auth = route.get("basicAuth") if isinstance(route, dict) else None
+        if isinstance(auth, dict) and "password" in auth:
+            found.append((route, auth))
+    return found
+
+
+def take_site_passwords(config, hasher=None):
+    """Replace each newly typed website password with its hash, so no saved revision
+    ever holds a password. Without a hasher, only check them. Returns problems."""
+    problems = Problems()
+    for route, auth in new_site_passwords(config):
+        password = auth.pop("password")
+        location = ("routes", route.get("id") if isinstance(route.get("id"), str) else None, "basicAuthPassword")
+        auth["passwordHash"] = UNHASHED
+        if problems.check(location, check_site_password, password) is not None and hasher:
+            hashed = problems.check(location, hasher, password)
+            if hashed:
+                auth["passwordHash"] = hashed
+    return problems.items
 
 
 def records(data, section):
@@ -302,6 +360,16 @@ def validate(data):
         problems.check(where("targetPort"), port, route["targetPort"], "Guest HTTP port")
         if domain:
             claim("domain", domain, where("domain"))
+        for name in ("upstreamHttps", "redirectWww"):
+            if type(route[name]) is not bool:
+                problems.add("Choose on or off.", *where(name))
+        if route["redirectWww"] is True and domain:
+            alias = www_alias(domain)
+            if alias:
+                claim("domain", alias, where("redirectWww"))
+            else:
+                problems.add(f"There's no www name to redirect for {domain}.", *where("redirectWww"))
+        validate_basic_auth(route["basicAuth"], where, problems)
 
     validate_access(access, data, problems)
 
@@ -312,13 +380,40 @@ def validate(data):
         "forward": "This ingress port and protocol already have a forward.",
         "domain": "This hostname already has a route.",
     }
-    for (kind, _), locations in claims.items():
+    for (kind, value), locations in claims.items():
         if len(locations) > 1:
             for location in locations:
-                problems.add(duplicate[kind], *location)
+                if location[2] == "redirectWww":
+                    problems.add(f"{value} is already a website or redirect of its own.", *location)
+                else:
+                    problems.add(duplicate[kind], *location)
 
     problems.raise_if_any()
     return data
+
+
+def validate_basic_auth(auth, where, problems):
+    if auth is None:
+        return
+    if not isinstance(auth, dict) or auth.keys() != {"username", "passwordHash"}:
+        problems.add("Invalid password protection.", *where("basicAuth"))
+        return
+    if not isinstance(auth["username"], str) or not re.fullmatch(SITE_USER, auth["username"], re.ASCII):
+        problems.add("Use letters, numbers, dots, hyphens, underscores, or @, starting with a letter or number.",
+                     *where("basicAuthUser"))
+    if not isinstance(auth["passwordHash"], str) or not re.fullmatch(BCRYPT_HASH, auth["passwordHash"], re.ASCII):
+        problems.add("Enter a password.", *where("basicAuthPassword"))
+
+
+def website_names(data):
+    """Every hostname KVM Edge's websites answer on, redirects included."""
+    names = []
+    for route in data["routes"]:
+        names.append(route["domain"])
+        alias = www_alias(route["domain"]) if route.get("redirectWww") else None
+        if alias:
+            names.append(alias)
+    return names
 
 
 def validate_access(access, data, problems):
@@ -330,7 +425,7 @@ def validate_access(access, data, problems):
     port_value = problems.check(at("port"), port, access["port"], "Port")
     if mode == "hostname":
         domain = problems.check(at("hostname"), hostname, access["hostname"])
-        if domain and domain in {route["domain"] for route in data["routes"]}:
+        if domain and domain in set(website_names(data)):
             problems.add("This hostname is already one of your websites. Use its own hostname, "
                          "such as kvm.example.com.", *at("hostname"))
     elif mode == "address":
@@ -364,7 +459,15 @@ def describe(section, entry, config):
     if section == "forwards":
         return (f"{entry['protocol'].upper()} {entry['externalPort']} → "
                 f"{guest_label(config, entry['guestId'])}:{entry['targetPort']}")
-    return f"{entry['domain']} → {guest_label(config, entry['guestId'])}:{entry['targetPort']}"
+    text = f"{entry['domain']} → {guest_label(config, entry['guestId'])}:{entry['targetPort']}"
+    options = []
+    if entry.get("upstreamHttps"):
+        options.append("HTTPS to the VM")
+    if entry.get("redirectWww") and www_alias(entry["domain"]):
+        options.append(f"redirect from {www_alias(entry['domain'])}")
+    if entry.get("basicAuth"):
+        options.append(f"password for {entry['basicAuth']['username']}")
+    return f"{text} ({', '.join(options)})" if options else text
 
 
 NETWORK_LABELS = {
@@ -402,7 +505,11 @@ def changes(before, after):
                 summary.append({"kind": "added", "text": describe(section, entry, after)})
             elif entry != old[record_id]:
                 was, now = describe(section, old[record_id], before), describe(section, entry, after)
-                summary.append({"kind": "changed", "text": f"{was} ⇒ {now}"})
+                if was == now:
+                    if entry.get("basicAuth") != old[record_id].get("basicAuth"):
+                        summary.append({"kind": "changed", "text": f"{now}: new password"})
+                else:
+                    summary.append({"kind": "changed", "text": f"{was} ⇒ {now}"})
         for record_id, entry in old.items():
             if record_id not in new:
                 summary.append({"kind": "removed", "text": describe(section, entry, before)})

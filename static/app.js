@@ -3,10 +3,10 @@
 import { esc, getJSON, guestById, request, sendJSON, store } from "./api.js";
 import {
   SERVICES, firstHost, hostListening, intToIp, ipToInt, isPrivate, newId, nextFreeIp, nextFreePort, normalizeDomain,
-  normalizeMac, parseCidr, randomMac, toHostname,
+  normalizeMac, parseCidr, randomMac, toHostname, wwwAlias,
 } from "./net.js";
 import {
-  accessPage, deployPage, drift, field, forwardsPage, guestsPage, networkPage, networkType, overview, pages, problemLabel, routesPage,
+  accessPage, checkField, deployPage, drift, field, forwardsPage, guestsPage, networkPage, networkType, overview, pages, problemLabel, routesPage,
   recoveryCodesBody, selectField, setupPage, signInPage, totpSetupBody, upstreamVia,
 } from "./views.js";
 
@@ -186,6 +186,7 @@ function failure(box, error) {
 
 // Whether an input is in use: fields for other network types are hidden and ignored.
 function applies(input) {
+  if (input.closest("[hidden]")) return false;
   const only = input.closest("[data-only]");
   const form = input.closest("form[data-type]");
   return !only || !form || only.dataset.only.split(" ").includes(form.dataset.type);
@@ -477,6 +478,10 @@ function applyDialog() {
 
 function value(root, name) {
   return root.querySelector(`[name="${CSS.escape(name)}"]`)?.value.trim() ?? "";
+}
+
+function checked(root, name) {
+  return Boolean(root.querySelector(`[name="${CSS.escape(name)}"]`)?.checked);
 }
 
 function number(root, name) {
@@ -842,6 +847,8 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
 
   if (service === "web") {
     const routeId = editId || newId();
+    const auth = entry?.basicAuth;
+    const options = Boolean(entry?.upstreamHttps || entry?.redirectWww || auth);
     openDialog({
       title: entry ? `Edit ${entry.domain}` : "Add a website",
       back,
@@ -849,14 +856,40 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
         ${field({ scope: "svc", name: "domain", label: "Hostname", value: entry?.domain, wide: true,
           placeholder: "app.example.com", hint: "You can paste a full URL; only the hostname is kept." })}
         ${field({ scope: "svc", name: "targetPort", label: "VM web server port", type: "number", value: entry?.targetPort ?? 80,
-          hint: "The plain-HTTP port the VM listens on. Caddy adds HTTPS in front of it." })}
+          hint: "The port the VM's web server listens on. Caddy adds HTTPS in front of it." })}
+        <details class="wide website-options"${options ? " open" : ""}>
+          <summary>Options <small>HTTPS to the VM, www redirect, password</small><span>Show</span></summary>
+          <div class="form-grid">
+            ${checkField({ scope: "svc", name: "upstreamHttps", label: "The VM serves HTTPS", checked: entry?.upstreamHttps,
+              hint: "For web servers that only offer HTTPS, such as Proxmox or Cockpit. Caddy accepts the VM's own certificate, even a self-signed one." })}
+            ${checkField({ scope: "svc", name: "redirectWww", label: `Also redirect <span data-alias>${esc(wwwAlias(entry?.domain || "") || "the www name")}</span> here`,
+              checked: entry?.redirectWww, hint: "Visitors to the other name are sent to this one. It needs its own DNS record too." })}
+            ${checkField({ scope: "svc", name: "basicAuth", label: "Require a password", checked: Boolean(auth),
+              hint: "Visitors sign in with this username and password before reaching the site." })}
+            <div class="form-grid wide auth-fields"${auth ? "" : " hidden"}>
+              ${field({ scope: "svc", name: "basicAuthUser", label: "Username", value: auth?.username || "", autocomplete: "off" })}
+              ${field({ scope: "svc", name: "basicAuthPassword", label: auth ? "New password" : "Password", type: "password",
+                optional: Boolean(auth), autocomplete: "new-password",
+                hint: auth ? "Leave empty to keep the current password." : "At least 8 characters. Only a hash is saved." })}
+            </div>
+          </div>
+        </details>
         <div class="callout wide">After saving, create a DNS <code>A</code> record pointing the hostname to
           ${isPrivate(target) ? `your public IPv4 address (your router should forward ports 80 and 443 to <code>${esc(target)}</code>)`
             : `<code>${esc(target)}</code>`}. Caddy gets the HTTPS certificate once DNS resolves.</div>`,
       build: () => {
+        let basicAuth = null;
+        if (checked(dialogFields, "basicAuth")) {
+          const username = value(dialogFields, "basicAuthUser");
+          const password = dialogFields.querySelector('[name="basicAuthPassword"]').value;
+          // An empty password field keeps the saved password; the server never sends it back.
+          basicAuth = password || !auth ? { username, password } : { username, passwordHash: auth.passwordHash };
+        }
         const route = {
           id: routeId, guestId: value(dialogFields, "guestId"),
           domain: normalizeDomain(value(dialogFields, "domain")), targetPort: number(dialogFields, "targetPort"),
+          upstreamHttps: checked(dialogFields, "upstreamHttps"), redirectWww: checked(dialogFields, "redirectWww"),
+          basicAuth,
         };
         return { config: withEntries("routes", [route], [routeId]), section: "routes", ids: [routeId], box: dialogError, route };
       },
@@ -1233,12 +1266,37 @@ document.addEventListener("click", event => {
   if (target && Object.hasOwn(actions, target.dataset.action)) actions[target.dataset.action](target.dataset);
 });
 
-dialogFields.addEventListener("input", event => active?.validator?.schedule(event.target.name));
+dialogFields.addEventListener("input", event => {
+  if (event.target.name === "domain") showAlias(event.target.value);
+  active?.validator?.schedule(event.target.name);
+});
+
+// Keep the website dialog's redirect label naming the other hostname.
+function showAlias(domain) {
+  const label = dialogFields.querySelector("[data-alias]");
+  if (label) label.textContent = wwwAlias(normalizeDomain(domain)) || "the www name";
+}
+
+// Website options that change other fields in the dialog.
+function websiteOption(input) {
+  if (input.name === "upstreamHttps") {
+    const port = dialogFields.querySelector('[name="targetPort"]');
+    const swap = input.checked ? { 80: "443" } : { 443: "80" };
+    if (swap[port.value.trim()]) port.value = swap[port.value.trim()];
+    active?.validator?.schedule("targetPort");
+  }
+  if (input.name === "basicAuth") {
+    const fields = dialogFields.querySelector(".auth-fields");
+    fields.hidden = !input.checked;
+    if (input.checked) fields.querySelector("input").focus();
+  }
+}
 
 dialogFields.addEventListener("change", event => {
   const input = event.target;
   const tidy = { name: toHostname, mac: normalizeMac, domain: normalizeDomain };
   if (tidy[input.name] && input.value.trim()) input.value = tidy[input.name](input.value);
+  websiteOption(input);
   if (input.name === "libvirt" && input.value !== "") {
     const nic = active.context.candidates[Number(input.value)];
     dialogFields.querySelector('[name="name"]').value = toHostname(nic.domain);
