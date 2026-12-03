@@ -77,21 +77,21 @@ class RenderingTests(unittest.TestCase):
         rules = render(routed(), "kvmwebui.nft")
         self.assertNotIn("masquerade", rules)
         self.assertNotIn("postrouting", rules)
-        self.assertIn('iifname "eth0" oifname "virbr-kvm" ip daddr 192.168.120.0/24 accept\n', rules)
+        self.assertIn('iifname "eth0" oifname "virbr-kvm" ip daddr 192.168.120.0/24 counter accept\n', rules)
         self.assertIn("dnat to 192.168.120.10:22", rules)  # Port forwards still work.
-        self.assertLess(rules.index("ip daddr 192.168.120.0/24 accept"), rules.index('oifname "virbr-kvm" drop'))
+        self.assertLess(rules.index("ip daddr 192.168.120.0/24 counter accept"), rules.index('oifname "virbr-kvm" counter drop'))
 
     def test_closed_routed_firewall_lets_in_only_replies_and_forwards(self):
         rules = render(routed(inbound="closed"), "kvmwebui.nft")
-        self.assertNotIn("ip daddr 192.168.120.0/24 accept", rules)
-        self.assertIn("ct state { established, related } accept", rules)
+        self.assertNotIn("ip daddr 192.168.120.0/24 counter accept", rules)
+        self.assertIn("ct state { established, related } counter accept", rules)
         self.assertIn("ct status dnat", rules)
         self.assertNotIn("masquerade", rules)
 
     def test_nat_firewall_unchanged(self):
         rules = render(example_config(), "kvmwebui.nft")
         self.assertIn("masquerade", rules)
-        self.assertNotIn("ip daddr 192.168.120.0/24 accept", rules)
+        self.assertNotIn("ip daddr 192.168.120.0/24 counter accept", rules)
 
 
 class ApplyTests(unittest.TestCase):

@@ -18,8 +18,14 @@ from .discovery import parse_domain_xml
 
 LIBVIRT_URI = "qemu:///system"
 NFT_TABLE = ("ip", "kvmwebui")
+# Docker sets the iptables forward policy to drop, and leaves this chain for other
+# software's rules. KVM Edge's rules there carry this comment so it only ever
+# touches its own.
+DOCKER_CHAIN = "DOCKER-USER"
+DOCKER_COMMENT = "kvm-edge"
 TIMEOUT = 90
-PACKAGES = {"virsh": "libvirt-clients", "nft": "nftables", "caddy": "caddy", "ip": "iproute2", "sysctl": "procps"}
+PACKAGES = {"virsh": "libvirt-clients", "nft": "nftables", "caddy": "caddy", "ip": "iproute2", "sysctl": "procps",
+            "iptables": "iptables"}
 
 
 class HostError(RuntimeError):
@@ -54,6 +60,17 @@ def parse_network(xml):
         },
         "hosts": hosts,
     }
+
+
+def parse_docker_rule(line):
+    """A KVM Edge rule from `iptables -S DOCKER-USER`, as its interface matches ("-i virbr-kvm"), or None."""
+    words = line.split()
+    if words[:2] != ["-A", DOCKER_CHAIN] or words[-2:] != ["-j", "ACCEPT"]:
+        return None
+    if "--comment" not in words or words[words.index("--comment") + 1].strip('"') != DOCKER_COMMENT:
+        return None
+    matches = [f"{flag} {words[index + 1]}" for index, flag in enumerate(words) if flag in ("-i", "-o")]
+    return " ".join(matches) or None
 
 
 def host_element(mac, name, ip):
@@ -197,6 +214,42 @@ class Host:
     def nft_delete_table(self):
         if self.nft_table_exists():
             self.run("nft", "delete", "table", *NFT_TABLE)
+
+    def forward_drop_chains(self):
+        """Base chains in other tables that drop forwarded traffic by default, as (family, table, chain)."""
+        result = self.run("nft", "-j", "list", "chains", check=False)
+        if result.returncode != 0:
+            return []
+        try:
+            items = json.loads(result.stdout).get("nftables", [])
+        except ValueError:
+            return []
+        return [(chain["family"], chain["table"], chain["name"]) for chain in (item.get("chain") for item in items)
+                if chain and chain.get("hook") == "forward" and chain.get("policy") == "drop"
+                and (chain.get("family"), chain.get("table")) != NFT_TABLE]
+
+    # ---------- Docker's firewall
+
+    def docker_chain_exists(self):
+        if not shutil.which("iptables"):
+            return False
+        return self.run("iptables", "-w", "-S", DOCKER_CHAIN, check=False).returncode == 0
+
+    def docker_rules(self):
+        result = self.run("iptables", "-w", "-S", DOCKER_CHAIN, check=False) if shutil.which("iptables") else None
+        if not result or result.returncode != 0:
+            return []
+        return [rule for rule in map(parse_docker_rule, result.stdout.splitlines()) if rule]
+
+    def docker_rule(self, action, rule):
+        self.run("iptables", "-w", action, DOCKER_CHAIN, *rule.split(),
+                 "-m", "comment", "--comment", DOCKER_COMMENT, "-j", "ACCEPT")
+
+    def add_docker_rule(self, rule):
+        self.docker_rule("-I", rule)
+
+    def delete_docker_rule(self, rule):
+        self.docker_rule("-D", rule)
 
     # ---------- Caddy
 

@@ -762,7 +762,7 @@ function planBody() {
   return `${summary}
     ${steps.length ? `<h3>What happens on the host</h3>${stepList(steps)}`
       : `<p class="state-line">The host already matches. Applying records revision ${revision} as applied.</p>`}
-    ${notes.length && steps.length ? notes.map(note => `<div class="callout">${esc(note)}</div>`).join("") : ""}
+    ${notes.map(note => `<div class="callout">${esc(note)}</div>`).join("")}
     ${blockers.length ? `<div class="callout bad"><strong>Fix ${blockers.length === 1 ? "this" : "these"} first:</strong>
       <ul>${blockers.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
     <div class="apply-actions">

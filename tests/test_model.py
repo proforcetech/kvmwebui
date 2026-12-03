@@ -49,10 +49,10 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_nftables_limits_forwarding_to_interface_and_ingress_address(self):
         rules = render(self.data, "kvmwebui.nft")
-        self.assertIn('iifname "eth0" ip daddr 192.0.2.10 tcp dport 2222 dnat to 192.168.120.10:22', rules)
-        self.assertIn("udp dport 2222 dnat to 192.168.120.10:53", rules)
-        self.assertIn("ct original ip daddr 192.0.2.10 ct original proto-dst 2222 accept", rules)
-        self.assertIn('oifname "virbr-kvm" drop', rules)
+        self.assertIn('iifname "eth0" ip daddr 192.0.2.10 tcp dport 2222 counter dnat to 192.168.120.10:22', rules)
+        self.assertIn("udp dport 2222 counter dnat to 192.168.120.10:53", rules)
+        self.assertIn("ct original ip daddr 192.0.2.10 ct original proto-dst 2222 counter accept", rules)
+        self.assertIn('oifname "virbr-kvm" counter drop', rules)
         self.assertNotIn("flush ruleset", rules)
 
     def test_multiple_hostname_routes_share_ingress(self):

@@ -55,6 +55,8 @@ class Desired:
     inbound: str = ""
     upstream_route: str = ""
     remote_access: bool = False
+    # Matches for KVM Edge's accept rules in Docker's DOCKER-USER chain, if Docker is there.
+    docker_rules: list = field(default_factory=list)
 
     @property
     def sites(self):
@@ -81,6 +83,7 @@ class Desired:
             inbound=network["inbound"] if kind == "routed" else "",
             upstream_route=route,
             remote_access=config["access"]["mode"] != "off",
+            docker_rules=docker_rules(network),
         )
 
     def to_dict(self):
@@ -116,6 +119,20 @@ class Plan:
 
 def plural(count, word):
     return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def docker_rules(network):
+    """What KVM Edge's bridge needs from Docker's firewall, which drops forwarded traffic by default.
+
+    Accepting everything on the bridge there is safe: KVM Edge's own table still
+    decides what may pass, and a packet has to get through both.
+    """
+    bridge = network["bridge"]
+    if network["type"] in ("nat", "routed"):
+        return [f"-i {bridge}", f"-o {bridge}"]
+    if network["type"] == "bridged":  # Docker loads br_netfilter, so even bridged frames meet its policy.
+        return [f"-i {bridge} -o {bridge}"]
+    return []
 
 
 def network_summary(shape, kind=""):
@@ -160,6 +177,7 @@ class Applier:
             network_active=bool(state and state["active"]),
             firewall=self.host.read_file(self.nft_path),
             proxy=self.host.read_file(self.caddy_path),
+            docker_rules=self.host.docker_rules(),
         )
 
     # ---------- planning
@@ -169,6 +187,7 @@ class Applier:
         if desired.firewall is not None and not self.host.ip_forward_enabled():
             steps.append(Step("system", "Turn on IPv4 forwarding", self.host.enable_ip_forward))
         self.plan_firewall(desired, steps, blockers)
+        self.plan_docker(desired, steps, notes)
         self.plan_network(desired, steps, blockers, notes)
         self.plan_proxy(desired, steps, blockers)
         if desired.upstream_route and any(step.component in ("firewall", "network") for step in steps):
@@ -191,6 +210,33 @@ class Applier:
             blockers.append(f"nftables rejected the generated rules: {error}")
             return
         steps.append(Step("firewall", firewall_summary(desired), lambda: self.load_firewall(desired.firewall)))
+
+    def plan_docker(self, desired, steps, notes):
+        docker = self.host.docker_chain_exists()
+        if docker and sorted(self.host.docker_rules()) != sorted(desired.docker_rules):
+            summary = ("Let VM traffic through Docker's firewall (accept rules in its DOCKER-USER chain)"
+                       if desired.docker_rules else "Remove KVM Edge's rules from Docker's firewall")
+            steps.append(Step("firewall", summary, lambda: self.converge_docker(desired.docker_rules)))
+        if not desired.docker_rules:
+            return
+        bridge = desired.docker_rules[0].split()[1]
+        for family, table, chain in self.host.forward_drop_chains():
+            if docker and (family, table, chain) == ("ip", "filter", "FORWARD"):
+                continue  # Docker's own policy, handled through DOCKER-USER above.
+            notes.append(f"The {family} {table} table drops forwarded traffic by default (chain {chain}), so it "
+                         f"blocks VMs on {bridge} unless it has rules accepting traffic in and out of {bridge}, "
+                         f"such as iifname \"{bridge}\" accept and oifname \"{bridge}\" accept.")
+
+    def converge_docker(self, wanted):
+        if not self.host.docker_chain_exists():
+            return
+        have = self.host.docker_rules()
+        for rule in have:
+            if rule not in wanted:
+                self.host.delete_docker_rule(rule)
+        for rule in wanted:
+            if rule not in have:
+                self.host.add_docker_rule(rule)
 
     def load_firewall(self, ruleset):
         self.host.write_file(self.nft_path, ruleset)

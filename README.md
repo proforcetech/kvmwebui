@@ -19,7 +19,7 @@ The installer is safe to rerun, which is also how you upgrade. It:
 - installs and starts three systemd services:
   - **kvm-edge-ui**: the web UI, run as the unprivileged `kvm-edge` user on `127.0.0.1:8080`;
   - **kvm-edge-agent**: a small root service that applies changes; only the UI's group can reach its socket at `/run/kvm-edge/agent.sock`;
-  - **kvm-edge-firewall**: reloads KVM Edge's firewall rules at boot, after the host firewall and before VMs start.
+  - **kvm-edge-firewall**: reloads KVM Edge's firewall rules at boot (including its rules in Docker's firewall), after the host firewall and Docker, and before VMs start.
 
 If you used KVM Edge from a checkout before, the installer copies your `state/` directory, so your configuration and history carry over. Use `--port` to choose another UI port. `sudo ./install.sh --uninstall` removes the services and program files, keeps your configuration, and lists what it left in place.
 
@@ -124,7 +124,7 @@ On a routed network, this host is the VMs' gateway and forwards their traffic wi
 
 **Incoming connections** sets what outside hosts can start. With **Allow**, the default, they can connect to any port on any VM, as libvirt's own routed mode does, so protect each VM with its own firewall. With **Only replies and port forwards**, VMs can still connect out, but nothing outside can start a connection to them except through the port forwards you add.
 
-If Docker runs on the host, its firewall drops forwarded traffic it doesn't know about, which blocks routed and NAT VMs too. Allow KVM Edge's bridge with `sudo iptables -I DOCKER-USER -i virbr-kvm -j ACCEPT` and `sudo iptables -I DOCKER-USER -o virbr-kvm -j ACCEPT` (use your bridge's name), made persistent in your firewall configuration. KVM Edge's own table still applies its rules.
+If Docker runs on the host, KVM Edge also lets the bridge through Docker's firewall; see [Docker on the same host](#docker-on-the-same-host).
 
 ### Bridged networks
 
@@ -172,7 +172,7 @@ sudo nmcli connection add type bridge-slave ifname eno1 master br0
 sudo nmcli connection up br0
 ```
 
-If Docker runs on the host, it loads `br_netfilter` and sets the firewall's forward policy to drop, which also blocks bridged VMs. Allow the bridge with `sudo iptables -I DOCKER-USER -i br0 -o br0 -j ACCEPT`, made persistent in your firewall configuration.
+If Docker runs on the host, it loads `br_netfilter`, so even bridged frames pass through its firewall. KVM Edge lets the bridge through; see [Docker on the same host](#docker-on-the-same-host).
 
 ## How applying works
 
@@ -186,6 +186,14 @@ When you choose **Apply**, the agent reads the latest saved revision from the UI
 | Network type, subnet, gateway, bridge, or the first reservation | The libvirt network is redefined and restarted. The plan names the running VMs affected and asks before applying. The agent reattaches their interfaces to the bridge afterwards; after a subnet change, guests must renew their DHCP lease. |
 
 The agent checks the generated firewall rules with `nft -c` before changing anything. It stops with an explanation if something would get in the way: Caddy missing while websites are configured, Caddy not importing KVM Edge's sites, a libvirt network of the same name that KVM Edge didn't create, or a bridged network whose host bridge doesn't exist. Isolated and bridged networks need no KVM Edge firewall rules, so switching to one removes the `ip kvmwebui` table.
+
+### Docker on the same host
+
+Docker sets the firewall's forward policy to drop, in its own `ip filter` table. In nftables a packet has to get past every table, so KVM Edge accepting VM traffic in its table isn't enough: without help, Docker drops everything going in and out of the VMs, and they can reach only the host itself. When Docker's `DOCKER-USER` chain exists, KVM Edge adds accept rules for its bridge there, which is the place Docker provides for other software's rules. They're tagged with the comment `kvm-edge`, KVM Edge touches no other rules in that chain, and its own table still decides what may pass. Docker's rules don't survive a reboot, so `kvm-edge-firewall.service` adds them again after Docker starts. If they go missing anyway, Deployments shows the host as changed outside KVM Edge, and applying again puts them back.
+
+If another firewall drops forwarded traffic by default, such as an `inet filter` table in `/etc/nftables.conf` with `policy drop`, KVM Edge doesn't edit it; the plan on Deployments names the table and the rules it needs.
+
+Every firewall rule KVM Edge writes counts its packets. To see where traffic stops, run `sudo nft list table ip kvmwebui` while you test.
 
 **Every apply must be confirmed.** After applying, a bar at the top of every page counts down 60 seconds. Check that your VMs and websites still work, then choose **Keep changes**. If you choose **Roll back now**, or do nothing, the agent puts back the firewall rules, network definition, and Caddy sites exactly as they were before. The same happens if any step fails partway, and if the agent restarts before you confirmed. To return to an older configuration later, restore that revision under **Revision history** and apply it.
 

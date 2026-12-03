@@ -44,6 +44,7 @@ def libvirt_xml(data):
 
 
 def nftables(data):
+    # Every rule counts its packets, so `nft list table ip kvmwebui` shows where traffic stops.
     network = data["network"]
     if network["type"] not in ("nat", "routed"):
         return (
@@ -62,17 +63,17 @@ def nftables(data):
         protocol, external, target = rule["protocol"], rule["externalPort"], rule["targetPort"]
         ip = guests[rule["guestId"]]
         incoming.append(
-            f'    iifname "{wan}" ip daddr {ingress} {protocol} dport {external} dnat to {ip}:{target}\n'
+            f'    iifname "{wan}" ip daddr {ingress} {protocol} dport {external} counter dnat to {ip}:{target}\n'
         )
         allowed.append(
             f'    iifname "{wan}" oifname "{bridge}" ip daddr {ip} {protocol} dport {target} '
-            f'ct status dnat ct original ip daddr {ingress} ct original proto-dst {external} accept\n'
+            f'ct status dnat ct original ip daddr {ingress} ct original proto-dst {external} counter accept\n'
         )
 
     if routed:
         # Guests keep their own addresses, so nothing is masqueraded. Outside
         # hosts reach them directly once the upstream router sends the subnet here.
-        inbound = (f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} accept\n'
+        inbound = (f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} counter accept\n'
                    if network["inbound"] == "open" else "")
         postrouting = ""
     else:
@@ -80,7 +81,7 @@ def nftables(data):
         postrouting = (
             "  chain postrouting {\n"
             "    type nat hook postrouting priority srcnat; policy accept;\n"
-            f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} masquerade\n'
+            f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} counter masquerade\n'
             "  }\n"
         )
     return (
@@ -94,13 +95,13 @@ def nftables(data):
         + "  }\n"
         "  chain forward {\n"
         "    type filter hook forward priority filter; policy accept;\n"
-        f'    iifname "{bridge}" ip saddr != {subnet} drop\n'
-        f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} ct state {{ new, established, related }} accept\n'
-        f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} ct state {{ established, related }} accept\n'
+        f'    iifname "{bridge}" ip saddr != {subnet} counter drop\n'
+        f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} ct state {{ new, established, related }} counter accept\n'
+        f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} ct state {{ established, related }} counter accept\n'
         + inbound
         + "".join(allowed)
-        + f'    iifname "{bridge}" drop\n'
-        f'    oifname "{bridge}" drop\n'
+        + f'    iifname "{bridge}" counter drop\n'
+        f'    oifname "{bridge}" counter drop\n'
         "  }\n"
         + postrouting
         + "}\n"

@@ -20,6 +20,8 @@ class FakeHost:
         self.calls = []
         self.fail_on = None         # method name that raises HostError
         self.links = {"br0": "bridge", "eth0": "device"}  # name -> kind
+        self.docker = None          # Docker's DOCKER-USER chain: None if absent, else KVM Edge's rules in it
+        self.drop_chains = []       # (family, table, chain) dropping forwarded traffic
 
     def _call(self, name, *details):
         self.calls.append((name, *details))
@@ -36,6 +38,23 @@ class FakeHost:
     def remove_file(self, path):
         self._call("remove_file", str(path))
         self.files.pop(str(path), None)
+
+    def forward_drop_chains(self):
+        return list(self.drop_chains)
+
+    def docker_chain_exists(self):
+        return self.docker is not None
+
+    def docker_rules(self):
+        return list(self.docker or [])
+
+    def add_docker_rule(self, rule):
+        self._call("add_docker_rule", rule)
+        self.docker.insert(0, rule)
+
+    def delete_docker_rule(self, rule):
+        self._call("delete_docker_rule", rule)
+        self.docker.remove(rule)
 
     def network_state(self, name):
         state = self.networks.get(name)
