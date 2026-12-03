@@ -8,6 +8,7 @@ and once one does, every request needs a signed-in session.
 """
 
 import argparse
+from copy import deepcopy
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +16,8 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -23,7 +26,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from kvmedge import agent as agent_protocol, discovery, dns, health, qr
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
-from kvmedge.model import InvalidConfig, TOP_LEVEL, access_url, changes, fields, upgrade, validate
+from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, changes, fields, new_site_passwords,
+                           take_site_passwords, upgrade, validate, website_names)
 from kvmedge.renderers import ARTIFACTS, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
 
@@ -177,6 +181,39 @@ class RemoteHosts:
         return remote_authorities(upgrade(applied["config"]).get("access", {})) if applied else set()
 
 
+def caddy_hash_password(password):
+    """A bcrypt hash made by Caddy itself, in the form its basicauth expects. The
+    password goes in on stdin, so it never shows up in a process listing."""
+    caddy = shutil.which("caddy")
+    if not caddy:
+        raise InvalidConfig("Install Caddy first: KVM Edge uses it to protect websites with a password.")
+    try:
+        done = subprocess.run([caddy, "hash-password"], input=password + "\n", capture_output=True, text=True,
+                              timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise InvalidConfig("Caddy couldn't hash the password. Try again.") from error
+    hashed = done.stdout.strip()
+    if done.returncode or not re.fullmatch(BCRYPT_HASH, hashed):
+        raise InvalidConfig("Caddy couldn't hash the password. Try again.")
+    return hashed
+
+
+def with_hashed_passwords(config, hasher):
+    """Check a draft first, then hash any newly typed website passwords in place,
+    so slow hashing only happens for a draft that can be saved."""
+    if not new_site_passwords(config):
+        return
+    trial = deepcopy(config)
+    errors = take_site_passwords(trial)
+    try:
+        validate(upgrade(trial))
+    except InvalidConfig as error:
+        errors += error.errors
+    errors = errors or take_site_passwords(config, hasher)
+    if errors:
+        raise InvalidConfig(None, errors=errors)
+
+
 def setup(server, state_dir, agent_socket):
     server.store = Store(state_dir)
     server.agent = AgentClient(agent_socket)
@@ -185,6 +222,7 @@ def setup(server, state_dir, agent_socket):
     server.sessions = Sessions()
     server.throttle = Throttle()
     server.remote_hosts = RemoteHosts(server)
+    server.hash_password = caddy_hash_password
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -293,7 +331,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, discovery.host_facts(refresh="refresh" in query))
             if path == "/api/dns":
                 config = self.server.store.get()["config"]
-                domains = [route["domain"] for route in config["routes"]]
+                domains = website_names(config)
                 if config["access"]["mode"] == "hostname":
                     domains.append(config["access"]["hostname"])
                 return self.send_json(HTTPStatus.OK, {
@@ -355,7 +393,9 @@ class Handler(BaseHTTPRequestHandler):
             "agent": {"available": True},
             "revision": saved["revision"],
             **public_status(status),
-            "changes": changes(applied["config"] if applied else None, saved["config"]) if saved["revision"] else [],
+            # The applied revision may predate fields added since; upgrade it so they don't look changed.
+            "changes": (changes(upgrade(deepcopy(applied["config"])) if applied else None, saved["config"])
+                        if saved["revision"] else []),
         }
         if with_plan and saved["revision"]:
             try:
@@ -409,7 +449,11 @@ class Handler(BaseHTTPRequestHandler):
             message = "Create a sign-in account, with two-factor sign-in, before turning on remote access."
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message, "errors": [
                 {"section": "access", "id": None, "field": "mode", "message": message}]})
-        self.save(lambda: self.server.store.update(payload))
+        def update():
+            if isinstance(payload, dict):
+                with_hashed_passwords(payload.get("config"), self.server.hash_password)
+            return self.server.store.update(payload)
+        self.save(update)
 
     def do_POST(self):
         path = urlsplit(self.path).path
@@ -462,11 +506,11 @@ class Handler(BaseHTTPRequestHandler):
             fields(config, *TOP_LEVEL)
         except InvalidConfig as error:
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "errors": error.errors})
+        errors = take_site_passwords(config)  # Checked only; nothing is hashed or kept.
         try:
             validate(config)
-            errors = []
         except InvalidConfig as error:
-            errors = error.errors
+            errors += error.errors
         self.send_json(HTTPStatus.OK, {"errors": errors, "warnings": draft_warnings(config)})
 
     def save(self, operation):

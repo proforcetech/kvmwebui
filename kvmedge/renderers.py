@@ -4,7 +4,7 @@ import ipaddress
 import uuid
 from xml.etree import ElementTree as ET
 
-from .model import TYPE_LABELS, validate
+from .model import TYPE_LABELS, validate, www_alias
 
 
 DEFAULT_UI_PORT = 8080
@@ -57,33 +57,53 @@ def nftables(data):
     wan, bridge = network["wanInterface"], network["bridge"]
     subnet, ingress = network["subnet"], network["ingressAddress"]
     guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
-    incoming = []
-    allowed = []
+    # Hairpin NAT: VMs and the host itself use the same address and port as
+    # everyone else, including the public address when a router forwards to
+    # this host and doesn't send its LAN's own traffic back in.
+    public = network["publicAddress"]
+    own = f"{{ {ingress}, {public} }}" if public and public != ingress else ingress
+    incoming, hairpin, local, allowed = [], [], [], []
     for rule in data["forwards"]:
         protocol, external, target = rule["protocol"], rule["externalPort"], rule["targetPort"]
         ip = guests[rule["guestId"]]
         incoming.append(
             f'    iifname "{wan}" ip daddr {ingress} {protocol} dport {external} counter dnat to {ip}:{target}\n'
         )
+        hairpin.append(
+            f'    iifname "{bridge}" ip daddr {own} {protocol} dport {external} counter dnat to {ip}:{target}\n'
+        )
+        local.append(f'    ip daddr {own} {protocol} dport {external} counter dnat to {ip}:{target}\n')
         allowed.append(
             f'    iifname "{wan}" oifname "{bridge}" ip daddr {ip} {protocol} dport {target} '
             f'ct status dnat ct original ip daddr {ingress} ct original proto-dst {external} counter accept\n'
         )
+    if public and public != ingress and (data["routes"] or data["access"]["mode"] == "hostname"):
+        # Websites at the public address are served by Caddy on this host.
+        web = f"ip daddr {public} meta l4proto {{ tcp, udp }} th dport {{ 80, 443 }} counter dnat to {ingress}\n"
+        hairpin.append(f'    iifname "{bridge}" {web}')
+        local.append(f"    {web}")
+    # A VM reaching another VM (or itself) through a port forward: the reply
+    # must come back through the host, so the host stands in as the sender.
+    hairpins = bool(data["forwards"])
+    output = ("  chain output {\n"
+              "    type nat hook output priority dstnat; policy accept;\n"
+              + "".join(local)
+              + "  }\n") if local else ""
+    looped = f'    iifname "{bridge}" oifname "{bridge}" ct status dnat counter masquerade\n' if hairpins else ""
 
     if routed:
-        # Guests keep their own addresses, so nothing is masqueraded. Outside
+        # Guests keep their own addresses, so nothing going out is masqueraded. Outside
         # hosts reach them directly once the upstream router sends the subnet here.
         inbound = (f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} counter accept\n'
                    if network["inbound"] == "open" else "")
-        postrouting = ""
+        masquerade = looped
     else:
         inbound = ""
-        postrouting = (
-            "  chain postrouting {\n"
-            "    type nat hook postrouting priority srcnat; policy accept;\n"
-            f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} counter masquerade\n'
-            "  }\n"
-        )
+        masquerade = f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} counter masquerade\n' + looped
+    postrouting = ("  chain postrouting {\n"
+                   "    type nat hook postrouting priority srcnat; policy accept;\n"
+                   + masquerade
+                   + "  }\n") if masquerade else ""
     return (
         "# Replace only the table owned by KVM Edge. Load with nft -f.\n"
         "add table ip kvmwebui\n"
@@ -92,14 +112,19 @@ def nftables(data):
         "  chain prerouting {\n"
         "    type nat hook prerouting priority dstnat; policy accept;\n"
         + "".join(incoming)
+        + "".join(hairpin)
         + "  }\n"
-        "  chain forward {\n"
+        + output
+        + "  chain forward {\n"
         "    type filter hook forward priority filter; policy accept;\n"
         f'    iifname "{bridge}" ip saddr != {subnet} counter drop\n'
         f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} ct state {{ new, established, related }} counter accept\n'
         f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} ct state {{ established, related }} counter accept\n'
         + inbound
         + "".join(allowed)
+        # Between VMs on the bridge. Usually switched without reaching this chain,
+        # but with br_netfilter loaded (Docker loads it) it passes through here too.
+        + f'    iifname "{bridge}" oifname "{bridge}" counter accept\n'
         + f'    iifname "{bridge}" counter drop\n'
         f'    oifname "{bridge}" counter drop\n'
         "  }\n"
@@ -118,8 +143,7 @@ def caddyfile(data, ui_port=DEFAULT_UI_PORT):
     guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
     blocks = [header]
     for route in data["routes"]:
-        upstream = guests[route["guestId"]]
-        blocks.append(f'{route["domain"]} {{\n\treverse_proxy {upstream}:{route["targetPort"]}\n}}\n')
+        blocks.append(website(route, guests[route["guestId"]]))
     if access["mode"] != "off":
         # KVM Edge's own UI. It still only listens on localhost, and requires sign-in
         # for every request that arrives this way.
@@ -130,6 +154,29 @@ def caddyfile(data, ui_port=DEFAULT_UI_PORT):
         blocks.append(f"# Remote access to KVM Edge, with sign-in.\n{site} {{\n{tls}"
                       f"\treverse_proxy 127.0.0.1:{ui_port}\n}}\n")
     return "\n".join(blocks)
+
+
+def website(route, ip):
+    domain, port = route["domain"], route["targetPort"]
+    lines = [f"{domain} {{"]
+    auth = route["basicAuth"]
+    if auth:
+        # "basicauth" rather than "basic_auth": Debian's Caddy 2.6 only knows the
+        # older name, and newer versions still accept it.
+        lines += ["\tbasicauth {", f"\t\t{auth['username']} {auth['passwordHash']}", "\t}"]
+    if route["upstreamHttps"]:
+        # The VM's own certificate is usually self-signed. The connection stays on
+        # this host's network, so encrypting it without checking the certificate is
+        # still no weaker than the plain HTTP used otherwise.
+        lines += [f"\treverse_proxy https://{ip}:{port} {{", "\t\ttransport http {",
+                  "\t\t\ttls_insecure_skip_verify", f"\t\t\ttls_server_name {domain}", "\t\t}", "\t}"]
+    else:
+        lines.append(f"\treverse_proxy {ip}:{port}")
+    block = "\n".join(lines) + "\n}\n"
+    alias = www_alias(domain) if route["redirectWww"] else None
+    if alias:
+        block += f"\n{alias} {{\n\tredir https://{domain}{{uri}} permanent\n}}\n"
+    return block
 
 
 def render(data, name, ui_port=DEFAULT_UI_PORT):

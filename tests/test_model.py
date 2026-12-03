@@ -24,6 +24,7 @@ def example_config():
     }]
     data["routes"] = [{
         "id": "3" * 32, "guestId": GUEST_ID, "domain": "app.example.com", "targetPort": 8080,
+        "upstreamHttps": False, "redirectWww": False, "basicAuth": None,
     }]
     return data
 
@@ -58,6 +59,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_multiple_hostname_routes_share_ingress(self):
         self.data["routes"].append({
             "id": "4" * 32, "guestId": GUEST_ID, "domain": "docs.example.com", "targetPort": 9090,
+            "upstreamHttps": False, "redirectWww": False, "basicAuth": None,
         })
         caddy = render(self.data, "Caddyfile")
         self.assertNotIn("default_bind", caddy)  # Global options would clash when imported.
