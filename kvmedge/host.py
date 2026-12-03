@@ -48,6 +48,13 @@ def parse_network(xml):
         for host in ip.findall("dhcp/host"):
             if host.get("mac"):
                 hosts[host.get("mac").lower()] = {"name": host.get("name"), "ip": host.get("ip")}
+    domain = root.find("domain")
+    # Names libvirt's DNS server answers, compared as sets.
+    dns = {"hosts": {}, "txt": {}}
+    for host in root.findall("dns/host"):
+        dns["hosts"][host.get("ip")] = sorted(name.text for name in host.findall("hostname") if name.text)
+    for txt in root.findall("dns/txt"):
+        dns["txt"][txt.get("name")] = txt.get("value")
     return {
         "name": root.findtext("name"),
         "uuid": (root.findtext("uuid") or "").lower(),
@@ -57,8 +64,10 @@ def parse_network(xml):
             "address": ip.get("address") if ip is not None else None,
             "prefix": prefix,
             "dhcp": bool(hosts),
+            "domain": domain.get("name") if domain is not None else None,
         },
         "hosts": hosts,
+        "dns": dns,
     }
 
 
@@ -71,6 +80,17 @@ def parse_docker_rule(line):
         return None
     matches = [f"{flag} {words[index + 1]}" for index, flag in enumerate(words) if flag in ("-i", "-o")]
     return " ".join(matches) or None
+
+
+def dns_host_element(ip, names):
+    element = ET.Element("host", ip=ip)
+    for name in names:
+        ET.SubElement(element, "hostname").text = name
+    return ET.tostring(element, encoding="unicode")
+
+
+def dns_txt_element(name, value):
+    return ET.tostring(ET.Element("txt", name=name, value=value), encoding="unicode")
 
 
 def host_element(mac, name, ip):
@@ -171,7 +191,11 @@ class Host:
         self.virsh("net-autostart", name)
 
     def update_dhcp_host(self, name, operation, xml, live):
-        self.virsh("net-update", name, operation, "ip-dhcp-host", xml, *(["--live"] if live else []), "--config")
+        self.update_network(name, operation, "ip-dhcp-host", xml, live)
+
+    def update_network(self, name, operation, section, xml, live):
+        """Change one part of a network in place: DHCP reservations, DNS hosts, or TXT records."""
+        self.virsh("net-update", name, operation, section, xml, *(["--live"] if live else []), "--config")
 
     def running_interfaces(self, network):
         """Interfaces of running VMs attached to a network: [{domain, mac, tap}]."""

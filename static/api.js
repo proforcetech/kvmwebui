@@ -6,6 +6,7 @@ export const store = {
   warnings: [],     // non-blocking hints for the saved configuration
   dns: {},          // domain -> DNS check result
   dnsExpected: null,
+  publicDns: null,  // Cloudflare connection and the record changes it needs
   revisions: null,  // revision history, loaded on the Deployments page
   deploy: null,     // apply agent status, pending changes, and (on Deployments) the plan
   status: null,     // live status: whether VMs and services answer, and drift from the applied revision
@@ -21,11 +22,12 @@ export function esc(value) {
 }
 
 export class RequestError extends Error {
-  constructor(message, status, errors = [], field = null) {
+  constructor(message, status, errors = [], field = null, answer = {}) {
     super(message);
     this.status = status;
     this.errors = errors;
     this.field = field;
+    this.answer = answer;
   }
 }
 
@@ -40,7 +42,7 @@ export async function request(path, options = {}) {
     const answer = await response.json().catch(() => ({}));
     // The session ended (or this browser never signed in): app.js shows the sign-in page.
     if (response.status === 401 && answer.signIn) window.dispatchEvent(new Event("kvmedge:sign-in"));
-    throw new RequestError(answer.error || "The request failed.", response.status, answer.errors || [], answer.field);
+    throw new RequestError(answer.error || "The request failed.", response.status, answer.errors || [], answer.field, answer);
   }
   return response;
 }

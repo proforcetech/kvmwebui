@@ -23,6 +23,10 @@ NETWORK_DEFAULTS = {
     "wanInterface": "eth0",
     "ingressAddress": "",
     "publicAddress": "",
+    # VMs find each other as <name>.<domain> through libvirt's DNS server. New
+    # networks get one; older configurations are upgraded with none, so their
+    # network isn't restarted.
+    "domain": "internal",
 }
 # Remote access to KVM Edge itself, served by Caddy: off, a public hostname with a
 # certificate from Let's Encrypt, or a LAN address with Caddy's own certificate.
@@ -34,14 +38,19 @@ DEFAULT_STATE = {
     "guests": [],
     "forwards": [],
     "routes": [],
+    "dnsRecords": [],
 }
-SECTIONS = ("guests", "forwards", "routes")
+SECTIONS = ("guests", "forwards", "routes", "dnsRecords")
 TOP_LEVEL = ("network", "access", *SECTIONS)
 RECORD_FIELDS = {
     "guests": ("id", "name", "mac", "ip"),
     "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort"),
     "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth"),
+    "dnsRecords": ("id", "type", "name", "value"),
 }
+# Extra names libvirt's DNS server answers inside the network. An alias answers
+# with the address of a VM or A record, so it follows that address as it changes.
+RECORD_TYPES = ("A", "alias", "TXT")
 # Per-website options, added after routes first existed.
 ROUTE_DEFAULTS = {"upstreamHttps": False, "redirectWww": False, "basicAuth": None}
 MAX_RECORDS = 512
@@ -54,6 +63,11 @@ INTERFACE = r"[A-Za-z][A-Za-z0-9_.-]{0,14}"
 MAC = r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"
 DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 HOSTNAME = rf"(?=.{{1,253}}$)(?:{DNS_LABEL}\.)+{DNS_LABEL}"
+LOCAL_DOMAIN = rf"(?=.{{1,200}}$)(?:{DNS_LABEL}\.)*{DNS_LABEL}"
+RECORD_NAME = rf"(?:{DNS_LABEL}\.)*{DNS_LABEL}"
+TXT_NAME = rf"(?:_?{DNS_LABEL}\.)*_?{DNS_LABEL}"  # Such as _dmarc or _acme-challenge.
+# dnsmasq splits TXT text at commas, and libvirt doesn't quote it.
+TXT_VALUE = r"[ !#-+\--\[\]-~]{1,255}"
 ID = r"[0-9a-f]{32}"
 # A website's password protection: Caddy's basicauth, which takes a bcrypt hash.
 SITE_USER = r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}"
@@ -172,8 +186,10 @@ def upgrade(config):
         config["network"].setdefault("publicAddress", "")
         config["network"].setdefault("type", "nat")
         config["network"].setdefault("inbound", "open")
+        config["network"].setdefault("domain", "")
     if isinstance(config, dict):
         config.setdefault("access", dict(ACCESS_DEFAULTS))
+        config.setdefault("dnsRecords", [])
         if isinstance(config.get("routes"), list):
             for route in config["routes"]:
                 if isinstance(route, dict):
@@ -297,6 +313,15 @@ def validate(data):
             problems.add("Enter the internet-facing public IPv4 address, or leave this empty.",
                          *at("publicAddress"))
 
+    local_domain = validate_domain(network, data, problems)
+    if data["dnsRecords"] and bridged:
+        count = len(data["dnsRecords"])
+        problems.add(f"DNS records need a NAT, routed, or isolated network: on a bridged network, your router "
+                     f"answers DNS. Remove the {count} DNS record{'s' if count != 1 else ''} first, or choose "
+                     "another network type.", *at("type"))
+    elif data["dnsRecords"] and network["domain"] == "":
+        problems.add("Enter a domain for VM names, such as internal, before adding DNS records.", *at("domain"))
+
     # Values that must be unique: value -> ids of every record using it.
     claims = {}
 
@@ -371,6 +396,7 @@ def validate(data):
                 problems.add(f"There's no www name to redirect for {domain}.", *where("redirectWww"))
         validate_basic_auth(route["basicAuth"], where, problems)
 
+    validate_records(data, local_domain, record_id, claim, problems)
     validate_access(access, data, problems)
 
     duplicate = {
@@ -379,6 +405,8 @@ def validate(data):
         "mac": "This MAC address already has a reservation.",
         "forward": "This ingress port and protocol already have a forward.",
         "domain": "This hostname already has a route.",
+        "record": "Another record already has this name.",
+        "txt": "Another TXT record already has this name.",
     }
     for (kind, value), locations in claims.items():
         if len(locations) > 1:
@@ -403,6 +431,101 @@ def validate_basic_auth(auth, where, problems):
                      *where("basicAuthUser"))
     if not isinstance(auth["passwordHash"], str) or not re.fullmatch(BCRYPT_HASH, auth["passwordHash"], re.ASCII):
         problems.add("Enter a password.", *where("basicAuthPassword"))
+
+
+def validate_domain(network, data, problems):
+    """The domain VM names live under, or None when it's empty or invalid."""
+    domain = network["domain"]
+    if domain == "":
+        return None
+    where = ("network", None, "domain")
+    if not isinstance(domain, str) or not re.fullmatch(LOCAL_DOMAIN, domain, re.ASCII) \
+            or domain.split(".")[-1].isdigit():
+        problems.add("Use lowercase letters, numbers, hyphens, and dots, such as internal or lab.internal.", *where)
+        return None
+    # libvirt's DNS server answers everything under the domain itself, so VMs
+    # couldn't look up a public name there.
+    public = website_names(data) + ([data["access"]["hostname"]] if data["access"]["mode"] == "hostname" else [])
+    clash = next((name for name in public if isinstance(name, str)
+                  and (name == domain or name.endswith(f".{domain}"))), None)
+    if clash:
+        problems.add(f"VMs couldn't look up {clash} under this domain. Use a name that isn't on the internet, "
+                     "such as internal.", *where)
+    return domain
+
+
+def validate_records(data, domain, record_id, claim, problems):
+    guests = {guest["name"] for guest in data["guests"] if isinstance(guest.get("name"), str)}
+    addresses = set(guests)
+    aliases = []
+    for record in data["dnsRecords"]:
+        did = record_id("dnsRecords", record)
+        where = lambda field: ("dnsRecords", did, field)  # noqa: E731
+        kind = problems.check(where("type"), choice, record["type"], RECORD_TYPES, "record type")
+        pattern = TXT_NAME if kind == "TXT" else RECORD_NAME
+        name = record["name"]
+        if not isinstance(name, str) or not re.fullmatch(pattern, name, re.ASCII):
+            problems.add("Use lowercase letters, numbers, and hyphens, with dots between parts"
+                         + (", and _ to start a part." if kind == "TXT" else "."), *where("name"))
+            name = None
+        elif domain and len(name) + 1 + len(domain) > 253:
+            problems.add("This name is too long once the domain is added.", *where("name"))
+        elif domain and name.endswith(f".{domain}"):
+            problems.add(f"Leave out .{domain}; it's added for you.", *where("name"))
+        value = record["value"]
+        if kind == "A":
+            ip = problems.check(where("value"), address, value, "IPv4 address")
+            if ip and (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_reserved):
+                problems.add("Use an address a VM can connect to.", *where("value"))
+        elif kind == "alias":
+            if not isinstance(value, str) or not re.fullmatch(RECORD_NAME, value, re.ASCII):
+                problems.add("Choose a VM or an A record.", *where("value"))
+            else:
+                aliases.append((value, name, where))
+        elif kind == "TXT":
+            if not isinstance(value, str) or not re.fullmatch(TXT_VALUE, value, re.ASCII):
+                problems.add("Use up to 255 characters of plain text, without commas or quotes.", *where("value"))
+        if name and kind == "TXT":
+            claim("txt", name, where("name"))
+        elif name and kind:
+            claim("record", name, where("name"))
+            if name in guests:
+                problems.add("A VM already has this name.", *where("name"))
+            if kind == "A":
+                addresses.add(name)
+    for target, name, where in aliases:
+        if target == name:
+            problems.add("An alias can't point to itself.", *where("value"))
+        elif target not in addresses:
+            problems.add(f"There's no VM or A record named {target}.", *where("value"))
+
+
+def internal_dns(data):
+    """What libvirt's DNS server answers inside the network: ({address: [names]},
+    {name: text}). Empty when there's no domain, or on a bridged network, where the
+    LAN's router answers DNS."""
+    network = data["network"]
+    domain = network.get("domain", "")
+    if not domain or network["type"] == "bridged":
+        return {}, {}
+    hosts, addresses, txt = {}, {}, {}
+
+    def add(name, ip):
+        hosts.setdefault(ip, []).append(f"{name}.{domain}")
+        addresses[name] = ip
+
+    for guest in data["guests"]:
+        add(guest["name"], guest["ip"])
+    records = data.get("dnsRecords", [])
+    for record in records:
+        if record["type"] == "A":
+            add(record["name"], record["value"])
+    for record in records:
+        if record["type"] == "alias" and record["value"] in addresses:
+            add(record["name"], addresses[record["value"]])
+        elif record["type"] == "TXT":
+            txt[f"{record['name']}.{domain}"] = record["value"]
+    return hosts, txt
 
 
 def website_names(data):
@@ -459,6 +582,14 @@ def describe(section, entry, config):
     if section == "forwards":
         return (f"{entry['protocol'].upper()} {entry['externalPort']} → "
                 f"{guest_label(config, entry['guestId'])}:{entry['targetPort']}")
+    if section == "dnsRecords":
+        domain = config.get("network", {}).get("domain", "")
+        full = lambda name: f"{name}.{domain}" if domain else name  # noqa: E731
+        if entry["type"] == "alias":
+            return f"DNS alias {full(entry['name'])} → {full(entry['value'])}"
+        if entry["type"] == "TXT":
+            return f"DNS TXT record {full(entry['name'])}: {entry['value']}"
+        return f"DNS record {full(entry['name'])} → {entry['value']}"
     text = f"{entry['domain']} → {guest_label(config, entry['guestId'])}:{entry['targetPort']}"
     options = []
     if entry.get("upstreamHttps"):
@@ -473,7 +604,7 @@ def describe(section, entry, config):
 NETWORK_LABELS = {
     "type": "type", "inbound": "incoming connections", "name": "network name", "bridge": "bridge", "subnet": "subnet", "gateway": "gateway",
     "wanInterface": "ingress interface", "ingressAddress": "ingress address",
-    "publicAddress": "public address",
+    "publicAddress": "public address", "domain": "domain for VM names",
 }
 
 
@@ -490,7 +621,7 @@ def changes(before, after):
             if after["network"].get("type") != "routed":
                 continue  # Only a routed network lets unsolicited connections in.
             old, new = INBOUND_LABELS.get(old or "open", old), INBOUND_LABELS.get(new, new)
-        elif key == "gateway" and after["network"].get("type") == "bridged":
+        elif key in ("gateway", "domain") and after["network"].get("type") == "bridged":
             continue  # Not used on a bridged network.
         if old != new:
             summary.append({"kind": "changed", "text": f"Network {label}: {old or '(empty)'} → {new or '(empty)'}"})
@@ -498,7 +629,7 @@ def changes(before, after):
     if was != now:
         summary.append({"kind": "changed", "text": f"Remote access: {was or 'off'} → {now or 'off'}"})
     for section in SECTIONS:
-        old = {entry["id"]: entry for entry in before[section]}
+        old = {entry["id"]: entry for entry in before.get(section, [])}
         new = {entry["id"]: entry for entry in after[section]}
         for record_id, entry in new.items():
             if record_id not in old:

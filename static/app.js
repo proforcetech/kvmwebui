@@ -6,7 +6,7 @@ import {
   normalizeMac, parseCidr, randomMac, toHostname, wwwAlias,
 } from "./net.js";
 import {
-  accessPage, checkField, deployPage, drift, field, forwardsPage, guestsPage, networkPage, networkType, overview, pages, problemLabel, routesPage,
+  accessPage, checkField, datalist, deployPage, dnsChangesBody, dnsPage, drift, field, forwardsPage, guestsPage, networkPage, networkType, overview, pages, problemLabel, routesPage,
   recoveryCodesBody, selectField, setupPage, signInPage, totpSetupBody, upstreamVia,
 } from "./views.js";
 
@@ -48,13 +48,17 @@ async function refreshWarnings() {
 }
 
 async function refreshDns(force = false) {
-  if (!store.saved.config.routes.length) {
-    store.dns = {};
-    return;
-  }
-  const result = await getJSON(`/api/dns${force ? "?refresh=1" : ""}`);
-  store.dns = Object.fromEntries(result.results.map(item => [item.domain, item]));
-  store.dnsExpected = result.expected;
+  const query = force ? "?refresh=1" : "";
+  const { routes, access } = store.saved.config;
+  const [checks, cloud] = await Promise.allSettled([
+    routes.length || access.mode === "hostname" ? getJSON(`/api/dns${query}`) : { results: [], expected: null },
+    getJSON(`/api/dns/public${query}`),
+  ]);
+  // Cloudflare can be slow or unreachable; lookups from this host still show.
+  store.publicDns = cloud.status === "fulfilled" ? cloud.value : null;
+  if (checks.status === "rejected") throw checks.reason;
+  store.dns = Object.fromEntries(checks.value.results.map(item => [item.domain, item]));
+  store.dnsExpected = checks.value.expected;
 }
 
 const STATUS_EVERY = 60_000;
@@ -79,17 +83,28 @@ async function refreshStatus(force = false) {
     checkingStatus = false;
     statusTimer = setTimeout(() => { if (!document.hidden) refreshStatus(); }, STATUS_EVERY);
   }
-  if (!view.querySelector("form[data-form]")) render();
+  if (safeToRender()) render();
   if (statusQueued) {
     statusQueued = false;
     refreshStatus(true);
   }
 }
 
+// Re-rendering a form would discard typing and focus, so background updates
+// only redraw a page whose form hasn't been touched. The DNS page's one field
+// is small enough to tell.
+function safeToRender() {
+  const form = view.querySelector("form[data-form]");
+  if (!form) return true;
+  if (form.dataset.form !== "dns-domain") return false;
+  const input = form.querySelector('[name="domain"]');
+  return document.activeElement !== input && input.value.trim() === store.saved.config.network.domain;
+}
+
 async function refreshContext() {
   await Promise.allSettled([refreshWarnings(), refreshDns()]);
   // Re-rendering a form would discard typing and focus; forms validate themselves.
-  if (!view.querySelector("form[data-form]")) render();
+  if (safeToRender()) render();
 }
 
 // Agent status, and the plan for the latest revision when asked.
@@ -170,7 +185,7 @@ function applySaved(saved, message) {
     : '<a href="#deploy">export the bundle</a> to apply it on the host.'}</span>`);
   refreshContext();
   refreshStatus();
-  refreshDeploy({ plan: currentPage() === "deploy" }).then(() => { if (!view.querySelector("form[data-form]")) render(); });
+  refreshDeploy({ plan: currentPage() === "deploy" }).then(() => { if (safeToRender()) render(); });
 }
 
 async function save(config, message = "Saved.") {
@@ -329,14 +344,14 @@ function render() {
   typeMemory = {};
   const renderers = {
     overview: setup ? setupPage : overview,
-    guests: guestsPage, forwards: forwardsPage, routes: routesPage, network: networkPage, access: accessPage,
-    deploy: deployPage,
+    guests: guestsPage, forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkPage,
+    access: accessPage, deploy: deployPage,
   };
   view.innerHTML = renderers[page]();
   renderSidebarFoot();
   const form = view.querySelector("form[data-form]");
   if (form) {
-    const drafts = { network: networkDraft, access: accessDraft };
+    const drafts = { network: networkDraft, access: accessDraft, "dns-domain": domainDraft };
     pageValidator = liveValidator(form, () => drafts[form.dataset.form](form));
     pageValidator.run();
   }
@@ -406,7 +421,7 @@ function tick() {
       await refreshDeploy({ plan: currentPage() === "deploy" });
       const result = store.deploy?.lastResult;
       if (result?.kind === "rolled-back") reportOutcome(result.message, true);
-      if (!view.querySelector("form[data-form]")) render();
+      if (safeToRender()) render();
     }, 1500);
   }
 }
@@ -426,7 +441,7 @@ async function agentAction(path, body, success) {
     setNotice(error.message, true);
   }
   await refreshDeploy({ plan: currentPage() === "deploy" });
-  if (!view.querySelector("form[data-form]")) render();
+  if (safeToRender()) render();
   refreshStatus(true);
 }
 
@@ -439,7 +454,7 @@ async function apply() {
     setNotice(status.pending ? "" : status.lastResult?.message || `Revision ${revision} is applied.`);
   });
   store.applying = false;
-  if (!view.querySelector("form[data-form]")) render();
+  if (safeToRender()) render();
 }
 
 function applyDialog() {
@@ -500,8 +515,10 @@ function withEntries(section, entries, replacing = []) {
 }
 
 function networkDraft(form) {
-  const network = {};
-  for (const key of Object.keys(store.saved.config.network)) network[key] = value(form, key);
+  const network = { ...store.saved.config.network };
+  for (const key of Object.keys(network)) {
+    if (form.querySelector(`[name="${CSS.escape(key)}"]`)) network[key] = value(form, key);
+  }
   network.type = form.querySelector('[name="type"]:checked')?.value || "nat";
   network.inbound = form.querySelector('[name="inbound"]:checked')?.value || "open";
   const guests = store.saved.config.guests.map(guest => {
@@ -520,6 +537,12 @@ function accessDraft(form) {
     port: number(form, "port"),
   };
   return { config: { ...store.saved.config, access }, section: "access", ids: [], box: form.querySelector(".form-error") };
+}
+
+function domainDraft(form) {
+  const domain = normalizeDomain(value(form, "domain"));
+  const network = { ...store.saved.config.network, domain };
+  return { config: { ...store.saved.config, network }, section: "network", ids: [], box: form.querySelector(".form-error") };
 }
 
 // Keep the gateway on the subnet's first host while the subnet is being edited.
@@ -929,6 +952,165 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
   });
 }
 
+// ---------- DNS
+
+const RECORD_VALUE = {
+  A: { label: "IPv4 address", placeholder: "192.168.120.50", hint: "Any address VMs can reach, such as a NAS on your LAN or this host." },
+  alias: { label: "Points to", placeholder: "web", hint: "A VM or A record. The alias answers with its address, and follows it when it changes." },
+  TXT: { label: "Text", placeholder: "v=spf1 -all", hint: "Up to 255 characters, without commas or quotes." },
+};
+
+// Match the value field's wording to the chosen record type.
+function recordType(type) {
+  const input = dialogFields.querySelector('[name="value"]');
+  const wording = RECORD_VALUE[type] || RECORD_VALUE.A;
+  dialogFields.querySelector('[data-field="value"] label').textContent = wording.label;
+  dialogFields.querySelector('[data-field="value"] .hint').textContent = wording.hint;
+  input.placeholder = wording.placeholder;
+  if (type === "alias") input.setAttribute("list", "record-targets");
+  else input.removeAttribute("list");
+}
+
+function withoutDomain(name, domain) {
+  const text = name.trim().toLowerCase().replace(/\.+$/, "");
+  return domain && text.endsWith(`.${domain}`) ? text.slice(0, -domain.length - 1) : text;
+}
+
+function recordDialog(id) {
+  const { config } = store.saved;
+  const record = id ? config.dnsRecords.find(item => item.id === id) : null;
+  const recordId = id || newId();
+  const domain = config.network.domain;
+  const type = record?.type || "A";
+  const targets = [...config.guests.map(guest => guest.name),
+    ...config.dnsRecords.filter(item => item.type === "A" && item.id !== recordId).map(item => item.name)];
+  const body = `
+    ${selectField({ scope: "record", name: "type", label: "Type", value: type, wide: true, options: [
+      ["A", "A: a name for an IPv4 address"], ["alias", "Alias: another name for a VM or A record"], ["TXT", "TXT: text, such as a verification code"]] })}
+    ${field({ scope: "record", name: "name", label: "Name", value: record?.name, placeholder: "nas", wide: true,
+      after: `<span class="input-suffix">.${esc(domain)}</span>`, hint: "Lowercase letters, numbers, and hyphens, with dots between parts." })}
+    ${field({ scope: "record", name: "value", label: RECORD_VALUE[type].label, value: record?.value, wide: true,
+      placeholder: RECORD_VALUE[type].placeholder, hint: RECORD_VALUE[type].hint, list: type === "alias" ? "record-targets" : "" })}
+    ${datalist("record-targets", targets)}`;
+  openDialog({
+    title: record ? `Edit ${record.name}.${domain}` : "Add a DNS record",
+    body,
+    context: { record: true },
+    build: () => {
+      const kind = value(dialogFields, "type");
+      const raw = value(dialogFields, "value");
+      const entry = {
+        id: recordId, type: kind, name: withoutDomain(value(dialogFields, "name"), domain),
+        value: kind === "alias" ? withoutDomain(raw, domain) : raw,
+      };
+      return { config: withEntries("dnsRecords", [entry], [recordId]), section: "dnsRecords", ids: [recordId], box: dialogError, entry };
+    },
+    message: draft => `${record ? "Saved" : "Added"} ${draft.entry.name}.${domain}.`,
+  });
+}
+
+function removeRecordDialog(id) {
+  const config = structuredClone(store.saved.config);
+  const record = config.dnsRecords.find(item => item.id === id);
+  config.dnsRecords = config.dnsRecords.filter(item => item.id !== id);
+  const name = config.network.domain ? `${record.name}.${config.network.domain}` : record.name;
+  const aliases = config.dnsRecords.filter(item => item.type === "alias" && item.value === record.name);
+  confirmDialog({
+    title: `Remove ${name}?`,
+    body: `<p class="wide">VMs will no longer find <strong>${esc(name)}</strong> once you apply the new configuration.${aliases.length
+      ? ` Remove ${aliases.length === 1 ? "the alias that points" : "the aliases that point"} to it first: ${aliases.map(item => `<code>${esc(item.name)}</code>`).join(", ")}.` : ""}</p>`,
+    submitLabel: "Remove",
+    config,
+    message: `Removed ${name}.`,
+  });
+}
+
+function connectDnsDialog() {
+  openDialog({
+    title: "Connect Cloudflare",
+    body: `<div class="wide"><p class="dialog-lead">KVM Edge uses a Cloudflare API token to create and update your websites' <code>A</code> records.</p>
+      <ol class="linked">
+        <li>In Cloudflare, open <strong>My Profile → API Tokens</strong> and choose <strong>Create Token</strong>.</li>
+        <li>Use the <strong>Edit zone DNS</strong> template. Under Zone Resources, pick the domains your websites use.</li>
+        <li>Create the token and paste it below. Cloudflare shows it only once.</li>
+      </ol></div>
+      ${field({ scope: "cloudflare", name: "token", label: "API token", type: "password", wide: true,
+        hint: "Kept on this host, readable only by KVM Edge, and never shown again. Disconnect any time to delete it." })}`,
+    submitLabel: "Connect",
+    submit: async () => {
+      if (!value(dialogFields, "token")) {
+        setFieldMessage(slot(dialogFields, "token"), ["Paste the token."], "error");
+        return false;
+      }
+      try {
+        store.publicDns = await sendJSON("/api/dns/provider", "POST", { token: value(dialogFields, "token") });
+        render();
+        setNotice(store.publicDns.changes?.length ? "Connected to Cloudflare. Review the changes it needs below." : "Connected to Cloudflare.");
+        return true;
+      } catch (error) {
+        if (error.field === "token") setFieldMessage(slot(dialogFields, "token"), [error.message], "error");
+        else failure(dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+function disconnectDnsDialog() {
+  openDialog({
+    title: "Disconnect Cloudflare?",
+    body: `<p class="wide">KVM Edge deletes its copy of the API token. Records at Cloudflare stay as they are. To stop the token
+      working anywhere, also delete it in Cloudflare under <strong>My Profile → API Tokens</strong>.</p>`,
+    submitLabel: "Disconnect", danger: true,
+    submit: async () => {
+      try {
+        store.publicDns = await sendJSON("/api/dns/provider/disconnect", "POST", {});
+        render();
+        setNotice("Disconnected from Cloudflare.");
+        return true;
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+function dnsChangesDialog() {
+  const changes = store.publicDns?.changes || [];
+  if (!changes.length) return;
+  openDialog({
+    title: "Update DNS records",
+    body: dnsChangesBody(changes),
+    submitLabel: changes.length === 1 ? "Make this change" : `Make ${changes.length} changes`,
+    submit: async () => {
+      try {
+        const result = await sendJSON("/api/dns/public", "POST", { changes: changes.map(item => item.key) });
+        store.publicDns = result.state;
+        render();
+        if (result.error) setNotice(`${result.error}${result.done.length ? ` ${result.done.length} earlier change${result.done.length === 1 ? " was" : "s were"} made.` : ""}`, true);
+        else setNotice(`Updated DNS: ${result.done.length} change${result.done.length === 1 ? "" : "s"} made at Cloudflare.`);
+        refreshDns().then(() => { if (safeToRender()) render(); }).catch(() => {});
+        return true;
+      } catch (error) {
+        if (error.status === 409 && error.answer?.state) {
+          store.publicDns = error.answer.state;
+          render();
+          if (store.publicDns.changes?.length) {
+            dnsChangesDialog();
+            failure(dialogError, error);
+            return false;
+          }
+          setNotice("Cloudflare already has the right records.");
+          return true;
+        }
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
 function restoreDialog(revision) {
   openDialog({
     title: `Restore revision ${revision}?`,
@@ -1072,7 +1254,7 @@ async function refreshSession() {
   } catch {
     return;
   }
-  if (!view.querySelector("form[data-form]")) render();
+  if (safeToRender()) render();
   else renderSidebarFoot();
 }
 
@@ -1187,6 +1369,15 @@ const actions = {
   },
   "edit-rule": ({ kind, id }) => exposeForm({ editKind: kind, editId: id }),
   "remove-rule": ({ kind, id }) => removeRuleDialog(kind, id),
+  "add-record": () => {
+    if (store.saved.config.network.domain) recordDialog();
+    else view.querySelector('#dns-domain-form [name="domain"]')?.focus();
+  },
+  "edit-record": ({ id }) => recordDialog(id),
+  "remove-record": ({ id }) => removeRecordDialog(id),
+  "dns-connect": connectDnsDialog,
+  "dns-disconnect": disconnectDnsDialog,
+  "dns-update": dnsChangesDialog,
   "generate-mac": () => {
     dialogFields.querySelector('[name="mac"]').value = randomMac();
     active.validator?.schedule("mac");
@@ -1195,7 +1386,7 @@ const actions = {
   "host-refresh": refreshHostPreservingForm,
   "status-refresh": async () => {
     await Promise.allSettled([refreshDns(true), refreshStatus(true)]);
-    if (!view.querySelector("form[data-form]")) render();
+    if (safeToRender()) render();
   },
   "dns-refresh": async () => {
     try {
@@ -1294,8 +1485,9 @@ function websiteOption(input) {
 
 dialogFields.addEventListener("change", event => {
   const input = event.target;
-  const tidy = { name: toHostname, mac: normalizeMac, domain: normalizeDomain };
+  const tidy = active?.context?.record ? {} : { name: toHostname, mac: normalizeMac, domain: normalizeDomain };
   if (tidy[input.name] && input.value.trim()) input.value = tidy[input.name](input.value);
+  if (active?.context?.record && input.name === "type") recordType(input.value);
   websiteOption(input);
   if (input.name === "libvirt" && input.value !== "") {
     const nic = active.context.candidates[Number(input.value)];
@@ -1368,6 +1560,16 @@ view.addEventListener("submit", async event => {
   if (submit.disabled) return;
   submit.disabled = true;
   pageValidator?.cancel();
+  if (form.dataset.form === "dns-domain") {
+    try {
+      const draft = domainDraft(form);
+      await submitDraft(form, draft, draft.config.network.domain
+        ? `VMs will be named name.${draft.config.network.domain}.` : "VM names turned off.");
+    } finally {
+      if (submit.isConnected) submit.disabled = false;
+    }
+    return;
+  }
   if (form.dataset.form === "access") {
     try {
       if (await submitDraft(form, accessDraft(form), "Remote access saved.")) {

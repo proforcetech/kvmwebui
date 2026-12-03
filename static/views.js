@@ -8,6 +8,7 @@ export const pages = {
   guests: "Virtual machines",
   forwards: "Port forwarding",
   routes: "Domain routes",
+  dns: "DNS",
   network: "Network settings",
   access: "Remote access",
   deploy: "Deployments",
@@ -57,6 +58,7 @@ const DNS_LABELS = {
   ok: ["DNS ready", "good"], partial: ["Check DNS", "warning"], mismatch: ["Wrong IP", "bad"],
   missing: ["No DNS record", "bad"], unverified: ["Unverified", "neutral"], unknown: ["Unverified", "neutral"],
   timeout: ["Lookup timed out", "neutral"],
+  proxied: ["Cloudflare proxy", "good"], propagating: ["Updating", "neutral"],
 };
 
 export function heading(title, description, action = "") {
@@ -115,6 +117,7 @@ export function problemLabel(problem, config = store.saved.config) {
   if (!record) return "";
   if (problem.section === "guests") return `VM ${record.name}`;
   if (problem.section === "forwards") return `${record.protocol.toUpperCase()} ${record.externalPort}`;
+  if (problem.section === "dnsRecords") return `DNS ${record.name}`;
   return record.domain;
 }
 
@@ -122,8 +125,21 @@ function warningsFor(section, id) {
   return store.warnings.filter(item => item.section === section && item.id === id);
 }
 
-function dnsBadge(domain) {
+// A lookup from this host, corrected by what Cloudflare holds: a proxied record
+// resolves to Cloudflare, and a new record takes a while to be seen here.
+function dnsResult(domain) {
   const result = store.dns[domain];
+  const cloud = store.publicDns?.items?.find(item => item.name === domain);
+  if (cloud?.status === "proxied") return { domain, status: "proxied", message: cloud.message };
+  if (result && result.status !== "ok" && cloud?.status === "ok") {
+    return { ...result, status: "propagating",
+      message: "Cloudflare has the right record. Lookups from this host can take a few minutes to see it." };
+  }
+  return result;
+}
+
+function dnsBadge(domain) {
+  const result = dnsResult(domain);
   if (!result) return "";
   const [label, tone] = DNS_LABELS[result.status] || ["Unknown", "neutral"];
   return `<span class="badge ${tone}" title="${esc(result.message)}">${label}</span>`;
@@ -220,8 +236,14 @@ function attentionItems() {
     href: item.section === "network" ? "#network" : `#${item.section}`,
   }));
   for (const name of config.routes.flatMap(route => [route.domain, routeAlias(route)]).filter(Boolean)) {
-    const result = store.dns[name];
-    if (result && result.status !== "ok") items.push({ text: result.message, label: name, href: "#routes" });
+    const result = dnsResult(name);
+    if (result && !["ok", "proxied", "propagating"].includes(result.status)) {
+      items.push({ text: result.message, label: name, href: store.publicDns?.connected ? "#dns" : "#routes" });
+    }
+  }
+  const cloud = store.publicDns;
+  if (cloud?.connected && (cloud.error || cloud.changes?.length)) {
+    items.unshift({ label: "Public DNS", href: "#dns", text: cloud.error || `${plural(cloud.changes.length, "change")} to make at Cloudflare. Review and make ${cloud.changes.length === 1 ? "it" : "them"} on the DNS page.` });
   }
   const status = store.status;
   if (status) {
@@ -408,22 +430,163 @@ export function routesPage() {
   const add = button('<span aria-hidden="true">+</span> Add website', "expose", { service: "web" }, "primary");
   const target = network.publicAddress || network.ingressAddress;
   const rows = routes.map(route => {
-    const result = store.dns[route.domain];
+    const result = dnsResult(route.domain);
     return `<tr>
       <td><strong>${esc(route.domain)}</strong>${routeOptions(route)}${inlineWarnings("routes", route.id)}${routeNotes(route)}</td>
       <td>${guestName(route.guestId)}</td>
       <td><code>${esc(route.targetPort)}</code></td>
-      <td>${dnsBadge(route.domain)}${result && result.status !== "ok" ? `<small class="dns-detail">${esc(result.message)}</small>` : ""}</td>
+      <td>${dnsBadge(route.domain)}${result && !["ok", "proxied"].includes(result.status) ? `<small class="dns-detail">${esc(result.message)}</small>` : ""}</td>
       <td>${liveBadge(live("routes", route.id)?.certificate) || '<span class="muted">—</span>'}</td>
       ${rowActions("routes", route.id)}
     </tr>`;
   }).join("");
   return `${heading("Domain routes", "Serve many websites from one public IP. Caddy handles HTTPS certificates automatically.",
       `${routes.length ? button("Check DNS again", "dns-refresh") : ""}${add}`)}
-    ${target ? `<div class="callout"><strong>DNS:</strong> create an <code>A</code> record for each hostname pointing to
-      <code>${esc(target)}</code>. ${network.publicAddress ? "" : "If a router forwards traffic to this host from a different public address, enter it in <a href=\"#network\">Network settings</a>."}</div>` : ""}
+    ${routes.length ? publicDnsCallout(target, network) : ""}
     <section class="panel">${table(["Hostname", "Virtual machine", "VM port", "DNS", "HTTPS"], rows,
       emptyState("◎", "No websites yet", "Give a VM's web server its own hostname. Many hostnames can share this host's ports 80 and 443.", add))}</section>`;
+}
+
+function plural(count, word) {
+  return `${count} ${word}${count === 1 ? "" : "s"}`;
+}
+
+function publicDnsCallout(target, network) {
+  const cloud = store.publicDns;
+  if (cloud?.connected) {
+    if (cloud.blocker || cloud.error) return `<div class="callout"><strong>DNS:</strong> ${esc(cloud.blocker || cloud.error)} <a href="#dns">DNS page</a></div>`;
+    return cloud.changes?.length
+      ? `<div class="callout callout-action"><span><strong>DNS:</strong> ${plural(cloud.changes.length, "change")} to make at Cloudflare.</span>${button("Review DNS changes", "dns-update", {}, "small primary")}</div>`
+      : '<div class="callout"><strong>DNS:</strong> Cloudflare holds the right record for every hostname. <a href="#dns">DNS page</a></div>';
+  }
+  if (!target) return "";
+  return `<div class="callout"><strong>DNS:</strong> create an <code>A</code> record for each hostname pointing to
+    <code>${esc(target)}</code>, or <a href="#dns">connect Cloudflare</a> and KVM Edge does it for you.
+    ${network.publicAddress ? "" : "If a router forwards traffic to this host from a different public address, enter it in <a href=\"#network\">Network settings</a>."}</div>`;
+}
+
+// Every hostname that should point at this host in public DNS, as the server lists them.
+function publicNames() {
+  const { routes, access } = store.saved.config;
+  const names = routes.flatMap(route => [route.domain, routeAlias(route)]).filter(Boolean);
+  if (access.mode === "hostname" && access.hostname) names.push(access.hostname);
+  return names;
+}
+
+const CLOUD_LABELS = {
+  ok: ["Correct", "good"], proxied: ["Correct, proxied", "good"], change: ["Needs a change", "warning"],
+  outside: ["Not in Cloudflare", "neutral"],
+};
+
+function publicSection() {
+  const cloud = store.publicDns;
+  const names = publicNames();
+  if (!cloud?.connected) {
+    return `<section>
+      <div class="section-head"><h2>Public records</h2>${button("Connect Cloudflare", "dns-connect", {}, "primary")}</div>
+      <p class="section-note">Visitors find your websites through an <code>A</code> record for each hostname. Connect
+        Cloudflare and KVM Edge creates and updates them for you, including www redirects and remote access. Otherwise,
+        create them where your domain's DNS is hosted${dnsTarget() ? `, pointing to <code>${esc(dnsTarget())}</code>` : ""}.</p>
+      ${names.length ? `<ul class="name-list">${names.map(name => `<li><code>${esc(name)}</code> ${dnsBadge(name)}</li>`).join("")}</ul>` : ""}
+    </section>`;
+  }
+  const items = new Map((cloud.items || []).map(item => [item.name, item]));
+  const rows = names.map(name => {
+    const item = items.get(name);
+    const [label, tone] = item ? CLOUD_LABELS[item.status] || ["Unknown", "neutral"] : ["—", "neutral"];
+    return `<tr><td><strong>${esc(name)}</strong>${item && item.status !== "ok" ? `<small class="dns-detail">${esc(item.message)}</small>` : ""}</td>
+      <td>${item ? `<span class="badge ${tone}">${label}</span>` : '<span class="muted">—</span>'}</td>
+      <td>${dnsBadge(name) || '<span class="muted">—</span>'}</td><td></td></tr>`;
+  }).join("");
+  const stale = (cloud.changes || []).filter(item => !names.includes(item.name));
+  const zones = cloud.zones?.length ? cloud.zones.map(zone => `<code>${esc(zone)}</code>`).join(", ") : "none";
+  return `<section>
+    <div class="section-head"><h2>Public records</h2><span class="heading-actions">${button("Check again", "dns-refresh", {}, "small")}${button("Disconnect", "dns-disconnect", {}, "small")}</span></div>
+    <p class="section-note">Connected to Cloudflare. Zones this token can edit: ${zones}. Records point to
+      ${cloud.expected ? `<code>${esc(cloud.expected)}</code>` : "this host's public address"}. Changes at Cloudflare happen when you make them here, without waiting for a deploy.</p>
+    ${cloud.blocker ? `<div class="callout">${esc(cloud.blocker)} <a href="#network">Network settings</a></div>` : ""}
+    ${cloud.error ? `<div class="callout bad">${esc(cloud.error)}</div>` : ""}
+    ${cloud.changes?.length ? `<div class="callout callout-action"><span>${plural(cloud.changes.length, "change")} to make at Cloudflare${stale.length ? `, including ${plural(stale.length, "record")} no website uses now` : ""}.</span>${button("Review DNS changes", "dns-update", {}, "small primary")}</div>` : ""}
+    ${names.length ? table(["Hostname", "At Cloudflare", "Lookup from this host"], rows, "")
+      : '<p class="muted">Add a website, and its record shows up here.</p>'}
+  </section>`;
+}
+
+function dnsTarget() {
+  const { network } = store.saved.config;
+  return network.publicAddress || network.ingressAddress;
+}
+
+const RECORD_LABELS = { A: "A", alias: "Alias", TXT: "TXT" };
+
+// What a record answers with, for display.
+export function recordValue(record, domain) {
+  if (record.type === "alias") {
+    const target = store.saved.config.guests.find(guest => guest.name === record.value)
+      || store.saved.config.dnsRecords.find(item => item.type === "A" && item.name === record.value);
+    const ip = target ? target.ip || target.value : null;
+    return `<code>${esc(record.value)}.${esc(domain)}</code>${ip ? ` <span class="muted">(${esc(ip)})</span>` : ""}`;
+  }
+  return `<code>${esc(record.value)}</code>`;
+}
+
+function internalSection() {
+  const { network, guests, dnsRecords } = store.saved.config;
+  if (networkType() === "bridged") {
+    return `<section><h2>Names inside the network</h2>
+      <p class="section-note">On a bridged network your VMs use your LAN's DNS, from your router, so KVM Edge doesn't
+        answer names for them. Add their names in your router instead.</p>
+      ${dnsRecords.length ? `<div class="callout">${plural(dnsRecords.length, "DNS record")} can't be used on a bridged network. Remove ${dnsRecords.length === 1 ? "it" : "them"} below, or <a href="#network">change the network type</a>.</div>` : ""}
+      ${dnsRecords.length ? recordTable(dnsRecords, network.domain, "") : ""}</section>`;
+  }
+  const domain = network.domain;
+  const add = button('<span aria-hidden="true">+</span> Add record', "add-record", {}, domain ? "small primary" : "small");
+  const automatic = domain ? guests.map(guest => `<li><code>${esc(guest.name)}.${esc(domain)}</code> → <code>${esc(guest.ip)}</code></li>`).join("") : "";
+  return `<section>
+    <h2>Names inside the network</h2>
+    <p class="section-note">libvirt's DNS server on <code>${esc(network.bridge)}</code> answers these names for your VMs.
+      They aren't visible from the internet. Changes here take effect when you deploy.</p>
+    <form id="dns-domain-form" novalidate data-form="dns-domain">
+      <div class="form-grid">
+        ${field({ scope: "dns", name: "domain", label: "Domain for VM names", value: domain, placeholder: "internal", optional: true,
+          hint: "VMs find each other as <code>name.internal</code>, and can leave out the domain. Use a name that isn't on the internet: <code>internal</code> is reserved for this. Leave empty to turn VM names off." })}
+      </div>
+      <div class="form-error" role="alert" hidden></div>
+      <div class="section-actions"><button class="button primary" type="submit">Save domain</button></div>
+    </form>
+    ${domain ? `<h3>VM names</h3>${guests.length ? `<ul class="name-list">${automatic}</ul>`
+      : '<p class="muted">Each VM you add gets a name here automatically.</p>'}` : ""}
+    <div class="section-head"><h3>Extra records</h3>${add}</div>
+    ${domain ? "" : '<p class="muted">Enter a domain first. Records live under it.</p>'}
+    ${recordTable(dnsRecords, domain, domain ? emptyState("◉", "No extra records", "Add an A record for a device that isn't a VM here, an alias for a VM, or a TXT record.", "") : "")}
+  </section>`;
+}
+
+function recordTable(records, domain, empty) {
+  const rows = records.map(record => `<tr>
+    <td><span class="pill">${esc(RECORD_LABELS[record.type] || record.type)}</span></td>
+    <td><code>${esc(record.name)}${domain ? `.${esc(domain)}` : ""}</code>${inlineWarnings("dnsRecords", record.id)}</td>
+    <td>${recordValue(record, domain)}</td>
+    <td class="row-actions">
+      <button class="text-button" type="button" data-action="edit-record" data-id="${esc(record.id)}">Edit</button>
+      <button class="text-button remove" type="button" data-action="remove-record" data-id="${esc(record.id)}">Remove</button>
+    </td></tr>`).join("");
+  if (!rows && !empty) return "";
+  return `<div class="table-wrap"><table>
+    <thead><tr><th scope="col">Type</th><th scope="col">Name</th><th scope="col">Answers with</th><th scope="col" class="sr-only">Actions</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="4">${empty}</td></tr>`}</tbody></table></div>`;
+}
+
+export function dnsPage() {
+  return `${heading("DNS", "Point your websites' hostnames at this host, and give VMs names they can use to find each other.")}
+    <div class="panel config-form dns-page">${publicSection()}${internalSection()}</div>`;
+}
+
+export function dnsChangesBody(changes) {
+  return `<div class="wide"><p>KVM Edge will make these changes at Cloudflare straight away:</p>
+    <ul class="linked">${changes.map(item => `<li>${esc(item.text)}</li>`).join("")}</ul>
+    <p class="dialog-note">Records it creates are marked "${esc("Managed by KVM Edge")}". Only those are ever removed
+      when a website goes away; records that already existed are only pointed at this host.</p></div>`;
 }
 
 function detectionPanel() {

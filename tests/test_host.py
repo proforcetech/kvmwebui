@@ -94,7 +94,9 @@ class HostTests(unittest.TestCase):
             <host mac='52:54:00:00:00:01' name='web' ip='192.168.120.10'/></dhcp></ip></network>""")
         self.assertEqual(parsed["uuid"], "abc")
         self.assertEqual(parsed["structure"], {"forward": "open", "bridge": "virbr-kvm",
-                                               "address": "192.168.120.1", "prefix": 24, "dhcp": True})
+                                               "address": "192.168.120.1", "prefix": 24, "dhcp": True,
+                                               "domain": None})
+        self.assertEqual(parsed["dns"], {"hosts": {}, "txt": {}})
         self.assertEqual(parsed["hosts"], {"52:54:00:00:00:01": {"name": "web", "ip": "192.168.120.10"}})
 
 
