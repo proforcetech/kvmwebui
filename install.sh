@@ -151,9 +151,10 @@ install_units() {
         install -m 0644 "$SOURCE/deploy/systemd/$unit" "/etc/systemd/system/$unit"
     done
     systemctl daemon-reload
-    systemctl enable --quiet kvm-edge-firewall.service
-    systemctl enable --quiet kvm-edge-agent.service kvm-edge-ui.service
-    systemctl restart kvm-edge-agent.service kvm-edge-ui.service
+    systemctl enable --quiet kvm-edge-firewall.service kvm-edge-agent.service kvm-edge-ui.service
+    # Start the firewall unit now too, not only at the next boot, so a host firewall
+    # reload restores KVM Edge's rules from the start.
+    systemctl restart kvm-edge-firewall.service kvm-edge-agent.service kvm-edge-ui.service
 }
 
 finish() {

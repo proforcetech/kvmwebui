@@ -1,19 +1,20 @@
 [Unit]
-Description=KVM Edge firewall rules (nftables table ip kvmwebui)
+Description=KVM Edge firewall rules (nftables table ip kvmwebui, and Docker's DOCKER-USER chain)
 Documentation=https://github.com/proforcetech/kvmwebui
-# Reload after the host firewall, which may flush the whole ruleset, and before guests start.
-After=nftables.service
+# Load after the host firewall, which may flush the whole ruleset, and after Docker,
+# whose forward policy drops VM traffic unless KVM Edge's rules are in DOCKER-USER.
+# Before guests start.
+After=nftables.service docker.service
 PartOf=nftables.service
 ReloadPropagatedFrom=nftables.service
 Before=libvirtd.service virtqemud.service libvirt-guests.service
-ConditionPathExists=/etc/kvm-edge/kvmwebui.nft
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/sbin/nft -f /etc/kvm-edge/kvmwebui.nft
-ExecReload=/usr/sbin/nft -f /etc/kvm-edge/kvmwebui.nft
-ExecStop=-/usr/sbin/nft delete table ip kvmwebui
+ExecStart=/usr/bin/python3 /opt/kvm-edge/agent.py --firewall load
+ExecReload=/usr/bin/python3 /opt/kvm-edge/agent.py --firewall load
+ExecStop=-/usr/bin/python3 /opt/kvm-edge/agent.py --firewall unload
 
 [Install]
 WantedBy=multi-user.target

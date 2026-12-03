@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 
-from .applier import ApplyFailed, Applier, Blocked, Desired
+from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
 from .model import InvalidConfig, fields, upgrade, validate
 from .renderers import DEFAULT_UI_PORT
@@ -294,6 +294,23 @@ class AgentServer(socketserver.ThreadingUnixStreamServer):
         self.agent = agent
 
 
+def boot_firewall(action, host, applier, agent_state):
+    """Load (or remove) KVM Edge's firewall rules outside the agent, for kvm-edge-firewall.service.
+
+    At boot the nftables table comes back from its file, and the rules in Docker's
+    DOCKER-USER chain, which don't survive a reboot, from the applied revision. The
+    unit runs after Docker, so the chain exists by then.
+    """
+    if action == "unload":
+        host.nft_delete_table()
+        applier.converge_docker([])
+        return
+    if host.read_file(applier.nft_path) is not None:
+        host.nft_load(applier.nft_path)
+    applied = AgentState(agent_state).data.get("applied")
+    applier.converge_docker(docker_rules(upgrade(deepcopy(applied["config"]))["network"]) if applied else [])
+
+
 def call(path, request, timeout=180):
     """Send one request to the agent. Used by the UI and by tests."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -320,12 +337,18 @@ def main():
     parser.add_argument("--config-dir", default="/etc/kvm-edge")
     parser.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT,
                         help="The UI's local port, which Caddy proxies to for remote access.")
+    parser.add_argument("--firewall", choices=("load", "unload"),
+                        help="Load or remove KVM Edge's firewall rules (including Docker's) and exit. "
+                             "Used by kvm-edge-firewall.service.")
     args = parser.parse_args()
 
     config_dir = Path(args.config_dir)
     host = Host(caddyfile=args.caddyfile, caddy_dir=config_dir / "caddy")
     applier = Applier(host, nft_path=str(config_dir / "kvmwebui.nft"),
                       caddy_path=str(config_dir / "caddy" / "kvm-edge.caddy"))
+    if args.firewall:
+        boot_firewall(args.firewall, host, applier, args.agent_state)
+        return
     agent = Agent(applier, args.state_dir, args.agent_state, args.confirm_seconds, ui_port=args.ui_port)
     agent.start()
     server = AgentServer(args.socket, agent, args.group)
