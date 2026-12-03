@@ -354,3 +354,17 @@ fieldset.plain[disabled] .form-grid { opacity: .55; }
 .recovery-codes code { font-size: 14px; letter-spacing: .04em; }
 @media (max-width: 1080px) { .access-modes .type-options { grid-template-columns: 1fr; } }
 @media (max-width: 560px) { .totp-setup { grid-template-columns: 1fr; } .qr-frame { max-width: 220px; } }
+
+/* DNS page */
+.section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.section-head h2, .config-form .section-head h2 { margin-bottom: 0; }
+.dns-page h3 { font-size: 14px; margin: 20px 0 10px; }
+.dns-page .section-head h3 { margin: 0; }
+.dns-page .section-head:has(h3) { margin-top: 22px; }
+.dns-page section .form-error { margin: 12px 0 0; }
+.dns-page .table-wrap { border: 1px solid var(--line); border-radius: 8px; }
+.callout-action { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.name-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 13px; }
+.name-list li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.input-suffix { align-self: center; color: var(--muted); font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
+.dns-page td code { white-space: nowrap; }

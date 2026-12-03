@@ -98,6 +98,22 @@ Hairpin NAT, always on for NAT and routed networks:
 - Traffic between VMs on the bridge is accepted explicitly: with `br_netfilter` loaded, as Docker does, it passes through the forward hook and was dropped before.
 - Checked with real traffic in network namespaces, with and without `br_netfilter`. With it, a VM can't reach its own port forward through the host's address, because the bridge won't send a frame back out the port it came from; the README says so.
 
-## Phase 5b and later
+## Phase 5b: DNS records (done)
+
+Public records at Cloudflare (`kvmedge/publicdns.py`):
+- The UI process holds one Cloudflare API token in `dns-provider.json` (0600, next to `auth.json`), checked on connect by listing the zones it can see. The token is never returned to the browser and never reaches the agent.
+- `GET /api/dns/public` plans, for every website name, www redirect, and remote access hostname, what Cloudflare needs so each has exactly one `A` record at the expected address (public, else ingress; private addresses are refused): create, repoint the first existing `A` (keeping its proxy setting and comment), remove extra `A` records, or remove a `CNAME` so an `A` can exist. Names outside the token's zones are reported, not touched. Records KVM Edge created carry the comment "Managed by KVM Edge"; only those are removed when no website uses the name. Plans are cached for 30 seconds.
+- `POST /api/dns/public` takes the keys of the changes the person reviewed, re-plans, and runs them only if the plan is identical (409 with the new plan otherwise). A failure stops the run and reports what was done.
+- The DNS badges combine lookups from the host with Cloudflare's view: a correct record that lookups don't see yet shows "Updating", and a proxied record pointing here shows as correct.
+
+Names inside the network:
+- `network.domain` (`internal` for new configurations, empty when upgrading so nothing restarts) renders `<domain localOnly="yes">` and a `<dns>` host entry for every VM as `name.domain`.
+- `dnsRecords` entries (`A`, `alias`, `TXT`) add names under the domain. An alias renders as a host entry with its target's address, since dnsmasq only follows CNAMEs to names it knows anyway, and that keeps every change live. TXT text can't hold commas or quotes, which libvirt passes to dnsmasq unquoted.
+- The applier compares DNS host and TXT entries as sets and changes them in one step with `virsh net-update` (`dns-host`, `dns-txt`), removals first, live when the network is running. A domain change restarts the network like other structural changes.
+- Validation: the domain can't contain a website or remote access hostname (VMs couldn't resolve it), record names can't clash with VMs or each other, aliases must point at a VM or `A` record, and records need a domain and a network type that runs libvirt's DNS server.
+
+Deliberately left out: other DNS providers, RFC 2136 updates, SRV and MX records inside the network, and adding records automatically on save (every public change is reviewed first).
+
+## Phase 5c and later
 
 Multiple networks, and IPv6.

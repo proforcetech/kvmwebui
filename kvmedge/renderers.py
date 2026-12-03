@@ -4,7 +4,7 @@ import ipaddress
 import uuid
 from xml.etree import ElementTree as ET
 
-from .model import TYPE_LABELS, validate, www_alias
+from .model import TYPE_LABELS, internal_dns, validate, www_alias
 
 
 DEFAULT_UI_PORT = 8080
@@ -33,6 +33,19 @@ def libvirt_xml(data):
         if kind in ("nat", "routed"):
             ET.SubElement(root, "forward", mode="open")
         ET.SubElement(root, "bridge", name=network["bridge"], stp="on", delay="0")
+        if network["domain"]:
+            # libvirt's dnsmasq answers for the domain itself and never asks
+            # upstream, and DHCP hands it to VMs as their search domain.
+            ET.SubElement(root, "domain", name=network["domain"], localOnly="yes")
+            hosts, txt = internal_dns(data)
+            if hosts or txt:
+                dns = ET.SubElement(root, "dns")
+                for name, text in txt.items():
+                    ET.SubElement(dns, "txt", name=name, value=text)
+                for ip, names in hosts.items():
+                    host = ET.SubElement(dns, "host", ip=ip)
+                    for name in names:
+                        ET.SubElement(host, "hostname").text = name
         subnet = ipaddress.IPv4Network(network["subnet"])
         ip = ET.SubElement(root, "ip", address=network["gateway"], prefix=str(subnet.prefixlen))
         if data["guests"]:

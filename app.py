@@ -28,6 +28,7 @@ from kvmedge import agent as agent_protocol, discovery, dns, health, qr
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
+from kvmedge.publicdns import ProviderError, PublicDns, Stale
 from kvmedge.renderers import ARTIFACTS, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
 
@@ -223,6 +224,15 @@ def setup(server, state_dir, agent_socket):
     server.throttle = Throttle()
     server.remote_hosts = RemoteHosts(server)
     server.hash_password = caddy_hash_password
+    server.public_dns = PublicDns(Path(state_dir) / "dns-provider.json")
+
+
+def public_names(config):
+    """Every hostname that should point at this host in public DNS."""
+    names = website_names(config)
+    if config["access"]["mode"] == "hostname":
+        names.append(config["access"]["hostname"])
+    return names
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -331,14 +341,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, discovery.host_facts(refresh="refresh" in query))
             if path == "/api/dns":
                 config = self.server.store.get()["config"]
-                domains = website_names(config)
-                if config["access"]["mode"] == "hostname":
-                    domains.append(config["access"]["hostname"])
+                domains = public_names(config)
                 return self.send_json(HTTPStatus.OK, {
                     "expected": dns.expected_address(config["network"]),
                     "results": dns.check(domains, dns.expected_address(config["network"]),
                                          refresh="refresh" in query),
                 })
+            if path == "/api/dns/public":
+                return self.send_json(HTTPStatus.OK, self.public_dns_state(refresh="refresh" in query))
             if path == "/api/status":
                 saved = self.server.store.get()
                 return self.send_json(HTTPStatus.OK, self.server.status.get(saved["revision"], "refresh" in query))
@@ -460,8 +470,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.begin(path, "POST"):
             return
         restore = RESTORE.fullmatch(path)
-        known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path == "/api/validate"
-                 or restore)
+        known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS
+                 or path == "/api/validate" or restore)
         if not known:
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
         payload = self.json_body()
@@ -477,6 +487,18 @@ class Handler(BaseHTTPRequestHandler):
             except AuthError as error:
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "field": error.field})
             except (OSError, ValueError) as error:
+                return self.storage_error(error)
+        if path in DNS_ACTIONS:
+            if not isinstance(payload, dict):
+                return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object."})
+            try:
+                return getattr(self, DNS_ACTIONS[path])(payload)
+            except ProviderError as error:
+                status = HTTPStatus.UNPROCESSABLE_ENTITY if error.field else HTTPStatus.BAD_GATEWAY
+                return self.send_json(status, {"error": str(error), "field": error.field})
+            except Stale as error:
+                return self.send_json(HTTPStatus.CONFLICT, {"error": str(error), "state": error.state})
+            except OSError as error:
                 return self.storage_error(error)
         if restore:
             if not isinstance(payload, dict) or "revision" not in payload:
@@ -528,6 +550,29 @@ class Handler(BaseHTTPRequestHandler):
     def storage_error(self, error):
         self.log_error("Configuration unavailable: %s", error)
         self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Configuration storage is unavailable."})
+
+    # ---------- public DNS
+
+    def public_dns_state(self, refresh=False):
+        config = self.server.store.get()["config"]
+        return self.server.public_dns.state(public_names(config), dns.expected_address(config["network"]),
+                                            refresh=refresh)
+
+    def connect_dns(self, payload):
+        self.server.public_dns.connect(payload.get("token"))
+        self.send_json(HTTPStatus.OK, self.public_dns_state(refresh=True))
+
+    def disconnect_dns(self, payload):
+        self.server.public_dns.disconnect()
+        self.send_json(HTTPStatus.OK, {"connected": False})
+
+    def update_dns(self, payload):
+        keys = payload.get("changes")
+        if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the changes you reviewed."})
+        config = self.server.store.get()["config"]
+        result = self.server.public_dns.apply(public_names(config), dns.expected_address(config["network"]), keys)
+        self.send_json(HTTPStatus.OK, {**result, "state": self.public_dns_state()})
 
     # ---------- signing in
 
@@ -674,6 +719,13 @@ ACCOUNT_ACTIONS = {  # path -> Handler method
     "/api/account/totp/finish": "finish_new_phone",
     "/api/account/recovery": "recovery_codes",
     "/api/account/delete": "delete_account",
+}
+
+
+DNS_ACTIONS = {  # path -> Handler method
+    "/api/dns/provider": "connect_dns",
+    "/api/dns/provider/disconnect": "disconnect_dns",
+    "/api/dns/public": "update_dns",
 }
 
 

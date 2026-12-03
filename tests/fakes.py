@@ -103,6 +103,26 @@ class FakeHost:
             dhcp.append(host)
         self.networks[name]["xml"] = ET.tostring(root, encoding="unicode")
 
+    def update_network(self, name, operation, section, xml, live):
+        self._call("update_network", operation, section, xml, live)
+        root = ET.fromstring(self.networks[name]["xml"])
+        dns = root.find("dns")
+        if dns is None:
+            dns = ET.SubElement(root, "dns")
+        item = ET.fromstring(xml)
+        tag, key = {"dns-host": ("host", "ip"), "dns-txt": ("txt", "name")}[section]
+        existing = [entry for entry in dns.findall(tag) if entry.get(key) == item.get(key)]
+        if operation == "delete":
+            if not existing:
+                raise HostError(f"no such DNS {tag}")
+            dns.remove(existing[0])
+        elif operation == "add-last":
+            names = {name.text for name in item.findall("hostname")}
+            if existing or any(name.text in names for name in dns.iter("hostname")):
+                raise HostError(f"there is already a DNS {tag} with that {key} or hostname")
+            dns.append(item)
+        self.networks[name]["xml"] = ET.tostring(root, encoding="unicode")
+
     def running_interfaces(self, network):
         return list(self.interfaces.get(network, []))
 

@@ -40,10 +40,12 @@ class ApplierTests(unittest.TestCase):
         self.config["guests"].append({"id": "9" * 32, "name": "db", "mac": "52:54:00:00:00:09", "ip": "192.168.120.20"})
         self.host.calls.clear()
         _, steps = self.apply()
-        self.assertEqual([s.summary for s in steps], ["Reserve 192.168.120.20 for db (52:54:00:00:00:09)"])
+        self.assertEqual([s.summary for s in steps], ["Reserve 192.168.120.20 for db (52:54:00:00:00:09)",
+                                                      "Update internal DNS names: db.internal → 192.168.120.20"])
         self.assertFalse(any(step.disruptive for step in steps))
         self.assertNotIn("stop_network", [call[0] for call in self.host.calls])
         self.assertTrue(all(call[3] for call in self.host.calls if call[0] == "update_dhcp_host"))  # --live
+        self.assertTrue(all(call[4] for call in self.host.calls if call[0] == "update_network"))
         self.assertIn("52:54:00:00:00:09", self.live_hosts())
 
     def test_changed_and_removed_reservations(self):

@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 import ipaddress
 from typing import Callable
 
-from .host import host_element, parse_network
+from .host import dns_host_element, dns_txt_element, host_element, parse_network
 from .model import TYPE_LABELS
 from .renderers import DEFAULT_UI_PORT, render
 
@@ -18,7 +18,7 @@ NFT_PATH = "/etc/kvm-edge/kvmwebui.nft"
 CADDY_PATH = "/etc/kvm-edge/caddy/kvm-edge.caddy"
 STRUCTURE_LABELS = {
     "forward": "network type", "bridge": "bridge", "address": "gateway",
-    "prefix": "subnet size", "dhcp": "DHCP",
+    "prefix": "subnet size", "dhcp": "DHCP", "domain": "domain for VM names",
 }
 
 
@@ -300,6 +300,10 @@ class Applier:
             for summary, operations in self.dhcp_changes(current["hosts"], want["hosts"]):
                 steps.append(Step("network", summary,
                                   lambda ops=operations: self.update_reservations(name, ops, live)))
+            dns = self.dns_changes(current["dns"], want["dns"])
+            if dns:
+                summary, operations = dns
+                steps.append(Step("network", summary, lambda: self.update_dns(name, operations, live)))
             if desired.network_active and not have["active"]:
                 steps.append(Step("network", f"Start network {name}", lambda: self.host.start_network(name)))
             if not desired.network_active and have["active"]:
@@ -328,6 +332,39 @@ class Applier:
                 added.append((f"Reserve {host['ip']} for {host['name']} ({mac})",
                               [("add-last", host_element(mac, host["name"], host["ip"]))]))
         return removed + changed + added
+
+    @staticmethod
+    def dns_changes(current, wanted):
+        """One edit for every internal DNS change, as (summary, [(operation, section, XML)]),
+        or None. Removals all go first, since libvirt refuses a name or address twice."""
+        removals, additions, parts = [], [], []
+        for ip, names in current["hosts"].items():
+            if wanted["hosts"].get(ip) != names:
+                removals.append(("delete", "dns-host", dns_host_element(ip, names)))
+        for ip, names in wanted["hosts"].items():
+            if current["hosts"].get(ip) != names:
+                additions.append(("add-last", "dns-host", dns_host_element(ip, names)))
+        old = {name: ip for ip, names in current["hosts"].items() for name in names}
+        new = {name: ip for ip, names in wanted["hosts"].items() for name in names}
+        parts += [f"{name} → {ip}" for name, ip in new.items() if old.get(name) != ip]
+        parts += [f"remove {name}" for name in old if name not in new]
+        for name, value in current["txt"].items():
+            if wanted["txt"].get(name) != value:
+                removals.append(("delete", "dns-txt", dns_txt_element(name, value)))
+                if name not in wanted["txt"]:
+                    parts.append(f"remove TXT {name}")
+        for name, value in wanted["txt"].items():
+            if current["txt"].get(name) != value:
+                additions.append(("add-last", "dns-txt", dns_txt_element(name, value)))
+                parts.append(f"TXT {name}")
+        if not removals and not additions:
+            return None
+        detail = ", ".join(parts) if len(parts) <= 4 else f"{len(parts)} changes"
+        return f"Update internal DNS names: {detail}", removals + additions
+
+    def update_dns(self, name, operations, live):
+        for operation, section, xml in operations:
+            self.host.update_network(name, operation, section, xml, live)
 
     def update_reservations(self, name, operations, live):
         for operation, xml in operations:
