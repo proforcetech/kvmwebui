@@ -5,6 +5,7 @@ around one tool so the planning logic in applier.py can be tested with a fake.
 """
 
 import ipaddress
+import grp
 import json
 import os
 from pathlib import Path
@@ -132,16 +133,28 @@ class Host:
         except FileNotFoundError:
             return None
 
-    def write_file(self, path, content):
+    def write_file(self, path, content, group=None):
+        """Write a file atomically: readable by everyone, or with a group, only by
+        root and that group (such as Caddy's site file, which holds password hashes).
+        A group that doesn't exist yet gets the first, since nothing private can be
+        waiting for a program that isn't installed."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            gid = grp.getgrnam(group).gr_gid if group else None
+        except KeyError:
+            gid = None
         fd, pending = tempfile.mkstemp(dir=path.parent, prefix=".kvm-edge-")
         try:
             with os.fdopen(fd, "w") as destination:
                 destination.write(content)
                 destination.flush()
                 os.fsync(destination.fileno())
-            os.chmod(pending, 0o644)
+            if gid is None:
+                os.chmod(pending, 0o644)
+            else:
+                os.chown(pending, -1, gid)
+                os.chmod(pending, 0o640)
             os.replace(pending, path)
         finally:
             Path(pending).unlink(missing_ok=True)
@@ -298,6 +311,15 @@ class Host:
 
     def caddy_reload(self):
         self.run("systemctl", "reload", "caddy")
+
+    def caddy_log(self):
+        """Caddy's recent log lines, newest last: two days covers its retries, which
+        start a minute apart and back off to hours."""
+        if not shutil.which("journalctl"):
+            return []
+        result = self.run("journalctl", "--unit=caddy.service", "--since=-48h", "--lines=5000",
+                          "--output=cat", "--no-pager", "--quiet", check=False)
+        return result.stdout.splitlines() if result.returncode == 0 else []
 
     # ---------- forwarding
 

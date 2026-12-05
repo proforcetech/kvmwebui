@@ -135,6 +135,17 @@ A host behind a home router has a private ingress address, and the UI showed it 
 
 Deliberately left out: NAT-PMP and PCP (UPnP covers most home routers, and miniupnpd speaks both), checking reachability from outside, and DNS providers other than Cloudflare following the address.
 
+## Caddy hardening (done)
+
+A review of how KVM Edge drives Caddy found the generated Caddyfile safe from injection (every value is checked against a strict pattern, and the agent validates again before rendering), and recommended four changes, all made:
+
+- **Admin API off TCP.** `install.sh` adds `admin unix//run/caddy/admin.sock` to the global options (`kvmedge/caddyadmin.py` edits the Caddyfile; anything it can't edit safely, or an existing `admin` setting, is left alone with a warning) and a drop-in making `/run/caddy` private. Live status warns while `127.0.0.1:2019` still answers.
+- **Private site file.** `kvm-edge.caddy` is written `0640 root:caddy`, since it holds bcrypt hashes; `install.sh` fixes existing files.
+- **Why a certificate is missing.** A new agent command, `certificates`, reads `journalctl -u caddy` and turns the latest failed attempt for each asked-about hostname into plain words (`kvmedge/certlog.py`); live status shows it in place of "No certificate yet". No manual retry: Caddy's own backoff protects Let's Encrypt's rate limits.
+- **Remote access allowlist.** `access.allowFrom` lists IPv4 addresses and subnets; Caddy's `remote_ip` matcher answers others with 403. A save, or a restore, that would shut out the browser making it through remote access is refused.
+
+Deliberately left out: DNS-01 challenges (they need a Caddy build with a DNS plugin; worth it later for hosts behind carrier-grade NAT, and for wildcard certificates that keep hostnames out of Certificate Transparency logs), certificate reasons for the remote-access hostname itself, and IPv6 entries in the allowlist (with Phase 5d).
+
 ## Phase 5d and later
 
 IPv6, starting with a prefix the provider routes to the host: public addresses for VMs, with the firewall deciding what may connect in.

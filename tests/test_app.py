@@ -156,6 +156,33 @@ class AppTests(unittest.TestCase):
             self.call("GET", "/api/status?refresh=1")
             self.assertEqual(len(calls), 2)
 
+    def test_live_status_says_why_a_certificate_is_missing(self):
+        config = example_config()
+        current = self.call("GET", "/api/config")[1]["revision"]
+        self.call("PUT", "/api/config", {"revision": current, "config": config})
+        route = config["routes"][0]
+        self.host.caddy_lines = [
+            json.dumps({"level": "info", "ts": 1.0, "logger": "tls.obtain", "msg": "obtaining certificate",
+                        "identifier": route["domain"]}),
+            json.dumps({"level": "error", "ts": 2.0, "logger": "tls.obtain", "msg": "challenge failed",
+                        "identifier": route["domain"], "problem": {
+                            "type": "urn:ietf:params:acme:error:dns", "detail": "NXDOMAIN"}})]
+
+        def check(config, facts):
+            return {"guests": {}, "forwards": {}, "services": {}, "routes": {route["id"]: {
+                "status": "warning", "message": "No certificate yet.",
+                "upstream": {"status": "ok", "message": "The web server answers (HTTP 200)."},
+                "certificate": {"status": "warning", "message": "No certificate yet.", "label": "No certificate yet"}}}}
+
+        try:
+            with mock.patch("kvmedge.health.check", side_effect=check):
+                status = self.call("GET", "/api/status?refresh=1")[1]
+        finally:
+            self.host.caddy_lines = []
+        certificate = status["routes"][route["id"]]["certificate"]
+        self.assertEqual(certificate["label"], "Certificate failing")
+        self.assertIn(f"couldn't find {route['domain']} in DNS", certificate["message"])
+
     def test_without_agent_the_ui_falls_back_to_export(self):
         working = self.server.agent
         self.server.agent = app.AgentClient(Path(self.handle.name) / "missing.sock")
