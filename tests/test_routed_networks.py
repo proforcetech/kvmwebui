@@ -8,13 +8,13 @@ from kvmedge.model import changes, upgrade, validate
 from kvmedge.renderers import render
 from tests.fakes import FakeHost
 from tests.test_applier import CADDY, NFT
-from tests.test_model import example_config
+from tests.test_model import example_config, legacy
 from tests.test_network_types import errors, isolated
 
 
 def routed(**network):
     config = example_config()
-    config["network"].update(type="routed", **network)
+    config["networks"][0].update(type="routed", **network)
     return config
 
 
@@ -27,13 +27,13 @@ def public_block():
 
 class ValidationTests(unittest.TestCase):
     def test_older_configurations_allow_incoming_connections(self):
-        config = example_config()
+        config = legacy(example_config())
         del config["network"]["inbound"]
-        self.assertEqual(validate(upgrade(config))["network"]["inbound"], "open")
+        self.assertEqual(validate(upgrade(config))["networks"][0]["inbound"], "open")
 
     def test_inbound_must_be_a_known_choice(self):
         config = routed(inbound="sometimes")
-        self.assertIn("incoming connections", errors(config)[("network", "inbound")])
+        self.assertIn("incoming connections", errors(config)[("networks", "inbound")])
 
     def test_routed_allows_a_public_block_and_port_forwards(self):
         validate(routed())
@@ -42,20 +42,20 @@ class ValidationTests(unittest.TestCase):
     def test_routed_rejects_special_or_oversized_subnets(self):
         for subnet in ("169.254.0.0/16", "10.0.0.0/8", "224.0.0.0/24"):
             config = routed(subnet=subnet)
-            self.assertIn("unicast IPv4 subnet", errors(config)[("network", "subnet")], subnet)
+            self.assertIn("unicast IPv4 subnet", errors(config)[("networks", "subnet")], subnet)
 
     def test_routed_keeps_gateway_and_ingress_rules(self):
         config = public_block()
-        config["network"]["gateway"] = "203.0.113.20"
-        self.assertIn("gateway must be a usable address", errors(config)[("network", "gateway")])
+        config["networks"][0]["gateway"] = "203.0.113.20"
+        self.assertIn("gateway must be a usable address", errors(config)[("networks", "gateway")])
         config = public_block()
         config["network"]["ingressAddress"] = "203.0.113.11"
         self.assertIn("outside the guest subnet", errors(config)[("network", "ingressAddress")])
 
     def test_nat_still_requires_a_private_subnet(self):
         config = public_block()
-        config["network"]["type"] = "nat"
-        self.assertIn("private IPv4 subnet", errors(config)[("network", "subnet")])
+        config["networks"][0]["type"] = "nat"
+        self.assertIn("private IPv4 subnet", errors(config)[("networks", "subnet")])
 
     def test_changes_mention_inbound_only_for_routed(self):
         summary = [item["text"] for item in changes(example_config(), routed(inbound="closed"))]
@@ -68,8 +68,8 @@ class ValidationTests(unittest.TestCase):
 
 class RenderingTests(unittest.TestCase):
     def test_libvirt_sees_routed_like_nat(self):
-        nat = ET.fromstring(render(example_config(), "network.xml"))
-        root = ET.fromstring(render(routed(), "network.xml"))
+        nat = ET.fromstring(render(example_config(), "kvm-edge.xml"))
+        root = ET.fromstring(render(routed(), "kvm-edge.xml"))
         self.assertEqual(root.find("forward").get("mode"), "open")  # So libvirt adds no rules of its own.
         self.assertEqual(ET.tostring(root), ET.tostring(nat))
 
@@ -137,7 +137,8 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(self.plan(routed()), {"steps": [], "blockers": [], "notes": []})
 
     def test_route_note_without_an_ingress_address(self):
-        config = routed(ingressAddress="")
+        config = routed()
+        config["network"]["ingressAddress"] = ""
         config["forwards"], config["routes"] = [], []
         self.assertIn("192.168.120.0/24 via this host's address on eth0", self.plan(config)["notes"][0])
 

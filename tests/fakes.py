@@ -56,6 +56,9 @@ class FakeHost:
         self._call("delete_docker_rule", rule)
         self.docker.remove(rule)
 
+    def network_names(self):
+        return list(self.networks)
+
     def network_state(self, name):
         state = self.networks.get(name)
         return dict(state) if state else None

@@ -5,7 +5,7 @@ import unittest
 
 from kvmedge.model import InvalidConfig
 from kvmedge.store import StaleRevision, Store, UnknownRevision
-from tests.test_model import example_config
+from tests.test_model import legacy as old_shape, example_config
 
 
 class StoreTests(unittest.TestCase):
@@ -66,7 +66,7 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(history[-1]["changes"])
 
     def test_upgrades_configuration_saved_before_history(self):
-        legacy = json.loads(json.dumps(self.data))
+        legacy = old_shape(self.data)
         del legacy["network"]["publicAddress"]
         (self.directory / "config.json").write_text(json.dumps({"revision": 5, "config": legacy}))
         self.assertEqual(self.store.get()["config"]["network"]["publicAddress"], "")

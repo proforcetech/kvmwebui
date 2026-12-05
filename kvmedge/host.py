@@ -160,10 +160,14 @@ class Host:
 
     # ---------- libvirt
 
+    def network_names(self):
+        """Every libvirt network, defined or running."""
+        listing = self.virsh("net-list", "--all", "--name")
+        return [line.strip() for line in listing.stdout.splitlines() if line.strip()]
+
     def network_state(self, name):
         """None if the network isn't defined, else its inactive XML and flags."""
-        listing = self.virsh("net-list", "--all", "--name")
-        if name not in {line.strip() for line in listing.stdout.splitlines()}:
+        if name not in self.network_names():
             return None
         info = {}
         for line in self.virsh("net-info", name).stdout.splitlines():

@@ -3,17 +3,18 @@ import unittest
 from xml.etree import ElementTree as ET
 
 from kvmedge.model import DEFAULT_STATE, InvalidConfig, changes, upgrade, validate
-from kvmedge.renderers import ARTIFACTS, render
+from kvmedge.renderers import artifacts, render
 
 
 GUEST_ID = "0" * 32
+NETWORK_ID = DEFAULT_STATE["networks"][0]["id"]
 
 
 def example_config():
     data = deepcopy(DEFAULT_STATE)
     data["network"]["ingressAddress"] = "192.0.2.10"
     data["guests"] = [{
-        "id": GUEST_ID, "name": "web", "mac": "52:54:00:00:00:01", "ip": "192.168.120.10",
+        "id": GUEST_ID, "networkId": NETWORK_ID, "name": "web", "mac": "52:54:00:00:00:01", "ip": "192.168.120.10",
     }]
     data["forwards"] = [{
         "id": "1" * 32, "guestId": GUEST_ID, "protocol": "tcp",
@@ -29,22 +30,34 @@ def example_config():
     return data
 
 
+def legacy(config):
+    """A configuration as saved before Phase 5c, with one network next to the ingress."""
+    old = deepcopy(config)
+    network = old.pop("networks")[0]
+    del network["id"]
+    old["network"] = {**old["network"], **network}
+    for section in ("guests", "dnsRecords"):
+        for entry in old[section]:
+            del entry["networkId"]
+    return old
+
+
 class ConfigurationTests(unittest.TestCase):
     def setUp(self):
         self.data = example_config()
 
     def test_default_can_render_all_artifacts(self):
-        for artifact in ARTIFACTS:
+        for artifact in artifacts(DEFAULT_STATE):
             self.assertTrue(render(DEFAULT_STATE, artifact))
 
     def test_libvirt_reserves_address_and_keeps_uuid_across_changes(self):
-        root = ET.fromstring(render(self.data, "network.xml"))
+        root = ET.fromstring(render(self.data, "kvm-edge.xml"))
         self.assertEqual(root.find("forward").get("mode"), "open")
         self.assertEqual(root.find("ip/dhcp/host").attrib, {
             "mac": "52:54:00:00:00:01", "name": "web", "ip": "192.168.120.10",
         })
         self.data["guests"][0]["ip"] = "192.168.120.11"
-        updated = ET.fromstring(render(self.data, "network.xml"))
+        updated = ET.fromstring(render(self.data, "kvm-edge.xml"))
         self.assertTrue(root.findtext("uuid"))
         self.assertEqual(root.findtext("uuid"), updated.findtext("uuid"))
 
@@ -77,7 +90,7 @@ class ConfigurationTests(unittest.TestCase):
             validate(self.data)
 
     def test_rejects_guest_gateway(self):
-        self.data["guests"][0]["ip"] = self.data["network"]["gateway"]
+        self.data["guests"][0]["ip"] = self.data["networks"][0]["gateway"]
         with self.assertRaisesRegex(InvalidConfig, "gateway"):
             validate(self.data)
 
@@ -109,17 +122,17 @@ class ConfigurationTests(unittest.TestCase):
     def test_reports_every_problem_with_its_location(self):
         self.data["guests"][0]["mac"] = "not-a-mac"
         self.data["forwards"][0]["targetPort"] = 0
-        self.data["network"]["gateway"] = "10.0.0.1"
+        self.data["networks"][0]["gateway"] = "10.0.0.1"
         found = {(p["section"], p["id"], p["field"]) for p in self.problems()}
         self.assertEqual(found, {
             ("guests", GUEST_ID, "mac"),
             ("forwards", "1" * 32, "targetPort"),
-            ("network", None, "gateway"),
+            ("networks", NETWORK_ID, "gateway"),
         })
 
     def test_duplicates_are_reported_on_every_record_involved(self):
         self.data["guests"].append({
-            "id": "5" * 32, "name": "db", "mac": "52:54:00:00:00:02", "ip": "192.168.120.10",
+            "id": "5" * 32, "networkId": NETWORK_ID, "name": "db", "mac": "52:54:00:00:00:02", "ip": "192.168.120.10",
         })
         located = [(p["id"], p["field"]) for p in self.problems()]
         self.assertEqual(sorted(located), [(GUEST_ID, "ip"), ("5" * 32, "ip")])
@@ -138,8 +151,9 @@ class ConfigurationTests(unittest.TestCase):
         del self.data["network"]["publicAddress"]
         with self.assertRaises(InvalidConfig):
             validate(self.data)
-        validate(upgrade(self.data))
-        self.assertEqual(self.data["network"]["publicAddress"], "")
+        old = legacy(self.data)
+        validate(upgrade(old))
+        self.assertEqual(old["network"]["publicAddress"], "")
 
     def test_structural_errors_name_the_section(self):
         self.data["routes"][0]["extra"] = True
@@ -150,7 +164,7 @@ class ConfigurationTests(unittest.TestCase):
         before = deepcopy(self.data)
         self.data["forwards"][0]["externalPort"] = 2200
         del self.data["routes"][0]
-        self.data["network"]["subnet"] = "192.168.0.0/16"
+        self.data["networks"][0]["subnet"] = "192.168.0.0/16"
         summary = changes(before, self.data)
         self.assertIn({"kind": "changed", "text": "Network subnet: 192.168.120.0/24 → 192.168.0.0/16"}, summary)
         self.assertIn({"kind": "changed", "text": "TCP 2222 → web:22 ⇒ TCP 2200 → web:22"}, summary)

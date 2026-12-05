@@ -20,6 +20,7 @@ LIBVIRT_URI = "qemu:///system"
 COMMAND_TIMEOUT = 5
 CACHE_SECONDS = 15
 MAX_DOMAINS = 200
+MAX_CANDIDATES = 24
 SUBNET_CANDIDATES = (
     [f"192.168.{n}.0/24" for n in range(120, 200)]
     + [f"10.{n}.0.0/24" for n in range(120, 200)]
@@ -213,25 +214,29 @@ def suggest(interfaces, default_route, routes, libvirt):
         wan, ingress = usable[0]["name"], usable[0]["addresses"][0].split("/")[0]
 
     used_names = {n["name"] for n in libvirt["networks"]}
-    name = first_free(["kvm-edge"] + [f"kvm-edge-{n}" for n in range(2, 100)], used_names)
+    names = [c for c in ["kvm-edge"] + [f"kvm-edge-{n}" for n in range(2, 100)] if c not in used_names]
     used_links = {i["name"] for i in interfaces} | {n["bridge"] for n in libvirt["networks"] if n["bridge"]}
-    bridge = first_free(["virbr-kvm"] + [f"virbr-kvm{n}" for n in range(1, 100)], used_links)
+    bridges = [c for c in ["virbr-kvm"] + [f"virbr-kvm{n}" for n in range(1, 100)] if c not in used_links]
 
     taken = [network for network, _ in in_use_networks(interfaces, routes, libvirt)]
-    subnet = next((c for c in SUBNET_CANDIDATES
-                   if not any(ipaddress.IPv4Network(c).overlaps(t) for t in taken)), None)
+    subnets = [c for c in SUBNET_CANDIDATES if not any(ipaddress.IPv4Network(c).overlaps(t) for t in taken)]
+    subnet = subnets[0] if subnets else None
     return {
-        "name": name, "bridge": bridge, "subnet": subnet,
+        "name": names[0] if names else None, "bridge": bridges[0] if bridges else None, "subnet": subnet,
         "gateway": str(next(ipaddress.IPv4Network(subnet).hosts())) if subnet else None,
         "wanInterface": wan, "ingressAddress": ingress or "",
+        # More free values, for networks added after the first. The UI skips the ones
+        # its other networks already use.
+        "candidates": {"names": names[:MAX_CANDIDATES], "bridges": bridges[:MAX_CANDIDATES],
+                       "subnets": subnets[:MAX_CANDIDATES]},
     }
 
 
-def in_use_networks(interfaces, routes, libvirt, skip_bridge=None, skip_network=None):
+def in_use_networks(interfaces, routes, libvirt, skip_bridges=(), skip_networks=()):
     """Yield (network, description) pairs already present on the host."""
     seen = set()
     for interface in interfaces:
-        if interface["loopback"] or interface["name"] == skip_bridge:
+        if interface["loopback"] or interface["name"] in skip_bridges:
             continue
         for value in interface["addresses"]:
             network = network_of(value)
@@ -239,14 +244,14 @@ def in_use_networks(interfaces, routes, libvirt, skip_bridge=None, skip_network=
                 seen.add(network)
                 yield network, f"{interface['name']} ({network})"
     for route in routes or []:
-        if route.get("dst") in (None, "default") or route.get("dev") == skip_bridge:
+        if route.get("dst") in (None, "default") or route.get("dev") in skip_bridges:
             continue
         network = network_of(route["dst"])
         if network and network not in seen:
             seen.add(network)
             yield network, f"a route via {route.get('dev', 'unknown')} ({network})"
     for item in libvirt["networks"]:
-        if item["name"] == skip_network or not item["subnet"]:
+        if item["name"] in skip_networks or not item["subnet"]:
             continue
         network = network_of(item["subnet"])
         if network and network not in seen:
@@ -296,67 +301,75 @@ def warnings(config, facts):
     def warn(message, section=None, record_id=None, field=None):
         found.append({"section": section, "id": record_id, "field": field, "message": message})
 
-    network = config["network"]
-    bridged = network.get("type") == "bridged"
+    ingress = config["network"]
     interfaces = {i["name"]: i for i in facts.get("interfaces", [])}
-    if facts.get("available") and bridged:
-        bridge = interfaces.get(network["bridge"])
-        members = [i for i in facts["interfaces"] if i.get("master") == network["bridge"]
-                   and not i["name"].startswith(("vnet", "tap", "veth"))]
-        if not bridge:
-            available = ", ".join(b["name"] for b in facts.get("bridges", [])) or "none"
-            warn(f"This host has no bridge named {network['bridge']} (bridges found: {available}). "
-                 "Create one before applying; see \"Bridged networks\" in the README.", "network", None, "bridge")
-        elif bridge.get("kind") != "bridge":  # Physical NICs have no link kind at all.
-            warn(f"{network['bridge']} is a plain network interface, not a bridge. VMs can only join a bridge.",
-                 "network", None, "bridge")
-        elif not members:
-            warn(f"No physical interface is attached to {network['bridge']}, so VMs won't reach your LAN.",
-                 "network", None, "bridge")
-        owned = {a.split("/")[0] for i in facts["interfaces"] for a in i["addresses"]}
-        for guest in config["guests"]:
-            if guest["ip"] in owned and guest["ip"] != network["ingressAddress"]:
-                warn(f"{guest['ip']} belongs to this host. Give the VM its own LAN address.",
-                     "guests", guest["id"], "ip")
-    libvirt_networks = facts.get("libvirt", {}).get("networks", [])
-    if (facts.get("available") and facts.get("libvirt", {}).get("available") and not bridged
-            and network["bridge"] in interfaces
-            and not any(item["bridge"] == network["bridge"] for item in libvirt_networks)):
-        warn(f"An interface named {network['bridge']} already exists on this host. libvirt creates "
-             "this bridge itself, so choose a name that isn't in use.", "network", None, "bridge")
+    libvirt = facts.get("libvirt", {})
+    libvirt_networks = libvirt.get("networks", [])
+    # KVM Edge's own networks may be rearranged in one save (two swapping subnets,
+    # say), so what they use on the host now never counts against the draft.
+    ours = {network["name"] for network in config["networks"]}
+    our_bridges = {network["bridge"] for network in config["networks"] if network["type"] != "bridged"}
+    owned = {a.split("/")[0] for i in facts.get("interfaces", []) for a in i["addresses"]}
+    for network in config["networks"]:
+        nid = network["id"]
+        bridged = network.get("type") == "bridged"
+        if facts.get("available") and bridged:
+            bridge = interfaces.get(network["bridge"])
+            members = [i for i in facts["interfaces"] if i.get("master") == network["bridge"]
+                       and not i["name"].startswith(("vnet", "tap", "veth"))]
+            if not bridge:
+                available = ", ".join(b["name"] for b in facts.get("bridges", [])) or "none"
+                warn(f"This host has no bridge named {network['bridge']} (bridges found: {available}). "
+                     "Create one before applying; see \"Bridged networks\" in the README.", "networks", nid, "bridge")
+            elif bridge.get("kind") != "bridge":  # Physical NICs have no link kind at all.
+                warn(f"{network['bridge']} is a plain network interface, not a bridge. VMs can only join a bridge.",
+                     "networks", nid, "bridge")
+            elif not members:
+                warn(f"No physical interface is attached to {network['bridge']}, so VMs won't reach your LAN.",
+                     "networks", nid, "bridge")
+            for guest in config["guests"]:
+                if guest["networkId"] == nid and guest["ip"] in owned and guest["ip"] != ingress["ingressAddress"]:
+                    warn(f"{guest['ip']} belongs to this host. Give the VM its own LAN address.",
+                         "guests", guest["id"], "ip")
+        if (facts.get("available") and libvirt.get("available") and not bridged
+                and network["bridge"] in interfaces
+                and not any(item["bridge"] == network["bridge"] for item in libvirt_networks)):
+            warn(f"An interface named {network['bridge']} already exists on this host. libvirt creates "
+                 "this bridge itself, so choose a name that isn't in use.", "networks", nid, "bridge")
+        subnet = network_of(network["subnet"]) if isinstance(network.get("subnet"), str) else None
+        if facts.get("available") and subnet and not bridged:  # A bridged network shares the LAN's subnet on purpose.
+            for taken, where in in_use_networks(facts["interfaces"], facts.get("routes"), facts["libvirt"],
+                                                skip_bridges=our_bridges, skip_networks=ours):
+                if subnet.overlaps(taken):
+                    warn(f"The guest subnet overlaps {where}.", "networks", nid, "subnet")
+                    break
+        for item in libvirt_networks:
+            # Several bridged networks may share a host bridge; only libvirt's own bridges clash.
+            if (item["bridge"] == network["bridge"] and item["name"] not in ours
+                    and not (bridged and item["mode"] == "bridge")):
+                warn(f"Bridge {network['bridge']} already belongs to libvirt network {item['name']}.",
+                     "networks", nid, "bridge")
+
     if facts.get("available"):
-        wan = interfaces.get(network["wanInterface"])
+        wan = interfaces.get(ingress["wanInterface"])
         if not wan:
             names = ", ".join(n for n, i in interfaces.items() if not i["loopback"]) or "none"
-            warn(f"This host has no interface named {network['wanInterface']}. Detected: {names}.",
+            warn(f"This host has no interface named {ingress['wanInterface']}. Detected: {names}.",
                  "network", None, "wanInterface")
-        elif network["ingressAddress"] and not any(
-                a.split("/")[0] == network["ingressAddress"] for a in wan["addresses"]):
-            owned = ", ".join(a.split("/")[0] for a in wan["addresses"]) or "no IPv4 address"
-            warn(f"{network['ingressAddress']} isn't assigned to {network['wanInterface']} "
-                 f"(it has {owned}).", "network", None, "ingressAddress")
-        subnet = network_of(network["subnet"])
-        if subnet and not bridged:  # A bridged network shares the LAN's subnet on purpose.
-            for taken, where in in_use_networks(facts["interfaces"], facts.get("routes"), facts["libvirt"],
-                                                skip_bridge=network["bridge"], skip_network=network["name"]):
-                if subnet.overlaps(taken):
-                    warn(f"The guest subnet overlaps {where}.", "network", None, "subnet")
-                    break
+        elif ingress["ingressAddress"] and not any(
+                a.split("/")[0] == ingress["ingressAddress"] for a in wan["addresses"]):
+            here = ", ".join(a.split("/")[0] for a in wan["addresses"]) or "no IPv4 address"
+            warn(f"{ingress['ingressAddress']} isn't assigned to {ingress['wanInterface']} "
+                 f"(it has {here}).", "network", None, "ingressAddress")
 
-    libvirt = facts.get("libvirt", {})
-    for item in libvirt.get("networks", []):
-        # Several bridged networks may share a host bridge; only libvirt's own bridges clash.
-        if (item["bridge"] == network["bridge"] and item["name"] != network["name"]
-                and not (bridged and item["mode"] == "bridge")):
-            warn(f"Bridge {network['bridge']} already belongs to libvirt network {item['name']}.",
-                 "network", None, "bridge")
-
+    networks = {network["id"]: network for network in config["networks"]}
     attached = {}
     for domain in libvirt.get("domains", []):
         for interface in domain["interfaces"]:
             attached[interface["mac"]] = (domain["name"], interface)
     for guest in config["guests"]:
-        if guest["mac"] not in attached:
+        network = networks.get(guest["networkId"])
+        if guest["mac"] not in attached or not network:
             continue
         domain, interface = attached[guest["mac"]]
         if interface["network"] != network["name"] and interface["bridge"] != network["bridge"]:
@@ -371,7 +384,7 @@ def warnings(config, facts):
             warn(f"{access['address']} isn't one of this host's addresses, so Caddy can't serve KVM Edge there. "
                  f"This host has: {', '.join(sorted(owned)) or 'no IPv4 address'}.", "access", None, "address")
 
-    wildcard = {"0.0.0.0", "*", "::", network["ingressAddress"]}
+    wildcard = {"0.0.0.0", "*", "::", ingress["ingressAddress"]}
     listening = {(item["protocol"], item["port"]) for item in facts.get("listening", [])
                  if item["address"] in wildcard}
     for rule in config["forwards"]:

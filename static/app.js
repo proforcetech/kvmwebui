@@ -3,11 +3,12 @@
 import { esc, getJSON, guestById, request, sendJSON, store } from "./api.js";
 import {
   SERVICES, firstHost, hostListening, intToIp, ipToInt, isPrivate, newId, nextFreeIp, nextFreePort, normalizeDomain,
-  normalizeMac, parseCidr, randomMac, toHostname, wwwAlias,
+  normalizeMac, overlaps, parseCidr, randomMac, toHostname, wwwAlias,
 } from "./net.js";
 import {
-  accessPage, checkField, datalist, deployPage, dnsChangesBody, dnsPage, drift, field, forwardsPage, guestsPage, networkPage, networkType, overview, pages, problemLabel, routesPage,
-  recoveryCodesBody, selectField, setupPage, signInPage, totpSetupBody, upstreamVia,
+  accessPage, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable, forwardsPage,
+  guestsPage, networkById, networkEditPage, networkOf, networkPage, overview, pages, problemLabel, routesPage,
+  recoveryCodesBody, selectField, setupPage, several, signInPage, totpSetupBody, upstreamVia,
 } from "./views.js";
 
 const $ = selector => document.querySelector(selector);
@@ -27,6 +28,7 @@ let loadingRevisions = false;
 let loadingPlan = false;
 let countdown = null;       // ticks the confirm-or-roll-back banner
 let typeMemory = {};        // bridge, subnet, and gateway typed for each kind of addressing
+let newNetwork = null;      // the defaults behind the "Add a network" page while it's open
 
 // ---------- notices
 
@@ -91,14 +93,9 @@ async function refreshStatus(force = false) {
 }
 
 // Re-rendering a form would discard typing and focus, so background updates
-// only redraw a page whose form hasn't been touched. The DNS page's one field
-// is small enough to tell.
+// only redraw pages without one.
 function safeToRender() {
-  const form = view.querySelector("form[data-form]");
-  if (!form) return true;
-  if (form.dataset.form !== "dns-domain") return false;
-  const input = form.querySelector('[name="domain"]');
-  return document.activeElement !== input && input.value.trim() === store.saved.config.network.domain;
+  return !view.querySelector("form[data-form]");
 }
 
 async function refreshContext() {
@@ -247,20 +244,22 @@ function setFieldMessage(target, messages, tone) {
 
 // Show errors and warnings for one draft. With `touched`, errors only appear on
 // inputs the person has already used, so a fresh form isn't covered in red.
-function showProblems(root, { errors = [], warnings = [] }, { section, ids = [], touched = null, box, config }) {
+function showProblems(root, { errors = [], warnings = [] }, { section, ids = [], singles = null, touched = null, box, config }) {
   for (const message of root.querySelectorAll(".field-msg")) message.hidden = true;
   for (const input of root.querySelectorAll("[aria-invalid]")) input.removeAttribute("aria-invalid");
   const fieldErrors = new Map();
   const fieldWarnings = new Map();
   let general = [];
   const add = (map, name, message) => map.set(name, [...(map.get(name) || []), message]);
-  // The input a problem belongs to, if this form has it. The network form can
-  // also hold new addresses for VMs, as guest-ip-<id>.
+  // The input a problem belongs to, if this form has it. Sections without ids
+  // (ingress, remote access) match by field alone. The network form can also
+  // hold new addresses for VMs, as guest-ip-<id>.
+  const shared = singles || (["network", "access"].includes(section) ? [section] : []);
   const inputFor = problem => {
-    if (problem.section === section && (["network", "access"].includes(section) || ids.includes(problem.id))
+    if (((problem.section === section && ids.includes(problem.id)) || shared.includes(problem.section))
         && problem.field && slot(root, problem.field)) return problem.field;
     const readdress = `guest-ip-${problem.id}`;
-    if (section === "network" && problem.section === "guests" && problem.field === "ip" && slot(root, readdress)) {
+    if (section === "networks" && problem.section === "guests" && problem.field === "ip" && slot(root, readdress)) {
       return readdress;
     }
     return null;
@@ -325,15 +324,35 @@ function liveValidator(root, build) {
 
 // ---------- rendering
 
+// The page, and what follows it after a slash: #network/<id> edits one network.
 function currentPage() {
-  const requested = location.hash.slice(1);
+  const requested = location.hash.slice(1).split("/")[0];
   return Object.hasOwn(pages, requested) ? requested : "overview";
+}
+
+function pageArgument() {
+  return location.hash.slice(1).split("/").slice(1).join("/");
+}
+
+// The Network settings page, or one network's page when the hash names it.
+function networkView() {
+  const id = pageArgument();
+  if (!id) return networkPage();
+  if (id === "new") {
+    newNetwork ??= suggestNetwork(store.saved.config);
+    return networkEditPage(newNetwork, true);
+  }
+  const network = networkById(id);
+  return network ? networkEditPage(network, false) : networkPage();
 }
 
 function render() {
   const page = currentPage();
   const setup = store.saved.revision === 0 && page === "overview";
-  $("#breadcrumb").textContent = setup ? "Get started" : pages[page];
+  const editing = page === "network" && pageArgument();
+  const network = editing && networkById(pageArgument());
+  $("#breadcrumb").textContent = setup ? "Get started"
+    : editing ? `${pages[page]} / ${network ? network.name : "New network"}` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -344,14 +363,14 @@ function render() {
   typeMemory = {};
   const renderers = {
     overview: setup ? setupPage : overview,
-    guests: guestsPage, forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkPage,
+    guests: guestsPage, forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage,
   };
   view.innerHTML = renderers[page]();
   renderSidebarFoot();
   const form = view.querySelector("form[data-form]");
   if (form) {
-    const drafts = { network: networkDraft, access: accessDraft, "dns-domain": domainDraft };
+    const drafts = { network: networkDraft, ingress: ingressDraft, access: accessDraft };
     pageValidator = liveValidator(form, () => drafts[form.dataset.form](form));
     pageValidator.run();
   }
@@ -514,19 +533,48 @@ function withEntries(section, entries, replacing = []) {
   return config;
 }
 
+const NETWORK_KEYS = ["name", "type", "inbound", "bridge", "subnet", "gateway", "domain"];
+const INGRESS_KEYS = ["wanInterface", "ingressAddress", "publicAddress"];
+
+// The network a network form edits, as saved (or the defaults for a new one).
+function formNetwork(form) {
+  return networkById(form.dataset.network) || (newNetwork?.id === form.dataset.network ? newNetwork : null)
+    || store.saved.config.networks[0];
+}
+
+// A network form: one network's settings, plus the ingress on the setup page,
+// plus new addresses for its VMs when they no longer fit.
 function networkDraft(form) {
-  const network = { ...store.saved.config.network };
-  for (const key of Object.keys(network)) {
+  const saved = store.saved.config;
+  const base = formNetwork(form);
+  const network = { ...base };
+  for (const key of NETWORK_KEYS) {
     if (form.querySelector(`[name="${CSS.escape(key)}"]`)) network[key] = value(form, key);
   }
   network.type = form.querySelector('[name="type"]:checked')?.value || "nat";
   network.inbound = form.querySelector('[name="inbound"]:checked')?.value || "open";
-  const guests = store.saved.config.guests.map(guest => {
+  // A new network's suggested domain follows its name: backend.internal for backend.
+  if (form.dataset.new !== undefined && base.domain === `${base.name}.internal` && toHostname(network.name)) {
+    network.domain = `${toHostname(network.name)}.internal`;
+  }
+  const ingress = { ...saved.network };
+  for (const key of INGRESS_KEYS) {
+    if (form.querySelector(`[name="${CSS.escape(key)}"]`)) ingress[key] = value(form, key);
+  }
+  const exists = saved.networks.some(item => item.id === network.id);
+  const networks = exists ? saved.networks.map(item => item.id === network.id ? network : item) : [...saved.networks, network];
+  const guests = saved.guests.map(guest => {
     const input = form.querySelector(`[name="guest-ip-${guest.id}"]`);
     return input ? { ...guest, ip: input.value.trim() } : guest;
   });
-  const config = { ...store.saved.config, network, guests };
-  return { config, section: "network", ids: [], box: form.querySelector(".form-error") };
+  const config = { ...saved, network: ingress, networks, guests };
+  return { config, section: "networks", ids: [network.id], singles: ["network"], box: form.querySelector(".form-error"), network };
+}
+
+function ingressDraft(form) {
+  const ingress = { ...store.saved.config.network };
+  for (const key of INGRESS_KEYS) ingress[key] = value(form, key);
+  return { config: { ...store.saved.config, network: ingress }, section: "network", ids: [], box: form.querySelector(".form-error") };
 }
 
 function accessDraft(form) {
@@ -539,10 +587,22 @@ function accessDraft(form) {
   return { config: { ...store.saved.config, access }, section: "access", ids: [], box: form.querySelector(".form-error") };
 }
 
-function domainDraft(form) {
-  const domain = normalizeDomain(value(form, "domain"));
-  const network = { ...store.saved.config.network, domain };
-  return { config: { ...store.saved.config, network }, section: "network", ids: [], box: form.querySelector(".form-error") };
+// Settings for another network that don't clash with the ones already there,
+// preferring values the host has free.
+function suggestNetwork(config) {
+  const candidates = store.host?.suggestion?.candidates || {};
+  const names = new Set(config.networks.map(network => network.name));
+  const bridges = new Set(config.networks.map(network => network.bridge));
+  const free = subnet => !config.networks.some(network => overlaps(subnet, network.subnet));
+  const counted = (make, from = 2) => Array.from({ length: 98 }, (_, index) => make(index + from));
+  const name = [...(candidates.names || []), ...counted(n => `kvm-edge-${n}`)].find(item => !names.has(item)) || "";
+  const bridge = [...(candidates.bridges || []), ...counted(n => `virbr-kvm${n}`, 1)].find(item => !bridges.has(item)) || "";
+  const subnet = [...(candidates.subnets || []), ...counted(n => `192.168.${119 + n}.0/24`, 1)].find(free) || "";
+  const domains = new Set(config.networks.map(network => network.domain));
+  return {
+    id: newId(), name, type: "nat", inbound: "open", bridge, subnet, gateway: firstHost(subnet),
+    domain: domains.has("internal") ? `${name}.internal` : "internal",
+  };
 }
 
 // Keep the gateway on the subnet's first host while the subnet is being edited.
@@ -563,21 +623,28 @@ function addressing(type) {
 }
 
 // What to fill in the first time someone switches to a kind of addressing.
-function addressingDefaults(kind) {
-  const saved = store.saved.config.network;
-  if (addressing(saved.type) === kind && store.saved.revision) {
+function addressingDefaults(form, kind) {
+  const saved = formNetwork(form);
+  const config = store.saved.config;
+  if (addressing(saved.type) === kind && (store.saved.revision || form.dataset.new !== undefined)) {
     return { bridge: saved.bridge, subnet: saved.subnet, gateway: saved.gateway };
   }
   if (kind === "lan") {
-    const bridge = store.host?.bridges?.[0];
+    const used = new Set(config.networks.filter(network => network.id !== saved.id).map(network => network.bridge));
+    const bridge = (store.host?.bridges || []).find(item => !used.has(item.name));
     return { bridge: bridge?.name || "", subnet: bridge?.subnet || "" };
   }
-  const suggestion = store.host?.suggestion || {};
-  return {
-    bridge: suggestion.bridge || "virbr-kvm",
-    subnet: suggestion.subnet || "192.168.120.0/24",
-    gateway: suggestion.gateway || "192.168.120.1",
-  };
+  if (!store.saved.revision) {
+    const suggestion = store.host?.suggestion || {};
+    return {
+      bridge: suggestion.bridge || "virbr-kvm",
+      subnet: suggestion.subnet || "192.168.120.0/24",
+      gateway: suggestion.gateway || "192.168.120.1",
+    };
+  }
+  const others = { ...config, networks: config.networks.filter(network => network.id !== saved.id) };
+  const fresh = suggestNetwork(others);
+  return { bridge: fresh.bridge, subnet: fresh.subnet, gateway: fresh.gateway };
 }
 
 // Show the fields and wording for a type, without touching values.
@@ -601,7 +668,7 @@ function switchType(form, type) {
     const names = ["bridge", "subnet", "gateway"];
     const input = name => form.querySelector(`[name="${name}"]`);
     typeMemory[before] = Object.fromEntries(names.map(name => [name, input(name).value]));
-    const next = typeMemory[after] || addressingDefaults(after);
+    const next = typeMemory[after] || addressingDefaults(form, after);
     for (const name of names) {
       if (next[name] !== undefined) {
         input(name).value = next[name];
@@ -643,19 +710,20 @@ function updateReaddress(form) {
   if (!subnet || !subnetText.includes("/")) return;  // Wait until the subnet makes sense.
   const bridged = form.dataset.type === "bridged";
   const gateway = bridged ? "" : value(form, "gateway");
-  const saved = store.saved.config;
+  const network = formNetwork(form);
+  const members = store.saved.config.guests.filter(guest => guest.networkId === network.id);
   const inside = ip => {
     const number = ipToInt(ip);
     return number !== null && number > subnet.network && number < subnet.broadcast && ip !== gateway;
   };
   const typed = Object.fromEntries([...panel.querySelectorAll("input")].map(input => [input.name, input.value]));
-  const moving = saved.guests.filter(guest => !inside(guest.ip));
-  const taken = saved.guests.filter(guest => inside(guest.ip)).map(guest => guest.ip);
+  const moving = members.filter(guest => !inside(guest.ip));
+  const taken = members.filter(guest => inside(guest.ip)).map(guest => guest.ip);
   const grid = panel.querySelector(".form-grid");
   grid.innerHTML = moving.map(guest => {
     const name = `guest-ip-${guest.id}`;
     // On a LAN, other devices use addresses KVM Edge can't see, so don't guess.
-    const suggestion = typed[name] ?? (bridged ? "" : movedAddress(guest.ip, saved.network.subnet, subnetText, gateway, taken));
+    const suggestion = typed[name] ?? (bridged ? "" : movedAddress(guest.ip, network.subnet, subnetText, gateway, taken));
     if (suggestion) taken.push(suggestion);
     return field({ scope: "net", name, label: `VM ${esc(guest.name)}`, value: suggestion,
       placeholder: bridged ? "192.168.1.50" : "", hint: `Currently <code>${esc(guest.ip)}</code>.` });
@@ -689,8 +757,10 @@ function refreshSummary(form) {
   const route = form.querySelector(".route-hint");
   if (route) {
     route.querySelector('[data-route="subnet"]').textContent = value(form, "subnet") || "the guest subnet";
+    // The setup page has the ingress fields; elsewhere they're saved already.
+    const typed = name => form.querySelector(`[name="${name}"]`) ? value(form, name) : store.saved.config.network[name];
     route.querySelector('[data-route="via"]').textContent = upstreamVia({
-      ingressAddress: value(form, "ingressAddress"), wanInterface: value(form, "wanInterface") || "its ingress interface",
+      ingressAddress: typed("ingressAddress"), wanInterface: typed("wanInterface") || "its ingress interface",
     });
   }
 }
@@ -731,47 +801,65 @@ function libvirtCandidates(exceptId) {
     .map(nic => ({ domain: domain.name, ...nic })));
 }
 
-function vmDialog(id) {
+// Wording in the VM dialog that depends on the VM's network.
+function vmNetworkText(network, editing) {
+  const bridged = network.type === "bridged";
+  const subnet = `<code>${esc(network.subnet)}</code>`;
+  return {
+    ipLabel: bridged ? "LAN IPv4 address" : "Fixed IPv4 address",
+    ipPlaceholder: bridged ? "192.168.1.50" : firstHost(network.subnet).replace(/\.1$/, ".10") || "192.168.120.10",
+    ipHint: bridged
+      ? `The address this VM uses on your LAN, inside ${subnet}. Reserve it for this MAC address in your router, or set it statically in the VM.`
+      : editing ? `Inside ${subnet}.` : `The next free address in ${subnet}.`,
+    note: bridged
+      ? `In the VM's settings, attach this network interface to <code>${esc(network.name)}</code>. It joins your LAN through <code>${esc(network.bridge)}</code>.`
+      : `In the VM's settings, attach this network interface to <code>${esc(network.name)}</code>
+        and set the guest operating system to use DHCP.${network.type === "isolated" ? " The VM won't have internet access."
+          : network.type === "routed" ? " Outside hosts reach it directly at this address." : ""}`,
+  };
+}
+
+// The next free address on a network; on a LAN, other devices use addresses KVM Edge can't see, so none.
+function suggestedIp(network, exceptId) {
+  if (network.type === "bridged") return "";
+  const used = store.saved.config.guests.filter(guest => guest.id !== exceptId).map(guest => guest.ip);
+  return nextFreeIp(network.subnet, network.gateway, used);
+}
+
+function vmDialog(id, networkId = null) {
   const { config } = store.saved;
   const guest = id ? guestById(id) : null;
   const guestId = id || newId();
   const candidates = id ? [] : libvirtCandidates(id);
-  const type = networkType();
-  const bridged = type === "bridged";
-  // On a LAN, other devices use addresses KVM Edge can't see, so don't guess one.
-  const suggestedIp = guest?.ip || (bridged ? ""
-    : nextFreeIp(config.network.subnet, config.network.gateway, config.guests.map(g => g.ip)));
-  const subnet = `<code>${esc(config.network.subnet)}</code>`;
-  const ipHint = bridged
-    ? `The address this VM uses on your LAN, inside ${subnet}. Reserve it for this MAC address in your router, or set it statically in the VM.`
-    : guest ? `Inside ${subnet}.` : `The next free address in ${subnet}.`;
-  const note = bridged
-    ? `In the VM's settings, attach this network interface to <code>${esc(config.network.name)}</code>. It joins your LAN through <code>${esc(config.network.bridge)}</code>.`
-    : `In the VM's settings, attach this network interface to <code>${esc(config.network.name)}</code>
-      and set the guest operating system to use DHCP.${type === "isolated" ? " The VM won't have internet access."
-        : type === "routed" ? " Outside hosts reach it directly at this address." : ""}`;
+  const network = guest ? networkOf(guest) : networkById(networkId) || config.networks[0];
+  const text = vmNetworkText(network, Boolean(guest));
+  const ip = guest?.ip || suggestedIp(network, guestId);
+  const networkSelect = several() ? selectField({
+    scope: "vm", name: "networkId", label: "Network", wide: true, value: network.id,
+    options: config.networks.map(item => [item.id, `${item.name} · ${item.subnet}`]),
+  }) : "";
   const picker = candidates.length ? selectField({
     scope: "vm", name: "libvirt", label: "Pick a VM from libvirt", wide: true, value: "",
     options: [["", "Choose a VM, or fill in the fields below"], ...candidates.map((nic, index) => [String(index),
       `${nic.domain} — ${nic.mac}${nic.network ? ` (on ${nic.network})` : nic.bridge ? ` (on ${nic.bridge})` : ""}`])],
     hint: "Fills in the hostname and MAC address for you.",
   }) : "";
-  const body = `${picker}
+  const body = `${picker}${networkSelect}
     ${field({ scope: "vm", name: "name", label: "Hostname", value: guest?.name, placeholder: "app-server", wide: true,
       hint: "Lowercase letters, numbers, and hyphens. Spaces are converted for you." })}
     ${field({ scope: "vm", name: "mac", label: "MAC address", value: guest?.mac, placeholder: "52:54:00:12:34:56",
       after: '<button class="button" type="button" data-action="generate-mac">Generate</button>',
       hint: "Find it with <code>virsh domiflist VM</code>, or generate one to use when you create the VM." })}
-    ${field({ scope: "vm", name: "ip", label: bridged ? "LAN IPv4 address" : "Fixed IPv4 address", value: suggestedIp,
-      placeholder: bridged ? "192.168.1.50" : "192.168.120.10", hint: ipHint })}
-    <p class="wide dialog-note">${note}</p>`;
+    ${field({ scope: "vm", name: "ip", label: text.ipLabel, value: ip, placeholder: text.ipPlaceholder, hint: text.ipHint })}
+    <p class="wide dialog-note" data-vm-note>${text.note}</p>`;
   openDialog({
     title: guest ? `Edit ${guest.name}` : "Add a VM",
     body,
-    context: { candidates },
+    context: { candidates, vm: { guestId, editing: Boolean(guest), suggested: guest ? null : ip } },
     build: () => {
       const entry = {
         id: guestId,
+        networkId: value(dialogFields, "networkId") || network.id,
         name: toHostname(value(dialogFields, "name")),
         mac: normalizeMac(value(dialogFields, "mac")),
         ip: value(dialogFields, "ip"),
@@ -779,6 +867,57 @@ function vmDialog(id) {
       return { config: withEntries("guests", [entry], [guestId]), section: "guests", ids: [guestId], box: dialogError, entry };
     },
     message: draft => guest ? `Saved ${draft.entry.name}.` : `Added ${draft.entry.name}. Next, expose a service on it.`,
+  });
+}
+
+// Choosing another network in the VM dialog: new wording, and a new suggested
+// address unless the person typed their own.
+function vmNetworkChanged(networkId) {
+  const network = networkById(networkId);
+  const state = active?.context?.vm;
+  if (!network || !state) return;
+  const text = vmNetworkText(network, state.editing);
+  const input = dialogFields.querySelector('[name="ip"]');
+  const slotIp = slot(dialogFields, "ip");
+  slotIp.querySelector("label").textContent = text.ipLabel;
+  slotIp.querySelector(".hint").innerHTML = text.ipHint;
+  input.placeholder = text.ipPlaceholder;
+  dialogFields.querySelector("[data-vm-note]").innerHTML = text.note;
+  if (!input.value.trim() || input.value.trim() === state.suggested) {
+    state.suggested = suggestedIp(network, state.guestId);
+    input.value = state.suggested;
+  }
+  active.validator?.schedule("ip");
+}
+
+function removeNetworkDialog(id) {
+  const { config } = store.saved;
+  const network = networkById(id);
+  const members = config.guests.filter(guest => guest.networkId === id);
+  const ids = new Set(members.map(guest => guest.id));
+  const forwards = config.forwards.filter(rule => ids.has(rule.guestId));
+  const routes = config.routes.filter(route => ids.has(route.guestId));
+  const records = config.dnsRecords.filter(record => record.networkId === id);
+  const linked = [
+    ...members.map(guest => `VM <strong>${esc(guest.name)}</strong> (<code>${esc(guest.ip)}</code>)`),
+    ...routes.map(route => `Website <strong>${esc(route.domain)}</strong>`),
+    ...forwards.map(rule => `${esc(rule.protocol.toUpperCase())} port <strong>${esc(rule.externalPort)}</strong>`),
+    ...records.map(record => `DNS record <strong>${esc(record.name)}</strong>`),
+  ];
+  const next = structuredClone(config);
+  next.networks = next.networks.filter(item => item.id !== id);
+  next.guests = next.guests.filter(guest => guest.networkId !== id);
+  next.forwards = next.forwards.filter(rule => !ids.has(rule.guestId));
+  next.routes = next.routes.filter(route => !ids.has(route.guestId));
+  next.dnsRecords = next.dnsRecords.filter(record => record.networkId !== id);
+  confirmDialog({
+    title: `Remove network ${network.name}?`,
+    body: `<div class="wide"><p>When you apply this, KVM Edge stops and removes the libvirt network <strong>${esc(network.name)}</strong>.
+      VMs attached to it lose that connection, but the VMs themselves aren't touched.</p>
+      ${linked.length ? `<p>It also removes:</p><ul class="linked">${linked.map(item => `<li>${item}</li>`).join("")}</ul>` : ""}</div>`,
+    submitLabel: linked.length ? `Remove network and ${linked.length} item${linked.length > 1 ? "s" : ""}` : "Remove network",
+    config: next,
+    message: `Removed network ${network.name}.`,
   });
 }
 
@@ -835,10 +974,21 @@ function canExpose() {
   return true;
 }
 
+// Whether port forwards can reach a VM, or any VM when none is given.
+function portsReach(guestId) {
+  const guest = guestId && guestById(guestId);
+  if (guest) return ["nat", "routed"].includes(networkOf(guest).type);
+  return store.saved.config.guests.some(item => ["nat", "routed"].includes(networkOf(item).type));
+}
+
 function exposeDialog(context = {}) {
   if (!canExpose()) return;
-  if (!["nat", "routed"].includes(networkType())) {
+  if (!portsReach(context.guestId)) {
     // Without NAT or routing, websites are the only way in from outside.
+    if (context.mode === "ports") {
+      setNoticeHTML(`Port forwards need a VM on a NAT or routed network. <a href="#network">Network settings</a>`, true);
+      return;
+    }
     exposeForm({ guestId: context.guestId, service: "web" });
     return;
   }
@@ -862,10 +1012,16 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
   if (editKind) service = editKind === "routes" ? "web" : "custom";
   const preset = SERVICES[service];
   const target = network.publicAddress || network.ingressAddress;
-  const chosenGuest = entry?.guestId || guestId || (config.guests.length === 1 ? config.guests[0].id : "");
+  // Port forwards only reach VMs on NAT and routed networks; websites reach any VM.
+  const reachable = new Set(forwardable().map(item => item.id));
+  const choices = service === "web" ? config.guests
+    : config.guests.filter(guest => reachable.has(networkOf(guest).id) || guest.id === entry?.guestId);
+  const chosenGuest = entry?.guestId || (choices.some(guest => guest.id === guestId) ? guestId : "")
+    || (choices.length === 1 ? choices[0].id : "");
+  const label = guest => `${guest.name} · ${guest.ip}${several() ? ` · ${networkOf(guest).name}` : ""}`;
   const vmSelect = selectField({
     scope: "svc", name: "guestId", label: "Virtual machine", wide: true, value: chosenGuest,
-    options: [["", "Choose a VM"], ...config.guests.map(guest => [guest.id, `${guest.name} · ${guest.ip}`])],
+    options: [["", "Choose a VM"], ...choices.map(guest => [guest.id, label(guest)])],
   });
 
   if (service === "web") {
@@ -976,14 +1132,16 @@ function withoutDomain(name, domain) {
   return domain && text.endsWith(`.${domain}`) ? text.slice(0, -domain.length - 1) : text;
 }
 
-function recordDialog(id) {
+function recordDialog(networkId, id) {
   const { config } = store.saved;
   const record = id ? config.dnsRecords.find(item => item.id === id) : null;
   const recordId = id || newId();
-  const domain = config.network.domain;
+  const network = networkById(record?.networkId || networkId) || config.networks[0];
+  const domain = network.domain;
   const type = record?.type || "A";
-  const targets = [...config.guests.map(guest => guest.name),
-    ...config.dnsRecords.filter(item => item.type === "A" && item.id !== recordId).map(item => item.name)];
+  const targets = [...config.guests.filter(guest => networkOf(guest).id === network.id).map(guest => guest.name),
+    ...config.dnsRecords.filter(item => item.networkId === network.id && item.type === "A" && item.id !== recordId)
+      .map(item => item.name)];
   const body = `
     ${selectField({ scope: "record", name: "type", label: "Type", value: type, wide: true, options: [
       ["A", "A: a name for an IPv4 address"], ["alias", "Alias: another name for a VM or A record"], ["TXT", "TXT: text, such as a verification code"]] })}
@@ -1000,7 +1158,7 @@ function recordDialog(id) {
       const kind = value(dialogFields, "type");
       const raw = value(dialogFields, "value");
       const entry = {
-        id: recordId, type: kind, name: withoutDomain(value(dialogFields, "name"), domain),
+        id: recordId, networkId: network.id, type: kind, name: withoutDomain(value(dialogFields, "name"), domain),
         value: kind === "alias" ? withoutDomain(raw, domain) : raw,
       };
       return { config: withEntries("dnsRecords", [entry], [recordId]), section: "dnsRecords", ids: [recordId], box: dialogError, entry };
@@ -1013,8 +1171,10 @@ function removeRecordDialog(id) {
   const config = structuredClone(store.saved.config);
   const record = config.dnsRecords.find(item => item.id === id);
   config.dnsRecords = config.dnsRecords.filter(item => item.id !== id);
-  const name = config.network.domain ? `${record.name}.${config.network.domain}` : record.name;
-  const aliases = config.dnsRecords.filter(item => item.type === "alias" && item.value === record.name);
+  const domain = networkById(record.networkId, config)?.domain;
+  const name = domain ? `${record.name}.${domain}` : record.name;
+  const aliases = config.dnsRecords.filter(item => item.networkId === record.networkId && item.type === "alias"
+    && item.value === record.name);
   confirmDialog({
     title: `Remove ${name}?`,
     body: `<p class="wide">VMs will no longer find <strong>${esc(name)}</strong> once you apply the new configuration.${aliases.length
@@ -1022,6 +1182,22 @@ function removeRecordDialog(id) {
     submitLabel: "Remove",
     config,
     message: `Removed ${name}.`,
+  });
+}
+
+function domainDialog(networkId) {
+  const network = networkById(networkId);
+  openDialog({
+    title: several() ? `VM names on ${network.name}` : "VM names",
+    body: domainBody(network),
+    context: { record: true },  // Keep the dialog from tidying the domain like a website hostname.
+    build: () => {
+      const domain = normalizeDomain(value(dialogFields, "domain"));
+      const config = structuredClone(store.saved.config);
+      config.networks = config.networks.map(item => item.id === networkId ? { ...item, domain } : item);
+      return { config, section: "networks", ids: [networkId], box: dialogError, domain };
+    },
+    message: draft => draft.domain ? `VMs${several() ? ` on ${network.name}` : ""} will be named name.${draft.domain}.` : "VM names turned off.",
   });
 }
 
@@ -1356,7 +1532,7 @@ const actions = {
   reload: () => { dialog.close(); load(); },
   close: () => dialog.close(),
   back: () => active?.back?.(),
-  "add-vm": () => vmDialog(),
+  "add-vm": ({ network }) => vmDialog(null, network),
   "edit-vm": ({ id }) => vmDialog(id),
   "remove-vm": ({ id }) => removeVmDialog(id),
   expose: ({ guest, service, mode }) => {
@@ -1369,11 +1545,17 @@ const actions = {
   },
   "edit-rule": ({ kind, id }) => exposeForm({ editKind: kind, editId: id }),
   "remove-rule": ({ kind, id }) => removeRuleDialog(kind, id),
-  "add-record": () => {
-    if (store.saved.config.network.domain) recordDialog();
-    else view.querySelector('#dns-domain-form [name="domain"]')?.focus();
+  "add-record": ({ network }) => {
+    if (networkById(network)?.domain) recordDialog(network);
+    else domainDialog(network);
   },
-  "edit-record": ({ id }) => recordDialog(id),
+  "edit-record": ({ id }) => recordDialog(null, id),
+  "edit-domain": ({ network }) => domainDialog(network),
+  "add-network": () => {
+    newNetwork = null;
+    location.hash = "#network/new";
+  },
+  "remove-network": ({ id }) => removeNetworkDialog(id),
   "remove-record": ({ id }) => removeRecordDialog(id),
   "dns-connect": connectDnsDialog,
   "dns-disconnect": disconnectDnsDialog,
@@ -1488,11 +1670,19 @@ dialogFields.addEventListener("change", event => {
   const tidy = active?.context?.record ? {} : { name: toHostname, mac: normalizeMac, domain: normalizeDomain };
   if (tidy[input.name] && input.value.trim()) input.value = tidy[input.name](input.value);
   if (active?.context?.record && input.name === "type") recordType(input.value);
+  if (active?.context?.vm && input.name === "networkId") vmNetworkChanged(input.value);
   websiteOption(input);
   if (input.name === "libvirt" && input.value !== "") {
     const nic = active.context.candidates[Number(input.value)];
     dialogFields.querySelector('[name="name"]').value = toHostname(nic.domain);
     dialogFields.querySelector('[name="mac"]').value = nic.mac;
+    // A NIC already on one of KVM Edge's networks belongs there.
+    const select = dialogFields.querySelector('[name="networkId"]');
+    const network = store.saved.config.networks.find(item => item.name === nic.network);
+    if (select && network && select.value !== network.id) {
+      select.value = network.id;
+      vmNetworkChanged(network.id);
+    }
     active.validator.schedule("name");
     active.validator.schedule("mac");
     return;
@@ -1530,7 +1720,7 @@ view.addEventListener("input", event => {
     switchType(form, event.target.value);
     return;
   }
-  if (form.dataset.form === "access") {
+  if (form.dataset.form === "access" || form.dataset.form === "ingress") {
     if (event.target.name === "mode") form.dataset.type = event.target.value;
     pageValidator.schedule(event.target.name);
     return;
@@ -1560,11 +1750,9 @@ view.addEventListener("submit", async event => {
   if (submit.disabled) return;
   submit.disabled = true;
   pageValidator?.cancel();
-  if (form.dataset.form === "dns-domain") {
+  if (form.dataset.form === "ingress") {
     try {
-      const draft = domainDraft(form);
-      await submitDraft(form, draft, draft.config.network.domain
-        ? `VMs will be named name.${draft.config.network.domain}.` : "VM names turned off.");
+      await submitDraft(form, ingressDraft(form), "Ingress settings saved.");
     } finally {
       if (submit.isConnected) submit.disabled = false;
     }
@@ -1581,12 +1769,18 @@ view.addEventListener("submit", async event => {
     }
     return;
   }
-  const setup = form.id === "setup-form";
+  const setup = form.dataset.setup !== undefined;
+  const isNew = form.dataset.new !== undefined;
   try {
-    const message = setup ? "Network saved. Next, add your first VM." : "Network settings saved.";
-    if (await submitDraft(form, networkDraft(form), message) && setup) {
-      keepNotice = true;
-      location.hash = "#guests";
+    const draft = networkDraft(form);
+    const message = setup ? "Network saved. Next, add your first VM."
+      : isNew ? `Added network ${draft.network.name}. Next, add VMs to it.` : `Saved network ${draft.network.name}.`;
+    if (await submitDraft(form, draft, message)) {
+      if (setup || isNew) newNetwork = null;
+      if (setup || isNew || pageArgument()) {
+        keepNotice = true;
+        location.hash = setup || isNew ? "#guests" : "#network";
+      }
     }
   } finally {
     if (submit.isConnected) submit.disabled = false;
@@ -1595,6 +1789,7 @@ view.addEventListener("submit", async event => {
 
 window.addEventListener("hashchange", () => {
   if (!store.saved) return;
+  if (pageArgument() !== "new") newNetwork = null;
   if (keepNotice) keepNotice = false;
   else setNotice();
   render();

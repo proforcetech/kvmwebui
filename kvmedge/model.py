@@ -6,6 +6,7 @@ that caused it, so the UI can point at the exact input that needs attention.
 
 import ipaddress
 import re
+import uuid
 
 
 NETWORK_TYPES = ("nat", "isolated", "routed", "bridged")
@@ -13,6 +14,13 @@ TYPE_LABELS = {"nat": "NAT", "isolated": "isolated", "routed": "routed", "bridge
 # Which unsolicited incoming connections a routed network lets through to its VMs.
 INBOUND = ("open", "closed")
 INBOUND_LABELS = {"open": "allowed", "closed": "only replies and port forwards"}
+# Where outside traffic arrives: one interface and address for the whole host,
+# shared by every network.
+INGRESS_DEFAULTS = {
+    "wanInterface": "eth0",
+    "ingressAddress": "",
+    "publicAddress": "",
+}
 NETWORK_DEFAULTS = {
     "type": "nat",
     "inbound": "open",
@@ -20,33 +28,47 @@ NETWORK_DEFAULTS = {
     "bridge": "virbr-kvm",
     "subnet": "192.168.120.0/24",
     "gateway": "192.168.120.1",
-    "wanInterface": "eth0",
-    "ingressAddress": "",
-    "publicAddress": "",
     # VMs find each other as <name>.<domain> through libvirt's DNS server. New
     # networks get one; older configurations are upgraded with none, so their
     # network isn't restarted.
     "domain": "internal",
 }
+MAX_NETWORKS = 16
+
+
+def network_uuid(name):
+    """The UUID KVM Edge gives the libvirt network with this name. libvirt matches
+    redefinitions by it, and it tells KVM Edge's networks apart from others."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"urn:kvmwebui:network:{name}")
+
+
+def default_network(name="kvm-edge", **values):
+    """A network record. Its ID comes from its first name, so upgrading the same
+    older configuration twice gives the same ID."""
+    return {"id": network_uuid(name).hex, **NETWORK_DEFAULTS, "name": name, **values}
+
+
 # Remote access to KVM Edge itself, served by Caddy: off, a public hostname with a
 # certificate from Let's Encrypt, or a LAN address with Caddy's own certificate.
 ACCESS_MODES = ("off", "hostname", "address")
 ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443}
 DEFAULT_STATE = {
-    "network": NETWORK_DEFAULTS,
+    "network": INGRESS_DEFAULTS,
+    "networks": [default_network()],
     "access": ACCESS_DEFAULTS,
     "guests": [],
     "forwards": [],
     "routes": [],
     "dnsRecords": [],
 }
-SECTIONS = ("guests", "forwards", "routes", "dnsRecords")
+SECTIONS = ("networks", "guests", "forwards", "routes", "dnsRecords")
 TOP_LEVEL = ("network", "access", *SECTIONS)
 RECORD_FIELDS = {
-    "guests": ("id", "name", "mac", "ip"),
+    "networks": ("id", *NETWORK_DEFAULTS),
+    "guests": ("id", "networkId", "name", "mac", "ip"),
     "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort"),
     "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth"),
-    "dnsRecords": ("id", "type", "name", "value"),
+    "dnsRecords": ("id", "networkId", "type", "name", "value"),
 }
 # Extra names libvirt's DNS server answers inside the network. An alias answers
 # with the address of a VM or A record, so it follows that address as it changes.
@@ -182,19 +204,30 @@ class Problems:
 
 def upgrade(config):
     """Fill in fields added after a configuration was first saved."""
-    if isinstance(config, dict) and isinstance(config.get("network"), dict):
-        config["network"].setdefault("publicAddress", "")
-        config["network"].setdefault("type", "nat")
-        config["network"].setdefault("inbound", "open")
-        config["network"].setdefault("domain", "")
-    if isinstance(config, dict):
-        config.setdefault("access", dict(ACCESS_DEFAULTS))
-        config.setdefault("dnsRecords", [])
-        if isinstance(config.get("routes"), list):
-            for route in config["routes"]:
-                if isinstance(route, dict):
-                    for key, value in ROUTE_DEFAULTS.items():
-                        route.setdefault(key, value)
+    if not isinstance(config, dict):
+        return config
+    config.setdefault("access", dict(ACCESS_DEFAULTS))
+    config.setdefault("dnsRecords", [])
+    if isinstance(config.get("routes"), list):
+        for route in config["routes"]:
+            if isinstance(route, dict):
+                for key, value in ROUTE_DEFAULTS.items():
+                    route.setdefault(key, value)
+    if "networks" not in config and isinstance(config.get("network"), dict):
+        # Before Phase 5c there was one network, and its settings sat next to the ingress.
+        old = config["network"]
+        old.setdefault("publicAddress", "")
+        old.setdefault("type", "nat")
+        old.setdefault("inbound", "open")
+        old.setdefault("domain", "")
+        name = old.get("name") if isinstance(old.get("name"), str) else "kvm-edge"
+        network = {"id": network_uuid(name).hex, **{key: old.get(key) for key in NETWORK_DEFAULTS}}
+        config["networks"] = [network]
+        config["network"] = {key: old.get(key) for key in INGRESS_DEFAULTS}
+        for section in ("guests", "dnsRecords"):
+            for entry in config.get(section) if isinstance(config.get(section), list) else []:
+                if isinstance(entry, dict):
+                    entry.setdefault("networkId", network["id"])
     return config
 
 
@@ -257,70 +290,34 @@ def records(data, section):
 def validate(data):
     """Return data unchanged, or raise InvalidConfig listing every problem."""
     fields(data, *TOP_LEVEL)
-    network = fields(data["network"], *NETWORK_DEFAULTS, section="network")
+    ingress_settings = fields(data["network"], *INGRESS_DEFAULTS, section="network")
     access = fields(data["access"], *ACCESS_DEFAULTS, section="access")
     for section in SECTIONS:
         records(data, section)
+    if len(data["networks"]) > MAX_NETWORKS:
+        raise InvalidConfig(f"KVM Edge manages up to {MAX_NETWORKS} networks.", "networks")
 
     problems = Problems()
     at = lambda field: ("network", None, field)  # noqa: E731
-    kind = problems.check(at("type"), choice, network["type"], NETWORK_TYPES, "network type")
-    bridged = kind == "bridged"
-    problems.check(at("inbound"), choice, network["inbound"], INBOUND, "setting for incoming connections")
-    problems.check(at("name"), match, network["name"], NETWORK_NAME, "libvirt network name")
-    bridge = problems.check(at("bridge"), match, network["bridge"], INTERFACE, "bridge interface")
-    wan = problems.check(at("wanInterface"), match, network["wanInterface"], INTERFACE, "ingress interface")
-    # A bridged host usually receives outside traffic on the bridge itself.
-    if bridge and bridge == wan and not bridged:
-        problems.add("The bridge and ingress interface must be different.", *at("bridge"))
-    for field, value in (("bridge", bridge), ("wanInterface", wan)):
-        if value == "lo":
-            problems.add("Choose a non-loopback interface.", *at(field))
-
-    subnet = problems.check(at("subnet"), subnet_value, network["subnet"], kind)
-    gateway = None
-    if bridged:
-        # The LAN's router is the guests' gateway; KVM Edge doesn't use this value.
-        if not isinstance(network["gateway"], str):
-            problems.add("Invalid gateway address.", *at("gateway"))
-    else:
-        gateway = problems.check(at("gateway"), address, network["gateway"], "gateway address")
-        if subnet and gateway and (gateway not in subnet
-                                   or gateway in (subnet.network_address, subnet.broadcast_address)):
-            problems.add("The gateway must be a usable address inside the guest subnet.", *at("gateway"))
-
+    wan = problems.check(at("wanInterface"), match, ingress_settings["wanInterface"], INTERFACE, "ingress interface")
+    if wan == "lo":
+        problems.add("Choose a non-loopback interface.", *at("wanInterface"))
     ingress = None
-    if network["ingressAddress"] != "":
-        ingress = problems.check(at("ingressAddress"), address, network["ingressAddress"], "ingress IPv4 address")
-        if ingress and ((subnet and ingress in subnet and not bridged) or ingress.is_unspecified
-                        or ingress.is_loopback or ingress.is_multicast or ingress.is_link_local
-                        or ingress.is_reserved):
-            problems.add("Use an address that this host owns." if bridged else
-                         "Use an ingress address outside the guest subnet that the Debian host owns.",
-                         *at("ingressAddress"))
-    if data["forwards"] and kind in ("isolated", "bridged"):
-        count = len(data["forwards"])
-        reason = ("VMs on an isolated network can't be reached from outside" if kind == "isolated"
-                  else "VMs on a bridged network are on your LAN, so forward ports on your router instead")
-        problems.add(f"Port forwards need a NAT or routed network: {reason}. Remove the {count} port "
-                     f"forward{'s' if count != 1 else ''} first, or choose NAT or routed.", *at("type"))
-    if (data["forwards"] or data["routes"]) and network["ingressAddress"] == "":
+    if ingress_settings["ingressAddress"] != "":
+        ingress = problems.check(at("ingressAddress"), address, ingress_settings["ingressAddress"],
+                                 "ingress IPv4 address")
+        if ingress and (ingress.is_unspecified or ingress.is_loopback or ingress.is_multicast
+                        or ingress.is_link_local or ingress.is_reserved):
+            problems.add("Use an address that this host owns.", *at("ingressAddress"))
+            ingress = None
+    if (data["forwards"] or data["routes"]) and ingress_settings["ingressAddress"] == "":
         problems.add("Set the ingress IPv4 address in Network settings before adding traffic rules.",
                      *at("ingressAddress"))
-    if network["publicAddress"] != "":
-        public = problems.check(at("publicAddress"), address, network["publicAddress"], "public IPv4 address")
+    if ingress_settings["publicAddress"] != "":
+        public = problems.check(at("publicAddress"), address, ingress_settings["publicAddress"], "public IPv4 address")
         if public and not public.is_global:
             problems.add("Enter the internet-facing public IPv4 address, or leave this empty.",
                          *at("publicAddress"))
-
-    local_domain = validate_domain(network, data, problems)
-    if data["dnsRecords"] and bridged:
-        count = len(data["dnsRecords"])
-        problems.add(f"DNS records need a NAT, routed, or isolated network: on a bridged network, your router "
-                     f"answers DNS. Remove the {count} DNS record{'s' if count != 1 else ''} first, or choose "
-                     "another network type.", *at("type"))
-    elif data["dnsRecords"] and network["domain"] == "":
-        problems.add("Enter a domain for VM names, such as internal, before adding DNS records.", *at("domain"))
 
     # Values that must be unique: value -> ids of every record using it.
     claims = {}
@@ -337,31 +334,55 @@ def validate(data):
         ids.add(value)
         return value
 
-    guests = set()
+    if not data["networks"]:
+        problems.add("Add a network for your VMs.", "networks")
+    guests_by_id = {guest["id"]: guest for guest in data["guests"] if isinstance(guest.get("id"), str)}
+    networks = {}  # id -> what later checks need to know about each network
+    for network in data["networks"]:
+        nid = record_id("networks", network)
+        networks[nid] = validate_network(network, nid, data, wan, ingress, guests_by_id, claim, problems)
+    subnets = [(nid, info["subnet"]) for nid, info in networks.items() if info["subnet"]]
+    for index, (nid, subnet) in enumerate(subnets):
+        for other, other_subnet in subnets[:index] + subnets[index + 1:]:
+            if subnet.overlaps(other_subnet):
+                problems.add(f"Overlaps network {networks[other]['name']} ({other_subnet}). Each network needs "
+                             "its own addresses.", "networks", nid, "subnet")
+                break
+    if ingress and any(info["subnet"] and ingress in info["subnet"] and info["kind"] != "bridged"
+                       for info in networks.values()):
+        problems.add("Use an ingress address outside the guest subnets that the Debian host owns.",
+                     *at("ingressAddress"))
+
     for guest in data["guests"]:
         gid = record_id("guests", guest)
-        guests.add(gid)
         where = lambda field: ("guests", gid, field)  # noqa: E731
+        info = networks.get(guest["networkId"]) if isinstance(guest["networkId"], str) else None
+        if info is None:
+            problems.add("Choose a network for this VM.", *where("networkId"))
         name = problems.check(where("name"), match, guest["name"], DNS_LABEL, "guest hostname")
         mac = problems.check(where("mac"), match, guest["mac"], MAC, "MAC address")
         if mac and (int(mac[:2], 16) & 1 or mac == "00:00:00:00:00:00"):
             problems.add("Use a nonzero unicast MAC address.", *where("mac"))
             mac = None
         ip = problems.check(where("ip"), address, guest["ip"], "guest IPv4 address")
+        subnet = info and info["subnet"]
         if ip and subnet and (ip not in subnet or ip in (subnet.network_address, subnet.broadcast_address)):
-            problems.add(f"The address must be usable inside the {'LAN' if bridged else 'guest'} subnet "
-                         f"({subnet}).", *where("ip"))
-        elif ip and ip == gateway:
+            of = f" of {info['name']}" if len(networks) > 1 else ""
+            problems.add(f"The address must be usable inside the {'LAN' if info['kind'] == 'bridged' else 'guest'} "
+                         f"subnet{of} ({subnet}).", *where("ip"))
+        elif ip and info and ip == info["gateway"]:
             problems.add("This IP address is the network gateway.", *where("ip"))
         elif ip and ip == ingress:
             problems.add("This is the host's own address.", *where("ip"))
         elif ip:
             claim("ip", ip, where("ip"))
-        if name:
-            claim("name", name, where("name"))
+        if name and info:
+            # Names are per network: each network's DNS server answers its own.
+            claim("name", (guest["networkId"], name), where("name"))
         if mac:
             claim("mac", mac, where("mac"))
 
+    guests = {gid for gid in guests_by_id}
     for rule in data["forwards"]:
         fid = record_id("forwards", rule)
         where = lambda field: ("forwards", fid, field)  # noqa: E731
@@ -396,17 +417,23 @@ def validate(data):
                 problems.add(f"There's no www name to redirect for {domain}.", *where("redirectWww"))
         validate_basic_auth(route["basicAuth"], where, problems)
 
-    validate_records(data, local_domain, record_id, claim, problems)
+    validate_records(data, networks, record_id, claim, problems)
     validate_access(access, data, problems)
 
+    # Names only need to be unique within a network, which is worth saying once there are several.
+    here = " on this network" if len(networks) > 1 else ""
     duplicate = {
         "ip": "This IP address is already reserved.",
-        "name": "This guest hostname is already reserved.",
+        "name": f"Another VM{here} already has this name.",
         "mac": "This MAC address already has a reservation.",
         "forward": "This ingress port and protocol already have a forward.",
         "domain": "This hostname already has a route.",
-        "record": "Another record already has this name.",
-        "txt": "Another TXT record already has this name.",
+        "record": f"Another record{here} already has this name.",
+        "txt": f"Another TXT record{here} already has this name.",
+        "network": "Another network already has this name.",
+        "bridge": "Another network already uses this bridge.",
+        "local-domain": "Another network already uses this domain. Give each network its own, such as "
+                        "lab.internal.",
     }
     for (kind, value), locations in claims.items():
         if len(locations) > 1:
@@ -418,6 +445,61 @@ def validate(data):
 
     problems.raise_if_any()
     return data
+
+
+def validate_network(network, nid, data, wan, ingress, guests, claim, problems):
+    """Check one network's own settings. Returns what the rest of validation needs."""
+    at = lambda field: ("networks", nid, field)  # noqa: E731
+    kind = problems.check(at("type"), choice, network["type"], NETWORK_TYPES, "network type")
+    bridged = kind == "bridged"
+    problems.check(at("inbound"), choice, network["inbound"], INBOUND, "setting for incoming connections")
+    name = problems.check(at("name"), match, network["name"], NETWORK_NAME, "libvirt network name")
+    bridge = problems.check(at("bridge"), match, network["bridge"], INTERFACE, "bridge interface")
+    if bridge == "lo":
+        problems.add("Choose a non-loopback interface.", *at("bridge"))
+    # A bridged host usually receives outside traffic on the bridge itself.
+    elif bridge and bridge == wan and not bridged:
+        problems.add("The bridge and ingress interface must be different.", *at("bridge"))
+    if name:
+        claim("network", name, at("name"))
+    if bridge:
+        claim("bridge", bridge, at("bridge"))
+
+    subnet = problems.check(at("subnet"), subnet_value, network["subnet"], kind)
+    gateway = None
+    if bridged:
+        # The LAN's router is the guests' gateway; KVM Edge doesn't use this value.
+        if not isinstance(network["gateway"], str):
+            problems.add("Invalid gateway address.", *at("gateway"))
+    else:
+        gateway = problems.check(at("gateway"), address, network["gateway"], "gateway address")
+        if subnet and gateway and (gateway not in subnet
+                                   or gateway in (subnet.network_address, subnet.broadcast_address)):
+            problems.add("The gateway must be a usable address inside the guest subnet.", *at("gateway"))
+        if gateway and gateway == ingress:
+            problems.add("This is the host's ingress address. Use an address of its own on this network.",
+                         *at("gateway"))
+
+    members = {gid for gid, guest in guests.items() if guest.get("networkId") == nid}
+    forwards = [rule for rule in data["forwards"] if rule.get("guestId") in members]
+    if forwards and kind in ("isolated", "bridged"):
+        count = len(forwards)
+        reason = ("VMs on an isolated network can't be reached from outside" if kind == "isolated"
+                  else "VMs on a bridged network are on your LAN, so forward ports on your router instead")
+        problems.add(f"Port forwards need a NAT or routed network: {reason}. Remove the {count} port "
+                     f"forward{'s' if count != 1 else ''} to VMs on this network first, or choose NAT or routed.",
+                     *at("type"))
+
+    domain = validate_domain(network, nid, data, claim, problems)
+    records = [record for record in data["dnsRecords"] if record.get("networkId") == nid]
+    if records and bridged:
+        count = len(records)
+        problems.add(f"DNS records need a NAT, routed, or isolated network: on a bridged network, your router "
+                     f"answers DNS. Remove the {count} DNS record{'s' if count != 1 else ''} first, or choose "
+                     "another network type.", *at("type"))
+    elif records and network["domain"] == "":
+        problems.add("Enter a domain for VM names, such as internal, before adding DNS records.", *at("domain"))
+    return {"kind": kind, "name": name or "this network", "subnet": subnet, "gateway": gateway, "domain": domain}
 
 
 def validate_basic_auth(auth, where, problems):
@@ -433,16 +515,17 @@ def validate_basic_auth(auth, where, problems):
         problems.add("Enter a password.", *where("basicAuthPassword"))
 
 
-def validate_domain(network, data, problems):
+def validate_domain(network, nid, data, claim, problems):
     """The domain VM names live under, or None when it's empty or invalid."""
     domain = network["domain"]
     if domain == "":
         return None
-    where = ("network", None, "domain")
+    where = ("networks", nid, "domain")
     if not isinstance(domain, str) or not re.fullmatch(LOCAL_DOMAIN, domain, re.ASCII) \
             or domain.split(".")[-1].isdigit():
         problems.add("Use lowercase letters, numbers, hyphens, and dots, such as internal or lab.internal.", *where)
         return None
+    claim("local-domain", domain, where)
     # libvirt's DNS server answers everything under the domain itself, so VMs
     # couldn't look up a public name there.
     public = website_names(data) + ([data["access"]["hostname"]] if data["access"]["mode"] == "hostname" else [])
@@ -454,13 +537,22 @@ def validate_domain(network, data, problems):
     return domain
 
 
-def validate_records(data, domain, record_id, claim, problems):
-    guests = {guest["name"] for guest in data["guests"] if isinstance(guest.get("name"), str)}
-    addresses = set(guests)
+def validate_records(data, networks, record_id, claim, problems):
+    here = " on this network" if len(networks) > 1 else ""
+    names = {}  # network id -> VM names, then A record names too: what an alias can point to
+    for guest in data["guests"]:
+        if isinstance(guest.get("name"), str):
+            names.setdefault(guest.get("networkId"), set()).add(guest["name"])
+    vms = {nid: set(found) for nid, found in names.items()}
     aliases = []
     for record in data["dnsRecords"]:
         did = record_id("dnsRecords", record)
         where = lambda field: ("dnsRecords", did, field)  # noqa: E731
+        nid = record["networkId"] if isinstance(record["networkId"], str) else None
+        info = networks.get(nid)
+        if info is None:
+            problems.add("Choose a network for this record.", *where("networkId"))
+        domain = info and info["domain"]
         kind = problems.check(where("type"), choice, record["type"], RECORD_TYPES, "record type")
         pattern = TXT_NAME if kind == "TXT" else RECORD_NAME
         name = record["name"]
@@ -481,30 +573,29 @@ def validate_records(data, domain, record_id, claim, problems):
             if not isinstance(value, str) or not re.fullmatch(RECORD_NAME, value, re.ASCII):
                 problems.add("Choose a VM or an A record.", *where("value"))
             else:
-                aliases.append((value, name, where))
+                aliases.append((nid, value, name, where))
         elif kind == "TXT":
             if not isinstance(value, str) or not re.fullmatch(TXT_VALUE, value, re.ASCII):
                 problems.add("Use up to 255 characters of plain text, without commas or quotes.", *where("value"))
         if name and kind == "TXT":
-            claim("txt", name, where("name"))
+            claim("txt", (nid, name), where("name"))
         elif name and kind:
-            claim("record", name, where("name"))
-            if name in guests:
-                problems.add("A VM already has this name.", *where("name"))
+            claim("record", (nid, name), where("name"))
+            if name in vms.get(nid, ()):
+                problems.add(f"A VM{here} already has this name.", *where("name"))
             if kind == "A":
-                addresses.add(name)
-    for target, name, where in aliases:
+                names.setdefault(nid, set()).add(name)
+    for nid, target, name, where in aliases:
         if target == name:
             problems.add("An alias can't point to itself.", *where("value"))
-        elif target not in addresses:
-            problems.add(f"There's no VM or A record named {target}.", *where("value"))
+        elif target not in names.get(nid, ()):
+            problems.add(f"There's no VM or A record named {target}{here}.", *where("value"))
 
 
-def internal_dns(data):
-    """What libvirt's DNS server answers inside the network: ({address: [names]},
-    {name: text}). Empty when there's no domain, or on a bridged network, where the
-    LAN's router answers DNS."""
-    network = data["network"]
+def internal_dns(data, network):
+    """What a network's libvirt DNS server answers: ({address: [names]}, {name: text}).
+    Empty when it has no domain, or when it's bridged, where the LAN's router
+    answers DNS."""
     domain = network.get("domain", "")
     if not domain or network["type"] == "bridged":
         return {}, {}
@@ -515,8 +606,9 @@ def internal_dns(data):
         addresses[name] = ip
 
     for guest in data["guests"]:
-        add(guest["name"], guest["ip"])
-    records = data.get("dnsRecords", [])
+        if guest["networkId"] == network["id"]:
+            add(guest["name"], guest["ip"])
+    records = [record for record in data.get("dnsRecords", []) if record["networkId"] == network["id"]]
     for record in records:
         if record["type"] == "A":
             add(record["name"], record["value"])
@@ -576,14 +668,25 @@ def guest_label(config, guest_id):
     return guest["name"] if guest else "removed VM"
 
 
+def network_of(config, network_id):
+    return next((n for n in config.get("networks", []) if n.get("id") == network_id), None)
+
+
 def describe(section, entry, config):
+    if section == "networks":
+        place = "on host bridge" if entry["type"] == "bridged" else "on bridge"
+        return f"Network {entry['name']} ({TYPE_LABELS.get(entry['type'], entry['type'])}, {entry['subnet']}, " \
+               f"{place} {entry['bridge']})"
     if section == "guests":
-        return f"VM {entry['name']} ({entry['ip']}, {entry['mac']})"
+        text = f"VM {entry['name']} ({entry['ip']}, {entry['mac']})"
+        network = network_of(config, entry["networkId"])
+        return f"{text} on {network['name']}" if network and len(config["networks"]) > 1 else text
     if section == "forwards":
         return (f"{entry['protocol'].upper()} {entry['externalPort']} → "
                 f"{guest_label(config, entry['guestId'])}:{entry['targetPort']}")
     if section == "dnsRecords":
-        domain = config.get("network", {}).get("domain", "")
+        network = network_of(config, entry["networkId"]) or {}
+        domain = network.get("domain", "")
         full = lambda name: f"{name}.{domain}" if domain else name  # noqa: E731
         if entry["type"] == "alias":
             return f"DNS alias {full(entry['name'])} → {full(entry['value'])}"
@@ -601,11 +704,32 @@ def describe(section, entry, config):
     return f"{text} ({', '.join(options)})" if options else text
 
 
+INGRESS_LABELS = {"wanInterface": "Ingress interface", "ingressAddress": "Ingress address",
+                  "publicAddress": "Public address"}
 NETWORK_LABELS = {
-    "type": "type", "inbound": "incoming connections", "name": "network name", "bridge": "bridge", "subnet": "subnet", "gateway": "gateway",
-    "wanInterface": "ingress interface", "ingressAddress": "ingress address",
-    "publicAddress": "public address", "domain": "domain for VM names",
+    "name": "name", "type": "type", "inbound": "incoming connections", "bridge": "bridge", "subnet": "subnet",
+    "gateway": "gateway", "domain": "domain for VM names",
 }
+
+
+def network_changes(old, new, named=True):
+    """What changed in one network, field by field. With only one network, its
+    name is left out."""
+    found = []
+    for key, label in NETWORK_LABELS.items():
+        was, now = old.get(key, ""), new.get(key, "")
+        if key == "type":
+            was, now = TYPE_LABELS.get(was or "nat", was), TYPE_LABELS.get(now, now)
+        elif key == "inbound":
+            if new.get("type") != "routed":
+                continue  # Only a routed network lets unsolicited connections in.
+            was, now = INBOUND_LABELS.get(was or "open", was), INBOUND_LABELS.get(now, now)
+        elif key in ("gateway", "domain") and new.get("type") == "bridged":
+            continue  # Not used on a bridged network.
+        if was != now:
+            subject = f"Network {new['name']} {label}" if named else f"Network {label}"
+            found.append({"kind": "changed", "text": f"{subject}: {was or '(empty)'} → {now or '(empty)'}"})
+    return found
 
 
 def changes(before, after):
@@ -613,18 +737,10 @@ def changes(before, after):
     summary = []
     if before is None:
         before = DEFAULT_STATE
-    for key, label in NETWORK_LABELS.items():
+    for key, label in INGRESS_LABELS.items():
         old, new = before["network"].get(key, ""), after["network"].get(key, "")
-        if key == "type":
-            old, new = TYPE_LABELS.get(old or "nat", old), TYPE_LABELS.get(new, new)
-        elif key == "inbound":
-            if after["network"].get("type") != "routed":
-                continue  # Only a routed network lets unsolicited connections in.
-            old, new = INBOUND_LABELS.get(old or "open", old), INBOUND_LABELS.get(new, new)
-        elif key in ("gateway", "domain") and after["network"].get("type") == "bridged":
-            continue  # Not used on a bridged network.
         if old != new:
-            summary.append({"kind": "changed", "text": f"Network {label}: {old or '(empty)'} → {new or '(empty)'}"})
+            summary.append({"kind": "changed", "text": f"{label}: {old or '(empty)'} → {new or '(empty)'}"})
     was, now = access_url(before.get("access", {})), access_url(after.get("access", {}))
     if was != now:
         summary.append({"kind": "changed", "text": f"Remote access: {was or 'off'} → {now or 'off'}"})
@@ -634,6 +750,8 @@ def changes(before, after):
         for record_id, entry in new.items():
             if record_id not in old:
                 summary.append({"kind": "added", "text": describe(section, entry, after)})
+            elif entry != old[record_id] and section == "networks":
+                summary += network_changes(old[record_id], entry, named=len(after["networks"]) > 1)
             elif entry != old[record_id]:
                 was, now = describe(section, old[record_id], before), describe(section, entry, after)
                 if was == now:

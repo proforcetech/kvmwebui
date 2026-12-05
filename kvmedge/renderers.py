@@ -1,26 +1,27 @@
 """Render validated desired state into libvirt, nftables, and Caddy configuration."""
 
 import ipaddress
-import uuid
 from xml.etree import ElementTree as ET
 
-from .model import TYPE_LABELS, internal_dns, validate, www_alias
+from .model import internal_dns, network_uuid, validate, www_alias
 
 
 DEFAULT_UI_PORT = 8080
+FIREWALL, PROXY = "kvmwebui.nft", "Caddyfile"
 
 
-ARTIFACTS = ("network.xml", "kvmwebui.nft", "Caddyfile")
+def artifacts(data):
+    """The files a configuration renders to: one libvirt definition per network
+    (network names never contain a dot), the firewall table, and Caddy's sites."""
+    return [f"{network['name']}.xml" for network in data["networks"]] + [FIREWALL, PROXY]
 
 
-def libvirt_xml(data):
-    network = data["network"]
+def libvirt_xml(data, network):
     kind = network["type"]
     root = ET.Element("network")
     ET.SubElement(root, "name").text = network["name"]
     # libvirt matches redefinitions to the existing network UUID.
-    identifier = uuid.uuid5(uuid.NAMESPACE_URL, f"urn:kvmwebui:network:{network['name']}")
-    ET.SubElement(root, "uuid").text = str(identifier)
+    ET.SubElement(root, "uuid").text = str(network_uuid(network["name"]))
     if kind == "bridged":
         # VMs join an existing host bridge; the LAN's router hands out addresses.
         ET.SubElement(root, "forward", mode="bridge")
@@ -37,7 +38,7 @@ def libvirt_xml(data):
             # libvirt's dnsmasq answers for the domain itself and never asks
             # upstream, and DHCP hands it to VMs as their search domain.
             ET.SubElement(root, "domain", name=network["domain"], localOnly="yes")
-            hosts, txt = internal_dns(data)
+            hosts, txt = internal_dns(data, network)
             if hosts or txt:
                 dns = ET.SubElement(root, "dns")
                 for name, text in txt.items():
@@ -48,74 +49,112 @@ def libvirt_xml(data):
                         ET.SubElement(host, "hostname").text = name
         subnet = ipaddress.IPv4Network(network["subnet"])
         ip = ET.SubElement(root, "ip", address=network["gateway"], prefix=str(subnet.prefixlen))
-        if data["guests"]:
+        guests = [guest for guest in data["guests"] if guest["networkId"] == network["id"]]
+        if guests:
             dhcp = ET.SubElement(ip, "dhcp")
-            for guest in data["guests"]:
+            for guest in guests:
                 ET.SubElement(dhcp, "host", mac=guest["mac"], name=guest["name"], ip=guest["ip"])
     ET.indent(root)
     return ET.tostring(root, encoding="unicode") + "\n"
 
 
+def firewalled(data):
+    """The networks KVM Edge's firewall table handles: NAT and routed. libvirt
+    itself confines isolated networks, and bridged ones are the LAN's business."""
+    return [network for network in data["networks"] if network["type"] in ("nat", "routed")]
+
+
 def nftables(data):
     # Every rule counts its packets, so `nft list table ip kvmwebui` shows where traffic stops.
-    network = data["network"]
-    if network["type"] not in ("nat", "routed"):
+    networks = firewalled(data)
+    if not networks:
         return (
-            f"# A {TYPE_LABELS[network['type']]} network needs no rules from KVM Edge.\n"
+            "# None of KVM Edge's networks needs rules: isolated and bridged networks have none.\n"
             "# Loading this file with nft -f removes KVM Edge's table if it exists.\n"
             "add table ip kvmwebui\n"
             "delete table ip kvmwebui\n"
         )
-    routed = network["type"] == "routed"
-    wan, bridge = network["wanInterface"], network["bridge"]
-    subnet, ingress = network["subnet"], network["ingressAddress"]
-    guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
+    wan, ingress = data["network"]["wanInterface"], data["network"]["ingressAddress"]
+    bridges = {network["id"]: network["bridge"] for network in networks}
+    guests = {guest["id"]: guest for guest in data["guests"]}
     # Hairpin NAT: VMs and the host itself use the same address and port as
     # everyone else, including the public address when a router forwards to
     # this host and doesn't send its LAN's own traffic back in.
-    public = network["publicAddress"]
+    public = data["network"]["publicAddress"]
     own = f"{{ {ingress}, {public} }}" if public and public != ingress else ingress
+    every = " ".join(f'"{bridge}",' for bridge in bridges.values()).rstrip(",")
+    all_bridges = f"{{ {every} }}" if len(bridges) > 1 else every
     incoming, hairpin, local, allowed = [], [], [], []
     for rule in data["forwards"]:
-        protocol, external, target = rule["protocol"], rule["externalPort"], rule["targetPort"]
-        ip = guests[rule["guestId"]]
+        guest = guests[rule["guestId"]]
+        bridge = bridges.get(guest["networkId"])
+        if bridge is None:
+            continue  # Validation keeps forwards to NAT and routed networks.
+        protocol, external, target, ip = rule["protocol"], rule["externalPort"], rule["targetPort"], guest["ip"]
         incoming.append(
             f'    iifname "{wan}" ip daddr {ingress} {protocol} dport {external} counter dnat to {ip}:{target}\n'
         )
         hairpin.append(
-            f'    iifname "{bridge}" ip daddr {own} {protocol} dport {external} counter dnat to {ip}:{target}\n'
+            f'    iifname {all_bridges} ip daddr {own} {protocol} dport {external} counter dnat to {ip}:{target}\n'
         )
         local.append(f'    ip daddr {own} {protocol} dport {external} counter dnat to {ip}:{target}\n')
         allowed.append(
             f'    iifname "{wan}" oifname "{bridge}" ip daddr {ip} {protocol} dport {target} '
             f'ct status dnat ct original ip daddr {ingress} ct original proto-dst {external} counter accept\n'
         )
+        others = [name for nid, name in bridges.items() if nid != guest["networkId"]]
+        if others:
+            # A VM on another network using this forward: the host routes it across.
+            source = f'"{others[0]}"' if len(others) == 1 else "{ " + ", ".join(f'"{name}"' for name in others) + " }"
+            allowed.append(
+                f'    iifname {source} oifname "{bridge}" ip daddr {ip} {protocol} dport {target} '
+                f'ct status dnat counter accept\n'
+            )
     if public and public != ingress and (data["routes"] or data["access"]["mode"] == "hostname"):
         # Websites at the public address are served by Caddy on this host.
         web = f"ip daddr {public} meta l4proto {{ tcp, udp }} th dport {{ 80, 443 }} counter dnat to {ingress}\n"
-        hairpin.append(f'    iifname "{bridge}" {web}')
+        hairpin.append(f'    iifname {all_bridges} {web}')
         local.append(f"    {web}")
-    # A VM reaching another VM (or itself) through a port forward: the reply
-    # must come back through the host, so the host stands in as the sender.
-    hairpins = bool(data["forwards"])
     output = ("  chain output {\n"
               "    type nat hook output priority dstnat; policy accept;\n"
               + "".join(local)
               + "  }\n") if local else ""
-    looped = f'    iifname "{bridge}" oifname "{bridge}" ct status dnat counter masquerade\n' if hairpins else ""
 
-    if routed:
-        # Guests keep their own addresses, so nothing going out is masqueraded. Outside
-        # hosts reach them directly once the upstream router sends the subnet here.
-        inbound = (f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} counter accept\n'
-                   if network["inbound"] == "open" else "")
-        masquerade = looped
-    else:
-        inbound = ""
-        masquerade = f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} counter masquerade\n' + looped
+    forward, masquerade = [], []
+    if len(networks) > 1:
+        # Replies to connections made through a port forward from another network.
+        forward.append(f"    iifname {all_bridges} oifname {all_bridges} ct status dnat ct state {{ established, related }} "
+                       "counter accept\n")
+    for network in networks:
+        bridge, subnet = network["bridge"], network["subnet"]
+        forward += [
+            f'    iifname "{bridge}" ip saddr != {subnet} counter drop\n',
+            f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} ct state {{ new, established, related }} counter accept\n',
+            f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} ct state {{ established, related }} counter accept\n',
+        ]
+        if network["type"] == "routed":
+            # Guests keep their own addresses, so nothing going out is masqueraded. Outside
+            # hosts reach them directly once the upstream router sends the subnet here.
+            if network["inbound"] == "open":
+                forward.append(f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} counter accept\n')
+        else:
+            masquerade.append(f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} counter masquerade\n')
+        if data["forwards"]:
+            # A VM reaching another VM on its own network (or itself) through a port
+            # forward: the reply must come back through the host, so the host stands
+            # in as the sender.
+            masquerade.append(f'    iifname "{bridge}" oifname "{bridge}" ct status dnat counter masquerade\n')
+    forward += allowed
+    for network in networks:
+        # Between VMs on the bridge. Usually switched without reaching this chain,
+        # but with br_netfilter loaded (Docker loads it) it passes through here too.
+        forward.append(f'    iifname "{network["bridge"]}" oifname "{network["bridge"]}" counter accept\n')
+    # Anything else in or out of KVM Edge's bridges stops here, including traffic
+    # between two of its networks.
+    forward += [f"    iifname {all_bridges} counter drop\n", f"    oifname {all_bridges} counter drop\n"]
     postrouting = ("  chain postrouting {\n"
                    "    type nat hook postrouting priority srcnat; policy accept;\n"
-                   + masquerade
+                   + "".join(masquerade)
                    + "  }\n") if masquerade else ""
     return (
         "# Replace only the table owned by KVM Edge. Load with nft -f.\n"
@@ -130,17 +169,8 @@ def nftables(data):
         + output
         + "  chain forward {\n"
         "    type filter hook forward priority filter; policy accept;\n"
-        f'    iifname "{bridge}" ip saddr != {subnet} counter drop\n'
-        f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} ct state {{ new, established, related }} counter accept\n'
-        f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} ct state {{ established, related }} counter accept\n'
-        + inbound
-        + "".join(allowed)
-        # Between VMs on the bridge. Usually switched without reaching this chain,
-        # but with br_netfilter loaded (Docker loads it) it passes through here too.
-        + f'    iifname "{bridge}" oifname "{bridge}" counter accept\n'
-        + f'    iifname "{bridge}" counter drop\n'
-        f'    oifname "{bridge}" counter drop\n'
-        "  }\n"
+        + "".join(forward)
+        + "  }\n"
         + postrouting
         + "}\n"
     )
@@ -193,7 +223,13 @@ def website(route, ip):
 
 
 def render(data, name, ui_port=DEFAULT_UI_PORT):
+    """One of the files artifacts() lists, from a configuration checked first."""
     validate(data)
-    if name == "Caddyfile":
+    if name == PROXY:
         return caddyfile(data, ui_port)
-    return {"network.xml": libvirt_xml, "kvmwebui.nft": nftables}[name](data)
+    if name == FIREWALL:
+        return nftables(data)
+    network = next((item for item in data["networks"] if f"{item['name']}.xml" == name), None)
+    if network is None:
+        raise KeyError(name)
+    return libvirt_xml(data, network)
