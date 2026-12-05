@@ -67,6 +67,8 @@ class Store:
             saved = json.load(source)
         if isinstance(saved, dict):
             upgrade(saved.get("config"))
+            if "by" in extra and "by" not in saved:
+                saved["by"] = None  # Saved by a person, or before revisions recorded who saved them.
         fields(saved, "revision", "config", *extra)
         if type(saved["revision"]) is not int or saved["revision"] < 1:
             raise InvalidConfig("Saved revision is invalid.")
@@ -101,7 +103,9 @@ class Store:
         validate(payload["config"])
         return self.commit(revision, payload["config"])
 
-    def commit(self, revision, config):
+    def commit(self, revision, config, by=None):
+        """Save config as the next revision. by names what saved it when it wasn't a
+        person, such as "detected" for a public address KVM Edge looked up."""
         with self.lock(fcntl.LOCK_EX):
             current = self.read()
             if revision != current["revision"]:
@@ -110,7 +114,7 @@ class Store:
             if current["revision"] and not self.history_path(current["revision"]).exists():
                 self.write(self.history_path(current["revision"]), {**current, "savedAt": None})
             saved = {"revision": revision + 1, "config": config}
-            self.write(self.history_path(saved["revision"]), {**saved, "savedAt": now()})
+            self.write(self.history_path(saved["revision"]), {**saved, "savedAt": now(), **({"by": by} if by else {})})
             self.write(self.directory / "config.json", saved)
             for old in self.revisions()[:-self.max_history]:
                 self.history_path(old).unlink(missing_ok=True)
@@ -119,7 +123,7 @@ class Store:
     def revision(self, number):
         with self.lock(fcntl.LOCK_SH):
             try:
-                return self.load(self.history_path(number), "savedAt")
+                return self.load(self.history_path(number), "savedAt", "by")
             except FileNotFoundError as error:
                 raise UnknownRevision(f"Revision {number} is not in the history.") from error
 
@@ -130,7 +134,7 @@ class Store:
             loaded = []
             for number in numbers:
                 try:
-                    loaded.append(self.load(self.history_path(number), "savedAt"))
+                    loaded.append(self.load(self.history_path(number), "savedAt", "by"))
                 except (OSError, ValueError):
                     continue
         entries = []
@@ -142,7 +146,8 @@ class Store:
                 summary = changes(None, saved["config"])
             else:
                 summary = None  # The revision before it is no longer in the history.
-            entries.append({"revision": saved["revision"], "savedAt": saved["savedAt"], "changes": summary})
+            entries.append({"revision": saved["revision"], "savedAt": saved["savedAt"], "by": saved["by"],
+                            "changes": summary})
         # One extra revision was loaded only as the base for the oldest entry's changes.
         return entries[::-1][:limit]
 

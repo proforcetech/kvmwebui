@@ -392,3 +392,31 @@ fieldset.plain[disabled] .form-grid { opacity: .55; }
 .group-empty { background: #fff; border: 1px dashed var(--line); border-radius: 11px; padding: 18px; font-size: 13px; color: var(--muted); }
 .network-main .tile-icon { flex-shrink: 0; }
 .networks-panel { margin-top: 18px; max-width: 960px; }
+
+/* Behind a router */
+.router-only { display: contents; }
+.router-only[hidden] { display: none; }
+input[readonly] { background: #f4f6fa; color: #25344d; }
+.router-panel { margin-top: 18px; max-width: 960px; }
+.router-panel .panel-head p { max-width: 62ch; line-height: 1.5; }
+.router-panel .details dd { font-weight: 400; text-align: right; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: baseline; gap: 6px; }
+.router-panel .details small { font-weight: 400; }
+.router-panel > .callout { margin: 12px 18px 0; }
+.router-panel h3 { font-size: 14px; margin: 18px 18px 8px; }
+.router-panel .section-note { margin: 0 18px 12px; }
+.router-panel .table-wrap { margin: 0 18px; }
+.router-foot { font-size: 12px; line-height: 1.5; padding: 12px 18px 16px; }
+.bad-text { color: #8e2530; }
+.inline-check { display: flex; gap: 9px; align-items: start; font-size: 13px; line-height: 1.45; margin: 0 0 14px; cursor: pointer; }
+.inline-check input { width: 17px; height: 17px; margin: 1px 0 0; accent-color: var(--accent); flex: none; }
+.inline-check small { display: block; }
+@media (max-width: 560px) {
+  .router-panel .panel-head { flex-direction: column; align-items: stretch; }
+  .router-panel .details > div { flex-direction: column; align-items: flex-start; gap: 3px; padding: 9px 0; }
+  .router-panel .details dd { justify-content: flex-start; text-align: left; }
+  .router-panel thead { display: none; }
+  .router-panel tbody tr { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 6px 10px; padding: 12px 4px; border-bottom: 1px solid var(--line); }
+  .router-panel tbody td { border: 0; padding: 0; }
+  .router-panel tbody td:nth-child(3), .router-panel tbody td:nth-child(4) { grid-column: 1 / -1; }
+  .router-panel tbody td:empty { display: none; }
+}

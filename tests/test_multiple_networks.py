@@ -138,7 +138,8 @@ class UpgradeTests(unittest.TestCase):
         validate(first)
         network = first["networks"][0]
         self.assertEqual(network["id"], network_uuid("kvm-edge").hex)
-        self.assertEqual(set(first["network"]), {"wanInterface", "ingressAddress", "publicAddress"})
+        self.assertEqual(set(first["network"]), {"wanInterface", "ingressAddress", "publicAddress",
+                                                 "publicAddressAuto", "upnp"})
         self.assertEqual(first["guests"][0]["networkId"], network["id"])
         self.assertEqual(first["dnsRecords"][0]["networkId"], network["id"])
 

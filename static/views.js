@@ -1,7 +1,7 @@
 // Page rendering. Every value from the configuration or host passes through esc().
 
 import { esc, guestById, store } from "./api.js";
-import { serviceName, wwwAlias } from "./net.js";
+import { isPrivate, serviceName, wwwAlias } from "./net.js";
 
 export const pages = {
   overview: "Overview",
@@ -62,6 +62,111 @@ export function upstreamVia(ingress) {
   return ingress.ingressAddress || `this host's address on ${ingress.wanInterface}`;
 }
 
+// ---------- behind a router
+
+// Whether outside traffic reaches this host through a router's NAT, because its
+// ingress address is private. Matches behind_router in kvmedge/model.py.
+export function behindRouter(ingress) {
+  return isPrivate(ingress.ingressAddress);
+}
+
+// The address people on the internet reach this host at, or "" while it isn't known.
+export function outsideAddress(ingress) {
+  return ingress.publicAddress || (behindRouter(ingress) ? "" : ingress.ingressAddress);
+}
+
+// The outside address for a sentence, or what to call it while it isn't known.
+export function outsideText(ingress) {
+  const address = outsideAddress(ingress);
+  return address ? `<code>${esc(address)}</code>` : "your public IPv4 address";
+}
+
+// The outside ports a router in front of this host must forward to it. Matches mappings in kvmedge/upnp.py.
+export function routerPorts(config = store.saved.config) {
+  const ports = [];
+  if (config.routes.length || config.access.mode === "hostname") {
+    ports.push({ protocol: "TCP", port: 80, label: "Websites: HTTP, and getting HTTPS certificates" },
+      { protocol: "TCP", port: 443, label: "Websites: HTTPS" });
+  }
+  for (const rule of config.forwards) {
+    ports.push({ protocol: rule.protocol.toUpperCase(), port: rule.externalPort,
+      label: `${guestById(rule.guestId)?.name || "removed VM"} port ${rule.targetPort}${serviceName(rule) ? ` (${serviceName(rule)})` : ""}` });
+  }
+  return ports;
+}
+
+// What the router does with each port, as KVM Edge last saw it.
+function routerStatus(port, ingress) {
+  if (!ingress.upnp) return `<span class="muted">To <code>${esc(ingress.ingressAddress)}</code> port ${esc(port.port)}</span>`;
+  const live = store.router?.router;
+  const result = live?.ports?.[`${port.protocol}:${port.port}`];
+  if (!result) return `<span class="badge neutral">${live?.enabled ? "Not yet" : "When you apply"}</span>`;
+  const [label, tone] = { ok: ["Forwarded", "good"], conflict: ["Taken", "bad"], error: ["Refused", "warning"] }[result.status]
+    || ["Unknown", "neutral"];
+  return `<span class="badge ${tone}">${label}</span>${result.status === "ok" ? "" : `<small class="dns-detail">${esc(result.message)}</small>`}`;
+}
+
+function lastChangeText(change) {
+  const dns = change.dns;
+  const parts = [`Changed from <code>${esc(change.from)}</code> to <code>${esc(change.to)}</code> ${esc(formatTime(change.at))}.`];
+  if (change.firewall) parts.push(esc(change.firewall.message));
+  if (dns?.done?.length) parts.push(`Cloudflare: ${esc(dns.done.join("; "))}.`);
+  if (dns?.error) parts.push(`<span class="bad-text">Cloudflare: ${esc(dns.error)}</span>`);
+  return parts.join(" ");
+}
+
+function publicLine(ingress) {
+  const lookup = store.router?.public;
+  const address = outsideAddress(ingress);
+  const shown = address ? `<code>${esc(address)}</code>` : '<span class="badge warning">Not known yet</span>';
+  let detail = "Entered by hand.";
+  if (ingress.publicAddressAuto) {
+    detail = lookup?.error ? `<span class="bad-text">${esc(lookup.error)}</span>`
+      : lookup?.checkedAt ? `Found automatically, checked ${esc(formatClock(lookup.checkedAt))}.`
+        : "Found automatically.";
+  } else if (lookup?.address && lookup.address !== ingress.publicAddress) {
+    detail = `The internet sees this host as <code>${esc(lookup.address)}</code>. Turn on automatic detection, or enter it above.`;
+  }
+  return `${shown} <small class="muted">${detail}</small>`;
+}
+
+export function routerPanel() {
+  const { config } = store.saved;
+  const ingress = config.network;
+  if (!behindRouter(ingress)) return "";
+  const live = store.router?.router;
+  const change = store.router?.lastChange;
+  const ports = routerPorts(config);
+  const rows = ports.map(port => `<tr><td><span class="pill">${esc(port.protocol)}</span></td><td><strong>${esc(port.port)}</strong></td>
+    <td>${esc(port.label)}</td><td>${routerStatus(port, ingress)}</td><td></td></tr>`).join("");
+  const routed = config.networks.filter(network => network.type === "routed");
+  const actions = `${button("Detect public address", "detect-public", {}, "small")}${ingress.upnp ? button("Check router now", "router-check", {}, "small") : ""}`;
+  return `<section class="panel router-panel" aria-labelledby="router-title">
+    <div class="panel-head"><div><h2 id="router-title">Your router</h2><p>This host is behind a router, at its LAN address
+      <code>${esc(ingress.ingressAddress)}</code>. Outside connections reach it only on ports the router forwards.</p></div>
+      <span class="heading-actions">${actions}</span></div>
+    <dl class="details">
+      <div><dt>Public IPv4</dt><dd>${publicLine(ingress)}</dd></div>
+      ${change?.from ? `<div><dt>Last change</dt><dd>${lastChangeText(change)}</dd></div>` : ""}
+      ${ingress.upnp && live?.external ? `<div><dt>Router's internet address</dt><dd><code>${esc(live.external)}</code> <small class="muted">checked ${esc(formatClock(live.checkedAt))}</small></dd></div>` : ""}
+    </dl>
+    ${live?.note ? `<div class="callout${live.note.status === "bad" ? " bad" : ""}">${esc(live.note.message)}</div>` : ""}
+    ${ingress.upnp && live?.error ? `<div class="callout bad"><strong>UPnP:</strong> ${esc(live.error)}</div>` : ""}
+    <h3>Ports to forward</h3>
+    <p class="section-note">${ingress.upnp
+      ? "When you apply, KVM Edge asks the router to forward these ports to this host with UPnP, keeps them renewed, and removes them when you delete them."
+      : `In your router's settings, forward each of these ports to <code>${esc(ingress.ingressAddress)}</code>, keeping the same port number. Or turn on UPnP above and KVM Edge asks the router to do it.`}</p>
+    ${table(["Protocol", "Outside port", "Used for", "Router"], rows,
+      '<span class="muted">Nothing to forward yet. Port forwards and websites you add show up here.</span>')}
+    ${routed.map(network => `<div class="callout"><strong>Routed network ${esc(network.name)}:</strong> add a static route on the
+      router sending <code>${esc(network.subnet)}</code> to <code>${esc(ingress.ingressAddress)}</code>. Many home routers only
+      share their internet connection with their own LAN, so unless yours also does NAT for <code>${esc(network.subnet)}</code>,
+      its VMs can't reach the internet. A NAT network avoids this.</div>`).join("")}
+    <p class="muted router-foot">Devices on your LAN reach these ports at the public address only if the router supports NAT
+      loopback (also called hairpin NAT). VMs and this host always can.</p>
+  </section>`;
+}
+
 function files() {
   const { networks } = store.saved.config;
   const firewall = forwardable();
@@ -93,13 +198,13 @@ export function button(label, action, data = {}, style = "") {
 }
 
 export function field({ scope, name, label, value = "", type = "text", placeholder = "", hint = "",
-  optional = false, wide = false, list = "", after = "", only = "", autocomplete = "off" }) {
+  optional = false, wide = false, list = "", after = "", only = "", autocomplete = "off", readonly = false }) {
   const id = `f-${scope}-${name}`;
   const limits = type === "number" ? ' min="1" max="65535" inputmode="numeric"' : ' maxlength="253"';
   return `<div class="field${wide ? " wide" : ""}" data-field="${name}"${only ? ` data-only="${only}"` : ""}>
     <label for="${id}">${label}${optional ? ' <span class="optional">optional</span>' : ""}</label>
     <div class="input-row"><input id="${id}" name="${name}" type="${type}" value="${esc(value)}"
-      placeholder="${esc(placeholder)}"${limits}${optional ? "" : " data-required"}${list ? ` list="${list}"` : ""}
+      placeholder="${esc(placeholder)}"${limits}${optional ? "" : " data-required"}${list ? ` list="${list}"` : ""}${readonly ? " readonly" : ""}
       autocomplete="${autocomplete}" spellcheck="false" aria-describedby="${id}-hint ${id}-msg">${after}</div>
     ${hint ? `<small class="hint" id="${id}-hint">${hint}</small>` : ""}
     <small class="field-msg" id="${id}-msg" hidden></small>
@@ -295,10 +400,44 @@ function attentionItems() {
       text: `The host no longer matches revision ${changed.revision}: ${changed.steps.length === 1 ? "1 thing differs" : `${changed.steps.length} things differ`}. Apply it again to put ${changed.steps.length === 1 ? "it" : "them"} back.`,
     });
   }
+  items.unshift(...routerAttention(config));
   if (!config.network.ingressAddress) {
     items.unshift({ text: "Set the ingress IPv4 address before adding port forwards or domains.", label: "Ingress settings", href: "#network" });
   }
   return items;
+}
+
+// Problems reaching this host through the router in front of it.
+function routerAttention(config) {
+  const ingress = config.network;
+  if (!behindRouter(ingress)) return [];
+  const items = [];
+  const label = "Your router";
+  const lookup = store.router?.public;
+  if (!outsideAddress(ingress) && (config.routes.length || config.forwards.length || config.access.mode === "hostname")) {
+    items.push({ label, href: "#network", text: ingress.publicAddressAuto
+      ? `This host's public IPv4 address isn't known yet.${lookup?.error ? ` ${lookup.error}` : ""}`
+      : "This host is behind a router. Enter its public IPv4 address, or turn on automatic detection, so DNS records point to the right place." });
+  } else if (ingress.publicAddressAuto && lookup?.error) {
+    items.push({ label, href: "#network", text: lookup.error });
+  }
+  const live = store.router?.router;
+  if (live?.note) items.push({ label, href: "#network", text: live.note.message });
+  if (ingress.upnp && live?.error) items.push({ label, href: "#network", text: `UPnP: ${live.error}` });
+  for (const [key, result] of Object.entries(live?.ports || {})) {
+    if (result.status !== "ok") items.push({ label: `Router ${key.replace(":", " ")}`, href: "#network", text: result.message });
+  }
+  if (store.router?.lastChange?.dns?.error) items.push({ label: "Cloudflare", href: "#dns", text: store.router.lastChange.dns.error });
+  return items;
+}
+
+function routerSummary(config) {
+  const count = routerPorts(config).length;
+  if (!count) return '<a href="#network">Nothing to forward yet</a>';
+  if (!config.network.upnp) return `<a href="#network">Forward ${plural(count, "port")} to this host</a>`;
+  const ports = Object.values(store.router?.router?.ports || {});
+  const done = ports.filter(result => result.status === "ok").length;
+  return `<a href="#network">${store.router?.router ? `${done} of ${plural(count, "port")} forwarded with UPnP` : `Forwards ${plural(count, "port")} with UPnP`}</a>`;
 }
 
 function heroNetworks(networks) {
@@ -330,7 +469,7 @@ export function overview() {
   const counts = { guests: "Virtual machines", forwards: "Port forwards", routes: "Domain routes" };
   const icons = { guests: "▤", forwards: "⇄", routes: "◎" };
   const attention = attentionItems();
-  const dnsTarget = ingress.publicAddress || ingress.ingressAddress;
+  const behind = behindRouter(ingress);
   const [first] = networks;
   const lan = networks.every(network => network.type === "bridged");
   return `
@@ -369,8 +508,12 @@ export function overview() {
         <div class="panel-head"><div><h2>Ingress</h2><p>Where outside traffic arrives</p></div></div>
         <dl class="details">
           <div><dt>Host interface</dt><dd><code>${esc(ingress.wanInterface)}</code></dd></div>
-          <div><dt>Ingress IPv4</dt><dd>${ingress.ingressAddress ? `<code>${esc(ingress.ingressAddress)}</code>` : '<span class="badge warning">Not set</span>'}</dd></div>
-          <div><dt>DNS records point to</dt><dd>${dnsTarget ? `<code>${esc(dnsTarget)}</code>` : "—"}</dd></div>
+          ${behind ? `<div><dt>Public IPv4</dt><dd>${outsideAddress(ingress) ? `<code>${esc(outsideAddress(ingress))}</code>${ingress.publicAddressAuto ? ' <small class="muted">found automatically</small>' : ""}`
+              : '<span class="badge warning">Not known yet</span>'}</dd></div>
+            <div><dt>Host LAN address</dt><dd><code>${esc(ingress.ingressAddress)}</code> <small class="muted">behind your router</small></dd></div>
+            <div><dt>Router</dt><dd>${routerSummary(config)}</dd></div>`
+          : `<div><dt>Ingress IPv4</dt><dd>${ingress.ingressAddress ? `<code>${esc(ingress.ingressAddress)}</code>` : '<span class="badge warning">Not set</span>'}</dd></div>
+            <div><dt>DNS records point to</dt><dd>${outsideAddress(ingress) ? `<code>${esc(outsideAddress(ingress))}</code>` : "—"}</dd></div>`}
           ${networks.length === 1 ? `<div><dt>Guest gateway</dt><dd>${first.type === "bridged" ? "Your LAN's router" : `<code>${esc(first.gateway)}</code>`}</dd></div>` : ""}
           <div><dt>KVM Edge remote access</dt><dd>${store.session?.accessUrl ? `<code>${esc(store.session.accessUrl)}</code>` : '<a href="#access">Off</a>'}</dd></div>
           ${routedRows(config)}
@@ -498,15 +641,20 @@ export function forwardsPage() {
       ? `<div class="callout">Only replies and port forwards reach VMs on ${which}. To let outside hosts connect to VMs at their own addresses, allow incoming connections in ${where}.</div>`
       : `<div class="callout">VMs on ${which} are also reachable directly at their own addresses. A port forward is only needed to reach a VM through this host's address.</div>`;
   }).join("");
+  const ingress = store.saved.config.network;
+  const router = behindRouter(ingress) && forwards.length ? `<div class="callout">${ingress.upnp
+    ? "KVM Edge asks your router to forward these ports to this host with UPnP when you apply."
+    : `This host is behind a router: also forward each outside port in the router's settings to <code>${esc(ingress.ingressAddress)}</code>.`}
+    People connect at ${outsideText(ingress)}. <a href="#network">Router status</a></div>` : "";
   return `${heading("Port forwarding", "Send outside TCP or UDP connections on a host port to a VM.", add)}
-    ${routed}<section class="panel">${table(["Protocol", "Outside port", "Virtual machine", "VM port", "Status"], rows,
+    ${router}${routed}<section class="panel">${table(["Protocol", "Outside port", "Virtual machine", "VM port", "Status"], rows,
       emptyState("⇄", "No port forwards yet", "Forward a port for SSH, game servers, VPNs, or anything that isn't a website.", add))}</section>`;
 }
 
 export function routesPage() {
   const { routes, network } = store.saved.config;
   const add = button('<span aria-hidden="true">+</span> Add website', "expose", { service: "web" }, "primary");
-  const target = network.publicAddress || network.ingressAddress;
+  const target = outsideAddress(network);
   const rows = routes.map(route => {
     const result = dnsResult(route.domain);
     return `<tr>
@@ -537,10 +685,16 @@ function publicDnsCallout(target, network) {
       ? `<div class="callout callout-action"><span><strong>DNS:</strong> ${plural(cloud.changes.length, "change")} to make at Cloudflare.</span>${button("Review DNS changes", "dns-update", {}, "small primary")}</div>`
       : '<div class="callout"><strong>DNS:</strong> Cloudflare holds the right record for every hostname. <a href="#dns">DNS page</a></div>';
   }
+  if (!target && behindRouter(network)) {
+    return `<div class="callout"><strong>DNS:</strong> this host is behind a router, and its public IPv4 address isn't known yet.
+      ${network.publicAddressAuto ? "KVM Edge is looking it up." : "Enter it in <a href=\"#network\">Network settings</a>, or turn on automatic detection."}
+      Each hostname's <code>A</code> record needs to point there.</div>`;
+  }
   if (!target) return "";
   return `<div class="callout"><strong>DNS:</strong> create an <code>A</code> record for each hostname pointing to
     <code>${esc(target)}</code>, or <a href="#dns">connect Cloudflare</a> and KVM Edge does it for you.
-    ${network.publicAddress ? "" : "If a router forwards traffic to this host from a different public address, enter it in <a href=\"#network\">Network settings</a>."}</div>`;
+    ${behindRouter(network) ? `Your router must forward TCP 80 and 443 to <code>${esc(network.ingressAddress)}</code>${network.upnp ? ", which KVM Edge asks it to do with UPnP" : ""}.`
+      : network.publicAddress ? "" : "If a router forwards traffic to this host from a different public address, enter it in <a href=\"#network\">Network settings</a>."}</div>`;
 }
 
 // Every hostname that should point at this host in public DNS, as the server lists them.
@@ -582,6 +736,9 @@ function publicSection() {
     <div class="section-head"><h2>Public records</h2><span class="heading-actions">${button("Check again", "dns-refresh", {}, "small")}${button("Disconnect", "dns-disconnect", {}, "small")}</span></div>
     <p class="section-note">Connected to Cloudflare. Zones this token can edit: ${zones}. Records point to
       ${cloud.expected ? `<code>${esc(cloud.expected)}</code>` : "this host's public address"}. Changes at Cloudflare happen when you make them here, without waiting for a deploy.</p>
+    <label class="inline-check"><input type="checkbox" data-action="dns-follow"${cloud.follow === false ? "" : " checked"}>
+      <span>When the public address changes, repoint records that pointed at the old one right away
+      <small class="muted">Like dynamic DNS. Other changes still wait for you to review them.</small></span></label>
     ${cloud.blocker ? `<div class="callout">${esc(cloud.blocker)} <a href="#network">Network settings</a></div>` : ""}
     ${cloud.error ? `<div class="callout bad">${esc(cloud.error)}</div>` : ""}
     ${cloud.changes?.length ? `<div class="callout callout-action"><span>${plural(cloud.changes.length, "change")} to make at Cloudflare${stale.length ? `, including ${plural(stale.length, "record")} no website uses now` : ""}.</span>${button("Review DNS changes", "dns-update", {}, "small primary")}</div>` : ""}
@@ -591,8 +748,7 @@ function publicSection() {
 }
 
 function dnsTarget() {
-  const { network } = store.saved.config;
-  return network.publicAddress || network.ingressAddress;
+  return outsideAddress(store.saved.config.network);
 }
 
 const RECORD_LABELS = { A: "A", alias: "Alias", TXT: "TXT" };
@@ -725,6 +881,8 @@ function routeHint(network, ingress) {
     <strong>Route on your router:</strong> send <code data-route="subnet">${esc(network.subnet)}</code> to this host at
     <code data-route="via">${esc(upstreamVia(ingress))}</code>. On a home router this is a static route; a hosting provider
     sets it up when it assigns you the block. Without it, the VMs can't be reached and their replies get lost.
+    ${behindRouter(ingress) ? `<p>This host is behind a home router. Many only share their internet connection with their own
+      LAN, so unless yours also does NAT for this subnet, these VMs can't reach the internet. A NAT network avoids this.</p>` : ""}
   </div>`;
 }
 
@@ -738,14 +896,34 @@ function bridgeHint(host) {
     "A new bridge that libvirt creates for this network.");
 }
 
+// The hint under the public address, for where the host sits and whether it's looked up.
+export function publicHint(behind, auto) {
+  if (!behind) return "Only if a router forwards to this host from a different public address. Used for your DNS records.";
+  if (!auto) return "The address your router has on the internet. DNS records point here.";
+  const lookup = store.router?.public;
+  if (lookup?.error) return `<span class="bad-text">${esc(lookup.error)}</span>`;
+  return lookup?.checkedAt ? `Found automatically, checked ${esc(formatClock(lookup.checkedAt))}.`
+    : "Found automatically once you save.";
+}
+
 export function ingressFields(scope, ingress) {
+  const behind = behindRouter(ingress);
+  const auto = behind && ingress.publicAddressAuto;
   return `
       ${field({ scope, name: "wanInterface", label: "Ingress interface", value: ingress.wanInterface, list: "interfaces",
         hint: "The host interface that receives outside traffic, usually the one with the default route." })}
       ${field({ scope, name: "ingressAddress", label: "Ingress IPv4 address", value: ingress.ingressAddress, list: "addresses",
         hint: "The address on that interface. Behind a home router, this is the host's LAN address." })}
+      <div class="router-only" data-router${behind ? "" : " hidden"}>
+        ${checkField({ scope, name: "publicAddressAuto", label: "Find the public address automatically", checked: ingress.publicAddressAuto,
+          hint: "This host is behind a router, so the internet sees the router's address instead. KVM Edge asks Cloudflare (1.1.1.1) for it every 10 minutes. When it changes, KVM Edge updates the firewall and your Cloudflare records." })}
+      </div>
       ${field({ scope, name: "publicAddress", label: "Public IPv4 address", value: ingress.publicAddress, optional: true, wide: true,
-        hint: "Only if a router forwards to this host from a different public address. Used to check your DNS records." })}`;
+        readonly: auto, hint: publicHint(behind, auto) })}
+      <div class="router-only" data-router${behind ? "" : " hidden"}>
+        ${checkField({ scope, name: "upnp", label: "Forward ports on the router automatically (UPnP)", checked: ingress.upnp,
+          hint: "When you apply, KVM Edge asks the router to forward your port forwards and websites to this host, and removes them when you delete them. The router needs UPnP turned on in its settings." })}
+      </div>`;
 }
 
 export function networkFields(scope, network, ingress, host = store.host) {
@@ -809,6 +987,7 @@ export function networkPage() {
       <div class="config-actions">${button("Re-detect host settings", "host-refresh")}<button class="button primary" type="submit">Save ingress settings</button></div>
       ${interfaceLists(store.host)}
     </form>
+    ${routerPanel()}
     <section class="panel networks-panel">
       <div class="panel-head"><div><h2>Networks</h2><p>Each is its own libvirt network, with its own bridge and addresses. VMs on
         different networks can't reach each other directly; give a VM an interface on both instead.</p></div>${add}</div>
@@ -961,6 +1140,13 @@ function accountSection(session) {
   </section>`;
 }
 
+function accessHostnameHint(ingress) {
+  const point = `Point its DNS <code>A</code> record at ${outsideText(ingress)}`;
+  if (!behindRouter(ingress)) return `${point}.`;
+  return `${point}. Your router must forward TCP 80 and 443 to <code>${esc(ingress.ingressAddress)}</code>${ingress.upnp
+    ? ", which KVM Edge asks it to do with UPnP" : ""}.`;
+}
+
 export function accessPage() {
   const session = store.session || { account: false };
   const { access } = store.saved.config;
@@ -983,7 +1169,7 @@ export function accessPage() {
             <div class="form-grid">
               ${cardChoice({ scope: "access", name: "mode", legend: "Reach KVM Edge", options: ACCESS_MODES, value: access.mode, extra: " access-modes" })}
               ${field({ scope: "access", name: "hostname", label: "Hostname", value: access.hostname, placeholder: "kvm.example.com",
-                wide: true, only: "hostname", hint: `Point its DNS <code>A</code> record at <code>${esc(store.saved.config.network.publicAddress || store.saved.config.network.ingressAddress || "this host's public address")}</code>, and forward TCP 80 and 443 to this host if it's behind a router.` })}
+                wide: true, only: "hostname", hint: accessHostnameHint(store.saved.config.network) })}
               ${field({ scope: "access", name: "address", label: "Address", value: access.address, list: "access-addresses",
                 placeholder: "192.168.1.5", only: "address", hint: "One of this host's addresses, usually its LAN address." })}
               ${field({ scope: "access", name: "port", label: "Port", value: access.port, type: "number", only: "address",
@@ -1046,6 +1232,7 @@ function history() {
   return `<ol class="history">${store.revisions.map(entry => `<li>
     <div class="history-head">
       <strong>Revision ${entry.revision}</strong><span>${esc(formatTime(entry.savedAt))}</span>
+      ${entry.by === "detected" ? '<span class="badge neutral">Found automatically</span>' : ""}
       ${entry.revision === applied ? '<span class="badge good">On the host</span>' : ""}
       ${entry.revision === store.saved.revision ? '<span class="badge neutral push">Latest</span>'
         : button("Restore", "restore", { revision: entry.revision }, "push")}

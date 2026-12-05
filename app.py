@@ -31,6 +31,7 @@ from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, ch
 from kvmedge.publicdns import ProviderError, PublicDns, Stale
 from kvmedge.renderers import artifacts, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
+from kvmedge.watch import Watcher
 
 
 ROOT = Path(__file__).resolve().parent
@@ -215,6 +216,54 @@ def with_hashed_passwords(config, hasher):
         raise InvalidConfig(None, errors=errors)
 
 
+def applied_config(server):
+    """The configuration the host runs. Without an agent, the saved one is applied
+    by hand, so it's the best guess."""
+    try:
+        applied = server.agent.call("status").get("applied")
+    except AgentUnavailable:
+        return server.store.get()["config"]
+    except AgentRefused:
+        return None
+    return upgrade(deepcopy(applied["config"])) if applied else None
+
+
+def deploy_detected(server, before, revision):
+    """Apply a revision whose only change is a detected public address, if the host
+    ran the revision before it. Otherwise it waits to be applied with the rest."""
+    wait = {"applied": False, "message": "Apply it on the Deployments page to update the firewall."}
+    try:
+        status = server.agent.call("status")
+        applied = status.get("applied")
+        previous = server.store.revision(before)["config"] if before else None
+        if status.get("pending") or not applied or previous is None \
+                or changes(upgrade(deepcopy(applied["config"])), previous):
+            return {**wait, "message": "Apply it along with your other changes on the Deployments page."}
+        plan = server.agent.call("plan")
+        if plan["revision"] != revision or any(step["component"] != "firewall" or step.get("disruptive")
+                                               for step in plan["steps"]):
+            return wait
+        status = server.agent.call("apply", revision=revision)
+        if status.get("pending"):
+            server.agent.call("confirm", revision=revision)
+    except AgentUnavailable:
+        return {"applied": False, "message": "Export the bundle again and load its firewall rules on the host."}
+    except (AgentRefused, UnknownRevision, OSError, ValueError, KeyError) as error:
+        return {**wait, "message": f"Couldn't update the firewall ({error}). {wait['message']}"}
+    return {"applied": True, "message": "The firewall was updated."}
+
+
+def follow_dns(server, old, new):
+    return server.public_dns.follow(public_names(server.store.get()["config"]), old, new)
+
+
+def default_gateway():
+    try:
+        return (discovery.host_facts().get("defaultRoute") or {}).get("gateway")
+    except (OSError, ValueError):
+        return None
+
+
 def setup(server, state_dir, agent_socket):
     server.store = Store(state_dir)
     server.agent = AgentClient(agent_socket)
@@ -225,6 +274,11 @@ def setup(server, state_dir, agent_socket):
     server.remote_hosts = RemoteHosts(server)
     server.hash_password = caddy_hash_password
     server.public_dns = PublicDns(Path(state_dir) / "dns-provider.json")
+    server.watcher = Watcher(server.store, Path(state_dir) / "router.json",
+                             applied=lambda: applied_config(server),
+                             deploy=lambda before, revision: deploy_detected(server, before, revision),
+                             follow_dns=lambda old, new: follow_dns(server, old, new),
+                             gateway_address=default_gateway)
 
 
 def public_names(config):
@@ -349,6 +403,8 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if path == "/api/dns/public":
                 return self.send_json(HTTPStatus.OK, self.public_dns_state(refresh="refresh" in query))
+            if path == "/api/router":
+                return self.send_json(HTTPStatus.OK, self.server.watcher.state())
             if path == "/api/status":
                 saved = self.server.store.get()
                 return self.send_json(HTTPStatus.OK, self.server.status.get(saved["revision"], "refresh" in query))
@@ -472,7 +528,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         restore = RESTORE.fullmatch(path)
         known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS
-                 or path == "/api/validate" or restore)
+                 or path in ROUTER_ACTIONS or path == "/api/validate" or restore)
         if not known:
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
         payload = self.json_body()
@@ -480,6 +536,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in AGENT_ACTIONS:
             return self.agent_action(path, payload)
+        if path in ROUTER_ACTIONS:
+            try:
+                return self.send_json(HTTPStatus.OK, getattr(self.server.watcher, ROUTER_ACTIONS[path])())
+            except (OSError, ValueError) as error:
+                return self.storage_error(error)
         if path in ACCOUNT_ACTIONS:
             if not isinstance(payload, dict):
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object."})
@@ -520,6 +581,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
         except AgentRefused as error:
             return self.send_json(HTTPStatus.CONFLICT, {"error": str(error), **public_status(error.status)})
+        self.server.watcher.wake()  # The router may need to forward different ports now.
         self.send_json(HTTPStatus.OK, public_status(reply))
 
     def validate_draft(self, payload):
@@ -539,6 +601,7 @@ class Handler(BaseHTTPRequestHandler):
     def save(self, operation):
         try:
             self.send_json(HTTPStatus.OK, operation())
+            self.server.watcher.wake()
         except InvalidConfig as error:
             self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "errors": error.errors})
         except StaleRevision as error:
@@ -562,6 +625,10 @@ class Handler(BaseHTTPRequestHandler):
     def connect_dns(self, payload):
         self.server.public_dns.connect(payload.get("token"))
         self.send_json(HTTPStatus.OK, self.public_dns_state(refresh=True))
+
+    def follow_dns_setting(self, payload):
+        self.server.public_dns.set_follow(payload.get("follow"))
+        self.send_json(HTTPStatus.OK, self.public_dns_state())
 
     def disconnect_dns(self, payload):
         self.server.public_dns.disconnect()
@@ -726,7 +793,12 @@ ACCOUNT_ACTIONS = {  # path -> Handler method
 DNS_ACTIONS = {  # path -> Handler method
     "/api/dns/provider": "connect_dns",
     "/api/dns/provider/disconnect": "disconnect_dns",
+    "/api/dns/provider/follow": "follow_dns_setting",
     "/api/dns/public": "update_dns",
+}
+ROUTER_ACTIONS = {  # path -> Watcher method, each run now rather than when it's due
+    "/api/router/detect": "detect_now",
+    "/api/router/check": "sync_router",
 }
 
 
@@ -755,6 +827,7 @@ def main():
         return
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         setup(server, args.state_dir, args.agent_socket)
+        server.watcher.start()
         print(f"KVM Edge listening on http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()

@@ -32,8 +32,9 @@ def classify(domain, ipv4, ipv6, expected):
         return {**result, "status": "unknown", "message": "Set the ingress address to verify this record."}
     if not ipaddress.IPv4Address(expected).is_global:
         return {**result, "status": "unverified",
-                "message": f"Resolves to {', '.join(ipv4)}. Enter your public IPv4 address in "
-                           "Network settings so this can be checked."}
+                "message": f"Resolves to {', '.join(ipv4)}. This host is behind a router and its public IPv4 "
+                           "address isn't known yet. Turn on automatic detection in Network settings, or enter "
+                           "the address there, so this can be checked."}
     if ipv4 == [expected]:
         message = "Points to this host."
         status = "ok"

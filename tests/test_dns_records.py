@@ -329,7 +329,8 @@ class PublicDnsTests(unittest.TestCase):
         self.assertIn("can't see any zones", str(caught.exception))
         self.cloud.zones = [{"id": "zone-example.com", "name": "example.com"}]
         self.dns.connect(f"  {TOKEN}\n")
-        self.assertEqual(self.dns.summary(), {"connected": True, "provider": "cloudflare", "zones": ["example.com"]})
+        self.assertEqual(self.dns.summary(), {"connected": True, "provider": "cloudflare", "zones": ["example.com"],
+                                             "follow": True})
         self.assertEqual(stat.S_IMODE(self.dns.path.stat().st_mode), 0o600)
         self.assertNotIn(TOKEN, json.dumps(self.dns.state(["a.example.com"], "1.2.3.4")))
         self.dns.disconnect()

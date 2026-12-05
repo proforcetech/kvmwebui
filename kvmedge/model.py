@@ -20,6 +20,11 @@ INGRESS_DEFAULTS = {
     "wanInterface": "eth0",
     "ingressAddress": "",
     "publicAddress": "",
+    # Behind a home router the ingress address is private. KVM Edge then looks up
+    # the router's public address itself and keeps publicAddress current.
+    "publicAddressAuto": True,
+    # Ask the router to forward ports to this host with UPnP. Off unless chosen.
+    "upnp": False,
 }
 NETWORK_DEFAULTS = {
     "type": "nat",
@@ -223,11 +228,16 @@ def upgrade(config):
         name = old.get("name") if isinstance(old.get("name"), str) else "kvm-edge"
         network = {"id": network_uuid(name).hex, **{key: old.get(key) for key in NETWORK_DEFAULTS}}
         config["networks"] = [network]
-        config["network"] = {key: old.get(key) for key in INGRESS_DEFAULTS}
+        config["network"] = {key: old[key] for key in INGRESS_DEFAULTS if key in old}
         for section in ("guests", "dnsRecords"):
             for entry in config.get(section) if isinstance(config.get(section), list) else []:
                 if isinstance(entry, dict):
                     entry.setdefault("networkId", network["id"])
+    ingress = config.get("network")
+    if isinstance(ingress, dict):
+        # An address someone typed stays theirs; an empty one is looked up from now on.
+        ingress.setdefault("publicAddressAuto", ingress.get("publicAddress", "") == "")
+        ingress.setdefault("upnp", False)
     return config
 
 
@@ -318,6 +328,9 @@ def validate(data):
         if public and not public.is_global:
             problems.add("Enter the internet-facing public IPv4 address, or leave this empty.",
                          *at("publicAddress"))
+    for name in ("publicAddressAuto", "upnp"):
+        if type(ingress_settings[name]) is not bool:
+            problems.add("Choose on or off.", *at(name))
 
     # Values that must be unique: value -> ids of every record using it.
     claims = {}
@@ -663,6 +676,29 @@ def access_url(access):
     return None
 
 
+# Addresses a host behind NAT has: private LAN ranges, and an internet provider's
+# shared (carrier-grade NAT) range.
+NAT_RANGES = tuple(ipaddress.IPv4Network(block) for block in
+                   ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+
+
+def behind_router(ingress):
+    """Whether outside traffic reaches this host through a router's NAT, because its
+    ingress address is private. Matches behindRouter in static/views.js."""
+    try:
+        address = ipaddress.IPv4Address(ingress.get("ingressAddress", ""))
+    except ValueError:
+        return False
+    return any(address in block for block in NAT_RANGES)
+
+
+def outside_address(ingress):
+    """The address people on the internet reach this host at, or "" when it isn't known yet."""
+    if ingress.get("publicAddress"):
+        return ingress["publicAddress"]
+    return "" if behind_router(ingress) else ingress.get("ingressAddress", "")
+
+
 def guest_label(config, guest_id):
     guest = next((g for g in config.get("guests", []) if g.get("id") == guest_id), None)
     return guest["name"] if guest else "removed VM"
@@ -705,7 +741,8 @@ def describe(section, entry, config):
 
 
 INGRESS_LABELS = {"wanInterface": "Ingress interface", "ingressAddress": "Ingress address",
-                  "publicAddress": "Public address"}
+                  "publicAddress": "Public address", "publicAddressAuto": "Detect the public address",
+                  "upnp": "Open router ports with UPnP"}
 NETWORK_LABELS = {
     "name": "name", "type": "type", "inbound": "incoming connections", "bridge": "bridge", "subnet": "subnet",
     "gateway": "gateway", "domain": "domain for VM names",
@@ -739,6 +776,8 @@ def changes(before, after):
         before = DEFAULT_STATE
     for key, label in INGRESS_LABELS.items():
         old, new = before["network"].get(key, ""), after["network"].get(key, "")
+        if isinstance(new, bool):
+            old, new = ("on" if old else "off"), ("on" if new else "off")
         if old != new:
             summary.append({"kind": "changed", "text": f"{label}: {old or '(empty)'} → {new or '(empty)'}"})
     was, now = access_url(before.get("access", {})), access_url(after.get("access", {}))
