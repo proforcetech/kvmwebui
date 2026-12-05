@@ -40,11 +40,13 @@ export function nextFreeIp(cidr, gateway, used) {
   return "";
 }
 
-const PRIVATE_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"].map(parseCidr);
+// Addresses a host behind NAT has: private LAN ranges, and an internet provider's
+// shared (carrier-grade NAT) range. Matches NAT_RANGES in kvmedge/model.py.
+const NAT_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"].map(parseCidr);
 
 export function isPrivate(ip) {
   const value = ipToInt(ip);
-  return value !== null && PRIVATE_RANGES.some(range => value >= range.network && value <= range.broadcast);
+  return value !== null && NAT_RANGES.some(range => value >= range.network && value <= range.broadcast);
 }
 
 export function normalizeMac(text) {

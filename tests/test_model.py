@@ -35,6 +35,8 @@ def legacy(config):
     old = deepcopy(config)
     network = old.pop("networks")[0]
     del network["id"]
+    for key in ("publicAddressAuto", "upnp"):  # Added after Phase 5c.
+        old["network"].pop(key, None)
     old["network"] = {**old["network"], **network}
     for section in ("guests", "dnsRecords"):
         for entry in old[section]:

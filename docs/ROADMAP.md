@@ -124,6 +124,17 @@ Deliberately left out: other DNS providers, RFC 2136 updates, SRV and MX records
 
 Deliberately left out: names across networks (each network's DNS server answers only its own), adopting existing libvirt networks, and connecting networks to each other by rule rather than with a second VM interface.
 
+## Behind a home router (done)
+
+A host behind a home router has a private ingress address, and the UI showed it where the router's public address belonged. Decided: find the public address automatically, keep Cloudflare records following it when it changes, and offer UPnP as an opt-in.
+
+- `network` gains `publicAddressAuto` (on for new configurations, and for older ones without a public address) and `upnp` (off). "Behind a router" means the ingress address is in a private or carrier-grade NAT range, checked the same way in Python and the browser.
+- The UI process runs a background watcher (`kvmedge/watch.py`). It looks up the public address through `https://1.1.1.1/cdn-cgi/trace` (`kvmedge/publicip.py`) every 10 minutes, saves a changed address as a revision marked `"by": "detected"`, applies it when the host ran the revision before and the plan only touches the firewall, and repoints Cloudflare records that pointed at the old address (`PublicDns.follow`, on by default).
+- UPnP (`kvmedge/upnp.py`): SSDP search on the ingress address, the gateway's WANIPConnection or WANPPPConnection service, and SOAP calls, with no proxies, redirects, entity declarations, or control URLs off the router. Forwards follow the applied revision, carry one-hour leases renewed every 20 minutes, and only KVM Edge's own are removed. The router's external address flags carrier-grade NAT and double NAT.
+- The UI: the ingress form shows the two switches behind a router, the public address field follows the lookup, a **Your router** panel on Network settings lists the ports to forward with their UPnP status, and the Overview, attention list, dialogs, and DNS callouts name the public address and the router's part.
+
+Deliberately left out: NAT-PMP and PCP (UPnP covers most home routers, and miniupnpd speaks both), checking reachability from outside, and DNS providers other than Cloudflare following the address.
+
 ## Phase 5d and later
 
 IPv6, starting with a prefix the provider routes to the host: public addresses for VMs, with the firewall deciding what may connect in.

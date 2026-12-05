@@ -166,6 +166,36 @@ class AppTests(unittest.TestCase):
         finally:
             self.server.agent = working
 
+    def test_a_detected_address_is_applied_when_the_host_was_up_to_date(self):
+        home = example_config()
+        home["network"]["ingressAddress"] = "192.168.1.50"
+        current = self.call("GET", "/api/config")[1]["revision"]
+        saved = self.call("PUT", "/api/config", {"revision": current, "config": home})[1]
+        self.call("POST", "/api/apply", {"revision": saved["revision"]})
+        self.call("POST", "/api/confirm", {"revision": saved["revision"]})
+        home["network"]["publicAddress"] = "93.184.215.14"
+        detected = self.server.store.commit(saved["revision"], home, by="detected")
+        result = app.deploy_detected(self.server, saved["revision"], detected["revision"])
+        self.assertEqual(result, {"applied": True, "message": "The firewall was updated."})
+        state = self.call("GET", "/api/deploy")[1]
+        self.assertEqual((state["applied"]["revision"], state["pending"]), (detected["revision"], None))
+        self.assertIn("ip daddr { 192.168.1.50, 93.184.215.14 }", self.host.files["/nft"])
+
+    def test_router_state_and_checks(self):
+        lookups = []
+        watcher = self.server.watcher
+        original = watcher.lookup
+        watcher.lookup = lambda: lookups.append(1) or "93.184.215.14"
+        try:
+            self.assertEqual(self.call("GET", "/api/router"), (200, {"public": None, "lastChange": None, "router": None}))
+            # The saved host has a public ingress address (or none), so nothing is looked up.
+            status, state = self.call("POST", "/api/router/detect", {})
+            self.assertEqual((status, state["public"], lookups), (200, None, []))
+            self.assertEqual(self.call("POST", "/api/router/check", {})[0], 200)
+            self.assertEqual(self.call("POST", "/api/router/detect", {}, origin=False)[0], 403)
+        finally:
+            watcher.lookup = original
+
 
 if __name__ == "__main__":
     unittest.main()

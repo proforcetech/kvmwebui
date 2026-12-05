@@ -122,10 +122,11 @@ def zone_for(name, zones):
     return max(matches, key=lambda zone: len(zone["name"]), default=None)
 
 
-def change(action, zone, name, text, record_type="A", content="", record=""):
+def change(action, zone, name, text, record_type="A", content="", record="", was=""):
+    """One change at Cloudflare. was is what an updated record held before."""
     key = f"{action}:{record_type}:{name}:{content}:{record}"
     return {"key": key, "action": action, "zone": zone, "name": name, "type": record_type,
-            "content": content, "record": record, "text": text}
+            "content": content, "record": record, "text": text, "was": was}
 
 
 def plan(names, expected, zones, existing, managed):
@@ -157,7 +158,8 @@ def plan(names, expected, zones, existing, managed):
         elif not right:
             first, wrong = wrong[0], wrong[1:]
             changes.append(change("update", zone["id"], name, f"Point {name} at {expected} "
-                                  f"(now {first.get('content')})", content=expected, record=first["id"]))
+                                  f"(now {first.get('content')})", content=expected, record=first["id"],
+                                  was=first.get("content", "")))
         for record in wrong:
             changes.append(change("delete", zone["id"], name, f"Remove the extra A record {name} → "
                                   f"{record.get('content')}", content=record.get("content", ""), record=record["id"]))
@@ -184,8 +186,9 @@ def blocker(expected):
     if not expected:
         return "Enter the ingress address in Network settings first."
     if not ipaddress.IPv4Address(expected).is_global:
-        return (f"Enter this host's public IPv4 address in Network settings first. Records pointing at "
-                f"{expected}, a private address, wouldn't reach it from the internet.")
+        return (f"This host is behind a router, and its public IPv4 address isn't known yet. Records pointing at "
+                f"{expected}, its private address, wouldn't reach it from the internet. Turn on automatic "
+                "detection in Network settings, or enter the address there.")
     return None
 
 
@@ -231,7 +234,7 @@ class PublicDns:
             raise ProviderError("This token can't see any zones. Give it Zone → DNS → Edit for your domains, "
                                 "and Zone → Zone → Read if they still don't appear.", "token")
         with self.lock:
-            self.save({"provider": "cloudflare", "token": token, "zones": zones, "touched": []})
+            self.save({"provider": "cloudflare", "token": token, "zones": zones, "touched": [], "follow": True})
             self.cache = None
 
     def disconnect(self):
@@ -243,7 +246,20 @@ class PublicDns:
         data = self.load()
         if not data:
             return {"connected": False}
-        return {"connected": True, "provider": "cloudflare", "zones": sorted(zone["name"] for zone in data["zones"])}
+        return {"connected": True, "provider": "cloudflare", "zones": sorted(zone["name"] for zone in data["zones"]),
+                "follow": data.get("follow", True)}
+
+    def set_follow(self, follow):
+        """Whether records follow the public address on their own when it changes."""
+        if type(follow) is not bool:
+            raise ProviderError("Choose on or off.", "follow")
+        with self.lock:
+            data = self.load()
+            if not data:
+                raise ProviderError("Connect Cloudflare first.")
+            data["follow"] = follow
+            self.save(data)
+            self.cache = None
 
     # ---------- planning and changing records
 
@@ -317,6 +333,32 @@ class PublicDns:
                     done.append(item["text"])
             except ProviderError as error:
                 return {"done": done, "error": f"{item['text']} failed: {error}"}
+            finally:
+                self.cache = None
+            return {"done": done}
+
+    def follow(self, names, old, new):
+        """When the public address changes from old to new, repoint the records that
+        pointed at old, without waiting for someone to review them: they were right
+        a moment ago. Anything else still waits for review. None when Cloudflare
+        isn't connected or this is turned off."""
+        with self.lock:
+            data = self.load()
+            if not data or not data.get("follow", True):
+                return None
+            state = self.state(names, new, refresh=True)
+            problem = state.get("blocker") or state.get("error")
+            if problem:
+                return {"done": [], "error": problem}
+            api = self.client(data["token"])
+            done = []
+            try:
+                for item in state["changes"]:
+                    if item["action"] == "update" and item["was"] == old:
+                        api.update(item["zone"], item["record"], item["content"])
+                        done.append(f"Pointed {item['name']} at {new}")
+            except ProviderError as error:
+                return {"done": done, "error": f"Couldn't point {item['name']} at {new}: {error}"}
             finally:
                 self.cache = None
             return {"done": done}

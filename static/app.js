@@ -2,13 +2,14 @@
 
 import { esc, getJSON, guestById, request, sendJSON, store } from "./api.js";
 import {
-  SERVICES, firstHost, hostListening, intToIp, ipToInt, isPrivate, newId, nextFreeIp, nextFreePort, normalizeDomain,
+  SERVICES, firstHost, hostListening, intToIp, ipToInt, newId, nextFreeIp, nextFreePort, normalizeDomain,
   normalizeMac, overlaps, parseCidr, randomMac, toHostname, wwwAlias,
 } from "./net.js";
 import {
-  accessPage, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable, forwardsPage,
-  guestsPage, networkById, networkEditPage, networkOf, networkPage, overview, pages, problemLabel, routesPage,
-  recoveryCodesBody, selectField, setupPage, several, signInPage, totpSetupBody, upstreamVia,
+  accessPage, behindRouter, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable,
+  forwardsPage, guestsPage, networkById, networkEditPage, networkOf, networkPage, outsideText, overview, pages,
+  problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
+  totpSetupBody, upstreamVia,
 } from "./views.js";
 
 const $ = selector => document.querySelector(selector);
@@ -81,6 +82,9 @@ async function refreshStatus(force = false) {
     store.status = await getJSON(`/api/status${force ? "?refresh=1" : ""}`);
   } catch {
     store.status = null;
+  }
+  try {
+    await followServer();
   } finally {
     checkingStatus = false;
     statusTimer = setTimeout(() => { if (!document.hidden) refreshStatus(); }, STATUS_EVERY);
@@ -98,8 +102,64 @@ function safeToRender() {
   return !view.querySelector("form[data-form]");
 }
 
+// Behind a router, KVM Edge looks up the public address and saves it itself, so
+// the server can be a revision ahead of this page. Catch up unless that would
+// throw away something being typed.
+async function followServer() {
+  try {
+    await catchUp();
+  } catch {
+    // Background catching up is a convenience; the next save reports any conflict.
+  }
+}
+
+async function catchUp() {
+  const [router, latest] = await Promise.allSettled([
+    behindRouter(store.saved.config.network) ? getJSON("/api/router") : null,
+    getJSON("/api/config"),
+  ]);
+  if (router.status === "fulfilled") store.router = router.value;
+  if (latest.status === "fulfilled" && latest.value.revision > store.saved.revision && untouched()) {
+    store.saved = latest.value;
+    store.revisions = null;
+    forgetPlan();
+    await refreshDeploy();
+    render();
+  }
+}
+
+// The public address is looked up right after a save; show it once it's in.
+function soonFollowServer() {
+  if (!behindRouter(store.saved.config.network) || !store.saved.config.network.publicAddressAuto) return;
+  for (const delay of [2500, 8000]) setTimeout(() => followServer().then(showRouter).catch(() => {}), delay);
+}
+
+// Whether the page holds nothing typed that a redraw would lose.
+function untouched() {
+  const form = view.querySelector("form[data-form]");
+  if (!form) return true;
+  if (form.dataset.form !== "ingress") return false;
+  return JSON.stringify(ingressDraft(form).config.network) === JSON.stringify(store.saved.config.network);
+}
+
+// Redraw the router panel and the ingress hints in place, keeping the form as typed.
+function showRouter() {
+  const panel = view.querySelector(".router-panel");
+  if (panel) panel.outerHTML = routerPanel();
+  const form = view.querySelector("form[data-form]");
+  if (form) syncRouterFields(form);
+}
+
+async function refreshRouter() {
+  if (!behindRouter(store.saved.config.network)) {
+    store.router = null;
+    return;
+  }
+  store.router = await getJSON("/api/router");
+}
+
 async function refreshContext() {
-  await Promise.allSettled([refreshWarnings(), refreshDns()]);
+  await Promise.allSettled([refreshWarnings(), refreshDns(), refreshRouter()]);
   // Re-rendering a form would discard typing and focus; forms validate themselves.
   if (safeToRender()) render();
 }
@@ -372,6 +432,7 @@ function render() {
   if (form) {
     const drafts = { network: networkDraft, ingress: ingressDraft, access: accessDraft };
     pageValidator = liveValidator(form, () => drafts[form.dataset.form](form));
+    syncRouterFields(form);
     pageValidator.run();
   }
   if (page === "deploy" && store.revisions === null && !loadingRevisions) loadRevisions();
@@ -535,6 +596,34 @@ function withEntries(section, entries, replacing = []) {
 
 const NETWORK_KEYS = ["name", "type", "inbound", "bridge", "subnet", "gateway", "domain"];
 const INGRESS_KEYS = ["wanInterface", "ingressAddress", "publicAddress"];
+const INGRESS_SWITCHES = ["publicAddressAuto", "upnp"];
+
+// The ingress settings in a form, on top of the saved ones.
+function formIngress(form) {
+  const ingress = { ...store.saved.config.network };
+  for (const key of INGRESS_KEYS) {
+    if (form.querySelector(`[name="${CSS.escape(key)}"]`)) ingress[key] = value(form, key);
+  }
+  for (const key of INGRESS_SWITCHES) {
+    if (form.querySelector(`[name="${CSS.escape(key)}"]`)) ingress[key] = checked(form, key);
+  }
+  return ingress;
+}
+
+// Behind a router the public address is looked up, so its field follows the switch.
+function syncRouterFields(form) {
+  const address = form.querySelector('[name="ingressAddress"]');
+  const input = form.querySelector('[name="publicAddress"]');
+  if (!address || !input) return;
+  const behind = behindRouter({ ingressAddress: address.value.trim() });
+  form.querySelectorAll("[data-router]").forEach(item => { item.hidden = !behind; });
+  const auto = behind && checked(form, "publicAddressAuto");
+  input.readOnly = auto;
+  const found = store.router?.public?.address;
+  if (auto && found) input.value = found;
+  const hint = form.querySelector('[data-field="publicAddress"] .hint');
+  if (hint) hint.innerHTML = publicHint(behind, auto);
+}
 
 // The network a network form edits, as saved (or the defaults for a new one).
 function formNetwork(form) {
@@ -557,10 +646,7 @@ function networkDraft(form) {
   if (form.dataset.new !== undefined && base.domain === `${base.name}.internal` && toHostname(network.name)) {
     network.domain = `${toHostname(network.name)}.internal`;
   }
-  const ingress = { ...saved.network };
-  for (const key of INGRESS_KEYS) {
-    if (form.querySelector(`[name="${CSS.escape(key)}"]`)) ingress[key] = value(form, key);
-  }
+  const ingress = formIngress(form);
   const exists = saved.networks.some(item => item.id === network.id);
   const networks = exists ? saved.networks.map(item => item.id === network.id ? network : item) : [...saved.networks, network];
   const guests = saved.guests.map(guest => {
@@ -572,8 +658,7 @@ function networkDraft(form) {
 }
 
 function ingressDraft(form) {
-  const ingress = { ...store.saved.config.network };
-  for (const key of INGRESS_KEYS) ingress[key] = value(form, key);
+  const ingress = formIngress(form);
   return { config: { ...store.saved.config, network: ingress }, section: "network", ids: [], box: form.querySelector(".form-error") };
 }
 
@@ -1011,7 +1096,11 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
   const entry = editKind ? config[editKind].find(item => item.id === editId) : null;
   if (editKind) service = editKind === "routes" ? "web" : "custom";
   const preset = SERVICES[service];
-  const target = network.publicAddress || network.ingressAddress;
+  const behind = behindRouter(network);
+  // Behind a router without UPnP, its own forwards have to be set up by hand too.
+  const byHand = what => behind && !network.upnp
+    ? ` Also forward ${what} in your router's settings to <code>${esc(network.ingressAddress)}</code>.`
+    : behind ? ` KVM Edge asks your router to forward ${what} with UPnP when you apply.` : "";
   // Port forwards only reach VMs on NAT and routed networks; websites reach any VM.
   const reachable = new Set(forwardable().map(item => item.id));
   const choices = service === "web" ? config.guests
@@ -1054,8 +1143,7 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
           </div>
         </details>
         <div class="callout wide">After saving, create a DNS <code>A</code> record pointing the hostname to
-          ${isPrivate(target) ? `your public IPv4 address (your router should forward ports 80 and 443 to <code>${esc(target)}</code>)`
-            : `<code>${esc(target)}</code>`}. Caddy gets the HTTPS certificate once DNS resolves.</div>`,
+          ${outsideText(network)}. Caddy gets the HTTPS certificate once DNS resolves.${byHand("TCP ports 80 and 443")}</div>`,
       build: () => {
         let basicAuth = null;
         if (checked(dialogFields, "basicAuth")) {
@@ -1092,8 +1180,8 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
     back,
     body: `${vmSelect}${protocolField}
       ${field({ scope: "svc", name: "externalPort", label: "Outside port", type: "number", value: external,
-        hint: `People connect to <code>${esc(target)}</code> on this port.${preset.externalPort && external !== preset.externalPort
-          ? ` ${preset.externalPort} is taken, so the next free port is suggested.` : ""}` })}
+        hint: `People connect to ${outsideText(network)} on this port.${preset.externalPort && external !== preset.externalPort
+          ? ` ${preset.externalPort} is taken, so the next free port is suggested.` : ""}${byHand("this port")}` })}
       ${field({ scope: "svc", name: "targetPort", label: "Port on the VM", type: "number", value: entry?.targetPort ?? preset.guestPort ?? "" })}`,
     build: () => {
       const choice = service === "custom" ? value(dialogFields, "protocol") : preset.protocol;
@@ -1565,6 +1653,37 @@ const actions = {
     active.validator?.schedule("mac");
   },
   "use-detected": useDetected,
+  "detect-public": async () => {
+    try {
+      store.router = await sendJSON("/api/router/detect", "POST", {});
+      const lookup = store.router.public;
+      setNotice(lookup?.error || (lookup?.address ? `The internet sees this host as ${lookup.address}.` : ""), Boolean(lookup?.error));
+      await followServer();
+      showRouter();
+    } catch (error) {
+      setNotice(error.message, true);
+    }
+  },
+  "router-check": async () => {
+    try {
+      store.router = await sendJSON("/api/router/check", "POST", {});
+      const live = store.router.router;
+      setNotice(live?.error ? `UPnP: ${live.error}` : "Checked the router.", Boolean(live?.error));
+      showRouter();
+    } catch (error) {
+      setNotice(error.message, true);
+    }
+  },
+  "dns-follow": async () => {
+    const box = view.querySelector('[data-action="dns-follow"]');
+    try {
+      store.publicDns = await sendJSON("/api/dns/provider/follow", "POST", { follow: box.checked });
+      setNotice(box.checked ? "Records now follow the public address when it changes." : "Records now wait for your review when the public address changes.");
+    } catch (error) {
+      box.checked = !box.checked;
+      setNotice(error.message, true);
+    }
+  },
   "host-refresh": refreshHostPreservingForm,
   "status-refresh": async () => {
     await Promise.allSettled([refreshDns(true), refreshStatus(true)]);
@@ -1720,6 +1839,7 @@ view.addEventListener("input", event => {
     switchType(form, event.target.value);
     return;
   }
+  if (["ingressAddress", "publicAddressAuto"].includes(event.target.name)) syncRouterFields(form);
   if (form.dataset.form === "access" || form.dataset.form === "ingress") {
     if (event.target.name === "mode") form.dataset.type = event.target.value;
     pageValidator.schedule(event.target.name);
@@ -1752,7 +1872,7 @@ view.addEventListener("submit", async event => {
   pageValidator?.cancel();
   if (form.dataset.form === "ingress") {
     try {
-      await submitDraft(form, ingressDraft(form), "Ingress settings saved.");
+      if (await submitDraft(form, ingressDraft(form), "Ingress settings saved.")) soonFollowServer();
     } finally {
       if (submit.isConnected) submit.disabled = false;
     }
@@ -1776,6 +1896,7 @@ view.addEventListener("submit", async event => {
     const message = setup ? "Network saved. Next, add your first VM."
       : isNew ? `Added network ${draft.network.name}. Next, add VMs to it.` : `Saved network ${draft.network.name}.`;
     if (await submitDraft(form, draft, message)) {
+      if (setup) soonFollowServer();
       if (setup || isNew) newNetwork = null;
       if (setup || isNew || pageArgument()) {
         keepNotice = true;

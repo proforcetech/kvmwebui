@@ -7,6 +7,7 @@ export const store = {
   dns: {},          // domain -> DNS check result
   dnsExpected: null,
   publicDns: null,  // Cloudflare connection and the record changes it needs
+  router: null,     // behind a router: the looked-up public address and the router's port forwards
   revisions: null,  // revision history, loaded on the Deployments page
   deploy: null,     // apply agent status, pending changes, and (on Deployments) the plan
   status: null,     // live status: whether VMs and services answer, and drift from the applied revision
