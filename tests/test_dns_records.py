@@ -22,18 +22,18 @@ from kvmedge.publicdns import COMMENT, Cloudflare, ProviderError, PublicDns, Sta
 from kvmedge.renderers import render
 from tests.fakes import FakeHost
 from tests.test_applier import CADDY, NFT
-from tests.test_model import GUEST_ID, example_config
+from tests.test_model import GUEST_ID, NETWORK_ID, example_config, legacy
 
 TOKEN = "t" * 40
 
 
 def record(kind, name, value, number=1):
-    return {"id": f"{number:032x}", "type": kind, "name": name, "value": value}
+    return {"id": f"{number:032x}", "networkId": NETWORK_ID, "type": kind, "name": name, "value": value}
 
 
 def with_records(*records, **network):
     config = example_config()
-    config["network"].update(network)
+    config["networks"][0].update(network)
     config["dnsRecords"] = list(records)
     return config
 
@@ -48,23 +48,23 @@ def errors(config):
 
 class InternalValidationTests(unittest.TestCase):
     def test_new_networks_name_vms_and_old_ones_are_left_alone(self):
-        self.assertEqual(example_config()["network"]["domain"], "internal")
-        old = example_config()
+        self.assertEqual(example_config()["networks"][0]["domain"], "internal")
+        old = legacy(example_config())
         del old["network"]["domain"], old["dnsRecords"]
         upgraded = validate(upgrade(old))
-        self.assertEqual((upgraded["network"]["domain"], upgraded["dnsRecords"]), ("", []))
-        self.assertNotIn("<domain", render(upgraded, "network.xml"))
+        self.assertEqual((upgraded["networks"][0]["domain"], upgraded["dnsRecords"]), ("", []))
+        self.assertNotIn("<domain", render(upgraded, "kvm-edge.xml"))
 
     def test_domain_rules(self):
         for domain in ("Lab", "lab_internal", "-x", "internal.", "10"):
-            self.assertIn(("network", "domain"), errors(with_records(domain=domain)), domain)
+            self.assertIn(("networks", "domain"), errors(with_records(domain=domain)), domain)
         validate(with_records(domain="lab.internal"))
         validate(with_records(domain=""))
 
     def test_domain_must_not_hide_a_public_name(self):
-        message = errors(with_records(domain="example.com"))[("network", "domain")]
+        message = errors(with_records(domain="example.com"))[("networks", "domain")]
         self.assertIn("couldn't look up app.example.com", message)
-        self.assertIn(("network", "domain"), errors(with_records(domain="app.example.com")))
+        self.assertIn(("networks", "domain"), errors(with_records(domain="app.example.com")))
 
     def test_records(self):
         validate(with_records(record("A", "nas", "192.168.1.20"), record("alias", "files", "nas", 2),
@@ -99,11 +99,11 @@ class InternalValidationTests(unittest.TestCase):
 
     def test_records_need_a_domain_and_a_network_that_answers_dns(self):
         self.assertIn("Enter a domain", errors(with_records(record("A", "nas", "192.168.1.20"), domain=""))[
-            ("network", "domain")])
+            ("networks", "domain")])
         config = with_records(record("A", "nas", "192.168.1.20"), type="bridged", subnet="192.168.1.0/24")
         config["forwards"] = []
         config["guests"][0]["ip"] = "192.168.1.10"
-        self.assertIn("your router answers DNS", errors(config)[("network", "type")])
+        self.assertIn("your router answers DNS", errors(config)[("networks", "type")])
         config["dnsRecords"] = []
         validate(config)  # A domain is simply unused on a bridged network.
 
@@ -125,29 +125,29 @@ class RenderingTests(unittest.TestCase):
     def test_names_in_the_network_definition(self):
         config = with_records(record("A", "nas", "192.168.1.20"), record("alias", "files", "nas", 2),
                               record("alias", "www", "web", 3), record("TXT", "_x", "hello", 4))
-        root = ET.fromstring(render(config, "network.xml"))
+        root = ET.fromstring(render(config, "kvm-edge.xml"))
         self.assertEqual(root.find("domain").attrib, {"name": "internal", "localOnly": "yes"})
         hosts = {host.get("ip"): [name.text for name in host.findall("hostname")] for host in root.findall("dns/host")}
         self.assertEqual(hosts, {"192.168.120.10": ["web.internal", "www.internal"],
                                  "192.168.1.20": ["nas.internal", "files.internal"]})
         self.assertEqual([txt.attrib for txt in root.findall("dns/txt")], [{"name": "_x.internal", "value": "hello"}])
-        parsed = parse_network(render(config, "network.xml"))
+        parsed = parse_network(render(config, "kvm-edge.xml"))
         self.assertEqual(parsed["structure"]["domain"], "internal")
         self.assertEqual(parsed["dns"]["hosts"]["192.168.120.10"], ["web.internal", "www.internal"])
 
     def test_no_domain_or_bridged_means_no_names(self):
-        self.assertNotIn("<dns", render(with_records(domain=""), "network.xml"))
+        self.assertNotIn("<dns", render(with_records(domain=""), "kvm-edge.xml"))
         config = with_records(type="bridged", subnet="192.168.1.0/24", bridge="br0")
         config["forwards"] = []
         config["guests"][0]["ip"] = "192.168.1.10"
-        xml = render(config, "network.xml")
+        xml = render(config, "kvm-edge.xml")
         self.assertNotIn("<domain", xml)
-        self.assertEqual(internal_dns(config), ({}, {}))
+        self.assertEqual(internal_dns(config, config["networks"][0]), ({}, {}))
 
     def test_isolated_networks_get_names_too(self):
         config = with_records(type="isolated")
         config["forwards"] = []
-        self.assertIn('<domain name="internal" localOnly="yes" />', render(config, "network.xml"))
+        self.assertIn('<domain name="internal" localOnly="yes" />', render(config, "kvm-edge.xml"))
 
 
 class ApplyTests(unittest.TestCase):

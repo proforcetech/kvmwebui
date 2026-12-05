@@ -142,6 +142,7 @@ def caddy_state():
 # ---------- interpreting the probes
 
 def guest_result(guest, domain, neighbor, libvirt_known, network):
+    """network is the libvirt network the VM's reservation is on."""
     ip = guest["ip"]
     if libvirt_known and domain is None:
         return result("neutral", "No libvirt VM uses this MAC address.", label="Not in libvirt")
@@ -176,7 +177,7 @@ def forward_result(rule, outcome):
 def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_certificate,
           neighbors=read_neighbors, caddy=caddy_state, clock=time.time):
     """Check every VM, port forward, and website in a configuration."""
-    network = config["network"]
+    networks = {network["id"]: network for network in config["networks"]}
     guests = {guest["id"]: guest for guest in config["guests"]}
     libvirt = facts.get("libvirt") or {}
     libvirt_known = bool(libvirt.get("available"))
@@ -194,7 +195,7 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
         ports += [r["targetPort"] for r in config["routes"] if r["guestId"] == guest["id"]]
         return ports[0] if ports else 22  # Any port: the attempt alone makes the VM answer ARP.
 
-    caddy_address = network["ingressAddress"] or "127.0.0.1"
+    caddy_address = config["network"]["ingressAddress"] or "127.0.0.1"
     with ThreadPoolExecutor(max_workers=16) as pool:
         presence = [pool.submit(tcp, guest["ip"], first_port(guest), PRESENCE_TIMEOUT)
                     for guest in guests.values() if not stopped(guest)]
@@ -235,7 +236,8 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
         caddy_status = settle(caddy_future) if caddy_future else None
 
     guest_results = {
-        gid: guest_result(guest, domains.get(guest["mac"]), table.get(guest["ip"]), libvirt_known, network)
+        gid: guest_result(guest, domains.get(guest["mac"]), table.get(guest["ip"]), libvirt_known,
+                          networks[guest["networkId"]])
         for gid, guest in guests.items()
     }
     # A port that times out on a VM that doesn't answer at all says nothing about the port.

@@ -11,20 +11,20 @@ from kvmedge.renderers import render
 from tests.fakes import FakeHost
 from tests.test_applier import CADDY, NFT
 from tests.test_discovery import facts
-from tests.test_model import GUEST_ID, example_config
+from tests.test_model import GUEST_ID, example_config, legacy
 
 
 def isolated():
     config = example_config()
-    config["network"]["type"] = "isolated"
+    config["networks"][0]["type"] = "isolated"
     config["forwards"] = []
     return config
 
 
 def bridged():
     config = example_config()
-    config["network"].update(type="bridged", bridge="br0", subnet="192.168.1.0/24",
-                             wanInterface="br0", ingressAddress="192.168.1.5")
+    config["networks"][0].update(type="bridged", bridge="br0", subnet="192.168.1.0/24")
+    config["network"].update(wanInterface="br0", ingressAddress="192.168.1.5")
     config["guests"][0]["ip"] = "192.168.1.40"
     config["forwards"] = []
     return config
@@ -49,20 +49,20 @@ class self_raises:
 
 class ValidationTests(unittest.TestCase):
     def test_older_configurations_become_nat(self):
-        config = example_config()
+        config = legacy(example_config())
         del config["network"]["type"]
-        self.assertEqual(validate(upgrade(config))["network"]["type"], "nat")
+        self.assertEqual(validate(upgrade(config))["networks"][0]["type"], "nat")
 
     def test_unknown_type_is_rejected_at_the_field(self):
         config = example_config()
-        config["network"]["type"] = "macvtap"
-        self.assertIn("Choose a network type", errors(config)[("network", "type")])
+        config["networks"][0]["type"] = "macvtap"
+        self.assertIn("Choose a network type", errors(config)[("networks", "type")])
 
     def test_port_forwards_need_nat(self):
         for kind, reason in (("isolated", "can't be reached from outside"), ("bridged", "on your router")):
             config = bridged() if kind == "bridged" else isolated()
             config["forwards"] = example_config()["forwards"]
-            message = errors(config)[("network", "type")]
+            message = errors(config)[("networks", "type")]
             self.assertIn(reason, message)
             self.assertIn("Remove the 2 port forwards", message)
 
@@ -75,8 +75,8 @@ class ValidationTests(unittest.TestCase):
     def test_bridged_allows_lan_addressing(self):
         validate(bridged())
         config = bridged()
-        config["network"]["gateway"] = "10.9.9.9"  # Unused on a bridged network.
-        config["network"]["subnet"] = "203.0.113.0/29"  # A provider's public block.
+        config["networks"][0]["gateway"] = "10.9.9.9"  # Unused on a bridged network.
+        config["networks"][0]["subnet"] = "203.0.113.0/29"  # A provider's public block.
         config["network"]["ingressAddress"] = "203.0.113.2"
         config["guests"][0]["ip"] = "203.0.113.3"
         validate(config)
@@ -90,8 +90,8 @@ class ValidationTests(unittest.TestCase):
 
     def test_bridged_rejects_special_subnets(self):
         config = bridged()
-        config["network"]["subnet"] = "169.254.0.0/16"
-        self.assertIn("LAN's IPv4 subnet", errors(config)[("network", "subnet")])
+        config["networks"][0]["subnet"] = "169.254.0.0/16"
+        self.assertIn("LAN's IPv4 subnet", errors(config)[("networks", "subnet")])
 
     def test_changes_name_the_type_and_skip_unused_gateway(self):
         summary = [item["text"] for item in changes(example_config(), bridged())]
@@ -101,18 +101,18 @@ class ValidationTests(unittest.TestCase):
 
 class RenderingTests(unittest.TestCase):
     def test_isolated_network_has_no_forward_but_keeps_dhcp(self):
-        root = ET.fromstring(render(isolated(), "network.xml"))
+        root = ET.fromstring(render(isolated(), "kvm-edge.xml"))
         self.assertIsNone(root.find("forward"))
         self.assertEqual(root.find("ip/dhcp/host").get("ip"), "192.168.120.10")
 
     def test_bridged_network_uses_host_bridge_without_addressing(self):
-        root = ET.fromstring(render(bridged(), "network.xml"))
+        root = ET.fromstring(render(bridged(), "kvm-edge.xml"))
         self.assertEqual(root.find("forward").get("mode"), "bridge")
         self.assertEqual(root.find("bridge").attrib, {"name": "br0"})  # libvirt rejects stp/delay here.
         self.assertIsNone(root.find("ip"))
 
     def test_uuid_survives_a_type_change(self):
-        uuids = {ET.fromstring(render(config, "network.xml")).findtext("uuid")
+        uuids = {ET.fromstring(render(config, "kvm-edge.xml")).findtext("uuid")
                  for config in (example_config(), isolated(), bridged())}
         self.assertEqual(len(uuids), 1)
 
@@ -165,9 +165,9 @@ class ApplyTests(unittest.TestCase):
 
     def test_bridged_blocks_when_bridge_is_missing_or_plain(self):
         config = bridged()
-        config["network"]["bridge"] = "br9"
+        config["networks"][0]["bridge"] = "br9"
         self.assertIn("no bridge named br9", self.plan(config)["blockers"][0])
-        config["network"]["bridge"] = "eth0"
+        config["networks"][0]["bridge"] = "eth0"
         self.assertIn("not a bridge", self.plan(config)["blockers"][0])
 
     def test_nat_to_bridged_moves_running_vms_and_rolls_back(self):
@@ -214,22 +214,22 @@ class DiscoveryTests(unittest.TestCase):
         host = self.host()
         config = bridged()
         self.assertEqual(discovery.warnings(config, host), [])  # No overlap warning for the LAN itself.
-        config["network"]["bridge"] = "br9"
+        config["networks"][0]["bridge"] = "br9"
         found = discovery.warnings(config, host)
         self.assertIn("no bridge named br9 (bridges found: br0, docker0)", found[0]["message"])
-        config["network"]["bridge"] = "docker0"
+        config["networks"][0]["bridge"] = "docker0"
         self.assertIn("No physical interface", discovery.warnings(config, host)[0]["message"])
-        config["network"]["bridge"] = "eno1"
+        config["networks"][0]["bridge"] = "eno1"
         self.assertIn("not a bridge", discovery.warnings(config, host)[0]["message"])
 
     def test_nat_bridge_name_already_taken_by_a_host_interface(self):
         config = example_config()
-        config["network"]["bridge"] = "br0"
+        config["networks"][0]["bridge"] = "br0"
         config["network"]["wanInterface"] = "eno1"
         found = discovery.warnings(config, self.host())
         self.assertIn("An interface named br0 already exists", next(
             item["message"] for item in found if item["field"] == "bridge"))
-        config["network"]["bridge"] = "virbr-kvm"  # Free, so nothing to say.
+        config["networks"][0]["bridge"] = "virbr-kvm"  # Free, so nothing to say.
         self.assertFalse([item for item in discovery.warnings(config, self.host()) if item["field"] == "bridge"])
 
     def test_bridged_guest_using_a_host_address(self):

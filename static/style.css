@@ -368,3 +368,27 @@ fieldset.plain[disabled] .form-grid { opacity: .55; }
 .name-list li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .input-suffix { align-self: center; color: var(--muted); font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
 .dns-page td code { white-space: nowrap; }
+.domain-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 13px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fafbfd; }
+.domain-line .inline-warning { flex-basis: 100%; margin: 0; }
+
+/* Several networks */
+.hero-networks { list-style: none; margin: 4px 0 17px; padding: 0; display: grid; gap: 5px; font-size: 12px; color: #d8e6ff; }
+.hero-networks li { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.hero-networks a { color: #fff; font-weight: 700; }
+.hero-networks code { color: #fff; }
+.networks-panel .panel-head p { max-width: 62ch; line-height: 1.5; }
+.network-list { list-style: none; margin: 0; padding: 0; }
+.network-row { display: flex; justify-content: space-between; align-items: start; gap: 12px; padding: 15px 18px; border-top: 1px solid var(--line); }
+.network-main { display: flex; gap: 12px; align-items: start; min-width: 0; }
+.network-main h3 { font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.network-main p { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; margin-top: 5px; color: #25344d; }
+.network-main p.muted { color: var(--muted); }
+.network-main .inline-warning { margin-top: 8px; }
+.network-row .row-actions a { display: inline-block; }
+.network-group + .network-group { margin-top: 28px; }
+.group-head { display: flex; justify-content: space-between; align-items: end; gap: 12px; margin-bottom: 12px; }
+.group-head h2 { font-size: 17px; letter-spacing: -.02em; }
+.group-head p { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.group-empty { background: #fff; border: 1px dashed var(--line); border-radius: 11px; padding: 18px; font-size: 13px; color: var(--muted); }
+.network-main .tile-icon { flex-shrink: 0; }
+.networks-panel { margin-top: 18px; max-width: 960px; }

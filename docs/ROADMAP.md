@@ -114,6 +114,16 @@ Names inside the network:
 
 Deliberately left out: other DNS providers, RFC 2136 updates, SRV and MX records inside the network, and adding records automatically on save (every public change is reviewed first).
 
-## Phase 5c and later
+## Phase 5c: Several networks (done)
 
-Multiple networks, and IPv6.
+- The configuration splits in two: `network` keeps the host-wide ingress (`wanInterface`, `ingressAddress`, `publicAddress`), and `networks` lists up to 16 networks (`id`, `name`, `type`, `inbound`, `bridge`, `subnet`, `gateway`, `domain`). Guests and DNS records carry a `networkId`. Older configurations upgrade to one network whose ID is derived from its name, the same way its libvirt UUID is, so upgrading twice gives the same result.
+- Validation adds unique names, bridges, and internal domains across networks, no overlapping subnets, an ingress address outside every NAT, routed, or isolated subnet, VM addresses inside their own network, and VM and record names unique per network (MACs and addresses stay unique everywhere). Port forwards need the VM's network to be NAT or routed. Messages only name the network when there are several.
+- Rendering gives one libvirt definition per network (`<name>.xml` in the bundle) and one firewall table for every NAT and routed network. Traffic between KVM Edge's bridges is dropped, except port forwards used from another network and their replies. Checked with real traffic in network namespaces, with and without `br_netfilter`.
+- The applier finds the networks it created by their UUID, removes those no longer configured (removals first, so bridges and subnets are free), and snapshots every one of them for rollback. Snapshots from before this phase still restore. Step wording only names the network when there are several.
+- The UI: Network settings has the ingress form and a list of networks; each network is edited on its own page (`#network/<id>`), and **Add network** suggests free values from the host and the other networks. VMs are grouped by network, the VM dialog chooses the network (following a libvirt VM's existing network when picked), port forwards only offer VMs they can reach, and the DNS page has a section per network with its domain set in a dialog.
+
+Deliberately left out: names across networks (each network's DNS server answers only its own), adopting existing libvirt networks, and connecting networks to each other by rule rather than with a second VM interface.
+
+## Phase 5d and later
+
+IPv6, starting with a prefix the provider routes to the host: public addresses for VMs, with the firewall deciding what may connect in.

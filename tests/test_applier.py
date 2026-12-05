@@ -4,7 +4,7 @@ import unittest
 from kvmedge.applier import ApplyFailed, Applier, Blocked, Desired
 from kvmedge.host import parse_network
 from tests.fakes import FakeHost
-from tests.test_model import GUEST_ID, example_config
+from tests.test_model import GUEST_ID, NETWORK_ID, example_config
 
 
 NFT, CADDY = "/etc/kvm-edge/kvmwebui.nft", "/etc/kvm-edge/caddy/kvm-edge.caddy"
@@ -37,7 +37,7 @@ class ApplierTests(unittest.TestCase):
 
     def test_new_reservation_updates_dhcp_live_without_restart(self):
         self.apply()
-        self.config["guests"].append({"id": "9" * 32, "name": "db", "mac": "52:54:00:00:00:09", "ip": "192.168.120.20"})
+        self.config["guests"].append({"id": "9" * 32, "networkId": NETWORK_ID, "name": "db", "mac": "52:54:00:00:00:09", "ip": "192.168.120.20"})
         self.host.calls.clear()
         _, steps = self.apply()
         self.assertEqual([s.summary for s in steps], ["Reserve 192.168.120.20 for db (52:54:00:00:00:09)",
@@ -49,7 +49,7 @@ class ApplierTests(unittest.TestCase):
         self.assertIn("52:54:00:00:00:09", self.live_hosts())
 
     def test_changed_and_removed_reservations(self):
-        self.config["guests"].append({"id": "9" * 32, "name": "db", "mac": "52:54:00:00:00:09", "ip": "192.168.120.20"})
+        self.config["guests"].append({"id": "9" * 32, "networkId": NETWORK_ID, "name": "db", "mac": "52:54:00:00:00:09", "ip": "192.168.120.20"})
         self.apply()
         self.config["guests"][0]["ip"] = "192.168.120.30"
         del self.config["guests"][1]
@@ -63,7 +63,7 @@ class ApplierTests(unittest.TestCase):
     def test_subnet_change_restarts_and_reattaches_running_vms(self):
         self.apply()
         self.host.interfaces["kvm-edge"] = [{"domain": "web-vm", "mac": "52:54:00:00:00:01", "tap": "vnet3"}]
-        self.config["network"].update(subnet="10.20.0.0/24", gateway="10.20.0.1")
+        self.config["networks"][0].update(subnet="10.20.0.0/24", gateway="10.20.0.1")
         self.config["guests"][0]["ip"] = "10.20.0.10"
         plan = self.applier.plan(Desired.from_config(self.config)).describe()
         network_step = next(step for step in plan["steps"] if step["component"] == "network")

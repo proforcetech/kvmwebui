@@ -29,7 +29,7 @@ from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, to
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
 from kvmedge.publicdns import ProviderError, PublicDns, Stale
-from kvmedge.renderers import ARTIFACTS, render
+from kvmedge.renderers import artifacts, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
 
 
@@ -360,15 +360,16 @@ class Handler(BaseHTTPRequestHandler):
                 saved = self.server.store.get()
                 bundle = BytesIO()
                 with ZipFile(bundle, "w", compression=ZIP_DEFLATED) as archive:
-                    for name in ARTIFACTS:
+                    for name in artifacts(saved["config"]):
                         archive.writestr(name, render(saved["config"], name, self.server.server_port))
                 return self.respond(HTTPStatus.OK, bundle.getvalue(), "application/zip",
                                     f"kvm-edge-r{saved['revision']}.zip")
             prefix = "/api/artifacts/"
             if path.startswith(prefix):
                 name = path.removeprefix(prefix)
-                if name in ARTIFACTS:
-                    content = render(self.server.store.get()["config"], name, self.server.server_port)
+                config = self.server.store.get()["config"]
+                if name in artifacts(config):
+                    content = render(config, name, self.server.server_port)
                     return self.respond(HTTPStatus.OK, content.encode(), "text/plain; charset=utf-8")
         except (OSError, ValueError) as error:
             return self.storage_error(error)

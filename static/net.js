@@ -116,3 +116,10 @@ export function nextFreePort(preferred, protocols, config, listening, ignoreIds 
   for (let port = preferred; port <= 65535; port += 1) if (!used(port)) return port;
   return preferred;
 }
+
+// Whether two IPv4 subnets in CIDR notation share any address.
+export function overlaps(a, b) {
+  const first = parseCidr(a);
+  const second = parseCidr(b);
+  return Boolean(first && second && first.network <= second.broadcast && second.network <= first.broadcast);
+}

@@ -88,7 +88,8 @@ To fill in settings and spot mistakes, the UI runs read-only commands as the use
 ## Set up your network and VMs
 
 1. **Get started.** On first launch, KVM Edge proposes settings: the interface with the default route and its address, plus a libvirt network name, bridge, and private subnet that don't collide with anything on the host. Choose a [network type](#network-types) (NAT unless you have a reason not to), review the settings, and save. If a router forwards traffic to this host from a different public address, enter that address as the **Public IPv4 address**; it's used to check your DNS records.
-2. **Add a VM.** In **Virtual machines**, choose **Add VM**. If libvirt is readable, pick the VM from the list and its name and MAC address fill in. Otherwise paste the MAC from `virsh domiflist VM`, or select **Generate** and use that MAC when you create the VM. The next free address is suggested. In the VM's settings, attach that interface to the KVM Edge network and set the guest to use DHCP. The network has no dynamic pool, so only reserved MACs get addresses. On a bridged network, enter the address the VM uses on your LAN instead.
+   You can add more networks later under **Network settings**; see [Several networks](#several-networks).
+2. **Add a VM.** In **Virtual machines**, choose **Add VM**. If libvirt is readable, pick the VM from the list and its name and MAC address fill in. Otherwise paste the MAC from `virsh domiflist VM`, or select **Generate** and use that MAC when you create the VM. The next free address is suggested. In the VM's settings, attach that interface to the KVM Edge network (with several networks, choose which one in the dialog) and set the guest to use DHCP. The network has no dynamic pool, so only reserved MACs get addresses. On a bridged network, enter the address the VM uses on your LAN instead.
 3. **Expose a service.** On a VM's card, choose **Expose a service**:
    - **Website**: give the VM's web server its own hostname, such as `app.example.com` → port 8080 and `docs.example.com` → port 8000 on another VM. Every hostname shares the host's ports 80 and 443, and Caddy obtains HTTPS certificates automatically. Point each hostname's DNS `A` record at your public address, or [connect Cloudflare](#dns) and KVM Edge does it for you. The Domain routes page shows whether each record is correct, and flags stray `AAAA` records. Under **Options**, a website can also:
      - **connect to the VM over HTTPS**, for web servers that only offer HTTPS, such as Proxmox or Cockpit. Caddy accepts the VM's own certificate, even a self-signed one: the connection stays on this host's network, so it's no weaker than the plain HTTP used otherwise.
@@ -116,11 +117,24 @@ The **DNS** page handles two kinds of names.
 
 Records KVM Edge creates are DNS-only (not proxied), so Caddy can get certificates and the checks see your address, and carry the comment "Managed by KVM Edge". Only those are offered for removal when a website goes away; records that already existed are only repointed. A record you've proxied through Cloudflare is left alone when it points at this host. Changes at Cloudflare happen straight away, without a deploy, and are planned against the saved configuration. Records point at the public address, or the ingress address when there's none; a private address is refused, since visitors couldn't reach it. The UI process talks to `api.cloudflare.com` itself; the root agent never sees the token.
 
-**Names inside the network** are answered by libvirt's DNS server on the bridge, for NAT, routed, and isolated networks. Every VM is reachable as `name.internal` (the domain is yours to choose, and VMs get it as their search domain, so plain `name` works too). Add extra records under it: an `A` record for something that isn't a VM here, such as a NAS on your LAN; an alias, which answers with the address of a VM or `A` record and follows it when that changes; or a `TXT` record. The domain is answered locally and never forwarded, so it can't be one your websites use; `internal` is reserved for private use and is the default for new setups. Configurations from before this existed have no domain, so upgrading doesn't restart the network. Record changes are applied live with `virsh net-update`; changing the domain restarts the network. On a bridged network your router answers DNS, so add names there instead.
+**Names inside the network** are answered by libvirt's DNS server on the bridge, for NAT, routed, and isolated networks. Each network has its own domain and records, set in its own section of the DNS page. Every VM is reachable as `name.internal` (the domain is yours to choose, and VMs get it as their search domain, so plain `name` works too). Add extra records under it: an `A` record for something that isn't a VM here, such as a NAS on your LAN; an alias, which answers with the address of a VM or `A` record and follows it when that changes; or a `TXT` record. The domain is answered locally and never forwarded, so it can't be one your websites use; `internal` is reserved for private use and is the default for new setups. Configurations from before this existed have no domain, so upgrading doesn't restart the network. Record changes are applied live with `virsh net-update`; changing the domain restarts the network. On a bridged network your router answers DNS, so add names there instead.
+
+## Several networks
+
+KVM Edge can manage up to 16 libvirt networks of its own, each with its own type, bridge, and subnet: for example a NAT network for web servers and an isolated one for their databases. **Network settings** holds the ingress (one interface and address for the whole host, shared by every network) and the list of networks; **Add network** suggests a name, bridge, and subnet that are free on the host and among your other networks.
+
+- Every VM reservation belongs to one network. A VM with an interface on two networks gets a reservation on each, with that interface's MAC address; the same hostname may be used on both. The Virtual machines page groups VMs by network.
+- VMs on different networks can't reach each other directly: KVM Edge's firewall drops traffic between its bridges, and libvirt confines isolated networks to the host. To connect a web server to a database, give the web server an interface on the database's network. Port forwards are the exception: a VM on any NAT or routed network reaches every port forward, as outside clients do.
+- Port forwards need the VM to be on a NAT or routed network; websites reach VMs on any network, since Caddy runs on the host.
+- Names, bridges, subnets, and internal DNS domains must differ between networks. Give each network its own domain, such as `internal` and `db.internal`; a VM with interfaces on both can then look up names on either, for example with systemd-resolved.
+- Removing a network removes its VMs' reservations, their port forwards and websites, and its DNS records, after you confirm. Applying stops and removes the libvirt network, which disconnects VMs still attached to it. Renaming a network replaces it with a new libvirt network, so switch the VMs' interfaces to the new name in their settings.
+- KVM Edge only ever changes or removes networks it created, which it recognises by the UUID it gives them. libvirt's `default` network and any others you made yourself are left alone.
+
+Configurations saved before this feature existed become one network with the same settings, so upgrading changes nothing on the host.
 
 ## Network types
 
-Choose the type under **Network settings**. You can change it later; KVM Edge asks for new VM addresses in the same form when the old ones no longer fit. Applying restarts the network, except between NAT and routed, which only swaps KVM Edge's firewall rules.
+Choose a network's type under **Network settings** by editing the network. You can change it later; KVM Edge asks for new VM addresses in the same form when the old ones no longer fit. Applying restarts the network, except between NAT and routed, which only swaps KVM Edge's firewall rules.
 
 | Type | VMs reach the internet | Outside reaches VMs through | Addresses come from |
 |---|---|---|---|
@@ -241,10 +255,10 @@ sudo apt install caddy
 
 Unpack the bundle in a staging directory. Review the files, choose whether to apply Caddy, and take backups of the active network and firewall configuration. The generated nftables file replaces only the `ip kvmwebui` table. Ensure the table name is available and that other firewall chains permit the required routed traffic. Existing input policy must allow guest DHCP and any libvirt DNS traffic you use on the bridge, as well as inbound TCP 80 and 443 to the host if you use Caddy. Keep access to other host services governed by the host's input policy.
 
-From the staging directory, run the relevant validation commands. Caddy validation is needed when deploying its routes.
+The bundle has one libvirt definition per network, named after it, such as `kvm-edge.xml`. From the staging directory, run the relevant validation commands. Caddy validation is needed when deploying its routes.
 
 ```sh
-virt-xml-validate network.xml network
+virt-xml-validate kvm-edge.xml network
 sudo nft -c -f kvmwebui.nft
 sudo caddy validate --config ./Caddyfile --adapter caddyfile
 ```
@@ -259,10 +273,10 @@ sudo nft -f kvmwebui.nft
 
 For reboot persistence, install the file in a root-managed directory and include it in the host's persistent nftables configuration. Validate the complete combined configuration with `nft -c -f` and use the host's regular firewall startup mechanism. Arrange service startup so the firewall loads before guests that depend on it.
 
-Define and start the dedicated libvirt network. Replace `kvm-edge` with the name entered in the UI.
+Define and start each dedicated libvirt network. Replace `kvm-edge` with the name entered in the UI, and repeat for every network.
 
 ```sh
-sudo virsh -c qemu:///system net-define --validate network.xml
+sudo virsh -c qemu:///system net-define --validate kvm-edge.xml
 sudo virsh -c qemu:///system net-start kvm-edge
 sudo virsh -c qemu:///system net-autostart kvm-edge
 sudo virsh -c qemu:///system net-dhcp-leases kvm-edge

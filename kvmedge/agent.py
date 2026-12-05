@@ -308,7 +308,7 @@ def boot_firewall(action, host, applier, agent_state):
     if host.read_file(applier.nft_path) is not None:
         host.nft_load(applier.nft_path)
     applied = AgentState(agent_state).data.get("applied")
-    applier.converge_docker(docker_rules(upgrade(deepcopy(applied["config"]))["network"]) if applied else [])
+    applier.converge_docker(docker_rules(upgrade(deepcopy(applied["config"]))) if applied else [])
 
 
 def call(path, request, timeout=180):

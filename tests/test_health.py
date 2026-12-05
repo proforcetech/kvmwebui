@@ -1,6 +1,5 @@
 """Live status checks for VMs, port forwards, websites, and drift."""
 
-from copy import deepcopy
 import json
 from pathlib import Path
 import socket
@@ -12,7 +11,7 @@ from kvmedge import health
 from kvmedge.agent import Agent
 from kvmedge.applier import Applier
 from tests.fakes import FakeHost
-from tests.test_model import GUEST_ID, example_config
+from tests.test_model import GUEST_ID, example_config, legacy
 
 MAC = "52:54:00:00:00:01"
 
@@ -203,7 +202,7 @@ class DriftTests(unittest.TestCase):
     def test_older_applied_configurations_are_upgraded(self):
         self.agent.apply(1)
         self.agent.confirm(1)
-        old = deepcopy(self.agent.state.data["applied"]["config"])
+        old = legacy(self.agent.state.data["applied"]["config"])
         del old["network"]["type"], old["network"]["inbound"]
         self.agent.state.data["applied"]["config"] = old
         self.assertEqual(self.agent.drift()["steps"], [])
