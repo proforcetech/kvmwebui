@@ -15,6 +15,8 @@ SERVICE_USER=kvm-edge
 UNITS=(kvm-edge-agent.service kvm-edge-ui.service kvm-edge-firewall.service)
 CADDYFILE=/etc/caddy/Caddyfile
 IMPORT_LINE="import $CONF/caddy/*.caddy"
+CADDY_DROPIN=/etc/systemd/system/caddy.service.d/kvm-edge.conf
+CADDY_ADMIN_SOCKET=/run/caddy/admin.sock
 SOURCE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 port=8080
@@ -61,7 +63,9 @@ KVM Edge's services and program files are removed. These were kept:
   /etc/sysctl.d/90-kvm-edge.conf
 The libvirt network, the loaded nftables table (ip kvmwebui), and the
 "$IMPORT_LINE" line in $CADDYFILE are also still in place.
-Remove them by hand if you no longer want them.
+Remove them by hand if you no longer want them. Caddy's admin API stays on
+its private socket ($CADDY_DROPIN and the "admin" line in
+$CADDYFILE), which is safer whether or not you use KVM Edge.
 EOF
 }
 
@@ -145,6 +149,58 @@ connect_caddy() {
     fi
 }
 
+secure_caddy() {
+    if ! command -v caddy >/dev/null || [ ! -f "$CADDYFILE" ]; then
+        return 0
+    fi
+    # Caddy's site file holds password hashes: only root and Caddy may read it.
+    if [ -f "$CONF/caddy/kvm-edge.caddy" ] && getent group caddy >/dev/null; then
+        chgrp caddy "$CONF/caddy/kvm-edge.caddy" && chmod 0640 "$CONF/caddy/kvm-edge.caddy"
+    fi
+
+    # Caddy's admin API listens on localhost:2019 by default, with no password, so
+    # any program on this host could rewrite what Caddy serves. Move it to a socket
+    # in a directory only the caddy user (and root) can open.
+    local dropin_changed=no
+    if [ ! -f "$CADDY_DROPIN" ]; then
+        install -d -m 0755 "$(dirname "$CADDY_DROPIN")"
+        printf '%s\n' '# Added by KVM Edge: a private directory for Caddy'"'"'s admin socket.' '[Service]' \
+            'RuntimeDirectory=caddy' 'RuntimeDirectoryMode=0700' > "$CADDY_DROPIN"
+        systemctl daemon-reload
+        dropin_changed=yes
+    fi
+    local status
+    status=$(python3 -I "$PREFIX/kvmedge/caddyadmin.py" check "$CADDYFILE") || status=unsure
+    case "$status" in
+        present)
+            if [ "$dropin_changed" = yes ]; then systemctl try-restart caddy || true; fi
+            return 0 ;;
+        custom)
+            warn "$CADDYFILE already sets Caddy's admin API, so it was left alone."
+            warn "KVM Edge recommends \"admin unix/$CADDY_ADMIN_SOCKET\" in its global options."
+            return 0 ;;
+        needed) ;;
+        *)
+            warn "Couldn't safely add Caddy's admin socket to $CADDYFILE. Add this to its global options yourself:"
+            warn "    admin unix/$CADDY_ADMIN_SOCKET"
+            return 0 ;;
+    esac
+    say "Moving Caddy's admin API to a private socket"
+    local backup
+    backup="$CADDYFILE.before-kvm-edge-admin.$(date +%Y%m%d%H%M%S)"
+    cp -p "$CADDYFILE" "$backup"
+    python3 -I "$PREFIX/kvmedge/caddyadmin.py" write "$CADDYFILE" >/dev/null
+    if caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
+        # A reload would look for the new socket before Caddy listens on it: restart instead.
+        systemctl try-restart caddy || warn "Caddy didn't restart. Check it with: systemctl status caddy"
+        echo "    Added \"admin unix/$CADDY_ADMIN_SOCKET\" to $CADDYFILE (backup: $backup)."
+        echo "    Caddy restarted to move it, so its sites paused for a moment."
+    else
+        cp -p "$backup" "$CADDYFILE"
+        warn "Caddy rejected its configuration with the admin socket, so $CADDYFILE was left unchanged."
+    fi
+}
+
 install_units() {
     say "Installing and starting services"
     for unit in "${UNITS[@]}"; do
@@ -186,5 +242,6 @@ check_python
 install_files
 enable_forwarding
 connect_caddy
+secure_caddy
 install_units
 finish

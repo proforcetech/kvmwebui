@@ -198,9 +198,9 @@ export function button(label, action, data = {}, style = "") {
 }
 
 export function field({ scope, name, label, value = "", type = "text", placeholder = "", hint = "",
-  optional = false, wide = false, list = "", after = "", only = "", autocomplete = "off", readonly = false }) {
+  optional = false, wide = false, list = "", after = "", only = "", autocomplete = "off", readonly = false, maxlength = 253 }) {
   const id = `f-${scope}-${name}`;
-  const limits = type === "number" ? ' min="1" max="65535" inputmode="numeric"' : ' maxlength="253"';
+  const limits = type === "number" ? ' min="1" max="65535" inputmode="numeric"' : ` maxlength="${maxlength}"`;
   return `<div class="field${wide ? " wide" : ""}" data-field="${name}"${only ? ` data-only="${only}"` : ""}>
     <label for="${id}">${label}${optional ? ' <span class="optional">optional</span>' : ""}</label>
     <div class="input-row"><input id="${id}" name="${name}" type="${type}" value="${esc(value)}"
@@ -392,6 +392,7 @@ function attentionItems() {
       }
     }
     if (wrong(status.services?.caddy)) items.unshift({ text: status.services.caddy.message, label: "Caddy", href: "#routes" });
+    if (wrong(status.services?.caddyAdmin)) items.push({ text: status.services.caddyAdmin.message, label: "Caddy admin API", href: "#access" });
   }
   const changed = drift();
   if (changed) {
@@ -515,7 +516,7 @@ export function overview() {
           : `<div><dt>Ingress IPv4</dt><dd>${ingress.ingressAddress ? `<code>${esc(ingress.ingressAddress)}</code>` : '<span class="badge warning">Not set</span>'}</dd></div>
             <div><dt>DNS records point to</dt><dd>${outsideAddress(ingress) ? `<code>${esc(outsideAddress(ingress))}</code>` : "—"}</dd></div>`}
           ${networks.length === 1 ? `<div><dt>Guest gateway</dt><dd>${first.type === "bridged" ? "Your LAN's router" : `<code>${esc(first.gateway)}</code>`}</dd></div>` : ""}
-          <div><dt>KVM Edge remote access</dt><dd>${store.session?.accessUrl ? `<code>${esc(store.session.accessUrl)}</code>` : '<a href="#access">Off</a>'}</dd></div>
+          <div><dt>KVM Edge remote access</dt><dd>${store.session?.accessUrl ? `<code>${esc(store.session.accessUrl)}</code>${config.access.allowFrom.length ? ' <span class="muted">from listed addresses only</span>' : ""}` : '<a href="#access">Off</a>'}</dd></div>
           ${routedRows(config)}
         </dl>
         <div class="panel-foot"><a href="#network">Edit ingress <span aria-hidden="true">→</span></a></div>
@@ -1147,6 +1148,13 @@ function accessHostnameHint(ingress) {
     ? ", which KVM Edge asks it to do with UPnP" : ""}.`;
 }
 
+function allowFromHint(session) {
+  const where = session.remote && session.clientAddress
+    ? `You're connecting from <code>${esc(session.clientAddress)}</code>, so keep it in the list.`
+    : "The SSH tunnel doesn't go through Caddy, so it always works.";
+  return `IPv4 addresses or subnets, separated by commas. Leave empty to allow any address; sign-in is still required. ${where}`;
+}
+
 export function accessPage() {
   const session = store.session || { account: false };
   const { access } = store.saved.config;
@@ -1174,6 +1182,9 @@ export function accessPage() {
                 placeholder: "192.168.1.5", only: "address", hint: "One of this host's addresses, usually its LAN address." })}
               ${field({ scope: "access", name: "port", label: "Port", value: access.port, type: "number", only: "address",
                 hint: "Allow it in the host's firewall if it has one." })}
+              ${field({ scope: "access", name: "allowFrom", label: "Allow only from", value: access.allowFrom.join(", "),
+                placeholder: "203.0.113.7, 198.51.100.0/24", optional: true, wide: true, only: "hostname address", maxlength: 800,
+                hint: allowFromHint(session) })}
             </div>
             <div class="form-error" role="alert" hidden></div>
             <div class="section-actions"><button class="button primary" type="submit">Save remote access</button></div>

@@ -26,7 +26,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from kvmedge import agent as agent_protocol, discovery, dns, health, qr
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
-from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, changes, fields, new_site_passwords,
+from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
 from kvmedge.publicdns import ProviderError, PublicDns, Stale
 from kvmedge.renderers import artifacts, render
@@ -125,9 +125,21 @@ def agent_drift(agent):
     return {"revision": reply["revision"], "steps": [step["summary"] for step in reply["steps"]]}
 
 
+def certificate_reasons(agent, names):
+    """Why Caddy has no certificate for these hostnames, from its log, which only the agent can read."""
+    if not names:
+        return {}
+    try:
+        return agent.call("certificates", names=names[:agent_protocol.MAX_NAMES]).get("certificates", {})
+    except (AgentUnavailable, AgentRefused):
+        return {}
+
+
 def live_status(server):
     saved = server.store.get()
     status = health.check(saved["config"], discovery.host_facts(refresh=True))
+    reasons = certificate_reasons(server.agent, health.certificate_names(status, saved["config"]))
+    health.add_certificate_reasons(status, saved["config"], reasons)
     status["revision"] = saved["revision"]
     status["drift"] = agent_drift(server.agent)
     return status
@@ -356,6 +368,25 @@ class Handler(BaseHTTPRequestHandler):
         forwarded = self.headers.get("X-Forwarded-For", "")
         return forwarded.rsplit(",", 1)[-1].strip() or "remote"
 
+    def lockout(self, payload):
+        """Why a configuration would shut out the browser saving it through remote
+        access, or None. The SSH tunnel doesn't go through Caddy, so it's never shut out."""
+        try:
+            access = payload["config"]["access"]
+            wanted = access["mode"] != "off" and isinstance(access["allowFrom"], list)
+        except (KeyError, TypeError):
+            return None
+        if not self.remote or not wanted:
+            return None
+        address = self.client()
+        try:
+            if allowed(access, address):
+                return None
+        except (TypeError, ValueError):
+            return None  # Validation explains a malformed list.
+        return (f"You're connecting from {address}, which isn't in the list, so this browser would lose access. "
+                "Add it, or make this change through the SSH tunnel.")
+
     def token(self):
         try:
             cookies = SimpleCookie(self.headers.get("Cookie", ""))
@@ -444,6 +475,7 @@ class Handler(BaseHTTPRequestHandler):
             "signedIn": signed_in,
             "stage": "second-factor" if account and session and session["stage"] == "password" else None,
             "remote": self.remote,
+            "clientAddress": self.client() if self.remote else None,
             "accessUrl": url,
             **({"username": account["username"], "totp": account["totp"],
                 "recoveryLeft": account["recoveryLeft"]} if account and signed_in else {}),
@@ -516,6 +548,10 @@ class Handler(BaseHTTPRequestHandler):
             message = "Create a sign-in account, with two-factor sign-in, before turning on remote access."
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message, "errors": [
                 {"section": "access", "id": None, "field": "mode", "message": message}]})
+        message = self.lockout(payload)
+        if message:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message, "errors": [
+                {"section": "access", "id": None, "field": "allowFrom", "message": message}]})
         def update():
             if isinstance(payload, dict):
                 with_hashed_passwords(payload.get("config"), self.server.hash_password)
@@ -565,6 +601,12 @@ class Handler(BaseHTTPRequestHandler):
         if restore:
             if not isinstance(payload, dict) or "revision" not in payload:
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the current revision."})
+            try:
+                message = self.lockout({"config": self.server.store.revision(int(restore.group(1)))["config"]})
+            except (UnknownRevision, OSError, ValueError):
+                message = None  # Saving reports these.
+            if message:
+                return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message})
             return self.save(lambda: self.server.store.restore(int(restore.group(1)), payload["revision"]))
         self.validate_draft(payload)
 

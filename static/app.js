@@ -668,6 +668,7 @@ function accessDraft(form) {
     hostname: value(form, "hostname").toLowerCase(),
     address: value(form, "address"),
     port: number(form, "port"),
+    allowFrom: value(form, "allowFrom").split(/[\s,]+/).filter(Boolean),
   };
   return { config: { ...store.saved.config, access }, section: "access", ids: [], box: form.querySelector(".form-error") };
 }

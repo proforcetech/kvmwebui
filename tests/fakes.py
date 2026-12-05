@@ -8,6 +8,8 @@ from kvmedge.host import HostError
 class FakeHost:
     def __init__(self):
         self.files = {}
+        self.groups = {}
+        self.caddy_lines = []
         self.networks = {}          # name -> {"xml", "active", "autostart"}
         self.table = False
         self.forwarding = False
@@ -31,9 +33,10 @@ class FakeHost:
     def read_file(self, path):
         return self.files.get(str(path))
 
-    def write_file(self, path, content):
+    def write_file(self, path, content, group=None):
         self._call("write_file", str(path))
         self.files[str(path)] = content
+        self.groups[str(path)] = group
 
     def remove_file(self, path):
         self._call("remove_file", str(path))
@@ -160,6 +163,9 @@ class FakeHost:
         self._call("caddy_validate")
         if not self.caddy_valid:
             raise HostError("caddy validate failed: ambiguous site definition")
+
+    def caddy_log(self):
+        return list(self.caddy_lines)
 
     def caddy_reload(self):
         self._call("caddy_reload")

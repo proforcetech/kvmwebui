@@ -194,7 +194,11 @@ def caddyfile(data, ui_port=DEFAULT_UI_PORT):
             site, tls = access["hostname"], ""
         else:
             site, tls = f"https://{access['address']}:{access['port']}", "\ttls internal\n"
-        blocks.append(f"# Remote access to KVM Edge, with sign-in.\n{site} {{\n{tls}"
+        allow = access["allowFrom"]
+        # remote_ip is the address that connected, which a visitor can't fake with a header.
+        limit = (f"\t@elsewhere not remote_ip {' '.join(allow)}\n\trespond @elsewhere 403\n" if allow else "")
+        note = " Only from the listed addresses." if allow else ""
+        blocks.append(f"# Remote access to KVM Edge, with sign-in.{note}\n{site} {{\n{tls}{limit}"
                       f"\treverse_proxy 127.0.0.1:{ui_port}\n}}\n")
     return "\n".join(blocks)
 

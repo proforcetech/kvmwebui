@@ -122,6 +122,26 @@ def probe_certificate(address, domain, port=443, timeout=TLS_TIMEOUT, clock=time
     return result("ok", message, label="HTTPS ready", **extra)
 
 
+def add_certificate_reasons(status, config, reasons):
+    """Replace "no certificate yet" and the like with why Caddy couldn't get one,
+    from reasons(): {hostname: {"message", ...}} read from Caddy's log."""
+    for route in config["routes"]:
+        item = status["routes"].get(route["id"])
+        reason = reasons.get(route["domain"])
+        if not item or not reason or item["certificate"]["status"] == "ok":
+            continue
+        keep = {key: value for key, value in item["certificate"].items() if key in ("expires", "issuer")}
+        cert = result("warning", reason["message"], label="Certificate failing", failedAt=reason["at"], **keep)
+        status["routes"][route["id"]] = {**worst(item["upstream"], cert), "upstream": item["upstream"],
+                                         "certificate": cert}
+
+
+def certificate_names(status, config):
+    """Hostnames of websites whose certificate isn't in order."""
+    return [route["domain"] for route in config["routes"]
+            if status["routes"].get(route["id"], {}).get("certificate", {}).get("status", "ok") != "ok"]
+
+
 def read_neighbors():
     """The host's IPv4 neighbour table, as {ip: (mac, state)}."""
     table = {}
@@ -130,6 +150,15 @@ def read_neighbors():
             states = entry.get("state") or []
             table[entry["dst"]] = ((entry.get("lladdr") or "").lower(), states[0] if states else "")
     return table
+
+
+CADDY_ADMIN = ("127.0.0.1", 2019)  # Caddy's default admin API, which has no sign-in.
+
+
+def caddy_admin_open():
+    """Whether Caddy's admin API takes connections over TCP, where any program on
+    this host can use it to rewrite Caddy's configuration."""
+    return probe_tcp(*CADDY_ADMIN, timeout=0.5) == "open"
 
 
 def caddy_state():
@@ -175,7 +204,7 @@ def forward_result(rule, outcome):
 
 
 def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_certificate,
-          neighbors=read_neighbors, caddy=caddy_state, clock=time.time):
+          neighbors=read_neighbors, caddy=caddy_state, caddy_admin=caddy_admin_open, clock=time.time):
     """Check every VM, port forward, and website in a configuration."""
     networks = {network["id"]: network for network in config["networks"]}
     guests = {guest["id"]: guest for guest in config["guests"]}
@@ -216,7 +245,9 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
                                       else pool.submit(http, guest["ip"], route["targetPort"], route["domain"],
                                                   route.get("upstreamHttps", False)))
             certificates[route["id"]] = pool.submit(certificate, caddy_address, route["domain"])
+        uses_caddy = bool(config["routes"]) or config["access"]["mode"] != "off"
         caddy_future = pool.submit(caddy) if config["routes"] else None
+        admin_future = pool.submit(caddy_admin) if uses_caddy else None
         for future in presence:
             future.result()
         table = neighbors()
@@ -234,6 +265,7 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
             upstream, cert = settle(upstreams[route["id"]]), settle(certificates[route["id"]])
             route_results[route["id"]] = {**worst(upstream, cert), "upstream": upstream, "certificate": cert}
         caddy_status = settle(caddy_future) if caddy_future else None
+        admin_open = settle(admin_future) if admin_future else False
 
     guest_results = {
         gid: guest_result(guest, domains.get(guest["mac"]), table.get(guest["ip"]), libvirt_known,
@@ -261,6 +293,11 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
                                      "sudo apt install caddy"),
         }.get(caddy_status, result("bad", f"Caddy isn't running ({caddy_status}). Start it with: "
                                           "sudo systemctl start caddy"))
+    if admin_open:
+        services["caddyAdmin"] = result(
+            "warning", "Caddy's admin API answers on port 2019 without a password, so any program on this host "
+                       "can change what Caddy serves, including the sites in front of KVM Edge. Rerun install.sh "
+                       "to move it to a socket only Caddy and root can use.", label="Caddy admin open")
     return {
         "checkedAt": datetime.fromtimestamp(clock(), timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "guests": guest_results,
