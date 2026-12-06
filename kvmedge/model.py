@@ -55,8 +55,10 @@ def default_network(name="kvm-edge", **values):
 
 # Remote access to KVM Edge itself, served by Caddy: off, a public hostname with a
 # certificate from Let's Encrypt, or a LAN address with Caddy's own certificate.
+# allowFrom limits it to some IPv4 addresses and subnets; empty allows any.
 ACCESS_MODES = ("off", "hostname", "address")
-ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443}
+ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443, "allowFrom": []}
+MAX_ALLOW_FROM = 32
 DEFAULT_STATE = {
     "network": INGRESS_DEFAULTS,
     "networks": [default_network()],
@@ -211,7 +213,9 @@ def upgrade(config):
     """Fill in fields added after a configuration was first saved."""
     if not isinstance(config, dict):
         return config
-    config.setdefault("access", dict(ACCESS_DEFAULTS))
+    config.setdefault("access", {**ACCESS_DEFAULTS, "allowFrom": []})
+    if isinstance(config["access"], dict):
+        config["access"].setdefault("allowFrom", [])
     config.setdefault("dnsRecords", [])
     if isinstance(config.get("routes"), list):
         for route in config["routes"]:
@@ -665,6 +669,54 @@ def validate_access(access, data, problems):
         elif port_value and any(rule["protocol"] == "tcp" and rule["externalPort"] == port_value
                                 for rule in data["forwards"]):
             problems.add(f"A port forward already uses TCP {port_value}. Choose another port.", *at("port"))
+    validate_allow_from(access["allowFrom"], problems.add, at("allowFrom"))
+
+
+def allow_from_entry(text):
+    """An address or subnet remote access may come from, or raise InvalidConfig."""
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9./]{7,18}", text, re.ASCII):
+        raise InvalidConfig("Enter IPv4 addresses or subnets, such as 203.0.113.7 or 198.51.100.0/24.")
+    try:
+        network = ipaddress.IPv4Network(text)
+    except ValueError as error:
+        try:
+            loose = ipaddress.IPv4Network(text, strict=False)
+        except ValueError:
+            raise InvalidConfig(f"{text} isn't an IPv4 address or subnet.") from error
+        raise InvalidConfig(f"{text} isn't the start of a subnet. Use {loose}.") from error
+    if network.prefixlen == 0:
+        raise InvalidConfig("0.0.0.0/0 is every address. Leave the list empty to allow any address.")
+    return network
+
+
+def validate_allow_from(entries, add, where):
+    if not isinstance(entries, list):
+        add("Invalid list of allowed addresses.", *where)
+        return
+    if len(entries) > MAX_ALLOW_FROM:
+        add(f"List up to {MAX_ALLOW_FROM} addresses or subnets. Use a subnet to cover several.", *where)
+        return
+    seen = set()
+    for entry in entries:
+        try:
+            network = allow_from_entry(entry)
+        except InvalidConfig as error:
+            add(error.errors[0]["message"], *where)
+            return
+        if network in seen:
+            add(f"{entry} is listed twice.", *where)
+            return
+        seen.add(network)
+
+
+def allowed(access, ip):
+    """Whether remote access lets an address in."""
+    entries = access.get("allowFrom") or []
+    try:
+        address_value = ipaddress.ip_address(ip)
+    except ValueError:
+        return not entries
+    return not entries or any(address_value in ipaddress.ip_network(entry) for entry in entries)
 
 
 def access_url(access):
@@ -783,6 +835,10 @@ def changes(before, after):
     was, now = access_url(before.get("access", {})), access_url(after.get("access", {}))
     if was != now:
         summary.append({"kind": "changed", "text": f"Remote access: {was or 'off'} → {now or 'off'}"})
+    old_allow, new_allow = before.get("access", {}).get("allowFrom", []), after["access"].get("allowFrom", [])
+    if now and list(old_allow) != list(new_allow):
+        summary.append({"kind": "changed", "text": "Remote access allowed from: "
+                                                   f"{', '.join(old_allow) or 'anywhere'} → {', '.join(new_allow) or 'anywhere'}"})
     for section in SECTIONS:
         old = {entry["id"]: entry for entry in before.get(section, [])}
         new = {entry["id"]: entry for entry in after[section]}

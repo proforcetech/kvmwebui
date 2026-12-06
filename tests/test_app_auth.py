@@ -75,7 +75,7 @@ class AuthAppTests(unittest.TestCase):
 
     def remote_config(self):
         config = example_config()
-        config["access"] = {"mode": "hostname", "hostname": REMOTE, "address": "", "port": 8443}
+        config["access"] = {"mode": "hostname", "hostname": REMOTE, "address": "", "port": 8443, "allowFrom": []}
         return config
 
     def code(self):
@@ -100,7 +100,7 @@ class AuthAppTests(unittest.TestCase):
 
     def test_without_an_account_only_local_requests_work(self):
         self.assertEqual(self.call("GET", "/api/session")[1], {
-            "account": False, "signedIn": True, "stage": None, "remote": False, "accessUrl": None})
+            "account": False, "signedIn": True, "stage": None, "remote": False, "clientAddress": None, "accessUrl": None})
         self.assertEqual(self.call("GET", "/api/config")[0], 200)
         status, body = self.save(self.remote_config())
         self.assertEqual(status, 422)
@@ -145,7 +145,7 @@ class AuthAppTests(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/config", cookie=False)[0], 401)
         self.assertEqual(self.call("GET", "/app.js", cookie=False)[0], 200)  # The sign-in page itself.
         status, session = self.call("GET", "/api/session", cookie=False)
-        self.assertEqual(session, {"account": True, "signedIn": False, "stage": None, "remote": False,
+        self.assertEqual(session, {"account": True, "signedIn": False, "stage": None, "remote": False, "clientAddress": None,
                                    "accessUrl": None})  # No username before signing in.
         self.assertEqual(self.call("POST", "/api/session/end", {})[0], 200)
         self.assertIsNone(self.cookie)
@@ -188,6 +188,38 @@ class AuthAppTests(unittest.TestCase):
         status, body = self.call("POST", "/api/account/delete", {"password": PASSWORD}, host=REMOTE)
         self.assertEqual(status, 422)
         self.assertIn("Turn off remote access first", body["error"])
+
+    def test_an_address_list_that_shuts_you_out_is_refused(self):
+        self.create_account()
+        self.save(self.remote_config())
+        self.sign_in(host=REMOTE)
+        session = self.call("GET", "/api/session", host=REMOTE, forwarded="203.0.113.9")[1]
+        self.assertEqual(session["clientAddress"], "203.0.113.9")
+
+        def put(allow, forwarded="203.0.113.9"):
+            config = self.remote_config()
+            config["access"]["allowFrom"] = allow
+            revision = self.call("GET", "/api/config", host=REMOTE)[1]["revision"]
+            return self.call("PUT", "/api/config", {"revision": revision, "config": config}, host=REMOTE,
+                             forwarded=forwarded)
+
+        status, body = put(["198.51.100.0/24"])
+        self.assertEqual(status, 422)
+        self.assertEqual(body["errors"][0]["field"], "allowFrom")
+        self.assertIn("You're connecting from 203.0.113.9", body["error"])
+        self.assertEqual(put(["198.51.100.0/24", "203.0.113.0/24"])[0], 200)
+        # The SSH tunnel never goes through Caddy, so it can save any list.
+        config = self.remote_config()
+        config["access"]["allowFrom"] = ["198.51.100.0/24"]
+        status, saved = self.save(config)
+        self.assertEqual(status, 200)
+        # Restoring that revision through remote access would shut this browser out too.
+        current = self.call("GET", "/api/config", host=REMOTE)[1]["revision"]
+        self.assertEqual(put([])[0], 200)
+        status, body = self.call("POST", f"/api/revisions/{current}/restore", {"revision": current + 1},
+                                 host=REMOTE, forwarded="203.0.113.9")
+        self.assertEqual(status, 422)
+        self.assertIn("You're connecting from 203.0.113.9", body["error"])
 
     def test_remote_access_lasts_until_off_is_applied(self):
         self.create_account()

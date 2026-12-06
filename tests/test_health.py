@@ -22,8 +22,9 @@ def facts(running=True, libvirt=True):
 
 
 class FakeProbes:
-    def __init__(self, ports=None, neighbor=(MAC, "REACHABLE"), caddy="active"):
+    def __init__(self, ports=None, neighbor=(MAC, "REACHABLE"), caddy="active", admin_open=False):
         self.ports = ports or {}
+        self.admin_open = admin_open
         self.neighbor = neighbor
         self.caddy_state = caddy
         self.calls = []
@@ -48,10 +49,21 @@ class FakeProbes:
 
     def check(self, config, host_facts):
         return health.check(config, host_facts, tcp=self.tcp, http=self.http, certificate=self.certificate,
-                            neighbors=self.neighbors, caddy=self.caddy, clock=lambda: 0)
+                            neighbors=self.neighbors, caddy=self.caddy, caddy_admin=lambda: self.admin_open,
+                            clock=lambda: 0)
 
 
 class CheckTests(unittest.TestCase):
+    def test_an_open_caddy_admin_api_is_reported(self):
+        config = example_config()
+        self.assertNotIn("caddyAdmin", FakeProbes().check(config, facts())["services"])
+        status = FakeProbes(admin_open=True).check(config, facts())
+        self.assertEqual(status["services"]["caddyAdmin"]["status"], "warning")
+        self.assertIn("Rerun install.sh", status["services"]["caddyAdmin"]["message"])
+        # Without websites or remote access, Caddy isn't KVM Edge's business.
+        config["routes"].clear()
+        self.assertNotIn("caddyAdmin", FakeProbes(admin_open=True).check(config, facts())["services"])
+
     def test_healthy_vm_with_services(self):
         probes = FakeProbes(ports={53: "open"})
         status = probes.check(example_config(), facts())

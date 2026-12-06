@@ -474,7 +474,7 @@ class Applier:
         if content is None:
             self.host.remove_file(self.caddy_path)
         else:
-            self.host.write_file(self.caddy_path, content)
+            self.host.write_file(self.caddy_path, content, group="caddy")
         if not installed:
             return
         try:
@@ -484,7 +484,7 @@ class Applier:
             if previous is None:
                 self.host.remove_file(self.caddy_path)
             else:
-                self.host.write_file(self.caddy_path, previous)
+                self.host.write_file(self.caddy_path, previous, group="caddy")
             raise
         self.host.caddy_reload()
 

@@ -24,7 +24,8 @@ import time
 
 from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
-from .model import InvalidConfig, fields, upgrade, validate
+from . import certlog
+from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .renderers import DEFAULT_UI_PORT
 
 
@@ -38,7 +39,9 @@ COMMANDS = {
     "apply": ("revision",),
     "confirm": ("revision",),
     "rollback": (),
+    "certificates": ("names",),
 }
+MAX_NAMES = 40
 
 
 class AgentError(RuntimeError):
@@ -156,6 +159,15 @@ class Agent:
             "lastResult": data["lastResult"],
             "confirmSeconds": self.confirm_seconds,
         }
+
+    def certificates(self, names):
+        """Why Caddy has no certificate for some hostnames, from its log. Only the
+        names asked about are reported, and only hostnames can be asked about."""
+        if not isinstance(names, list) or len(names) > MAX_NAMES:
+            raise AgentError(f"names must be a list of up to {MAX_NAMES} hostnames.")
+        for name in names:
+            hostname(name)  # Raises InvalidConfig for anything else.
+        return {"certificates": certlog.reasons(self.applier.host.caddy_log(), names)}
 
     def plan(self):
         with self.lock:
