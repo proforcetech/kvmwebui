@@ -669,7 +669,7 @@ function scheduleDialog(id) {
       id: existing?.id || null, name: value(dialogFields, "name"), destination: value(dialogFields, "destination"),
       all: checked(dialogFields, "all"), vms: [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value),
       frequency: value(dialogFields, "frequency"), weekday: Number(value(dialogFields, "weekday")),
-      time: value(dialogFields, "time"), keep: number(dialogFields, "keep"),
+      time: value(dialogFields, "time"), keep: number(dialogFields, "keep"), fullEvery: number(dialogFields, "fullEvery"),
     } }),
     done: () => `Saved schedule ${value(dialogFields, "name")}.`,
   });

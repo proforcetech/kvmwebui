@@ -253,6 +253,14 @@ Left for later, then done in 8c to 8f: speed limits, alerts when a backup fails,
 - `restore(..., replace=True)` puts a backup back over the VM it was made from, keeping its UUID, name, and MACs. It refuses a VM that's running, has snapshots, or has a backup or restore waiting, and disks that aren't plain files or that another volume uses as its base image.
 - Each disk the VM has is unpacked beside the file it replaces under a temporary name, on the same filesystem; once the HMAC matches, each takes the old file's place with one rename and its owner and mode. UEFI variables replace the VM's own through a rename, and TPM state is swapped. Disks the backup has that the VM no longer does go into the chosen pool; disks the VM has that the backup doesn't are detached and kept.
 
+### 8f: Incremental backups (done)
+
+- A schedule's `fullEvery` (1 to 60, 1 by default) makes a full backup every so many runs. Each backup in between is libvirt's push-mode `backup-begin` with `<incremental>` naming the checkpoint the one before set, and a new checkpoint (a persistent bitmap in each qcow2 disk), so QEMU copies only the clusters written since. Only the newest checkpoint for each schedule and VM is kept.
+- Its name ends `<schedule>i`, and its index names its `base`. The next backup is a full one when it's time, or when the VM is shut off, has a disk that isn't qcow2, its disks changed, the checkpoint or the base backup is gone, the destination changed, or the passphrase changed.
+- Restoring walks the bases back to the full backup, downloads and checks each in order, and applies each one's disks with `qemu-img rebase -u` onto the disk so far, then `qemu-img commit`. A disk that grew in between is handled. The restore dialog says how many backups it needs.
+- Pruning keeps every backup a kept one builds on; deleting a backup a newer one builds on is refused. Removing a schedule deletes its checkpoints, and replacing a VM from a backup (8e) drops its checkpoints, since the disks no longer hold them.
+- Tested against a fake libvirt writing real sparse qcow2 increments, restored with real qemu-img to identical guest data; not yet against a live QEMU.
+
 ## Phase 9: Docker containers
 
 Built into KVM Edge rather than integrating Portainer or Dockge, or forking one: a second UI would mean a second sign-in and another app holding Docker's root-equivalent socket, and a fork brings another language stack to maintain. The root agent talks to the Docker Engine API on its unix socket with a fixed set of calls, and the UI never gets the socket.
