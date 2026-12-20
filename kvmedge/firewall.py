@@ -20,6 +20,7 @@ from .model import port_range
 
 HOST_TABLE = ("inet", "kvmwebui_host")
 VM_TABLE = ("ip", "kvmwebui")
+VM6_TABLE = ("ip6", "kvmwebui6")
 COMMENT = "kvm-edge:"
 # libvirt names its own NAT networks' bridges virbr0, virbr1, ... Their VMs get DHCP and DNS from the host.
 LIBVIRT_BRIDGES = "virbr*"
@@ -52,31 +53,79 @@ def traffic(protocol, ports):
     return "" if protocol == "any" else l4(protocol, ports) + " "
 
 
-def addresses(field, entries):
-    return f"ip {field} {nft_set(str(ipaddress.ip_network(entry)) for entry in entries)} " if entries else ""
+def of_version(entries, version):
+    return [str(ipaddress.ip_network(entry)) for entry in entries if ipaddress.ip_network(entry).version == version]
 
 
-def in_effect(rule, data):
-    """Why a VM traffic rule does nothing in this configuration, or None when it's in effect."""
+def applies(entries, version):
+    """Whether a rule's addresses leave anything for this IP version: none listed means anywhere."""
+    return not entries or bool(of_version(entries, version))
+
+
+def addresses(field, entries, version=4):
+    """A match on the rule's addresses of one IP version, with a trailing space, or nothing for anywhere."""
+    chosen = of_version(entries, version)
+    return f"{'ip' if version == 4 else 'ip6'} {field} {nft_set(chosen)} " if chosen else ""
+
+
+def rule_versions(rule, data):
+    """The IP versions a VM traffic rule takes effect for, in this configuration."""
     networks = {network["id"]: network for network in data["networks"]}
+    found = set()
     if "guestId" in rule:
         guest = next((item for item in data["guests"] if item["id"] == rule["guestId"]), None)
         network = networks.get(guest["networkId"]) if guest else None
         if network is None or network["type"] not in ("nat", "routed"):
-            return "Only VMs on NAT and routed networks pass through KVM Edge's firewall."
+            return found
+        ipv6 = bool(network.get("subnet6"))
         if rule["direction"] == "in":
-            if network["type"] != "routed":
-                return "VMs on a NAT network are reached through port forwards instead."
-            if network["inbound"] == "open":
-                return f"Network {network['name']} lets every incoming connection in."
-        elif guest["id"] not in data["firewall"]["restrictOutbound"]:
-            return f"{guest['name']} can connect anywhere: its outgoing traffic isn't restricted."
+            closed = network["type"] == "routed" and network["inbound"] == "closed"
+            if closed and applies(rule["addresses"], 4):
+                found.add(4)
+            # IPv6 isn't translated, so on a NAT network too it comes in only as rules allow.
+            if ipv6 and guest.get("ip6") and (closed or network["type"] == "nat") and applies(rule["addresses"], 6):
+                found.add(6)
+        elif guest["id"] in data["firewall"]["restrictOutbound"]:
+            if applies(rule["addresses"], 4):
+                found.add(4)
+            if ipv6 and applies(rule["addresses"], 6):
+                found.add(6)
+        return found
+    pair = [networks.get(rule["fromNetworkId"]), networks.get(rule["toNetworkId"])]
+    if all(network and network["type"] in ("nat", "routed") for network in pair):
+        found.add(4)
+        if all(network.get("subnet6") for network in pair):
+            found.add(6)
+    return found
+
+
+def in_effect(rule, data):
+    """Why a VM traffic rule does nothing in this configuration, or None when it's in effect."""
+    if rule_versions(rule, data):
         return None
-    for key in ("fromNetworkId", "toNetworkId"):
-        network = networks.get(rule[key])
-        if network is None or network["type"] not in ("nat", "routed"):
-            return "Only NAT and routed networks pass through KVM Edge's firewall."
-    return None
+    networks = {network["id"]: network for network in data["networks"]}
+    if "guestId" not in rule:
+        return "Only NAT and routed networks pass through KVM Edge's firewall."
+    guest = next((item for item in data["guests"] if item["id"] == rule["guestId"]), None)
+    network = networks.get(guest["networkId"]) if guest else None
+    if network is None or network["type"] not in ("nat", "routed"):
+        return "Only VMs on NAT and routed networks pass through KVM Edge's firewall."
+    ipv6 = bool(network.get("subnet6"))
+    only6 = bool(rule["addresses"]) and not of_version(rule["addresses"], 4)
+    if rule["direction"] == "out":
+        if guest["id"] not in data["firewall"]["restrictOutbound"]:
+            return f"{guest['name']} can connect anywhere: its outgoing traffic isn't restricted."
+        return f"It lists only IPv6 addresses, and network {network['name']} has no IPv6 subnet."
+    if network["type"] == "nat":
+        if not (ipv6 and guest.get("ip6")):
+            return ("VMs on a NAT network are reached through port forwards, or directly over IPv6 once the "
+                    "network has an IPv6 subnet and the VM an IPv6 address.")
+        return "On a NAT network only IPv6 connections reach VMs directly. List IPv6 addresses, or use a port forward."
+    if network["inbound"] == "open":
+        return f"Network {network['name']} lets every incoming connection in."
+    if only6:
+        return f"It lists only IPv6 addresses, and {guest['name']} has no IPv6 address."
+    return "This rule doesn't match any traffic."
 
 
 def sourced(sources, match, comment):

@@ -23,10 +23,10 @@ def two_networks(kind="isolated"):
     config = example_config()
     config["networks"].append({
         "id": BACKEND_ID, "name": "backend", "type": kind, "inbound": "open", "bridge": "virbr-kvm1",
-        "subnet": "192.168.121.0/24", "gateway": "192.168.121.1", "domain": "backend.internal",
+        "subnet": "192.168.121.0/24", "gateway": "192.168.121.1", "domain": "backend.internal", "subnet6": "",
     })
     config["guests"].append({"id": DB_ID, "networkId": BACKEND_ID, "name": "db", "mac": "52:54:00:00:00:02",
-                             "ip": "192.168.121.10"})
+                             "ip": "192.168.121.10", "ip6": ""})
     return config
 
 

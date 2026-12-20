@@ -19,7 +19,9 @@ from .discovery import parse_domain_xml
 
 LIBVIRT_URI = "qemu:///system"
 NFT_TABLE = ("ip", "kvmwebui")
-NFT_TABLES = (NFT_TABLE, ("inet", "kvmwebui_host"))  # VM traffic, and the host's own ports.
+# VM traffic over IPv4, the host's own ports, and VM traffic over IPv6.
+NFT_TABLES = (NFT_TABLE, ("inet", "kvmwebui_host"), ("ip6", "kvmwebui6"))
+SYSCTL_IPV6 = "/etc/sysctl.d/91-kvm-edge-ipv6.conf"
 # Docker sets the iptables forward policy to drop, and leaves this chain for other
 # software's rules. KVM Edge's rules there carry this comment so it only ever
 # touches its own.
@@ -40,6 +42,10 @@ def parse_network(xml):
     forward = root.find("forward")
     bridge = root.find("bridge")
     ip = next((item for item in root.findall("ip") if item.get("family", "ipv4") == "ipv4"), None)
+    ip6 = next((item for item in root.findall("ip") if item.get("family") == "ipv6"), None)
+    # IPv6 reservations, by hostname, and where the IPv6 <ip> element sits for `net-update --parent-index`.
+    hosts6 = {host.get("name"): host.get("ip") for host in ip6.findall("dhcp/host")} if ip6 is not None else {}
+    index6 = root.findall("ip").index(ip6) if ip6 is not None else None
     prefix = None
     hosts = {}
     if ip is not None:
@@ -67,8 +73,11 @@ def parse_network(xml):
             "prefix": prefix,
             "dhcp": bool(hosts),
             "domain": domain.get("name") if domain is not None else None,
+            "address6": ip6.get("address") if ip6 is not None else None,
         },
         "hosts": hosts,
+        "hosts6": hosts6,
+        "index6": index6,
         "dns": dns,
     }
 
@@ -208,12 +217,14 @@ class Host:
     def set_autostart(self, name):
         self.virsh("net-autostart", name)
 
-    def update_dhcp_host(self, name, operation, xml, live):
-        self.update_network(name, operation, "ip-dhcp-host", xml, live)
+    def update_dhcp_host(self, name, operation, xml, live, parent=None):
+        self.update_network(name, operation, "ip-dhcp-host", xml, live, parent)
 
-    def update_network(self, name, operation, section, xml, live):
-        """Change one part of a network in place: DHCP reservations, DNS hosts, or TXT records."""
-        self.virsh("net-update", name, operation, section, xml, *(["--live"] if live else []), "--config")
+    def update_network(self, name, operation, section, xml, live, parent=None):
+        """Change one part of a network in place: DHCP reservations, DNS hosts, or TXT records.
+        parent picks which <ip> element a reservation belongs to: the IPv6 one isn't the first."""
+        where = ["--parent-index", str(parent)] if parent is not None else []
+        self.virsh("net-update", name, operation, section, xml, *where, *(["--live"] if live else []), "--config")
 
     def running_interfaces(self, network):
         """Interfaces of running VMs attached to a network: [{domain, mac, tap}]."""
@@ -337,3 +348,18 @@ class Host:
 
     def enable_ip_forward(self):
         self.run("sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
+
+    def ip6_forward_enabled(self):
+        return (self.read_file("/proc/sys/net/ipv6/conf/all/forwarding") or "0").strip() == "1"
+
+    def enable_ip6_forward(self, wan):
+        """Forward IPv6, and keep taking router advertisements on the outside interface: a host
+        that forwards ignores them otherwise (accept_ra 1), and loses its own IPv6 default route."""
+        lines = ["# Managed by KVM Edge: VMs' IPv6 subnets are routed through this host."]
+        accept_ra = f"/proc/sys/net/ipv6/conf/{wan}/accept_ra"
+        if (self.read_file(accept_ra) or "").strip() == "1":
+            self.run("sysctl", "-q", "-w", f"net.ipv6.conf.{wan}.accept_ra=2")
+            lines.append(f"net.ipv6.conf.{wan}.accept_ra = 2")
+        self.run("sysctl", "-q", "-w", "net.ipv6.conf.all.forwarding=1")
+        lines.append("net.ipv6.conf.all.forwarding = 1")
+        self.write_file(SYSCTL_IPV6, "\n".join(lines) + "\n")

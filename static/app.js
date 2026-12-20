@@ -2,8 +2,8 @@
 
 import { esc, getJSON, guestById, request, sendJSON, store } from "./api.js";
 import {
-  SERVICES, firstHost, hostListening, intToIp, ipToInt, newId, nextFreeIp, nextFreePort, normalizeDomain,
-  normalizeMac, overlaps, parseCidr, randomMac, toHostname, wwwAlias,
+  SERVICES, firstHost, hostListening, inSubnet6, intToIp, ipToInt, moveIp6, newId, nextFreeIp, nextFreePort, normalizeDomain,
+  normalizeMac, overlaps, parseCidr, randomMac, suggestIp6, toHostname, wwwAlias,
 } from "./net.js";
 import {
   accessPage, behindRouter, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable,
@@ -957,6 +957,7 @@ async function createVm(form) {
   location.hash = `#guests/${uuid}`;
   if (!reserves(network)) return;
   const guest = { id: newId(), networkId: network.id, name: toHostname(name), mac, ip: value(form, "ip") };
+  guest.ip6 = suggestedIp6(network, guest.ip, guest.id);
   try {
     await save(withEntries("guests", [guest]), "");
   } catch (error) {
@@ -1543,7 +1544,7 @@ function withEntries(section, entries, replacing = []) {
   return config;
 }
 
-const NETWORK_KEYS = ["name", "type", "inbound", "bridge", "subnet", "gateway", "domain"];
+const NETWORK_KEYS = ["name", "type", "inbound", "bridge", "subnet", "gateway", "domain", "subnet6"];
 const INGRESS_KEYS = ["wanInterface", "ingressAddress", "publicAddress"];
 const INGRESS_SWITCHES = ["publicAddressAuto", "upnp"];
 
@@ -1598,12 +1599,35 @@ function networkDraft(form) {
   const ingress = formIngress(form);
   const exists = saved.networks.some(item => item.id === network.id);
   const networks = exists ? saved.networks.map(item => item.id === network.id ? network : item) : [...saved.networks, network];
-  const guests = saved.guests.map(guest => {
+  if (!["nat", "routed"].includes(network.type)) network.subnet6 = "";
+  network.subnet6 = (network.subnet6 || "").trim().toLowerCase();
+  let guests = saved.guests.map(guest => {
     const input = form.querySelector(`[name="guest-ip-${guest.id}"]`);
     return input ? { ...guest, ip: input.value.trim() } : guest;
   });
+  guests = withIp6(guests, network);
   const config = { ...saved, network: ingress, networks, guests };
   return { config, section: "networks", ids: [network.id], singles: ["network"], box: form.querySelector(".form-error"), network };
+}
+
+// VMs' IPv6 addresses follow their network's subnet: suggested when it gets one, moved
+// to a new one keeping their last 64 bits, and dropped when it goes.
+function withIp6(guests, network) {
+  const taken = guests.map(guest => guest.ip6);
+  return guests.map(guest => {
+    if (guest.networkId !== network.id) return guest;
+    if (!network.subnet6) return { ...guest, ip6: "" };
+    if (guest.ip6 && inSubnet6(guest.ip6, network.subnet6)) return guest;
+    const ip6 = guest.ip6 ? moveIp6(guest.ip6, network.subnet6) : suggestIp6(network.subnet6, guest.ip, taken);
+    taken.push(ip6);
+    return { ...guest, ip6 };
+  });
+}
+
+// A new VM's IPv6 address on a network, if it has a subnet.
+function suggestedIp6(network, ip, exceptId) {
+  if (!network?.subnet6) return "";
+  return suggestIp6(network.subnet6, ip, store.saved.config.guests.filter(guest => guest.id !== exceptId).map(guest => guest.ip6));
 }
 
 function ingressDraft(form) {
@@ -1636,7 +1660,7 @@ function suggestNetwork(config) {
   const domains = new Set(config.networks.map(network => network.domain));
   return {
     id: newId(), name, type: "nat", inbound: "open", bridge, subnet, gateway: firstHost(subnet),
-    domain: domains.has("internal") ? `${name}.internal` : "internal",
+    domain: domains.has("internal") ? `${name}.internal` : "internal", subnet6: "",
   };
 }
 
@@ -1869,6 +1893,7 @@ function vmDialog(id, networkId = null, prefill = null) {
   const network = guest ? networkOf(guest) : networkById(networkId) || config.networks[0];
   const text = vmNetworkText(network, Boolean(guest));
   const ip = guest?.ip || suggestedIp(network, guestId);
+  const ip6 = guest ? guest.ip6 : suggestedIp6(network, ip, guestId);
   const networkSelect = several() ? selectField({
     scope: "vm", name: "networkId", label: "Network", wide: true, value: network.id,
     options: config.networks.map(item => [item.id, `${item.name} · ${item.subnet}`]),
@@ -1886,23 +1911,29 @@ function vmDialog(id, networkId = null, prefill = null) {
       after: '<button class="button" type="button" data-action="generate-mac">Generate</button>',
       hint: "Find it with <code>virsh domiflist VM</code>, or generate one to use when you create the VM." })}
     ${field({ scope: "vm", name: "ip", label: text.ipLabel, value: ip, placeholder: text.ipPlaceholder, hint: text.ipHint })}
+    ${field({ scope: "vm", name: "ip6", label: "IPv6 address", value: ip6, optional: true, maxlength: 39,
+      placeholder: suggestedIp6(network, ip, guestId) || "2001:db8:1:2::10",
+      hint: "Reserved by hostname: the VM gets it when it asks for an address with its name, as most do. Leave empty for any free one." })}
     <p class="wide dialog-note" data-vm-note>${text.note}</p>`;
   openDialog({
     title: guest ? `Edit ${guest.name}` : "Add a VM",
     body,
-    context: { candidates, vm: { guestId, editing: Boolean(guest), suggested: guest ? null : ip } },
+    context: { candidates, vm: { guestId, editing: Boolean(guest), suggested: guest ? null : ip, suggested6: guest ? null : ip6 } },
     build: () => {
+      const networkId = value(dialogFields, "networkId") || network.id;
       const entry = {
         id: guestId,
-        networkId: value(dialogFields, "networkId") || network.id,
+        networkId,
         name: toHostname(value(dialogFields, "name")),
         mac: normalizeMac(value(dialogFields, "mac")),
         ip: value(dialogFields, "ip"),
+        ip6: networkById(networkId)?.subnet6 ? value(dialogFields, "ip6").trim().toLowerCase() : "",
       };
       return { config: withEntries("guests", [entry], [guestId]), section: "guests", ids: [guestId], box: dialogError, entry };
     },
     message: draft => guest ? `Saved ${draft.entry.name}.` : `Added ${draft.entry.name}. Next, expose a service on it.`,
   });
+  slot(dialogFields, "ip6").hidden = !network.subnet6;
 }
 
 // Choosing another network in the VM dialog: new wording, and a new suggested
@@ -1921,6 +1952,12 @@ function vmNetworkChanged(networkId) {
   if (!input.value.trim() || input.value.trim() === state.suggested) {
     state.suggested = suggestedIp(network, state.guestId);
     input.value = state.suggested;
+  }
+  const input6 = dialogFields.querySelector('[name="ip6"]');
+  slot(dialogFields, "ip6").hidden = !network.subnet6;
+  if (!input6.value.trim() || input6.value.trim() === state.suggested6 || !inSubnet6(input6.value.trim(), network.subnet6)) {
+    state.suggested6 = suggestedIp6(network, input.value.trim(), state.guestId);
+    input6.value = state.suggested6;
   }
   active.validator?.schedule("ip");
 }
