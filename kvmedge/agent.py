@@ -65,7 +65,9 @@ COMMANDS = {
     "vm-snapshot-delete": ("uuid", "name"),
     "vm-create": ("name", "vcpus", "memoryMiB", "firmware", "disk", "install", "network", "mac", "autostart", "start"),
     # Storage. Downloads and uploads run in the background; storage-jobs follows them.
-    "pool-create": ("name",),
+    "pool-create": ("name", "kind", "path", "host", "export"),
+    "pool-start": ("name",),
+    "pool-remove": ("name",),
     "volume-create": ("pool", "name", "sizeGiB", "format"),
     "volume-delete": ("pool", "name"),
     "storage-download": ("pool", "url", "name", "sha256"),
@@ -285,8 +287,14 @@ class Agent:
     def storage_cloud_image(self, image):
         return self.storage.cloud_image(image)
 
-    def pool_create(self, name):
-        return self.storage.pool_create(name)
+    def pool_create(self, name, kind, path, host, export):
+        return self.storage.pool_create(name, kind, path, host, export)
+
+    def pool_start(self, name):
+        return self.storage.pool_start(name)
+
+    def pool_remove(self, name):
+        return self.storage.pool_remove(name)
 
     def volume_create(self, pool, name, sizeGiB, format):
         return self.storage.volume_create(pool, name, sizeGiB, format)

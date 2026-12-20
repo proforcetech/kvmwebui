@@ -70,6 +70,8 @@ def parse_pool(text):
         "name": root.findtext("name") or "",
         "type": root.get("type"),
         "path": root.findtext("target/path"),
+        "sourceHost": root.find("source/host").get("name") if root.find("source/host") is not None else None,
+        "sourcePath": root.find("source/dir").get("path") if root.find("source/dir") is not None else None,
         "capacity": to_bytes(root.find("capacity")),
         "allocation": to_bytes(root.find("allocation")),
         "available": to_bytes(root.find("available")),

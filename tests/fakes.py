@@ -245,6 +245,13 @@ class FakeLibvirt:
         self.volumes[path] = {"pool": pool, "name": path.rsplit("/", 1)[-1], "backing": backing, "format": format,
                               "capacity": capacity}
 
+    @staticmethod
+    def pool_source(pool):
+        if "source" not in pool:
+            return ""
+        host, path, kind = pool["source"]
+        return f"<source><host name='{host}'/><dir path='{path}'/><format type='{kind}'/></source>"
+
     def volume(self, pool, name):
         return next((path for path, v in self.volumes.items() if v["pool"] == pool and v["name"] == name), None)
 
@@ -305,9 +312,20 @@ class FakeLibvirt:
                 return Result(1, stderr="error: failed to get pool")
             return Result(0, f"<pool type='{pool['type']}'><name>{plain[0]}</name><capacity unit='bytes'>{100 * 2 ** 30}"
                              f"</capacity><allocation unit='bytes'>{30 * 2 ** 30}</allocation><available unit='bytes'>"
-                             f"{70 * 2 ** 30}</available><target><path>{pool['path']}</path></target></pool>")
+                             f"{70 * 2 ** 30}</available>{self.pool_source(pool)}<target><path>{pool['path']}</path></target></pool>")
         if name == "pool-define-as":
-            self.pools[plain[0]] = {"path": plain[2], "type": plain[1], "active": False, "autostart": False}
+            option = lambda flag: rest[rest.index(flag) + 1] if flag in rest else None  # noqa: E731
+            self.pools[plain[0]] = {"path": option("--target"), "type": plain[1], "active": False, "autostart": False}
+            if plain[1] == "netfs":
+                self.pools[plain[0]]["source"] = (option("--source-host"), option("--source-path"), option("--source-format"))
+            return Result(0)
+        if name == "pool-destroy":
+            self.pools[plain[0]]["active"] = False
+            return Result(0)
+        if name == "pool-undefine":
+            if self.pools.get(plain[0], {}).get("active"):
+                return Result(1, stderr="error: pool is still active")
+            self.pools.pop(plain[0], None)
             return Result(0)
         if name == "pool-build":
             return Result(0)

@@ -68,7 +68,9 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "snapshot-delete": ("vm-snapshot-delete", {"name": None}),
 }
 STORAGE_ACTIONS = {
-    "/api/storage/pools": ("pool-create", {"name": None}),
+    "/api/storage/pools": ("pool-create", {"name": None, "kind": "standard", "path": "", "host": "", "export": ""}),
+    "/api/storage/pools/start": ("pool-start", {"name": None}),
+    "/api/storage/pools/remove": ("pool-remove", {"name": None}),
     "/api/storage/volumes": ("volume-create", {"pool": None, "name": None, "sizeGiB": None, "format": "qcow2"}),
     "/api/storage/volumes/delete": ("volume-delete", {"pool": None, "name": None}),
     "/api/storage/download": ("storage-download", {"pool": None, "url": None, "name": None, "sha256": None}),
