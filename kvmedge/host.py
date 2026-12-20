@@ -19,6 +19,7 @@ from .discovery import parse_domain_xml
 
 LIBVIRT_URI = "qemu:///system"
 NFT_TABLE = ("ip", "kvmwebui")
+NFT_TABLES = (NFT_TABLE, ("inet", "kvmwebui_host"))  # VM traffic, and the host's own ports.
 # Docker sets the iptables forward policy to drop, and leaves this chain for other
 # software's rules. KVM Edge's rules there carry this comment so it only ever
 # touches its own.
@@ -249,12 +250,20 @@ class Host:
     def nft_load(self, path):
         self.run("nft", "-f", str(path))
 
-    def nft_table_exists(self):
-        return self.run("nft", "list", "table", *NFT_TABLE, check=False).returncode == 0
+    def nft_table_exists(self, tables=None):
+        """Whether all of these tables are loaded; without a list, whether any of KVM Edge's is."""
+        exists = lambda table: self.run("nft", "list", "table", *table, check=False).returncode == 0  # noqa: E731
+        return all(map(exists, tables)) if tables else any(map(exists, NFT_TABLES))
 
     def nft_delete_table(self):
-        if self.nft_table_exists():
-            self.run("nft", "delete", "table", *NFT_TABLE)
+        for table in NFT_TABLES:
+            if self.nft_table_exists([table]):
+                self.run("nft", "delete", "table", *table)
+
+    def nft_counters(self):
+        """The host firewall's rules as JSON, for their counters, or None when it isn't loaded."""
+        result = self.run("nft", "-j", "list", "table", *NFT_TABLES[1], check=False)
+        return result.stdout if result.returncode == 0 else None
 
     def forward_drop_chains(self):
         """Base chains in other tables that drop forwarded traffic by default, as (family, table, chain)."""
@@ -267,7 +276,7 @@ class Host:
             return []
         return [(chain["family"], chain["table"], chain["name"]) for chain in (item.get("chain") for item in items)
                 if chain and chain.get("hook") == "forward" and chain.get("policy") == "drop"
-                and (chain.get("family"), chain.get("table")) != NFT_TABLE]
+                and (chain.get("family"), chain.get("table")) not in NFT_TABLES]
 
     # ---------- Docker's firewall
 

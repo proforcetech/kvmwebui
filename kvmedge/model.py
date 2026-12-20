@@ -59,23 +59,31 @@ def default_network(name="kvm-edge", **values):
 ACCESS_MODES = ("off", "hostname", "address")
 ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443, "allowFrom": []}
 MAX_ALLOW_FROM = 32
+# The host's own firewall: off until turned on, then only what rules allow gets in.
+FIREWALL_DEFAULTS = {"hostInput": False}
+HOST_RULE_PROTOCOLS = ("tcp", "udp", "both")
+MAX_HOST_RULES = 64
+MAX_RULE_SOURCES = 32
 DEFAULT_STATE = {
     "network": INGRESS_DEFAULTS,
     "networks": [default_network()],
     "access": ACCESS_DEFAULTS,
+    "firewall": FIREWALL_DEFAULTS,
     "guests": [],
     "forwards": [],
     "routes": [],
     "dnsRecords": [],
+    "hostRules": [],
 }
-SECTIONS = ("networks", "guests", "forwards", "routes", "dnsRecords")
-TOP_LEVEL = ("network", "access", *SECTIONS)
+SECTIONS = ("networks", "guests", "forwards", "routes", "dnsRecords", "hostRules")
+TOP_LEVEL = ("network", "access", "firewall", *SECTIONS)
 RECORD_FIELDS = {
     "networks": ("id", *NETWORK_DEFAULTS),
     "guests": ("id", "networkId", "name", "mac", "ip"),
     "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort"),
     "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth"),
     "dnsRecords": ("id", "networkId", "type", "name", "value"),
+    "hostRules": ("id", "name", "protocol", "ports", "from"),
 }
 # Extra names libvirt's DNS server answers inside the network. An alias answers
 # with the address of a VM or A record, so it follows that address as it changes.
@@ -217,6 +225,8 @@ def upgrade(config):
     if isinstance(config["access"], dict):
         config["access"].setdefault("allowFrom", [])
     config.setdefault("dnsRecords", [])
+    config.setdefault("firewall", dict(FIREWALL_DEFAULTS))
+    config.setdefault("hostRules", [])
     if isinstance(config.get("routes"), list):
         for route in config["routes"]:
             if isinstance(route, dict):
@@ -306,6 +316,7 @@ def validate(data):
     fields(data, *TOP_LEVEL)
     ingress_settings = fields(data["network"], *INGRESS_DEFAULTS, section="network")
     access = fields(data["access"], *ACCESS_DEFAULTS, section="access")
+    firewall = fields(data["firewall"], *FIREWALL_DEFAULTS, section="firewall")
     for section in SECTIONS:
         records(data, section)
     if len(data["networks"]) > MAX_NETWORKS:
@@ -436,6 +447,7 @@ def validate(data):
 
     validate_records(data, networks, record_id, claim, problems)
     validate_access(access, data, problems)
+    validate_host_rules(firewall, data, record_id, claim, problems)
 
     # Names only need to be unique within a network, which is worth saying once there are several.
     here = " on this network" if len(networks) > 1 else ""
@@ -448,6 +460,7 @@ def validate(data):
         "record": f"Another record{here} already has this name.",
         "txt": f"Another TXT record{here} already has this name.",
         "network": "Another network already has this name.",
+        "host-rule": "Another rule already allows this.",
         "bridge": "Another network already uses this bridge.",
         "local-domain": "Another network already uses this domain. Give each network its own, such as "
                         "lab.internal.",
@@ -672,6 +685,72 @@ def validate_access(access, data, problems):
     validate_allow_from(access["allowFrom"], problems.add, at("allowFrom"))
 
 
+def port_range(text):
+    """A rule's ports, "22" or "60000-61000", as (first, last), or raise InvalidConfig."""
+    found = re.fullmatch(r"([0-9]{1,5})(?:-([0-9]{1,5}))?", text, re.ASCII) if isinstance(text, str) else None
+    if not found:
+        raise InvalidConfig("Enter a port, such as 22, or a range, such as 60000-61000.")
+    first, last = int(found.group(1)), int(found.group(2) or found.group(1))
+    if not (1 <= first <= 65535 and 1 <= last <= 65535):
+        raise InvalidConfig("Ports go from 1 to 65535.")
+    if last < first:
+        raise InvalidConfig(f"Put the lower port first: {last}-{first}.")
+    if last == first and found.group(2):
+        raise InvalidConfig(f"That's one port. Enter {first}.")
+    return first, last
+
+
+def source_entry(text):
+    """An IPv4 or IPv6 address or subnet a rule allows, or raise InvalidConfig."""
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9A-Fa-f.:/]{2,43}", text, re.ASCII):
+        raise InvalidConfig("Enter addresses or subnets, such as 203.0.113.7, 198.51.100.0/24, or 2001:db8::/48.")
+    try:
+        network = ipaddress.ip_network(text)
+    except ValueError as error:
+        try:
+            loose = ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            raise InvalidConfig(f"{text} isn't an address or subnet.") from error
+        raise InvalidConfig(f"{text} isn't the start of a subnet. Use {loose}.") from error
+    if network.prefixlen == 0:
+        raise InvalidConfig(f"{text} is every address. Leave the list empty to allow any address.")
+    return network
+
+
+def validate_host_rules(firewall, data, record_id, claim, problems):
+    if type(firewall["hostInput"]) is not bool:
+        problems.add("Choose on or off.", "firewall", None, "hostInput")
+    if len(data["hostRules"]) > MAX_HOST_RULES:
+        problems.add(f"Keep to {MAX_HOST_RULES} firewall rules. A range or a subnet covers several.", "hostRules")
+        return
+    for rule in data["hostRules"]:
+        hid = record_id("hostRules", rule)
+        where = lambda field: ("hostRules", hid, field)  # noqa: E731
+        if not isinstance(rule["name"], str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{0,64}", rule["name"]):
+            problems.add("Name the rule in up to 64 characters.", *where("name"))
+        protocol = problems.check(where("protocol"), choice, rule["protocol"], HOST_RULE_PROTOCOLS, "protocol")
+        ports = problems.check(where("ports"), port_range, rule["ports"])
+        sources = rule["from"]
+        if not isinstance(sources, list) or len(sources) > MAX_RULE_SOURCES:
+            problems.add(f"List up to {MAX_RULE_SOURCES} addresses or subnets.", *where("from"))
+            continue
+        seen = set()
+        for entry in sources:
+            try:
+                network = source_entry(entry)
+            except InvalidConfig as error:
+                problems.add(error.errors[0]["message"], *where("from"))
+                seen = None
+                break
+            if network in seen:
+                problems.add(f"{entry} is listed twice.", *where("from"))
+                seen = None
+                break
+            seen.add(network)
+        if protocol and ports and seen is not None:
+            claim("host-rule", (protocol, ports, frozenset(seen)), where("ports"))
+
+
 def allow_from_entry(text):
     """An address or subnet remote access may come from, or raise InvalidConfig."""
     if not isinstance(text, str) or not re.fullmatch(r"[0-9./]{7,18}", text, re.ASCII):
@@ -772,6 +851,11 @@ def describe(section, entry, config):
     if section == "forwards":
         return (f"{entry['protocol'].upper()} {entry['externalPort']} → "
                 f"{guest_label(config, entry['guestId'])}:{entry['targetPort']}")
+    if section == "hostRules":
+        protocol = {"both": "TCP and UDP"}.get(entry["protocol"], entry["protocol"].upper())
+        ports = f"{'ports' if '-' in entry['ports'] else 'port'} {entry['ports']}"
+        text = f"Firewall: allow {protocol} {ports} from {', '.join(entry['from']) or 'anywhere'}"
+        return f"{text} ({entry['name']})" if entry["name"] else text
     if section == "dnsRecords":
         network = network_of(config, entry["networkId"]) or {}
         domain = network.get("domain", "")
@@ -839,6 +923,11 @@ def changes(before, after):
     if now and list(old_allow) != list(new_allow):
         summary.append({"kind": "changed", "text": "Remote access allowed from: "
                                                    f"{', '.join(old_allow) or 'anywhere'} → {', '.join(new_allow) or 'anywhere'}"})
+    was_on = before.get("firewall", {}).get("hostInput", False)
+    now_on = after.get("firewall", {}).get("hostInput", False)
+    if was_on != now_on:
+        summary.append({"kind": "changed", "text": "Host firewall: "
+                                                   f"{'on' if was_on else 'off'} → {'on' if now_on else 'off'}"})
     for section in SECTIONS:
         old = {entry["id"]: entry for entry in before.get(section, [])}
         new = {entry["id"]: entry for entry in after[section]}

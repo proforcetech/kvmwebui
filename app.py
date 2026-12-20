@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, discovery, dns, health, qr, snapshots, storage, vms, websocket
+from kvmedge import agent as agent_protocol, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
 from kvmedge.tickets import Busy, Tickets
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
@@ -329,6 +329,37 @@ def default_gateway():
         return None
 
 
+def ssh_sessions():
+    """sshd's ports, and the addresses SSH sessions to them come from now."""
+    ports = firewall.ssh_ports()
+    return ports, firewall.established_peers(discovery.run("ss", "-H", "-tn", "state", "established"), ports)
+
+
+def firewall_lockout(payload, sessions=None):
+    """Why saving a configuration would cut off SSH to this host, or None. Problems
+    with the configuration itself are left for validation to report."""
+    try:
+        config = payload["config"]
+        if not config["firewall"]["hostInput"]:
+            return None
+        ports, peers = (sessions or ssh_sessions)()
+        return firewall.lockout(config, ports, peers)
+    except (KeyError, TypeError, ValueError, AttributeError, InvalidConfig):
+        return None
+
+
+def firewall_state(agent):
+    """What the Firewall page shows beside the configuration: SSH, and each rule's counter."""
+    ports, peers = ssh_sessions()
+    state = {"sshPorts": ports, "sshClients": peers, "loaded": False, "counters": {}, "countersError": None}
+    try:
+        reply = agent.call("firewall-counters")
+        state.update(loaded=reply["loaded"], counters=reply["counters"])
+    except (AgentUnavailable, AgentRefused) as error:
+        state["countersError"] = str(error)
+    return state
+
+
 def setup(server, state_dir, agent_socket):
     server.store = Store(state_dir)
     server.agent = AgentClient(agent_socket)
@@ -515,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if path == "/api/dns/public":
                 return self.send_json(HTTPStatus.OK, self.public_dns_state(refresh="refresh" in query))
+            if path == "/api/firewall":
+                return self.send_json(HTTPStatus.OK, firewall_state(self.server.agent))
             if path == "/api/router":
                 return self.send_json(HTTPStatus.OK, self.server.watcher.state())
             if path == "/api/status":
@@ -649,6 +682,10 @@ class Handler(BaseHTTPRequestHandler):
         if message:
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message, "errors": [
                 {"section": "access", "id": None, "field": "allowFrom", "message": message}]})
+        message = firewall_lockout(payload)
+        if message:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message, "errors": [
+                {"section": "firewall", "id": None, "field": "hostInput", "message": message}]})
         def update():
             if isinstance(payload, dict):
                 with_hashed_passwords(payload.get("config"), self.server.hash_password)
@@ -711,7 +748,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict) or "revision" not in payload:
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the current revision."})
             try:
-                message = self.lockout({"config": self.server.store.revision(int(restore.group(1)))["config"]})
+                old = {"config": self.server.store.revision(int(restore.group(1)))["config"]}
+                message = self.lockout(old) or firewall_lockout({"config": upgrade(old["config"])})
             except (UnknownRevision, OSError, ValueError):
                 message = None  # Saving reports these.
             if message:

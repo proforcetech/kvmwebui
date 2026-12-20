@@ -186,11 +186,17 @@ Cockpit-style management of the host's VMs, decided 2026-12-19. Every change goe
   - Deleting a VM is refused while it has external snapshots, which would otherwise leave their files behind.
   - The UI: a Snapshots panel on each VM's page (`GET /api/vms/<uuid>/snapshots`, read with `virsh -r`), with dialogs to take, revert to, and delete snapshots.
 
-## Phase 7: Firewall rules (planned)
+## Phase 7: Firewall rules
 
-KVM Edge's nftables table today only filters traffic in and out of its own bridges. Phase 7, decided 2026-12-19, adds rules for the host and for VMs:
+KVM Edge's nftables table used to filter only traffic in and out of its own bridges. Phase 7, decided 2026-12-19, adds rules for the host and for VMs. Firewall changes are confirmed or rolled back like every apply, and every rule shows its packet counter, so it's clear which rules match traffic.
 
-- **The host's own ports.** An opt-in input chain that drops new connections to the host except the ports allowed, each from anywhere or from listed addresses and subnets. Replies, loopback, and what KVM Edge itself needs (DHCP and DNS from its bridges, Caddy's ports while websites or remote access exist) are always allowed. Other firewalls (ufw, firewalld, Docker) keep working: a packet any table drops stays dropped.
-- **VM traffic.** Sources allowed for each port forward, inbound rules per VM on routed networks, blocking or limiting a VM's outbound traffic, and allowed traffic between two of KVM Edge's networks.
-- **Lockout protection.** Firewall changes are confirmed or rolled back like every apply, and a save that would block SSH, or the UI, from the address you're connecting from is refused.
-- Every rule shows its packet counter, so it's clear which rules match traffic.
+### 7a: The host's own ports (done)
+
+- An opt-in input chain in its own table, `inet kvmwebui_host`, so it covers IPv4 and IPv6. It drops new connections to the host except the ports allowed, each from anywhere or from listed addresses and subnets. Replies, loopback, ICMP, the host's own DHCP replies, DHCP and DNS from VMs on KVM Edge's and libvirt's NAT, routed, and isolated bridges, and Caddy's ports while websites or remote access exist are always allowed. Other firewalls (ufw, firewalld, Docker) keep working: a packet any table drops stays dropped.
+- The configuration gains `firewall.hostInput` and a `hostRules` section (name, TCP, UDP or both, a port or range, and sources). Every rule carries the comment `kvm-edge:<id>`, and the agent's `firewall-counters` command reads the counters with `nft -j`.
+- **Lockout protection.** The UI refuses to save, or restore, a configuration whose host firewall would block SSH (the ports in `sshd_config`) from an address with an SSH session open now (`ss`), or that allows SSH from nowhere when no session is open.
+- The UI: a Firewall page with the on/off switch (turning it on offers an SSH rule), what's always allowed, the rules with packet counters refreshed every 5 seconds, and the services listening on the host, each with what the firewall does with it and an **Allow** button.
+
+### 7b: VM traffic (planned)
+
+- Sources allowed for each port forward, inbound rules per VM on routed networks, blocking or limiting a VM's outbound traffic, and allowed traffic between two of KVM Edge's networks.

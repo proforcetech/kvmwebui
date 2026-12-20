@@ -13,6 +13,7 @@ import {
 } from "./views.js";
 import { deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
+import { firewallPage, hostFirewallOn, packets, portRange, ruleBody, sshAllowed, sshPorts, turnOnBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import {
   downloadBody, isoVolumes, runningJobs, spareVolumes, storagePage, uploadBody, volumeBody,
@@ -83,6 +84,9 @@ let vmTimer = null;
 let loadingVms = false;
 let renderedVms = null;  // the VM list's shape when the page was last drawn
 let activeConsole = null;  // the console being shown, kept across redraws of its page
+let firewallTimer = null;
+let loadingFirewall = false;
+const FIREWALL_EVERY = 5000;
 const loadingSnapshots = new Set();
 
 async function refreshVms(force = false) {
@@ -519,6 +523,93 @@ function diskResizeDialog(uuid, target) {
         Cloud images do that themselves at their next boot.</p>`,
     request: () => ["disk-resize", { target, sizeGiB: number(dialogFields, "size") }],
     done: () => "",
+  });
+}
+
+// ---------- the host firewall
+
+// SSH sessions and rule counters, read again every few seconds while the Firewall page is open.
+async function refreshFirewall() {
+  if (loadingFirewall) return;
+  loadingFirewall = true;
+  clearTimeout(firewallTimer);
+  const first = !store.firewall;
+  try {
+    store.firewall = await getJSON("/api/firewall");
+  } catch {
+    // Keep the last reading.
+  } finally {
+    loadingFirewall = false;
+  }
+  if (currentPage() === "firewall") {
+    if (first && safeToRender() && !dialog.open) render();
+    for (const element of view.querySelectorAll("[data-counter]")) {
+      const shown = packets(element.dataset.counter);
+      if (element.textContent !== shown) element.textContent = shown;
+    }
+  }
+  firewallTimer = currentPage() === "firewall" && !document.hidden ? setTimeout(refreshFirewall, FIREWALL_EVERY) : null;
+}
+
+function firewallToggle(on) {
+  const config = structuredClone(store.saved.config);
+  if (on !== "true") {
+    config.firewall.hostInput = false;
+    confirmDialog({
+      title: "Turn the host firewall off?",
+      body: `<p class="wide">Once you apply it, every port a service on this host listens on can be reached again, unless another
+        firewall stops it. Your rules stay, ready for when you turn it back on.</p>`,
+      submitLabel: "Turn off", config, message: "Turned the host firewall off.",
+    });
+    return;
+  }
+  openDialog({
+    title: "Turn the host firewall on", submitLabel: "Turn on", body: turnOnBody(config),
+    submit: () => {
+      const next = structuredClone(store.saved.config);
+      next.firewall.hostInput = true;
+      if (checked(dialogFields, "addSsh")) {
+        next.hostRules.unshift({ id: newId(), name: "SSH", protocol: "tcp", ports: String(sshPorts()[0]), from: [] });
+      }
+      return submitDraft(dialogFields, { config: next, section: "firewall", ids: [], box: dialogError },
+        "Turned the host firewall on.");
+    },
+  });
+}
+
+function firewallRuleDialog({ id = null, protocol = null, port = null }) {
+  const existing = id ? store.saved.config.hostRules.find(rule => rule.id === id) : null;
+  if (id && !existing) return;
+  const ruleId = id || newId();
+  const start = existing || { name: "", protocol: protocol || "tcp", ports: port ? String(port) : "", from: [] };
+  const build = () => {
+    const rule = {
+      id: ruleId, name: value(dialogFields, "name").trim(), protocol: value(dialogFields, "protocol"),
+      ports: value(dialogFields, "ports").trim(), from: value(dialogFields, "from").split(/[\s,]+/).filter(Boolean),
+    };
+    return { config: withEntries("hostRules", [rule], [ruleId]), section: "hostRules", ids: [ruleId], box: dialogError, rule };
+  };
+  openDialog({
+    title: existing ? "Edit firewall rule" : "Add a firewall rule", submitLabel: existing ? "Save rule" : "Add rule",
+    body: ruleBody(start, field, selectField), build, context: { freeText: true },
+    message: draft => `${existing ? "Saved" : "Added"} the rule for ${draft.rule.protocol === "both" ? "TCP and UDP"
+      : draft.rule.protocol.toUpperCase()} ${draft.rule.ports}.`,
+  });
+}
+
+function firewallRuleRemove(id) {
+  const config = structuredClone(store.saved.config);
+  const rule = config.hostRules.find(item => item.id === id);
+  if (!rule) return;
+  config.hostRules = config.hostRules.filter(item => item.id !== id);
+  const ssh = sshPorts().some(port => portRange(rule.ports)[0] <= port && port <= portRange(rule.ports)[1]);
+  confirmDialog({
+    title: `Remove the rule for ${rule.name || `port ${rule.ports}`}?`,
+    body: `<p class="wide">${hostFirewallOn(config) ? "Once you apply it, new connections to" : "The firewall will no longer let in"}
+      ${rule.protocol === "both" ? "TCP and UDP" : esc(rule.protocol.toUpperCase())} ${esc(rule.ports)} from
+      ${rule.from.length ? esc(rule.from.join(", ")) : "anywhere"}${hostFirewallOn(config) ? " are dropped" : ""}.
+      ${ssh && hostFirewallOn(config) && !sshAllowed(config) ? "<strong>This is the rule that lets SSH in.</strong> KVM Edge won't save it if that cuts off an SSH session." : ""}</p>`,
+    submitLabel: "Remove", config, message: "Removed the firewall rule.",
   });
 }
 
@@ -1150,7 +1241,7 @@ function render() {
     overview: setup ? setupPage : overview,
     guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
       : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
-    access: accessPage, deploy: deployPage, storage: storagePage,
+    access: accessPage, deploy: deployPage, storage: storagePage, firewall: firewallPage,
   };
   // A console stays connected while its page redraws, so only its heading is redrawn.
   const consoleVm = onConsole && vmByUuid(machine);
@@ -1183,6 +1274,7 @@ function render() {
     syncRouterFields(form);
     pageValidator.run();
   }
+  if (page === "firewall" && !firewallTimer && !loadingFirewall) refreshFirewall();
   if (page === "deploy" && store.revisions === null && !loadingRevisions) loadRevisions();
   if (page === "deploy" && agentReady() && store.saved.revision && !store.deploy.plan && !store.deploy.planError
       && !store.deploy.pending && !loadingPlan) {
@@ -2392,6 +2484,9 @@ const actions = {
   "vm-delete": ({ uuid }) => vmDeleteDialog(uuid),
   "vm-reserve": ({ uuid, mac }) => reserveVm(uuid, mac),
   "vm-disk-add": ({ uuid }) => diskAddDialog(uuid),
+  "fw-toggle": ({ on }) => firewallToggle(on),
+  "fw-rule": ({ id, protocol, port }) => firewallRuleDialog({ id, protocol, port }),
+  "fw-rule-remove": ({ id }) => firewallRuleRemove(id),
   "snapshot-create": ({ uuid }) => snapshotCreateDialog(uuid),
   "snapshot-revert": ({ uuid, name }) => snapshotRevertDialog(uuid, name),
   "snapshot-delete": ({ uuid, name }) => snapshotDeleteDialog(uuid, name),
@@ -2586,7 +2681,9 @@ dialogFields.addEventListener("change", event => {
     dialogFields.querySelector("[data-new]").hidden = event.target.value !== "new";
   }
   const input = event.target;
-  const tidy = active?.context?.record ? {} : { name: toHostname, mac: normalizeMac, domain: normalizeDomain };
+  // Names in DNS record and firewall rule dialogs are free text, not hostnames.
+  const tidy = active?.context?.record || active?.context?.freeText ? {}
+    : { name: toHostname, mac: normalizeMac, domain: normalizeDomain };
   if (tidy[input.name] && input.value.trim()) input.value = tidy[input.name](input.value);
   if (active?.context?.record && input.name === "type") recordType(input.value);
   if (active?.context?.vm && input.name === "networkId") vmNetworkChanged(input.value);

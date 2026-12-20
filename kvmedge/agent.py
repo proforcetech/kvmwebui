@@ -25,7 +25,7 @@ from xml.etree import ElementTree as ET
 
 from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
-from . import certlog
+from . import certlog, firewall
 from .console import Consoles
 from .snapshots import Snapshots
 from .machines import Machines, VmError
@@ -46,6 +46,7 @@ COMMANDS = {
     "confirm": ("revision",),
     "rollback": (),
     "certificates": ("names",),
+    "firewall-counters": (),
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
@@ -204,6 +205,11 @@ class Agent:
             "lastResult": data["lastResult"],
             "confirmSeconds": self.confirm_seconds,
         }
+
+    def firewall_counters(self):
+        """Packets each host firewall rule has matched since it was loaded."""
+        listing = self.applier.host.nft_counters()
+        return {"loaded": listing is not None, "counters": firewall.counters(listing)}
 
     def certificates(self, names):
         """Why Caddy has no certificate for some hostnames, from its log. Only the

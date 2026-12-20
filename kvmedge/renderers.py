@@ -3,6 +3,7 @@
 import ipaddress
 from xml.etree import ElementTree as ET
 
+from .firewall import host_table
 from .model import internal_dns, network_uuid, validate, www_alias
 
 
@@ -65,6 +66,11 @@ def firewalled(data):
 
 
 def nftables(data):
+    """The whole firewall file: VM traffic, then the host's own ports."""
+    return network_table(data) + host_table(data)
+
+
+def network_table(data):
     # Every rule counts its packets, so `nft list table ip kvmwebui` shows where traffic stops.
     networks = firewalled(data)
     if not networks:

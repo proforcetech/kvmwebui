@@ -7,10 +7,12 @@ rollback is just converging the host back to a snapshot taken before applying.
 
 from dataclasses import asdict, dataclass, field
 import ipaddress
+import re
 from typing import Callable
 
 from .host import dns_host_element, dns_txt_element, host_element, parse_network
 from .model import TYPE_LABELS, network_uuid
+from .firewall import HOST_TABLE, host_on, host_table
 from .renderers import DEFAULT_UI_PORT, FIREWALL, PROXY, firewalled, render
 
 
@@ -56,6 +58,7 @@ class Desired:
     inbound: dict = field(default_factory=dict)     # routed network name -> inbound
     upstream_routes: list = field(default_factory=list)
     remote_access: bool = False
+    host_rules: int | None = None  # None: the host firewall is off.
     # Matches for KVM Edge's accept rules in Docker's DOCKER-USER chain, if Docker is there.
     docker_rules: list = field(default_factory=list)
 
@@ -72,8 +75,8 @@ class Desired:
         return cls(
             networks=[{"name": network["name"], "xml": render(config, f"{network['name']}.xml"), "active": True}
                       for network in networks],
-            # NAT and routed networks need KVM Edge's firewall table; without any, it's removed.
-            firewall=render(config, FIREWALL) if firewalled(config) else None,
+            # NAT and routed networks and the host firewall need KVM Edge's tables; without them, they're removed.
+            firewall=render(config, FIREWALL) if firewalled(config) or host_on(config) else None,
             proxy=render(config, PROXY, ui_port),
             forwards=len(config["forwards"]),
             routes=len(config["routes"]),
@@ -81,6 +84,7 @@ class Desired:
             inbound={network["name"]: network["inbound"] for network in networks if network["type"] == "routed"},
             upstream_routes=[f"{network['subnet']} via {via}" for network in networks if network["type"] == "routed"],
             remote_access=config["access"]["mode"] != "off",
+            host_rules=len(config["hostRules"]) if host_on(config) else None,
             docker_rules=docker_rules(config),
         )
 
@@ -158,8 +162,12 @@ def network_summary(shape, kind=""):
 
 
 def firewall_summary(desired):
+    host = (f"the host firewall ({plural(desired.host_rules, 'rule')} for this host's ports)"
+            if desired.host_rules is not None else None)
     forwards = plural(desired.forwards, "port forward") if desired.forwards else "no port forwards"
     handled = [(name, kind) for name, kind in desired.kinds.items() if kind in ("nat", "routed")]
+    if not handled and host:
+        return f"Load firewall rules: {host}"
     if not handled:
         return "Load KVM Edge's previous firewall rules"
     parts = []
@@ -172,7 +180,7 @@ def firewall_summary(desired):
                        else "only replies and port forwards let in")
             parts.append(f"routing for {subject} ({inbound})")
     joined = f"{', '.join(parts)}," if len(parts) > 1 else parts[0]
-    return f"Load firewall rules: {joined} and {forwards}"
+    return f"Load firewall rules: {joined} and {forwards}" + (f", and {host}" if host else "")
 
 
 class Applier:
@@ -199,9 +207,13 @@ class Applier:
         networks = [{"name": name, "xml": state["xml"], "active": state["active"]} for name, state in owned.items()]
         networks += [{"name": item["name"], "xml": None, "active": False}
                      for item in desired.networks if item["name"] not in owned]
+        firewall = self.host.read_file(self.nft_path)
+        if firewall is not None and HOST_TABLE[1] not in firewall:
+            # A file from before the host firewall existed: going back to it turns the host firewall off.
+            firewall += host_table({})
         return Desired(
             networks=networks,
-            firewall=self.host.read_file(self.nft_path),
+            firewall=firewall,
             proxy=self.host.read_file(self.caddy_path),
             docker_rules=self.host.docker_rules(),
         )
@@ -210,7 +222,9 @@ class Applier:
 
     def plan(self, desired):
         steps, blockers, notes = [], [], []
-        if desired.firewall is not None and not self.host.ip_forward_enabled():
+        # NAT and routed networks forward; the host firewall alone doesn't. A snapshot has no kinds: keep as before.
+        forwards = not desired.kinds or any(kind in ("nat", "routed") for kind in desired.kinds.values())
+        if desired.firewall is not None and forwards and not self.host.ip_forward_enabled():
             steps.append(Step("system", "Turn on IPv4 forwarding", self.host.enable_ip_forward))
         self.plan_firewall(desired, steps, blockers)
         self.plan_docker(desired, steps, notes)
@@ -225,12 +239,14 @@ class Applier:
 
     def plan_firewall(self, desired, steps, blockers):
         current = self.host.read_file(self.nft_path)
-        table = self.host.nft_table_exists()
         if desired.firewall is None:
+            table = self.host.nft_table_exists()
             if current is not None or table:
                 steps.append(Step("firewall", "Remove KVM Edge firewall rules", self.remove_firewall))
             return
-        if current == desired.firewall and table:
+        # Every table the file defines must be loaded, not just the file in place.
+        declared = re.findall(r"^table (\S+) (\S+) \{", desired.firewall, re.MULTILINE)
+        if current == desired.firewall and self.host.nft_table_exists(declared):
             return
         try:
             self.host.nft_check(desired.firewall)

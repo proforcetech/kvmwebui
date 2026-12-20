@@ -12,6 +12,7 @@ export const pages = {
   routes: "Domain routes",
   dns: "DNS",
   network: "Network settings",
+  firewall: "Firewall",
   access: "Remote access",
   deploy: "Deployments",
 };
@@ -243,15 +244,17 @@ export function datalist(id, values) {
 }
 
 export function problemLabel(problem, config = store.saved.config) {
-  const record = problem.section && problem.section !== "network"
-    && config[problem.section]?.find(entry => entry.id === problem.id);
+  const records = problem.section && problem.section !== "network" ? config[problem.section] : null;
+  const record = Array.isArray(records) && records.find(entry => entry.id === problem.id);
   if (problem.section === "network") return "Ingress settings";
+  if (problem.section === "firewall") return "";
   if (problem.section === "networks" && !record) return "Networks";
   if (!record) return "";
   if (problem.section === "networks") return `Network ${record.name}`;
   if (problem.section === "guests") return `VM ${record.name}`;
   if (problem.section === "forwards") return `${record.protocol.toUpperCase()} ${record.externalPort}`;
   if (problem.section === "dnsRecords") return `DNS ${record.name}`;
+  if (problem.section === "hostRules") return `Firewall rule ${record.name || record.ports}`;
   return record.domain;
 }
 
@@ -1192,7 +1195,7 @@ export function accessPage() {
               ${field({ scope: "access", name: "address", label: "Address", value: access.address, list: "access-addresses",
                 placeholder: "192.168.1.5", only: "address", hint: "One of this host's addresses, usually its LAN address." })}
               ${field({ scope: "access", name: "port", label: "Port", value: access.port, type: "number", only: "address",
-                hint: "Allow it in the host's firewall if it has one." })}
+                hint: "KVM Edge's host firewall allows it; allow it in any other firewall the host has." })}
               ${field({ scope: "access", name: "allowFrom", label: "Allow only from", value: access.allowFrom.join(", "),
                 placeholder: "203.0.113.7, 198.51.100.0/24", optional: true, wide: true, only: "hostname address", maxlength: 800,
                 hint: allowFromHint(session) })}
