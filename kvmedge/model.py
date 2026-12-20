@@ -133,6 +133,10 @@ TXT_NAME = rf"(?:_?{DNS_LABEL}\.)*_?{DNS_LABEL}"  # Such as _dmarc or _acme-chal
 # dnsmasq splits TXT text at commas, and libvirt doesn't quote it.
 TXT_VALUE = r"[ !#-+\--\[\]-~]{1,255}"
 ID = r"[0-9a-f]{32}"
+# A website's target that isn't a VM: a service on this host's loopback, such as a container
+# published on 127.0.0.1. Entry IDs are hex, so it can't be a VM's.
+HOST_TARGET = "host"
+HOST_ADDRESS = "127.0.0.1"
 # A website's password protection: Caddy's basicauth, which takes a bcrypt hash.
 SITE_USER = r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}"
 BCRYPT_HASH = r"\$2[aby]\$(?:0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{53}"
@@ -471,10 +475,14 @@ def validate(data):
     for route in data["routes"]:
         rid = record_id("routes", route)
         where = lambda field: ("routes", rid, field)  # noqa: E731
-        if route["guestId"] not in guests:
-            problems.add("Every domain route must reference an existing guest.", *where("guestId"))
+        if route["guestId"] not in guests and route["guestId"] != HOST_TARGET:
+            problems.add("Every domain route must reference an existing guest, or this host.", *where("guestId"))
         domain = problems.check(where("domain"), hostname, route["domain"])
         problems.check(where("targetPort"), port, route["targetPort"], "Guest HTTP port")
+        if route["guestId"] == HOST_TARGET and route["targetPort"] in (80, 443):
+            # Caddy itself listens there, so a website would send visitors back to Caddy.
+            problems.add("Caddy uses ports 80 and 443 on this host. Choose the port the service listens on.",
+                         *where("targetPort"))
         if domain:
             claim("domain", domain, where("domain"))
         for name in ("upstreamHttps", "redirectWww"):
@@ -1006,6 +1014,8 @@ def outside_address(ingress):
 
 
 def guest_label(config, guest_id):
+    if guest_id == HOST_TARGET:
+        return "this host"
     guest = next((g for g in config.get("guests", []) if g.get("id") == guest_id), None)
     return guest["name"] if guest else "removed VM"
 
@@ -1063,7 +1073,7 @@ def describe(section, entry, config):
     text = f"{entry['domain']} → {guest_label(config, entry['guestId'])}:{entry['targetPort']}"
     options = []
     if entry.get("upstreamHttps"):
-        options.append("HTTPS to the VM")
+        options.append("HTTPS to the service" if entry["guestId"] == HOST_TARGET else "HTTPS to the VM")
     if entry.get("redirectWww") and www_alias(entry["domain"]):
         options.append(f"redirect from {www_alias(entry['domain'])}")
     if entry.get("basicAuth"):

@@ -58,8 +58,9 @@ uninstall() {
 
 KVM Edge's services and program files are removed. These were kept:
   $STATE              saved configuration and revision history
-  /var/lib/kvm-edge-agent   record of what was applied, and backup settings: the
-                            passphrase, destinations' passwords and keys (root only)
+  /var/lib/kvm-edge-agent   record of what was applied, backup settings (the passphrase,
+                            destinations' passwords and keys), and Docker stacks'
+                            compose files and data in stacks/ (root only)
   $CONF               firewall rules and Caddy websites
   /etc/sysctl.d/90-kvm-edge.conf (and 91-kvm-edge-ipv6.conf, if VMs had IPv6)
 The libvirt network, the loaded nftables tables (ip kvmwebui, ip6 kvmwebui6,

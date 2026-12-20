@@ -107,6 +107,24 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidConfig, "reserved for Caddy"):
             validate(self.data)
 
+    def test_a_website_can_send_to_a_service_on_this_host(self):
+        self.data["routes"].append({
+            "id": "4" * 32, "guestId": "host", "domain": "grafana.example.com", "targetPort": 3000,
+            "upstreamHttps": False, "redirectWww": False, "basicAuth": None,
+        })
+        validate(self.data)
+        self.assertIn("grafana.example.com {\n\treverse_proxy 127.0.0.1:3000\n}", render(self.data, "Caddyfile"))
+        before = deepcopy(self.data)
+        self.data["routes"][1]["targetPort"] = 3001
+        self.assertIn("grafana.example.com → this host:3001", " ".join(item["text"] for item in changes(before, self.data)))
+        for port in (80, 443):
+            self.data["routes"][1]["targetPort"] = port
+            with self.subTest(port=port), self.assertRaisesRegex(InvalidConfig, "Caddy uses ports 80 and 443"):
+                validate(self.data)
+        self.data["routes"][1].update(targetPort=3000, guestId="elsewhere")
+        with self.assertRaisesRegex(InvalidConfig, "existing guest, or this host"):
+            validate(self.data)
+
     def test_rejects_config_injection_through_route(self):
         self.data["routes"][0]["domain"] = "app.example.com {\nrespond injected"
         with self.assertRaisesRegex(InvalidConfig, "Invalid public hostname"):

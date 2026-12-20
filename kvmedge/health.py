@@ -18,6 +18,7 @@ import ssl
 import time
 
 from .discovery import run, run_json
+from .model import HOST_ADDRESS
 
 
 CONNECT_TIMEOUT = 2.0
@@ -240,10 +241,10 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
                 forwards[rule["id"]] = pool.submit(tcp, guest["ip"], rule["targetPort"])
         upstreams, certificates = {}, {}
         for route in config["routes"]:
-            guest = guests[route["guestId"]]
-            upstreams[route["id"]] = (result("neutral", "The VM is shut off.", label="VM off") if stopped(guest)
-                                      else pool.submit(http, guest["ip"], route["targetPort"], route["domain"],
-                                                  route.get("upstreamHttps", False)))
+            guest = guests.get(route["guestId"])  # None for a service on this host.
+            upstreams[route["id"]] = (result("neutral", "The VM is shut off.", label="VM off") if guest and stopped(guest)
+                                      else pool.submit(http, guest["ip"] if guest else HOST_ADDRESS, route["targetPort"],
+                                                       route["domain"], route.get("upstreamHttps", False)))
             certificates[route["id"]] = pool.submit(certificate, caddy_address, route["domain"])
         uses_caddy = bool(config["routes"]) or config["access"]["mode"] != "off"
         caddy_future = pool.submit(caddy) if config["routes"] else None

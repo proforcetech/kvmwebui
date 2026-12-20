@@ -3,6 +3,7 @@
 from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
+import socket
 import socketserver
 import struct
 import tempfile
@@ -90,7 +91,9 @@ class Engine(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path, query = self.route()
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if path.startswith("/exec/"):
+            return self.exec(path, query, body)
         if path == "/images/create":
             reference = query["fromImage"][0] + ":" + query.get("tag", [""])[0]
             if "missing" in reference:
@@ -108,10 +111,44 @@ class Engine(BaseHTTPRequestHandler):
         if container is None:
             return self.reply(404, {"message": "No such container"})
         action = path.rsplit("/", 1)[1]
+        if action == "exec":
+            exec_id = f"{len(self.state['execs']) + 1:064x}"
+            self.state["execs"][exec_id] = {"config": json.loads(body), "container": path.split("/")[2], "sizes": []}
+            return self.reply(201, {"Id": exec_id})
         container["summary"]["State"] = {"start": "running", "stop": "exited", "restart": "running", "pause": "paused",
                                          "unpause": "running", "kill": "exited"}[action]
         self.state["actions"].append((path.split("/")[2], action))
         return self.reply(204)
+
+    def exec(self, path, query, body):
+        _, _, exec_id, verb = path.split("/")
+        item = self.state["execs"].get(exec_id)
+        if item is None:
+            return self.reply(404, {"message": f"No such exec instance: {exec_id}"})
+        if verb == "resize":
+            item["sizes"].append((int(query["w"][0]), int(query["h"][0])))
+            return self.reply(201)
+        assert self.headers["Upgrade"] == "tcp" and json.loads(body) == {"Detach": False, "Tty": True}
+        # A shell: the stream starts straight after the reply, in the same write, to catch a client
+        # that reads the reply through a buffer and loses the stream's first bytes.
+        self.wfile.write(b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\n"
+                         b"Connection: Upgrade\r\nUpgrade: tcp\r\n\r\n# ")
+        self.wfile.flush()
+        self.close_connection = True
+        line = b""
+        while True:  # Echo as a terminal does, and answer each line in capitals.
+            data = self.connection.recv(1024)
+            if not data:
+                return
+            for byte in data:
+                if byte != 13:
+                    line += bytes([byte])
+                    self.connection.sendall(bytes([byte]))
+                elif line == b"exit":
+                    return
+                else:
+                    self.connection.sendall(b"\r\n" + line.upper() + b"\r\n# ")
+                    line = b""
 
     def do_DELETE(self):
         path, _ = self.route()
@@ -130,7 +167,9 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
 
-class DockerTests(unittest.TestCase):
+class EngineCase(unittest.TestCase):
+    """A fake engine on a real socket, and the agent's client for it."""
+
     def setUp(self):
         handle = tempfile.TemporaryDirectory()
         self.addCleanup(handle.cleanup)
@@ -149,7 +188,7 @@ class DockerTests(unittest.TestCase):
             },
             "images": [{"Id": NGINX, "RepoTags": ["nginx:1.27"], "Size": 190 * 2 ** 20, "Created": 1},
                        {"Id": OLD, "RepoTags": ["<none>:<none>"], "Size": 400 * 2 ** 20, "Created": 1}],
-            "actions": [], "pulled": [],
+            "actions": [], "pulled": [], "execs": {},
         }
         self.server = Server(str(self.path), Engine)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -157,6 +196,8 @@ class DockerTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.docker = Docker(str(self.path), log=lambda _: None)
 
+
+class DockerTests(EngineCase):
     def test_state_lists_containers_images_and_who_can_reach_their_ports(self):
         state = self.docker.state()
         self.assertTrue(state["available"])
@@ -228,7 +269,41 @@ class DockerTests(unittest.TestCase):
             self.docker.prune("volumes")
 
 
-class ApiTests(DockerTests):
+class ShellTests(EngineCase):
+    def test_a_shell_is_a_socket_straight_into_the_container(self):
+        info, fd = self.docker.shell(WEB, 100, 30)
+        shell = socket.socket(fileno=fd)
+        self.addCleanup(shell.close)
+        shell.settimeout(5)
+        self.assertEqual(info["name"], "web")
+        self.assertEqual(shell.recv(10), b"# ")  # Sent with Docker's reply, and not lost.
+        shell.sendall(b"ls\r")
+        received = b""
+        while not received.endswith(b"# "):
+            received += shell.recv(100)
+        self.assertEqual(received, b"ls\r\nLS\r\n# ")
+        item = Engine.state["execs"][info["exec"]]
+        self.assertEqual((item["container"], item["config"]["Tty"], item["config"]["Cmd"][0]), (WEB, True, "/bin/sh"))
+        self.assertEqual(item["sizes"], [(100, 30)])
+        self.docker.resize(info["exec"], 120, 40)
+        self.assertEqual(item["sizes"][-1], (120, 40))
+        shell.sendall(b"exit\r")
+        rest = b""
+        while chunk := shell.recv(100):
+            rest += chunk
+        self.assertEqual(rest, b"exit")  # Echoed, then the shell ends and Docker closes the stream.
+
+    def test_shells_only_where_they_can_run(self):
+        Engine.state["containers"][WEB]["summary"]["State"] = "paused"
+        for container_id, size, message in [(DB, (80, 24), "db isn't running"), (WEB, (80, 2), "5 to 200 rows"),
+                                            ("../x", (80, 24), "container's ID")]:
+            with self.subTest(message=message), self.assertRaisesRegex(DockerError, message):
+                self.docker.shell(container_id, *size)
+        with self.assertRaisesRegex(DockerError, "isn't a shell KVM Edge opened"):
+            self.docker.resize("f" * 64, 80, 24)
+
+
+class ApiTests(EngineCase):
     """The UI reaches Docker only through the agent, and only with the agent's checks."""
 
     def setUp(self):
@@ -238,6 +313,13 @@ class ApiTests(DockerTests):
         self.api.setUp()
         self.addCleanup(self.api.doCleanups)
         self.api.agent.docker = self.docker
+        # Compose is a stand-in, as in tests.test_stacks.
+        from tests.test_stacks import FAKE_DOCKER
+        from kvmedge.stacks import Stacks
+        fake = self.path.parent / "docker"
+        fake.write_text(FAKE_DOCKER)
+        fake.chmod(0o755)
+        self.api.agent.stacks = Stacks(self.path.parent / "stacks", log=lambda _: None, docker=str(fake))
 
     def test_state_and_changes_go_through_the_agent(self):
         status, answer = self.api.call("GET", "/api/docker")
@@ -256,14 +338,59 @@ class ApiTests(DockerTests):
         status, _ = self.api.call("POST", "/api/docker/container", {"id": WEB, "action": "stop", "cmd": "sh"})
         self.assertNotEqual(status, 200)
 
-    # The engine tests run once, in DockerTests.
-    test_state_lists_containers_images_and_who_can_reach_their_ports = None
-    test_without_docker_the_state_says_so = None
-    test_containers_are_started_stopped_and_removed_by_id = None
-    test_logs_are_unframed_for_containers_without_a_terminal = None
-    test_stats_give_cpu_and_memory_of_running_containers = None
-    test_images_are_pulled_in_the_background = None
-    test_images_in_use_are_kept_and_unused_ones_cleaned_up = None
+    def test_stacks_through_the_agent(self):
+        status, answer = self.api.call("POST", "/api/docker/stack-save", {"name": "site", "compose": "services: {}\n",
+                                                                          "create": True})
+        self.assertEqual(status, 409, answer)  # The containers' Compose project is named site already.
+        self.assertIn("started elsewhere", answer)
+        status, answer = self.api.call("POST", "/api/docker/stack-save", {"name": "demo", "compose": "services: {}\n",
+                                                                          "env": "A=1", "create": True})
+        self.assertEqual(status, 200, answer)
+        stacks = json.loads(answer)["docker"]["stacks"]
+        self.assertEqual([(item["name"], item["managed"]) for item in stacks], [("demo", True), ("site", False)])
+        status, answer = self.api.call("POST", "/api/docker/stack", {"name": "demo"})
+        self.assertEqual(json.loads(answer)["stack"]["env"], "A=1\n")
+        status, answer = self.api.call("POST", "/api/docker/stack-action", {"name": "demo", "action": "up"})
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(json.loads(answer)["job"]["action"], "up")
+        status, answer = self.api.call("POST", "/api/docker/stack-action", {"name": "demo", "action": "up", "file": "/x"})
+        self.assertEqual(status, 422, answer)
+
+
+    def test_a_shell_through_the_ui_and_its_websocket(self):
+        from kvmedge import websocket
+        from tests.test_console import masked, read_frame
+        status, answer = self.api.call("POST", f"/api/docker/containers/{WEB}/shell", {"cols": 90, "rows": 25})
+        self.assertEqual(status, 200, answer)
+        answer = json.loads(answer)
+        self.assertEqual(answer["shell"]["name"], "web")
+        port = self.api.server.server_port
+        browser = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(browser.close)
+        browser.sendall((f"GET /api/docker/containers/{WEB}/shell?ticket={answer['ticket']} HTTP/1.1\r\n"
+                         f"Host: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+                         "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                         "Sec-WebSocket-Protocol: binary\r\n\r\n").encode())
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            head += browser.recv(1)
+        self.assertIn(b" 101 ", head.split(b"\r\n")[0])
+        self.assertEqual(read_frame(browser), (websocket.BINARY, b"# "))
+        browser.sendall(masked(websocket.BINARY, b"id\r"))
+        received = b""
+        while not received.endswith(b"# "):
+            received += read_frame(browser)[1]
+        self.assertEqual(received, b"id\r\nID\r\n# ")
+        status, _ = self.api.call("POST", "/api/docker/shell-resize", {"exec": answer["shell"]["exec"], "cols": 100, "rows": 40})
+        self.assertEqual(status, 200)
+        self.assertEqual(Engine.state["execs"][answer["shell"]["exec"]]["sizes"], [(90, 25), (100, 40)])
+        browser.sendall(masked(websocket.BINARY, b"exit\r"))
+        while (frame := read_frame(browser))[0] != websocket.CLOSE:
+            self.assertEqual(frame[0], websocket.BINARY)
+        # A ticket is for the container it was asked for.
+        status, answer = self.api.call("POST", f"/api/docker/containers/{DB}/shell", {"cols": 90, "rows": 25})
+        self.assertEqual(status, 409)
+        self.assertIn("isn't running", answer)
 
 
 class HelperTests(unittest.TestCase):

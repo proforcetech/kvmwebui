@@ -249,6 +249,10 @@ Built into KVM Edge rather than integrating Portainer or Dockge, or forking one:
 - A Containers page: containers grouped by Compose project, with state, published ports, and use; a warning naming containers that publish ports on every address, since Docker's rules bypass the host firewall; images with their size and the containers using them; logs in a dialog.
 - Without Docker, the page says how to install it.
 
-### 9b: Compose stacks, shells, and websites (planned)
+### 9b: Compose stacks, shells, and websites (done)
 
-Compose stacks with files KVM Edge keeps (`docker compose up`, `down`, `pull`), a shell in a container through the browser console, and containers behind Caddy websites like VMs.
+- Shells: the agent creates a Docker exec with a terminal, sends the upgrade request on its own socket, reads the reply a byte at a time so no output is lost to a buffer, and passes the socket to the UI with the same ticket and WebSocket bridge as a VM's serial console. The browser's terminal tells Docker its size as the window changes.
+- `kvmedge/stacks.py`: stacks in the agent's state (`stacks/NAME/compose.yaml` and `.env`, 0600), checked with `docker compose config` in a scratch project before they replace the saved files. Up, update (pull, then up), restart, stop, and remove (down, then the directory, and named volumes if asked) run as background jobs keeping their output. Compose v2 only, as a plugin or standalone; Docker's client settings live in the agent's state because of `ProtectHome`.
+- Websites can target `host`, meaning 127.0.0.1, which the Caddyfile, health checks, and change descriptions understand; ports 80 and 443 are refused there. The Containers page offers a website beside each published TCP port.
+
+Left for later: building images from a Dockerfile, private registry logins from the UI, container networks and volumes as their own lists, and creating single containers without a compose file.

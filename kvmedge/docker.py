@@ -9,7 +9,10 @@ it. The agent offers a small set of calls, each with checked arguments:
 - starting, stopping, restarting, pausing, resuming, killing, and removing a
   container, and reading its logs;
 - pulling an image (in the background, with progress), removing one, and
-  pruning dangling images and stopped containers.
+  pruning dangling images and stopped containers;
+- a shell in a running container: the agent starts it with Docker's exec call
+  and passes the connection's socket to the UI, which carries it to the
+  browser's terminal the way it carries a VM's serial console.
 
 Containers are named by ID, images by ID or a reference such as nginx:1.27.
 API version 1.41 (Docker 20.10, Debian 12's) is the oldest spoken.
@@ -47,6 +50,10 @@ ACTIONS = {
 MAX_LOG_LINES = 2000
 MAX_LOG_BYTES = 2 * 1024 * 1024
 MAX_JOBS = 10
+EXEC_ID = re.compile(r"[0-9a-f]{64}")
+# bash where the image has it, sh otherwise. Images without a shell (distroless ones) can't have one.
+SHELL = ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash; fi; exec /bin/sh"]
+MAX_HEADER = 16384
 
 
 class DockerError(RuntimeError):
@@ -69,6 +76,12 @@ def check_container(container_id):
     if not isinstance(container_id, str) or not CONTAINER_ID.fullmatch(container_id):
         raise DockerError("That isn't a container's ID.")
     return container_id
+
+
+def check_size(cols, rows):
+    if type(cols) is not int or type(rows) is not int or not (20 <= cols <= 500 and 5 <= rows <= 200):
+        raise DockerError("A terminal is 20 to 500 columns and 5 to 200 rows.")
+    return cols, rows
 
 
 def check_image(image):
@@ -151,6 +164,7 @@ class Docker:
         self.socket_path = socket_path
         self.log = log
         self.jobs = []
+        self.shells = []  # Exec IDs of shells opened here, which the UI may resize.
         self.lock = threading.Lock()
 
     # ---------- the wire
@@ -228,6 +242,7 @@ class Docker:
             "state": item.get("State"), "status": item.get("Status"), "created": item.get("Created"),
             "ports": sorted(unique, key=lambda port: (port["public"] or 0, port["private"] or 0)),
             "project": labels.get("com.docker.compose.project"), "service": labels.get("com.docker.compose.service"),
+            "projectDirectory": labels.get("com.docker.compose.project.working_dir"),
             "networks": sorted(((item.get("NetworkSettings") or {}).get("Networks") or {}).keys()),
         }
 
@@ -257,6 +272,86 @@ class Docker:
             data = demultiplex(data)
         text = data[-MAX_LOG_BYTES:].decode(errors="replace")
         return {"name": inspect.get("Name", "").lstrip("/"), "logs": text}
+
+    # ---------- shells
+
+    def shell(self, container_id, cols, rows):
+        """({"name", "exec"}, fd): a shell in a running container, on a socket the caller owns."""
+        check_container(container_id)
+        check_size(cols, rows)
+        inspect = self.request("GET", f"/containers/{container_id}/json")
+        name = inspect.get("Name", "").lstrip("/") or container_id[:12]
+        state = inspect.get("State") or {}
+        if state.get("Paused"):
+            raise DockerError(f"{name} is paused. Resume it to open a shell.")
+        if not state.get("Running"):
+            raise DockerError(f"{name} isn't running. Start it to open a shell.")
+        created = self.request("POST", f"/containers/{container_id}/exec", body={
+            "AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": True,
+            "Env": ["TERM=xterm"], "Cmd": SHELL,
+        })
+        exec_id = created["Id"]
+        connection = self.upgrade(f"/v{API}/exec/{exec_id}/start", {"Detach": False, "Tty": True})
+        try:
+            with self.lock:
+                self.shells = (self.shells + [exec_id])[-64:]
+            self.resize(exec_id, cols, rows)
+        except DockerError:
+            pass  # The shell works at Docker's size.
+        except BaseException:
+            connection.close()
+            raise
+        self.log(f"Docker container {name} ({container_id[:12]}): shell opened")
+        return {"name": name, "exec": exec_id}, connection.detach()
+
+    def upgrade(self, path, body):
+        """A socket carrying a hijacked stream, past Docker's reply. The reply is read a byte
+        at a time, so none of the stream's first bytes are left behind in a buffer."""
+        data = json.dumps(body).encode()
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            connection.settimeout(10)
+            connection.connect(self.socket_path)
+            connection.sendall(f"POST {path} HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\n"
+                               f"Connection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
+            head = bytearray()
+            while not head.endswith(b"\r\n\r\n"):
+                byte = connection.recv(1)
+                if not byte or len(head) > MAX_HEADER:
+                    raise DockerError("Docker closed the connection before the shell started.")
+                head += byte
+            status_line, *lines = head.decode("latin-1").split("\r\n")
+            parts = status_line.split(" ", 2)
+            code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            if code not in (101, 200):
+                length = next((int(line.split(":", 1)[1]) for line in lines
+                               if line.lower().startswith("content-length:") and line.split(":", 1)[1].strip().isdigit()), 0)
+                payload = b""
+                while len(payload) < min(length, 65536):
+                    chunk = connection.recv(length - len(payload))
+                    if not chunk:
+                        break
+                    payload += chunk
+                try:
+                    message = json.loads(payload).get("message")
+                except ValueError:
+                    message = payload.decode(errors="replace").strip()
+                raise DockerError(message or f"Docker answered {code or status_line!r}.")
+            connection.settimeout(None)
+            return connection
+        except OSError as error:
+            connection.close()
+            raise DockerError(f"Couldn't reach Docker: {error}.") from error
+        except BaseException:
+            connection.close()
+            raise
+
+    def resize(self, exec_id, cols, rows):
+        if not isinstance(exec_id, str) or not EXEC_ID.fullmatch(exec_id) or exec_id not in self.shells:
+            raise DockerError("That isn't a shell KVM Edge opened.")
+        check_size(cols, rows)
+        self.request("POST", f"/exec/{exec_id}/resize", {"h": str(rows), "w": str(cols)}, timeout=5)
+        return {"notes": []}
 
     # ---------- changing
 
