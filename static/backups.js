@@ -153,6 +153,72 @@ function historyPanel(state) {
       <th scope="col">Result</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
+export const ALERT_FORMATS = { json: "JSON", slack: "Slack or Mattermost", discord: "Discord", ntfy: "ntfy" };
+
+// "a", "a and b", "a, b and c".
+function listed(items) {
+  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+function lastAlert(last) {
+  const problems = Object.entries(last.results).filter(([, error]) => error);
+  const outcome = problems.length
+    ? problems.map(([channel, error]) => `${channel === "webhook" ? "the webhook" : "the email"} failed: ${esc(error)}`).join(" ")
+    : "sent.";
+  return `<p class="${problems.length ? "error-text" : "muted"}">Last alert, about ${esc(last.vm)}, ${esc(when(last.at))}: ${outcome}</p>`;
+}
+
+function alertsPanel(state) {
+  const { webhook, email, manual, successes, last } = state.alerts;
+  const channels = [webhook && `a ${ALERT_FORMATS[webhook.format]} webhook at ${webhook.host}`,
+    email && `email to ${email.to.join(", ")}`].filter(Boolean);
+  const which = ["failed scheduled backups", manual && "failed backups made by hand",
+    successes && "every scheduled backup that finishes"].filter(Boolean);
+  const lastLine = last ? lastAlert(last) : "";
+  return `<section class="panel"><div class="panel-head"><div><h2>Alerts</h2>
+      <p>${channels.length ? `Alerts go to ${esc(channels.join(" and "))}, for ${esc(listed(which))}.`
+        : "Get a message when a scheduled backup fails: by webhook (Slack, Discord, ntfy, or your own), by email, or both."}</p>
+      ${lastLine}</div>
+      <div class="heading-actions">${channels.length ? button("Send a test", "backup-alerts-test", {}, "small") : ""}
+        ${button(channels.length ? "Change alerts" : "Set up alerts", "backup-alerts", {}, "small")}</div></div></section>`;
+}
+
+export function alertsBody(field, selectField, checkField, alerts) {
+  const webhook = alerts.webhook, email = alerts.email;
+  return `${checkField({ scope: "ba", name: "webhookOn", label: "Send to a webhook", checked: Boolean(webhook) })}
+    <div class="wide field-group" data-alert="webhook"${webhook ? "" : " hidden"}>
+      ${selectField({ scope: "ba", name: "format", label: "Format", value: webhook?.format || "slack",
+        options: Object.entries(ALERT_FORMATS) })}
+      ${field({ scope: "ba", name: "url", label: "Webhook URL", wide: true, maxlength: 1024, optional: Boolean(webhook),
+        placeholder: webhook ? `Unchanged (${webhook.host})` : "https://hooks.slack.com/services/…",
+        hint: "Slack, Mattermost and Discord give one when you add an incoming webhook to a channel; for ntfy, it's the topic's URL, such as https://ntfy.sh/your-topic. Kept on this host: the page only shows its server." })}
+    </div>
+    ${checkField({ scope: "ba", name: "emailOn", label: "Send an email", checked: Boolean(email) })}
+    <div class="wide field-group" data-alert="email"${email ? "" : " hidden"}>
+      ${field({ scope: "ba", name: "host", label: "Mail server", value: email?.host || "", placeholder: "smtp.example.com" })}
+      ${selectField({ scope: "ba", name: "security", label: "Encryption", value: email?.security || "starttls",
+        options: [["starttls", "STARTTLS (port 587)"], ["tls", "TLS (port 465)"], ["none", "None (your own network only)"]] })}
+      ${field({ scope: "ba", name: "port", label: "Port", type: "number", value: email?.port || "", optional: true, placeholder: "Usual for the encryption" })}
+      ${field({ scope: "ba", name: "user", label: "User", value: email?.user || "", optional: true, maxlength: 128, autocomplete: "off" })}
+      ${field({ scope: "ba", name: "password", label: "Password", type: "password", optional: true, maxlength: 256,
+        placeholder: email?.passwordSet ? "Unchanged" : "", autocomplete: "new-password",
+        hint: "With Gmail or Microsoft 365, an app password." })}
+      ${field({ scope: "ba", name: "sender", label: "From", value: email?.sender || "", placeholder: "kvm-edge@example.com", maxlength: 254 })}
+      ${field({ scope: "ba", name: "to", label: "To", value: (email?.to || []).join(", "), wide: true, maxlength: 1300,
+        placeholder: "you@example.com", hint: "Up to 5 addresses, separated by commas." })}
+    </div>
+    <p class="wide dialog-note">Failed scheduled backups always send an alert.</p>
+    ${checkField({ scope: "ba", name: "manual", label: "Also when a backup made by hand fails", checked: alerts.manual })}
+    ${checkField({ scope: "ba", name: "successes", label: "Also when a scheduled backup finishes",
+      checked: alerts.successes, hint: "A daily message that all is well, so you notice if they stop." })}`;
+}
+
+export function showAlertFields(root) {
+  for (const group of root.querySelectorAll("[data-alert]")) {
+    group.hidden = !root.querySelector(`[name="${group.dataset.alert}On"]`).checked;
+  }
+}
+
 function settingsPanel(state) {
   return `<section class="panel"><div class="panel-head"><div><h2>Settings</h2>
       <p>Disks are copied to the work directory first, then sent: it needs room for the largest VM's disks.
@@ -174,6 +240,7 @@ export function backupsPage(destinationId) {
       ${jobsPanel(state)}
       ${destinationsPanel(state)}
       ${schedulesPanel(state)}
+      ${alertsPanel(state)}
       ${historyPanel(state)}
       ${settingsPanel(state)}
     </div>`;

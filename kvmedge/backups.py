@@ -26,6 +26,7 @@ their passwords and keys, and schedules. The UI is told which secrets are set,
 never what they are.
 """
 
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -40,10 +41,12 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid as uuids
 from xml.etree import ElementTree as ET
 
-from . import destinations
+from . import alerts, destinations
+from .alerts import Alerts
 from .destinations import DestinationError
 from .machines import DISK_TARGET, INACTIVE, UUID, VM_NAME, VmError, libvirt_message, preserve_namespaces
 from .vms import parse_domain
@@ -228,8 +231,9 @@ class Job:
 
 class Backups:
     def __init__(self, machines, storage, state_dir, log=print, clock=time.time, tools=None, popen=subprocess.Popen,
-                 run=subprocess.run, start_threads=True):
+                 run=subprocess.run, start_threads=True, alerts=None):
         self.machines, self.storage = machines, storage
+        self.alerts = alerts or Alerts()
         self.state_dir = Path(state_dir)
         self.path = self.state_dir / "backups.json"
         self.keys = self.state_dir / "backup-keys"
@@ -257,7 +261,9 @@ class Backups:
 
     def load(self):
         data = {"passphrase": None, "workDir": str(self.state_dir / "backup-work"), "destinations": {}, "schedules": {},
-                "lastRuns": {}, "history": []}
+                "lastRuns": {}, "history": [], "lastAlert": None,
+                # Where alerts go, and which: failed scheduled backups always; by hand, and successes, if asked.
+                "alerts": {"webhook": None, "email": None, "manual": False, "successes": False}}
         if self.path.exists():
             data.update(json.loads(self.path.read_text()))
         return data
@@ -297,7 +303,84 @@ class Backups:
                 "schedules": sorted(schedules, key=lambda item: item["name"].lower()),
                 "jobs": [job.describe() for job in self.jobs[-20:]][::-1],
                 "history": self.data["history"][-MAX_HISTORY:][::-1],
+                "alerts": self.public_alerts(),
             }
+
+    def public_alerts(self):
+        settings = self.data["alerts"]
+        webhook, email = settings["webhook"], settings["email"]
+        return {
+            "webhook": webhook and {"format": webhook["format"], "host": urllib.parse.urlsplit(webhook["url"]).hostname},
+            "email": email and {**{key: value for key, value in email.items() if key != "password"},
+                                "passwordSet": bool(email["password"])},
+            "manual": settings["manual"], "successes": settings["successes"], "last": self.data["lastAlert"],
+        }
+
+    # ---------- alerts
+
+    def save_alerts(self, entry):
+        if not isinstance(entry, dict):
+            raise VmError("Send the alert settings.")
+        with self.lock:
+            existing = self.data["alerts"]
+            clean = {"manual": entry.get("manual") is True, "successes": entry.get("successes") is True}
+            try:
+                webhook = entry.get("webhook")
+                if webhook:
+                    if not isinstance(webhook, dict) or webhook.get("format") not in alerts.FORMATS:
+                        raise alerts.AlertError("Choose the webhook's format.")
+                    # An empty URL keeps the one saved, which the UI never sees.
+                    url = webhook.get("url") or (existing["webhook"] or {}).get("url")
+                    clean["webhook"] = {"format": webhook["format"], "url": alerts.check_webhook(url)}
+                else:
+                    clean["webhook"] = None
+                email = entry.get("email")
+                clean["email"] = alerts.check_email(email, existing["email"]) if email else None
+            except alerts.AlertError as error:
+                raise VmError(str(error)) from error
+            self.data["alerts"] = clean
+            self.save()
+        self.log("Backup alerts saved")
+        return {"notes": [], "backups": self.state()}
+
+    def test_alerts(self):
+        with self.lock:
+            settings = deepcopy(self.data["alerts"])
+        if not settings["webhook"] and not settings["email"]:
+            raise VmError("Set up a webhook or email first.")
+        results = self.alerts.send(settings, {"kind": "test", "host": os.uname().nodename}, retries=())
+        failed = [f"{'Webhook' if channel == 'webhook' else 'Email'}: {error}" for channel, error in results.items() if error]
+        if failed:
+            raise VmError(" ".join(failed))
+        sent = " and ".join("the webhook" if channel == "webhook" else "the email" for channel in results)
+        return {"notes": [], "message": f"Sent a test alert to {sent}.", "backups": self.state()}
+
+    def notify(self, job):
+        """Send an alert about a finished backup, if the settings ask for one, without holding up the next job."""
+        settings = deepcopy(self.data["alerts"])
+        scheduled = bool(job.extra.get("schedule"))
+        wanted = (job.state == "failed" and (scheduled or settings["manual"])) or \
+                 (job.state == "done" and scheduled and settings["successes"])
+        if not wanted or not (settings["webhook"] or settings["email"]):
+            return None
+        schedule = self.data["schedules"].get(job.extra.get("schedule") or "")
+        event = {"kind": "failed" if job.state == "failed" else "done", "host": os.uname().nodename, "vm": job.vm["name"],
+                 "destination": job.destination["name"], "schedule": schedule["name"] if schedule else None,
+                 "error": job.error, "time": iso(job.finished or self.clock()), "name": job.name, "size": job.done}
+
+        def send():
+            results = self.alerts.send(settings, event)
+            for channel, error in results.items():
+                if error:
+                    self.log(f"Backup alert by {channel} failed: {error}")
+            with self.lock:
+                self.data["lastAlert"] = {"at": iso(self.clock()), "kind": event["kind"], "vm": event["vm"],
+                                          "results": results}
+                self.save()
+
+        thread = threading.Thread(target=send, daemon=True)
+        thread.start()
+        return thread
 
     def set_passphrase(self, passphrase, current):
         if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE or len(passphrase) > 1024:
@@ -562,6 +645,8 @@ class Backups:
                 entry["size"] = job.done
                 self.data["history"] = (self.data["history"] + [entry])[-MAX_HISTORY:]
                 self.save()
+            if job.kind == "backup":
+                self.notify(job)
 
     def cancel(self, job_id):
         with self.lock:

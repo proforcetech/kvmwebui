@@ -342,6 +342,62 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(restore.state, "done", restore.error)
         self.assertEqual(throttled, [10_000_000, 10_000_000])  # 80 Mbit/s in bytes.
 
+    def test_alerts_keep_their_secrets_in_the_agent(self):
+        self.backups.save_alerts({"webhook": {"format": "slack", "url": "https://hooks.slack.com/services/T0/B0/secret"},
+                                  "email": {"host": "smtp.example.com", "user": "me@example.com", "password": "app-password",
+                                            "sender": "kvm@example.com", "to": "a@example.com"}})
+        shown = self.backups.state()["alerts"]
+        self.assertEqual(shown["webhook"], {"format": "slack", "host": "hooks.slack.com"})
+        self.assertTrue(shown["email"]["passwordSet"])
+        self.assertNotIn("secret", json.dumps(shown))
+        self.assertNotIn("app-password", json.dumps(shown))
+        # Saving again without the URL or password keeps them; leaving a channel out turns it off.
+        self.backups.save_alerts({"webhook": {"format": "discord", "url": ""}, "email": None, "manual": True})
+        self.assertEqual(self.backups.data["alerts"]["webhook"],
+                         {"format": "discord", "url": "https://hooks.slack.com/services/T0/B0/secret"})
+        self.assertIsNone(self.backups.data["alerts"]["email"])
+        with self.assertRaisesRegex(VmError, "Use https://"):
+            self.backups.save_alerts({"webhook": {"format": "json", "url": "http://example.com/hook"}})
+
+    def test_failed_scheduled_backups_send_an_alert(self):
+        sent = []
+
+        class Recorder:
+            def send(self, settings, event, retries=()):
+                sent.append((settings, event))
+                return {"webhook": None}
+        self.backups.alerts = Recorder()
+        destination = self.ready()
+        schedule = self.backups.save_schedule({"name": "Nightly", "destination": destination, "all": True,
+                                               "frequency": "daily", "time": "03:30", "keep": 7})["id"]
+        self.backups.save_alerts({"webhook": {"format": "json", "url": "https://hooks.example.com/x"}})
+        threads = []
+        notify = self.backups.notify
+        self.backups.notify = lambda job: threads.append(notify(job))
+
+        def run(**extra):
+            self.backups.enqueue(Job("backup", self.machines.find(WEB), self.backups.destination(destination), **extra),
+                                 lambda job: self.backups.backup(job))
+            [job] = self.drain()
+            for thread in threads:
+                if thread:
+                    thread.join()
+            return job
+
+        self.assertEqual(run(schedule=schedule, keep=7).state, "done")
+        self.assertEqual(sent, [])  # Successes only if asked.
+        shutil.rmtree(self.root / "dest")  # The NAS went away.
+        self.assertEqual(run().state, "failed")
+        self.assertEqual(sent, [])  # Backups by hand only if asked.
+        job = run(schedule=schedule, keep=7)
+        [(settings, event)] = sent
+        self.assertEqual((event["kind"], event["vm"], event["destination"], event["schedule"]), ("failed", "web", "NAS", "Nightly"))
+        self.assertEqual(event["error"], job.error)
+        self.assertEqual(self.backups.state()["alerts"]["last"]["results"], {"webhook": None})
+        self.backups.save_alerts({"webhook": {"format": "json", "url": ""}, "manual": True})
+        run()
+        self.assertEqual(len(sent), 2)
+
     def test_backups_need_room_in_the_work_directory(self):
         destination = self.ready()
         with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=1000)):
