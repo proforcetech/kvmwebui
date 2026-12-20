@@ -195,6 +195,14 @@ The **Backups** page makes full copies of VMs: their disks and their definition,
 
 Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` and its `.json` index. Deleting a destination or a schedule keeps its backups. Restoring by hand, without KVM Edge: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in FILE | zstd -d | tar x` (leave out `zstd -d` if the index says no compression).
 
+### Containers
+
+When Docker is installed (Debian's `docker.io`, or Docker's own `docker-ce`), the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, and read their logs. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
+
+KVM Edge's agent talks to Docker through its socket, which only root can use; the UI asks the agent for one of a fixed set of things, the same way it changes VMs. Creating containers is left to `docker run` and `docker compose` for now.
+
+**Published ports skip the host firewall.** Docker forwards a published port with rules of its own, before the host firewall sees the traffic, so a port published on every address (`-p 8080:80`) is open to anyone who can reach the host, even with **Firewall** turned on. The page warns about these. To keep a port private, publish it on 127.0.0.1 (`-p 127.0.0.1:8080:80`) and reach it through an SSH tunnel.
+
 ### How VM changes are made
 
 Every VM action goes through the root agent, which checks each value again (a VM is named only by its UUID, and settings are numbers within this host's CPU count and memory) and runs `virsh` with fixed arguments. The UI never passes libvirt XML or file paths: disks and ISOs are named by storage pool and volume name, and networks by name. The one path it sends is a new pool's directory, which the agent checks as described in [Storage](#storage). VM actions take effect at once and aren't revisions: libvirt keeps each VM's definition itself. The agent logs each action to its journal (`journalctl -u kvm-edge-agent`).

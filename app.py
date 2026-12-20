@@ -95,6 +95,13 @@ BACKUP_ACTIONS = {
     "/api/backups/restore": ("backup-restore", {"destination": None, "name": None, "vmName": None, "pool": None,
                                                 "passphrase": ""}),
 }
+DOCKER_ACTIONS = {
+    "/api/docker/container": ("docker-container", {"id": None, "action": None}),
+    "/api/docker/logs": ("docker-logs", {"id": None, "tail": 200}),
+    "/api/docker/pull": ("docker-pull", {"reference": None}),
+    "/api/docker/image-remove": ("docker-image-remove", {"image": None}),
+    "/api/docker/prune": ("docker-prune", {"what": None}),
+}
 VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firmware": "bios", "disk": None,
                            "install": None, "network": None, "mac": None, "autostart": False, "start": True})
 MAX_UPLOAD = 64 * 1024 ** 3
@@ -578,6 +585,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.deploy_state(with_plan="plan" in query))
             if path == "/api/vms":
                 return self.send_json(HTTPStatus.OK, self.server.vms.get(refresh="refresh" in query))
+            if path == "/api/docker":
+                return self.docker_action("docker-state", {}, {})
+            if path == "/api/docker/stats":
+                return self.docker_action("docker-stats", {}, {})
             if path == "/api/backups":
                 return self.backup_action("backup-state", {}, {})
             if path == "/api/storage":
@@ -723,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
         vm = VM_PATH.fullmatch(path)
         vm = vm if vm and (vm.group(2) in VM_ACTIONS or vm.group(2) == "console") else None
         known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
-                 or path in BACKUP_ACTIONS or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
+                 or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
         if path == "/api/storage/upload":
             return self.upload()
         if not known:
@@ -741,6 +752,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.storage_action(*STORAGE_ACTIONS[path], payload)
         if path in BACKUP_ACTIONS:
             return self.backup_action(*BACKUP_ACTIONS[path], payload)
+        if path in DOCKER_ACTIONS:
+            return self.docker_action(*DOCKER_ACTIONS[path], payload)
         if path == "/api/vms/create":
             return self.vm_create(payload)
         if path in ROUTER_ACTIONS:
@@ -811,6 +824,19 @@ class Handler(BaseHTTPRequestHandler):
         except AgentRefused as error:
             self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
         return None
+
+    def docker_action(self, command, defaults, payload):
+        """A Docker request; changes are answered with Docker's state afterwards."""
+        reply = self.call_agent(command, defaults, payload)
+        if reply is None:
+            return
+        answer = {key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS}
+        if command in ("docker-container", "docker-pull", "docker-image-remove", "docker-prune"):
+            try:
+                answer["docker"] = self.server.agent.call("docker-state")["docker"]
+            except (AgentUnavailable, AgentRefused):
+                pass
+        self.send_json(HTTPStatus.OK, answer)
 
     def backup_action(self, command, defaults, payload):
         reply = self.call_agent(command, defaults, payload)

@@ -16,6 +16,7 @@ import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.j
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
+import { containerById, containersPage, logsBody, pullsRunning } from "./containers.js";
 import {
   backupsPage, destinationBody, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
   scheduleBody, showDestinationKind, S3_PROVIDERS,
@@ -290,6 +291,144 @@ function reserveVm(uuid, mac) {
   if (!nic) return;
   const network = config.networks.find(item => item.name === nic.network || (nic.bridge && item.bridge === nic.bridge));
   vmDialog(null, network?.id || null, { name: vm.name, mac: nic.mac });
+}
+
+// ---------- Docker
+
+let dockerTimer = null;
+let statsTimer = null;
+let loadingDocker = false;
+let shownDocker = "";
+
+async function refreshDocker() {
+  if (loadingDocker) return;
+  loadingDocker = true;
+  clearTimeout(dockerTimer);
+  dockerTimer = null;
+  try {
+    store.docker = (await getJSON("/api/docker")).docker;
+  } catch (error) {
+    if (!store.docker && currentPage() === "containers") setNotice(error.message, true);
+  } finally {
+    loadingDocker = false;
+  }
+  showDocker();
+  if (currentPage() === "containers" && !document.hidden) {
+    dockerTimer = setTimeout(refreshDocker, pullsRunning() ? 1500 : 10_000);
+    if (store.docker?.available && !statsTimer) refreshStats();
+  }
+}
+
+// Docker measures each container's CPU over a second, so use is read on its own, more slowly.
+async function refreshStats() {
+  clearTimeout(statsTimer);
+  statsTimer = null;
+  try {
+    store.dockerStats = (await getJSON("/api/docker/stats")).stats;
+    showDocker();
+  } catch {
+    // Keep the last reading.
+  }
+  statsTimer = currentPage() === "containers" && !document.hidden ? setTimeout(refreshStats, 5000) : null;
+}
+
+function showDocker() {
+  const shown = JSON.stringify([store.docker, store.dockerStats]);
+  if (shown !== shownDocker && currentPage() === "containers" && !dialog.open && safeToRender()) {
+    shownDocker = shown;
+    render();
+  }
+}
+
+async function sendDocker(path, body) {
+  const answer = await sendJSON(`/api/docker/${path}`, "POST", body);
+  if (answer.docker) store.docker = answer.docker;
+  return answer;
+}
+
+function dockerDialog({ title, body, submitLabel, danger = false, send }) {
+  openDialog({
+    title, body, submitLabel, danger,
+    submit: async () => {
+      try {
+        const answer = await send();
+        if (answer === null) return false;
+        setNotice([answer.message, ...(answer.notes || [])].filter(Boolean).join(" "));
+        render();
+        refreshDocker();
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
+function containerAction(id, action) {
+  const container = containerById(id);
+  if (!container) return;
+  if (action === "remove" || action === "kill" || action === "stop") {
+    const words = {
+      stop: ["Stop", `Docker asks ${container.name} to stop, and ends it after 10 seconds if it hasn't.`],
+      kill: ["Kill", `${container.name} is ended at once, losing anything it hasn't saved.`],
+      remove: ["Remove", `${container.name} is deleted with its own files. Volumes it used are kept.${container.project
+        ? " It belongs to a Compose project, which will make it again when the project next starts." : ""}`],
+    }[action];
+    dockerDialog({
+      title: `${words[0]} ${container.name}?`, submitLabel: words[0], danger: action !== "stop",
+      body: `<p class="wide">${esc(words[1])}</p>`,
+      send: () => sendDocker("container", { id, action }),
+    });
+    return;
+  }
+  sendDocker("container", { id, action })
+    .then(answer => { setNotice(answer.message); render(); })
+    .catch(error => setNotice(error.message, true));
+}
+
+async function logsDialog(id, tail = 200) {
+  const container = containerById(id);
+  let answer;
+  try {
+    answer = await sendDocker("logs", { id, tail });
+  } catch (error) {
+    setNotice(error.message, true);
+    return;
+  }
+  openDialog({
+    title: `${container?.name || answer.name}: last ${tail} lines`, submitLabel: "Refresh",
+    body: logsBody(answer),
+    submit: async () => {
+      try {
+        const again = await sendDocker("logs", { id, tail });
+        dialogFields.querySelector(".container-logs").textContent = again.logs || "No output.";
+        scrollLogs();
+      } catch (error) {
+        failure(dialogError, error, false);
+      }
+      return false;  // Stay open.
+    },
+  });
+  dialog.classList.add("wide-dialog");
+  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
+  scrollLogs();
+}
+
+function scrollLogs() {
+  const pre = dialogFields.querySelector(".container-logs");
+  if (pre) pre.scrollTop = pre.scrollHeight;
+}
+
+function pullDialog() {
+  dockerDialog({
+    title: "Pull an image", submitLabel: "Pull",
+    body: field({ scope: "dk", name: "reference", label: "Image", wide: true, placeholder: "nginx:1.27", maxlength: 255,
+      hint: "From Docker Hub by name (<code>nginx</code>, <code>postgres:17</code>), or from another registry with its address (<code>ghcr.io/owner/app:2.1</code>). Without a tag, the latest." }),
+    send: () => sendDocker("pull", { reference: value(dialogFields, "reference") })
+      .then(answer => ({ ...answer, message: `Pulling ${answer.job.reference}. Its progress shows under Images.` })),
+  });
+  active.context.freeText = true;
 }
 
 // ---------- backups
@@ -1651,6 +1790,7 @@ function render() {
       : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
     backups: () => backupsPage(pageArgument()),
+    containers: containersPage,
   };
   // A console stays connected while its page redraws, so only its heading is redrawn.
   const consoleVm = onConsole && vmByUuid(machine);
@@ -1676,6 +1816,7 @@ function render() {
     else if (page === "backups" && !backupsTimer) scheduleBackups();
   }
   if (page === "backups" && !store.vms && !loadingVms) refreshVms();
+  if (page === "containers" && !dockerTimer && !loadingDocker) refreshDocker();
   if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
     listBackups(pageArgument());
   }
@@ -3034,6 +3175,22 @@ const actions = {
   "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
   "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
   "pool-add": () => poolDialog(),
+  "docker-refresh": () => refreshDocker(),
+  "docker-container": ({ id, do: action }) => containerAction(id, action),
+  "docker-logs": ({ id }) => logsDialog(id),
+  "docker-pull": () => pullDialog(),
+  "docker-image-remove": ({ image, label }) => dockerDialog({
+    title: `Remove ${label}?`, submitLabel: "Remove", danger: true,
+    body: '<p class="wide">The image is deleted from this host. Pull it again to use it.</p>',
+    send: () => sendDocker("image-remove", { image }).then(answer => ({ ...answer, message: `Removed ${label}.` })),
+  }),
+  "docker-prune": ({ what }) => dockerDialog({
+    title: what === "images" ? "Remove unnamed images?" : "Remove stopped containers?", submitLabel: "Remove", danger: true,
+    body: `<p class="wide">${what === "images"
+      ? "Images without a name that no container uses are deleted: usually old versions left behind by pulls and builds."
+      : "Every stopped container is deleted with its own files. Volumes are kept."}</p>`,
+    send: () => sendDocker("prune", { what }),
+  }),
   "backup-passphrase": () => passphraseDialog(),
   "backup-destination": ({ id }) => destinationDialog(id || null),
   "backup-host-keys": () => hostKeysCheck(),
@@ -3402,6 +3559,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && store.saved && currentPage() === "guests") refreshVms();
   if (!document.hidden && store.saved && currentPage() === "storage") refreshStorage();
   if (!document.hidden && store.saved && currentPage() === "backups") refreshBackups();
+  if (!document.hidden && store.saved && currentPage() === "containers") refreshDocker();
   if (!document.hidden && store.saved && Date.now() - Date.parse(store.status?.checkedAt || 0) > STATUS_EVERY) {
     refreshStatus();
   }
