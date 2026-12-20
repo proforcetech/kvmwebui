@@ -7,12 +7,13 @@ import {
 } from "./net.js";
 import {
   accessPage, behindRouter, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable,
-  forwardsPage, guestsPage, networkById, networkEditPage, networkOf, networkPage, outsideText, overview, pages,
+  forwardsPage, guestsPage, heading, networkById, networkEditPage, networkOf, networkPage, outsideText, overview, pages,
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
   totpSetupBody, upstreamVia,
 } from "./views.js";
 import { deleteBody, formatBytes, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
+import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import {
   downloadBody, isoVolumes, runningJobs, spareVolumes, storagePage, uploadBody, volumeBody,
 } from "./storage.js";
@@ -81,6 +82,7 @@ const VMS_EVERY = 3000;
 let vmTimer = null;
 let loadingVms = false;
 let renderedVms = null;  // the VM list's shape when the page was last drawn
+let activeConsole = null;  // the console being shown, kept across redraws of its page
 
 async function refreshVms(force = false) {
   if (loadingVms) return;
@@ -1050,11 +1052,13 @@ function render() {
   const setup = store.saved.revision === 0 && page === "overview";
   const editing = page === "network" && pageArgument();
   const network = editing && networkById(pageArgument());
-  const machine = page === "guests" && pageArgument();
+  // #guests/<uuid> is a VM's page, and #guests/<uuid>/console[/text] its console.
+  const [machine, sub, mode] = page === "guests" ? pageArgument().split("/") : [];
+  const onConsole = Boolean(machine) && machine !== NEW_VM && sub === CONSOLE;
   $("#breadcrumb").textContent = setup ? "Get started"
     : editing ? `${pages[page]} / ${network ? network.name : "New network"}`
       : machine === NEW_VM ? `${pages[page]} / New VM`
-        : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}` : pages[page];
+        : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : ""}` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -1066,10 +1070,21 @@ function render() {
   const renderers = {
     overview: setup ? setupPage : overview,
     guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
-      : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
+      : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage,
   };
-  view.innerHTML = renderers[page]();
+  // A console stays connected while its page redraws, so only its heading is redrawn.
+  const consoleVm = onConsole && vmByUuid(machine);
+  const keep = activeConsole?.key === (onConsole && consoleKey(machine, mode)) && consoleLive(consoleVm)
+    && activeConsole.element.isConnected;
+  if (activeConsole && !keep) {
+    activeConsole.stop();
+    activeConsole = null;
+  }
+  if (keep) view.querySelector(".console-heading").outerHTML = consoleHeading(consoleVm, mode);
+  else view.innerHTML = renderers[page]();
+  const panel = !keep && view.querySelector("[data-console]");
+  if (panel) activeConsole = new ConsoleSession(panel, consoleVm, mode);
   // Bar widths come from script: the page's security policy refuses inline styles.
   for (const element of view.querySelectorAll("[data-width]")) element.style.width = `${element.dataset.width}%`;
   const storageShown = page === "storage" || machine === NEW_VM;
@@ -1093,6 +1108,14 @@ function render() {
       && !store.deploy.pending && !loadingPlan) {
     refreshDeploy({ plan: true }).then(() => { if (currentPage() === "deploy") render(); });
   }
+}
+
+function consoleView(uuid, mode) {
+  const back = '<a class="back-link" href="#guests"><span aria-hidden="true">←</span> Virtual machines</a>';
+  if (!store.vms) return `${back}<p>Loading the VM…</p>`;
+  const vm = vmByUuid(uuid);
+  if (!vm) return `${back}${heading("VM not found", "It may have been deleted or renamed outside KVM Edge.")}`;
+  return consolePage(vm, mode);
 }
 
 function renderRevisionChip() {

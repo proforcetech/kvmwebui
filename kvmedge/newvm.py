@@ -256,6 +256,6 @@ class Creator:
             notes.append(f"Sign in as {install['user']} once it has booted; the first boot takes a minute "
                          "while cloud-init sets it up.")
         else:
-            notes.append(f"Install the system through {name}'s graphical console, for example with virt-manager "
-                         "connected over SSH. When the installer finishes, eject the ISO.")
+            notes.append(f"Install the system through {name}'s console: open it from the VM's page. "
+                         "When the installer finishes, eject the ISO.")
         return {"vm": {"uuid": uuid, "name": name}, "notes": notes}

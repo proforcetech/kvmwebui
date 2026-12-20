@@ -119,8 +119,10 @@ The **Virtual machines** page also shows every VM libvirt runs on the host (`qem
 - **Disks:** **Add disk** creates a new qcow2 volume in a storage pool (it only takes space as the guest fills it) or attaches a spare volume; **Grow** enlarges a disk that's a pool volume (disks never shrink: afterwards, grow the partition inside the guest, which cloud images do themselves at boot); **Detach** removes a disk from the VM but keeps its volume. CD-ROM drives take an ISO from your storage pools with **Insert** and **Eject**; **Add CD-ROM drive** needs the VM shut down, because running VMs can't gain one.
 - **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**.
 
-Disk and interface changes apply to the running VM at once where it allows, and are always saved for its next start; when the running VM can't take a change, the page says it applies at the next start.
 - **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too, including the cloud-init seed of a VM made from a cloud image; installer ISOs in its CD-ROM drives always stay. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
+- **Console**: the VM's screen or its serial console in the browser. See [Console](#console).
+
+Disk and interface changes apply to the running VM at once where it allows, and are always saved for its next start; when the running VM can't take a change, the page says it applies at the next start.
 
 ### Storage
 
@@ -137,13 +139,24 @@ Downloads and uploads run in the background, so you can leave the page; the page
 **New VM** on the **Virtual machines** page makes a VM in one form:
 
 - **From a cloud image**: Debian 13 or 12, or Ubuntu 24.04 or 22.04. Choose **Download** beside an image the first time: the host fetches it from `cloud.debian.org` or `cloud-images.ubuntu.com` over HTTPS and checks it against the checksum list the distribution publishes beside it, deleting it if they differ. The VM's disk is a copy-on-write layer over the image, so the image stays unchanged for the next VM (and can't be deleted while a VM is built on it). You give a user name, your SSH public keys, and optionally a password for the console; cloud-init sets them up at first boot, along with the host name and the QEMU guest agent. The user gets `sudo` without a password, and SSH accepts keys only.
-- **From an installer ISO** in your storage pools, for any system. **Linux or BSD** gets virtio devices; **Windows** gets devices its installer knows (SATA, e1000e), UEFI with Secure Boot, and an emulated TPM when the host has `swtpm` (`sudo apt install swtpm swtpm-tools`). The VM boots from its disk and falls back to the ISO while the disk is empty, so an installed system starts by itself; install it through the VM's graphical console, for now with virt-manager over SSH.
+- **From an installer ISO** in your storage pools, for any system. **Linux or BSD** gets virtio devices; **Windows** gets devices its installer knows (SATA, e1000e), UEFI with Secure Boot, and an emulated TPM when the host has `swtpm` (`sudo apt install swtpm swtpm-tools`). The VM boots from its disk and falls back to the ISO while the disk is empty, so an installed system starts by itself; install it through the VM's **Console** in the browser.
 
 On a KVM Edge network, the form reserves the VM's address (the next free one is filled in), and saves it as a revision. Because these networks only give addresses to reserved MAC addresses, the VM waits: **Apply and start** applies the revision and then starts it, so its first boot finds its address. On a bridged network or libvirt's own networks, the VM starts at once.
 
 New VMs are q35 machines with the host's CPU model, a serial console, the guest agent channel, and spare PCIe slots so disks and interfaces can be added while they run. Their graphical console listens only on a local socket, never on a network port. UEFI firmware needs the `ovmf` package. KVM Edge creates VMs on x86-64 hosts only for now.
 
 KVM Edge never gives a VM a volume whose qcow2 base image lies outside libvirt's storage pools. A qcow2 file names its own base, so a hostile image, or a raw disk a guest has written a qcow2 header into, could otherwise point at `/etc/shadow` or a host disk.
+
+### Console
+
+**Console** on a running VM's page shows the VM in the browser, in two views:
+
+- **Graphical**: the VM's screen, through noVNC. Click the screen to type into it. **Send Ctrl+Alt+Del** sends the keys the browser would otherwise keep, and **Type text…** types text as key presses, for installers and sign-in screens that don't take a paste (it assumes a US keyboard layout in the guest). **Fit to window** scales the screen to the page, and **Full screen** fills the monitor. If the display has a password, the page asks for it. A VM whose display uses SPICE needs virt-manager, or its display changed to VNC.
+- **Text**: the VM's serial port, for systems that send their console there, as Linux does with `console=ttyS0` (KVM Edge's cloud images do). Sign in with the console password set when the VM was created. It understands what shells and full-screen programs like editors and `top` send. The size in the bar is the console's in characters; hover over it for the `stty rows … cols …` command that makes programs use all of it. A serial port has one reader, so opening the text console in a second tab closes it in the first.
+
+The agent opens the VM's console as root and passes the open connection to the UI, which carries it to the browser over a WebSocket. The UI never gets access to qemu's or libvirt's sockets itself, and the agent opens only what libvirt reports for that VM: the socket libvirt made for its display (`/var/lib/libvirt/qemu/domain-*/vnc.sock`), a VNC port qemu listens on, or a `/dev/pts` pty. Opening a console needs a signed-in session. The WebSocket accepts only the UI's own pages and a single-use ticket that expires after 30 seconds, and the console closes when you sign out. Up to 8 consoles can be open at once.
+
+noVNC (MPL 2.0) is the only third-party code in KVM Edge: release 1.7.0, unchanged, in `static/vendor/novnc` with its licences and a note on checking it against the release.
 
 ### How VM changes are made
 

@@ -150,7 +150,7 @@ Deliberately left out: DNS-01 challenges (they need a Caddy build with a DNS plu
 
 IPv6, starting with a prefix the provider routes to the host: public addresses for VMs, with the firewall deciding what may connect in.
 
-## Phase 6: Virtual machines (6a, 6b, and 6c done)
+## Phase 6: Virtual machines (6a to 6d done)
 
 Cockpit-style management of the host's VMs, decided 2026-12-19. Every change goes through the root agent, as new commands with checked arguments, and the UI process stays unprivileged, reading libvirt through its read-only socket. VM actions take effect directly rather than through revisions: libvirt already keeps VM definitions, and starting or stopping a VM isn't configuration. Networking (address reservations, port forwards, websites) keeps the save, apply, and confirm-or-roll-back flow, and VMs link to it by their interfaces' MAC addresses.
 
@@ -174,7 +174,12 @@ Cockpit-style management of the host's VMs, decided 2026-12-19. Every change goe
   - `kvmedge/newvm.py` adds `vm-create`: it checks everything first (name free, MAC free and `52:54:00`, network exists, sizes within the host), creates the disk (a qcow2 overlay on the image, or an empty qcow2 for an ISO install), writes the seed, and defines a q35 VM from XML it builds itself (validated against libvirt 12's RelaxNG schema and accepted by the test driver), removing the disk and seed again if a step fails. Windows gets SATA, e1000e, Hyper-V enlightenments, Secure Boot, and a TPM when `swtpm` is installed. VNC listens on a socket only, ready for the console in 6d.
   - Volumes handed to a VM (new VMs' images and 6b's attached volumes) must have a backing chain entirely inside the storage pools.
   - The UI: a New VM page (`#guests/new`) with in-place download progress, and, on a KVM Edge network, the address reservation saved as a revision with **Apply and start**. The agent's request limit rose to 16 KiB for SSH keys.
-- **6d: Console.** noVNC (MPL-2.0, pinned and vendored under `static/vendor/`, with its licence) for the graphical console, the first third-party code in KVM Edge; everything on the Python side stays standard library. VNC listens only on a local socket, the UI bridges it to a WebSocket written in-house, and opening a console needs a signed-in session. A text console over the serial port uses the same bridge.
+- **6d: Console (done).**
+  - noVNC 1.7.0 (MPL-2.0), unchanged, in `static/vendor/novnc` with its licences and provenance (tarball SHA-256, and how to diff it against the release): the only third-party code in KVM Edge. The UI serves its `.js` files by exact path only. The page's security policy gains `img-src 'self' data:` for noVNC's cursors and JPEG updates.
+  - `kvmedge/console.py` adds `vm-console`: for a running VM, the agent opens the VNC socket libvirt made (only `/var/lib/libvirt/qemu/domain-*/vnc.sock`, no symlinks), a VNC TCP port, or the serial console's `/dev/pts` pty (set raw, so nothing echoes into the guest), and passes the open file back over its socket with `SCM_RIGHTS`.
+  - `kvmedge/tickets.py`: the UI's POST gets the open file and a single-use ticket (30 seconds, bound to the session and VM, at most 8 consoles), so problems arrive as ordinary JSON errors; the WebSocket presents the ticket. A new text console on the same VM takes over from the old one.
+  - `kvmedge/websocket.py`: an RFC 6455 server side written in-house (handshake, masked frames, ping, close) and a bridge with backpressure. The WebSocket checks Origin, and the console closes when the session ends.
+  - The UI: `#guests/<uuid>/console` (graphical, with Ctrl+Alt+Del, typing text as key presses, fit to window, full screen) and `#guests/<uuid>/console/text`, a terminal emulator written in-house (`static/terminal.js`: VT100/xterm sequences, colours, the alternate screen, scrollback) that the page keeps connected across its redraws.
 - **6e: Snapshots.** Take, list, revert to, and delete snapshots for each VM, with the VM's state and memory when it runs.
 
 ## Phase 7: Firewall rules (planned)

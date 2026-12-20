@@ -26,6 +26,7 @@ from xml.etree import ElementTree as ET
 from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
 from . import certlog
+from .console import Consoles
 from .machines import Machines, VmError
 from .newvm import Creator
 from .volumes import Storage
@@ -55,6 +56,8 @@ COMMANDS = {
     "vm-nic-add": ("uuid", "network"),
     "vm-nic-remove": ("uuid", "mac"),
     "vm-nic-move": ("uuid", "mac", "network"),
+    # Opens a running VM's console and passes the open file back with the reply.
+    "vm-console": ("uuid", "kind"),
     "vm-create": ("name", "vcpus", "memoryMiB", "firmware", "disk", "install", "network", "mac", "autostart", "start"),
     # Storage. Downloads and uploads run in the background; storage-jobs follows them.
     "pool-create": ("name",),
@@ -69,6 +72,7 @@ COMMANDS = {
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
 STATUS_KEYS = ("ok", "applied", "pending", "lastResult", "confirmSeconds")
+FD = "_fd"  # A reply's open file, sent alongside it over the socket rather than in the JSON.
 
 
 class AgentError(RuntimeError):
@@ -139,6 +143,7 @@ class Agent:
         self.machines = machines or Machines(run)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
         self.creator = Creator(self.machines, self.storage)
+        self.consoles = Consoles(self.machines)
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -236,6 +241,10 @@ class Agent:
 
     def vm_nic_move(self, uuid, mac, network):
         return self.machines.nic_move(uuid, mac, network)
+
+    def vm_console(self, uuid, kind):
+        info, fd = self.consoles.open(uuid, kind)
+        return {"console": info, FD: fd}
 
     def vm_create(self, name, vcpus, memoryMiB, firmware, disk, install, network, mac, autostart, start):
         return self.creator.create(name, vcpus, memoryMiB, firmware, disk, install, network, mac, autostart, start)
@@ -375,7 +384,17 @@ class RequestHandler(socketserver.StreamRequestHandler):
                 response = self.server.agent.handle(json.loads(line))
             except (ValueError, RecursionError):
                 response = {"ok": False, "error": "Malformed request."}
-        self.wfile.write(json.dumps(response).encode() + b"\n")
+        fd = response.pop(FD, None)
+        data = json.dumps(response).encode() + b"\n"
+        if fd is None:
+            self.wfile.write(data)
+            return
+        try:
+            # The open file goes with the reply's first bytes; the rest follow as usual.
+            sent = socket.send_fds(self.request, [data], [fd])
+            self.wfile.write(data[sent:])
+        finally:
+            os.close(fd)
 
 
 class AgentServer(socketserver.ThreadingUnixStreamServer):
@@ -418,19 +437,38 @@ def boot_firewall(action, host, applier, agent_state):
     applier.converge_docker(docker_rules(upgrade(deepcopy(applied["config"]))) if applied else [])
 
 
-def call(path, request, timeout=180):
-    """Send one request to the agent. Used by the UI and by tests."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(timeout)
-        connection.connect(str(path))
-        connection.sendall(json.dumps(request).encode() + b"\n")
-        reply = b""
-        while not reply.endswith(b"\n"):
-            chunk = connection.recv(65536)
-            if not chunk:
-                break
-            reply += chunk
-    return json.loads(reply)
+def call(path, request, timeout=180, with_fd=False):
+    """Send one request to the agent. Used by the UI and by tests.
+
+    With with_fd, returns (reply, fd), fd being the open file the agent passed back
+    or None; the caller closes it.
+    """
+    fds = []
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(timeout)
+            connection.connect(str(path))
+            connection.sendall(json.dumps(request).encode() + b"\n")
+            reply = b""
+            while not reply.endswith(b"\n"):
+                if with_fd:
+                    chunk, received, _flags, _address = socket.recv_fds(connection, 65536, 1)
+                    fds += received
+                else:
+                    chunk = connection.recv(65536)
+                if not chunk:
+                    break
+                reply += chunk
+        result = json.loads(reply)
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    if not with_fd:
+        return result
+    for fd in fds[1:]:
+        os.close(fd)
+    return result, (fds[0] if fds else None)
 
 
 def main():
