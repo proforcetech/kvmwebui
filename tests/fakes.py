@@ -92,15 +92,17 @@ class FakeHost:
         self._call("set_autostart", name)
         self.networks[name]["autostart"] = True
 
-    def update_dhcp_host(self, name, operation, xml, live):
-        self._call("update_dhcp_host", operation, xml, live)
+    def update_dhcp_host(self, name, operation, xml, live, parent=None):
+        self._call("update_dhcp_host", operation, xml, live, *([parent] if parent is not None else []))
         root = ET.fromstring(self.networks[name]["xml"])
-        ip = root.find("ip")
+        ip = root.findall("ip")[parent or 0]
         dhcp = ip.find("dhcp")
         if dhcp is None:
             dhcp = ET.SubElement(ip, "dhcp")
         host = ET.fromstring(xml)
-        existing = [item for item in dhcp.findall("host") if item.get("mac") == host.get("mac")]
+        # IPv4 reservations go by MAC address, IPv6 ones by hostname.
+        key = "mac" if host.get("mac") else "name"
+        existing = [item for item in dhcp.findall("host") if item.get(key) == host.get(key)]
         if operation == "delete":
             if not existing:
                 raise HostError("no such host")
@@ -111,7 +113,7 @@ class FakeHost:
             dhcp.append(host)
         self.networks[name]["xml"] = ET.tostring(root, encoding="unicode")
 
-    def update_network(self, name, operation, section, xml, live):
+    def update_network(self, name, operation, section, xml, live, parent=None):
         self._call("update_network", operation, section, xml, live)
         root = ET.fromstring(self.networks[name]["xml"])
         dns = root.find("dns")
@@ -125,9 +127,9 @@ class FakeHost:
                 raise HostError(f"no such DNS {tag}")
             dns.remove(existing[0])
         elif operation == "add-last":
-            names = {name.text for name in item.findall("hostname")}
-            if existing or any(name.text in names for name in dns.iter("hostname")):
-                raise HostError(f"there is already a DNS {tag} with that {key} or hostname")
+            # libvirt lets one name have several addresses (A and AAAA), but not an address twice.
+            if existing:
+                raise HostError(f"there is already a DNS {tag} with that {key}")
             dns.append(item)
         self.networks[name]["xml"] = ET.tostring(root, encoding="unicode")
 
@@ -183,6 +185,13 @@ class FakeHost:
     def enable_ip_forward(self):
         self._call("enable_ip_forward")
         self.forwarding = True
+
+    def ip6_forward_enabled(self):
+        return getattr(self, "forwarding6", False)
+
+    def enable_ip6_forward(self, wan):
+        self._call("enable_ip6_forward", wan)
+        self.forwarding6 = True
 
 
 def domain_xml(name, uuid, vcpus=2, memory_mib=2048, disks=(), interfaces=(), extra=""):

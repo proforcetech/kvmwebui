@@ -570,7 +570,7 @@ function vmCard(guest) {
   return `<article class="vm-card">
     <header>
       <div><h2>${esc(guest.name)}</h2>
-        <p><code>${esc(guest.ip)}</code><span aria-hidden="true">·</span><code>${esc(guest.mac)}</code></p></div>
+        <p><code>${esc(guest.ip)}</code>${guest.ip6 ? `<span aria-hidden="true">·</span><code>${esc(guest.ip6)}</code>` : ""}<span aria-hidden="true">·</span><code>${esc(guest.mac)}</code></p></div>
       ${guestBadge(guest)}
     </header>
     ${cardPower(guest)}
@@ -797,7 +797,8 @@ function internalSection(network) {
   const domain = network.domain;
   const members = guests.filter(guest => networkOf(guest).id === network.id);
   const add = button('<span aria-hidden="true">+</span> Add record', "add-record", { network: network.id }, domain ? "small primary" : "small");
-  const automatic = members.map(guest => `<li><code>${esc(guest.name)}.${esc(domain)}</code> → <code>${esc(guest.ip)}</code></li>`).join("");
+  const automatic = members.map(guest => `<li><code>${esc(guest.name)}.${esc(domain)}</code> → <code>${esc(guest.ip)}</code>${guest.ip6
+    ? ` and <code>${esc(guest.ip6)}</code>` : ""}</li>`).join("");
   return `<section>
     <h2>${title}</h2>
     <p class="section-note">libvirt's DNS server on <code>${esc(network.bridge)}</code> answers these names for ${several() ? "VMs on this network" : "your VMs"}.
@@ -961,7 +962,10 @@ export function networkFields(scope, network, ingress, host = store.host) {
         hint: byType("The subnet your router uses. VM addresses must be inside it.", "Private addresses for your VMs.",
           "Addresses for your VMs: a private subnet, or a block your provider routes to this host.") })}
       ${field({ scope, name: "gateway", label: "Guest gateway", value: network.gateway, placeholder: "192.168.120.1",
-        hint: "The host's address on the guest network.", only: "nat isolated routed" })}`,
+        hint: "The host's address on the guest network.", only: "nat isolated routed" })}
+      ${field({ scope, name: "subnet6", label: "IPv6 subnet", value: network.subnet6 || "", placeholder: "2001:db8:1:2::/64",
+        optional: true, wide: true, only: "nat routed", maxlength: 43,
+        hint: "A /64 your provider routes to this host, for public IPv6 addresses. VMs get one each, written like their IPv4 address (.10 gets ::10). IPv6 isn't translated, so the firewall decides what reaches them: on a NAT network only what you allow on the Firewall page." })}`,
   };
 }
 
@@ -978,9 +982,10 @@ function networkCard(network) {
       <span class="tile-icon" aria-hidden="true">${NETWORK_TYPES[network.type]?.icon || "?"}</span>
       <div>
         <h3><a href="#network/${esc(network.id)}">${esc(network.name)}</a> <span class="badge neutral">${esc(typeLabel(network))}</span></h3>
-        <p>${bridged ? "Host bridge" : "Bridge"} <code>${esc(network.bridge)}</code><span aria-hidden="true">·</span>${bridged ? "LAN" : "Subnet"} <code>${esc(network.subnet)}</code>${bridged ? "" : `<span aria-hidden="true">·</span>Gateway <code>${esc(network.gateway)}</code>`}</p>
+        <p>${bridged ? "Host bridge" : "Bridge"} <code>${esc(network.bridge)}</code><span aria-hidden="true">·</span>${bridged ? "LAN" : "Subnet"} <code>${esc(network.subnet)}</code>${bridged ? "" : `<span aria-hidden="true">·</span>Gateway <code>${esc(network.gateway)}</code>`}${network.subnet6 ? `<span aria-hidden="true">·</span>IPv6 <code>${esc(network.subnet6)}</code>` : ""}</p>
         <p class="muted">${members.length ? `${plural(members.length, "VM")}: ${members.map(guest => esc(guest.name)).join(", ")}` : "No VMs yet"}${network.domain && !bridged ? ` · names under <code>${esc(network.domain)}</code>` : ""}</p>
         ${network.type === "routed" ? `<p class="muted">Your router must send <code>${esc(network.subnet)}</code> to <code>${esc(upstreamVia(config.network))}</code>.</p>` : ""}
+        ${network.subnet6 ? `<p class="muted">Your provider must route <code>${esc(network.subnet6)}</code> to this host.</p>` : ""}
         ${inlineWarnings("networks", network.id)}
       </div>
     </div>
@@ -1169,7 +1174,7 @@ function allowFromHint(session) {
   const where = session.remote && session.clientAddress
     ? `You're connecting from <code>${esc(session.clientAddress)}</code>, so keep it in the list.`
     : "The SSH tunnel doesn't go through Caddy, so it always works.";
-  return `IPv4 addresses or subnets, separated by commas. Leave empty to allow any address; sign-in is still required. ${where}`;
+  return `IPv4 or IPv6 addresses or subnets, separated by commas. Leave empty to allow any address; sign-in is still required. ${where}`;
 }
 
 export function accessPage() {

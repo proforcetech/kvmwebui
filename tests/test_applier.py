@@ -37,7 +37,7 @@ class ApplierTests(unittest.TestCase):
 
     def test_new_reservation_updates_dhcp_live_without_restart(self):
         self.apply()
-        self.config["guests"].append({"id": "9" * 32, "networkId": NETWORK_ID, "name": "db", "mac": "52:54:00:00:00:09", "ip": "192.168.120.20"})
+        self.config["guests"].append({"id": "9" * 32, "networkId": NETWORK_ID, "name": "db", "mac": "52:54:00:00:00:09", "ip": "192.168.120.20", "ip6": ""})
         self.host.calls.clear()
         _, steps = self.apply()
         self.assertEqual([s.summary for s in steps], ["Reserve 192.168.120.20 for db (52:54:00:00:00:09)",
@@ -49,7 +49,7 @@ class ApplierTests(unittest.TestCase):
         self.assertIn("52:54:00:00:00:09", self.live_hosts())
 
     def test_changed_and_removed_reservations(self):
-        self.config["guests"].append({"id": "9" * 32, "networkId": NETWORK_ID, "name": "db", "mac": "52:54:00:00:00:09", "ip": "192.168.120.20"})
+        self.config["guests"].append({"id": "9" * 32, "networkId": NETWORK_ID, "name": "db", "mac": "52:54:00:00:00:09", "ip": "192.168.120.20", "ip6": ""})
         self.apply()
         self.config["guests"][0]["ip"] = "192.168.120.30"
         del self.config["guests"][1]

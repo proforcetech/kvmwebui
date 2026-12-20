@@ -18,7 +18,7 @@ def two_networks():
     data["networks"].append({**deepcopy(data["networks"][0]), "id": LAB, "name": "lab", "type": "routed",
                              "inbound": "closed", "bridge": "virbr-lab", "subnet": "10.20.0.0/24",
                              "gateway": "10.20.0.1", "domain": "lab.internal"})
-    data["guests"].append({"id": DB, "networkId": LAB, "name": "db", "mac": "52:54:00:00:00:09", "ip": "10.20.0.10"})
+    data["guests"].append({"id": DB, "networkId": LAB, "name": "db", "mac": "52:54:00:00:00:09", "ip": "10.20.0.10", "ip6": ""})
     return data
 
 
@@ -77,7 +77,7 @@ class SettingsTests(unittest.TestCase):
         data["networkRules"] = [network_rule("1", target=NETWORK_ID), network_rule("2", source="7" * 32),
                                 network_rule("3"), network_rule("4")]
         found = problems(data)
-        self.assertIn(("forwards", "from", "VMs on KVM Edge's networks use IPv4, so enter IPv4 addresses or subnets."), found)
+        self.assertIn(("forwards", "from", "Port forwards are for IPv4: VMs' IPv6 addresses are reached directly. Enter IPv4 addresses or subnets."), found)
         self.assertIn(("firewall", "restrictOutbound", "Restrict outgoing traffic only for VMs that exist, each once."), found)
         self.assertIn(("vmRules", "guestId", "Choose one of your VMs."), found)
         self.assertIn(("vmRules", "ports", "Choose TCP, UDP, or both to limit the rule to some ports."), found)
@@ -128,9 +128,9 @@ class TableTests(unittest.TestCase):
         chain = forward_chain(validate(data))
         lines = [
             'iifname "virbr-kvm" ip saddr != 192.168.120.0/24 counter drop',
-            f'iifname "virbr-kvm" oifname "eth0" ip saddr 192.168.120.10 tcp dport 443 ct state new counter accept comment "kvm-edge:{"a" * 32}"',
-            f'iifname "virbr-kvm" oifname "eth0" ip saddr 192.168.120.10 ip daddr 192.168.1.0/24 ct state new counter accept comment "kvm-edge:{"b" * 32}"',
-            f'iifname "virbr-kvm" oifname "eth0" ip saddr 192.168.120.10 ct state new counter drop comment "kvm-edge:out-{GUEST_ID}"',
+            f'iifname "virbr-kvm" oifname "eth0" ether saddr 52:54:00:00:00:01 tcp dport 443 ct state new counter accept comment "kvm-edge:{"a" * 32}"',
+            f'iifname "virbr-kvm" oifname "eth0" ether saddr 52:54:00:00:00:01 ip daddr 192.168.1.0/24 ct state new counter accept comment "kvm-edge:{"b" * 32}"',
+            f'iifname "virbr-kvm" oifname "eth0" ether saddr 52:54:00:00:00:01 ct state new counter drop comment "kvm-edge:out-{GUEST_ID}"',
             'iifname "virbr-kvm" oifname "eth0" ip saddr 192.168.120.0/24 ct state { new, established, related } counter accept',
         ]
         positions = [chain.index(f"    {line}\n") for line in lines]
@@ -171,7 +171,8 @@ class TableTests(unittest.TestCase):
         data["firewall"]["restrictOutbound"] = [GUEST_ID]
         self.assertIsNone(in_effect(vm_rule("a"), data))
         self.assertEqual(in_effect(vm_rule("e", direction="in"), data),
-                         "VMs on a NAT network are reached through port forwards instead.")
+                         "VMs on a NAT network are reached through port forwards, or directly over IPv6 once the "
+                         "network has an IPv6 subnet and the VM an IPv6 address.")
         self.assertIsNone(in_effect(vm_rule("c", DB, "in"), data))
         data["networks"][1]["inbound"] = "open"
         self.assertEqual(in_effect(vm_rule("c", DB, "in"), data), "Network lab lets every incoming connection in.")

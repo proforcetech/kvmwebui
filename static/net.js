@@ -125,3 +125,63 @@ export function overlaps(a, b) {
   const second = parseCidr(b);
   return Boolean(first && second && first.network <= second.broadcast && second.network <= first.broadcast);
 }
+
+// ---------- IPv6
+
+// An IPv6 address as eight 16-bit numbers, or null.
+export function parseIp6(text) {
+  if (typeof text !== "string" || !/^[0-9a-fA-F:]{2,39}$/.test(text) || (text.match(/::/g) || []).length > 1) return null;
+  const [head, tail] = text.includes("::") ? text.split("::") : [text, null];
+  const part = side => (side ? side.split(":") : []);
+  const left = part(head), right = part(tail);
+  if ([...left, ...right].some(group => !/^[0-9a-fA-F]{1,4}$/.test(group))) return null;
+  const missing = 8 - left.length - right.length;
+  if (tail === null ? missing !== 0 : missing < 1) return null;
+  return [...left, ...Array(tail === null ? 0 : missing).fill("0"), ...right].map(group => parseInt(group, 16));
+}
+
+// The way Python and the RFC write it: lowercase, no leading zeros, the longest run of zeros as ::.
+export function formatIp6(groups) {
+  let best = [-1, 0];
+  for (let start = 0; start < 8;) {
+    let end = start;
+    while (end < 8 && groups[end] === 0) end += 1;
+    if (end - start > best[1] && end - start > 1) best = [start, end - start];
+    start = end === start ? start + 1 : end;
+  }
+  const hex = list => list.map(group => group.toString(16)).join(":");
+  if (best[0] < 0) return hex(groups);
+  return `${hex(groups.slice(0, best[0]))}::${hex(groups.slice(best[0] + best[1]))}`;
+}
+
+// A /64's first four groups, or null.
+export function prefix64(subnet6) {
+  const [address, length] = String(subnet6 || "").split("/");
+  const groups = parseIp6(address);
+  return groups && length === "64" ? groups.slice(0, 4) : null;
+}
+
+export function inSubnet6(ip6, subnet6) {
+  const prefix = prefix64(subnet6), groups = parseIp6(ip6);
+  return Boolean(prefix && groups && prefix.every((group, index) => group === groups[index]));
+}
+
+// Moves an address to another /64, keeping its last 64 bits.
+export function moveIp6(ip6, subnet6) {
+  const prefix = prefix64(subnet6), groups = parseIp6(ip6);
+  return prefix && groups ? formatIp6([...prefix, ...groups.slice(4)]) : "";
+}
+
+// A VM's suggested IPv6 address, written like its IPv4 one: 192.168.120.10 gets ::10, or ::120:10 if
+// that's taken. Below ::8000, which DHCPv6 hands out to VMs without a reservation.
+export function suggestIp6(subnet6, ip, taken = []) {
+  const prefix = prefix64(subnet6);
+  if (!prefix) return "";
+  const used = new Set(taken.filter(Boolean));
+  const octets = String(ip || "").split(".").map(item => parseInt(item, 16));
+  const make = (...suffix) => formatIp6([...prefix, ...Array(4 - suffix.length).fill(0), ...suffix]);
+  const options = [];
+  if (octets.length === 4 && octets.every(Number.isFinite)) options.push(make(octets[3]), make(octets[2], octets[3]));
+  for (let n = 0x10; n < 0x8000; n += 1) options.push(make(n));
+  return options.find(candidate => candidate !== make(0) && candidate !== make(1) && !used.has(candidate)) || "";
+}
