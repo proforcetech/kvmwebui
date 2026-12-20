@@ -1,0 +1,336 @@
+"""The host's virtual machines, read through libvirt's read-only socket.
+
+The UI process lists every VM on qemu:///system with its settings, disks,
+interfaces, and live use. Changing anything is the agent's job (machines.py).
+CPU, disk, and network use are rates, worked out between two readings.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+import re
+import threading
+import time
+from xml.etree import ElementTree as ET
+
+from . import discovery
+
+
+CACHE_SECONDS = 2
+MAX_DOMAINS = discovery.MAX_DOMAINS
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# libvirt's domain states (virDomainState), as numbers in domstats.
+STATES = {0: "unknown", 1: "running", 2: "running", 3: "paused", 4: "shutting-down", 5: "shut-off", 6: "crashed",
+          7: "suspended"}
+UNITS = {"b": 1, "bytes": 1, "k": 1024, "kib": 1024, "kb": 1000, "m": 1024 ** 2, "mib": 1024 ** 2, "mb": 1000 ** 2,
+         "g": 1024 ** 3, "gib": 1024 ** 3, "gb": 1000 ** 3, "t": 1024 ** 4, "tib": 1024 ** 4, "tb": 1000 ** 4}
+
+
+def to_bytes(element):
+    """A libvirt size element (<memory unit='KiB'>…</memory>) in bytes, or None."""
+    if element is None or not (element.text or "").strip().isdigit():
+        return None
+    return int(element.text.strip()) * UNITS.get(element.get("unit", "KiB").lower(), 1024)
+
+
+def mib(value):
+    return None if value is None else value // (1024 * 1024)
+
+
+def disk_source(disk):
+    """Where a disk's data lives, as {kind, path} or {kind, pool, volume}."""
+    source = disk.find("source")
+    kind = disk.get("type", "file")
+    if source is None:
+        return {"kind": kind, "path": None}  # An empty CD-ROM drive.
+    if kind == "volume":
+        return {"kind": kind, "pool": source.get("pool"), "volume": source.get("volume"), "path": None}
+    if kind == "network":
+        return {"kind": kind, "path": None, "protocol": source.get("protocol"), "name": source.get("name")}
+    return {"kind": kind, "path": source.get("file") or source.get("dev") or source.get("dir")}
+
+
+def parse_domain(text):
+    """The parts of a domain definition the UI shows and edits, or None."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    uuid = (root.findtext("uuid") or "").strip().lower()
+    vcpu = root.find("vcpu")
+    try:
+        maximum = int((vcpu.text or "1").strip()) if vcpu is not None else 1
+        current = int(vcpu.get("current", maximum)) if vcpu is not None else maximum
+    except ValueError:
+        maximum = current = 1
+    os_element = root.find("os")
+    loader = os_element.find("loader") if os_element is not None else None
+    os_type = os_element.find("type") if os_element is not None else None
+    efi = (os_element is not None and os_element.get("firmware") == "efi") or (
+        loader is not None and (loader.get("type") == "pflash" or "OVMF" in (loader.text or "")
+                                or "AAVMF" in (loader.text or "")))
+    disks = []
+    for disk in root.findall("devices/disk"):
+        target = disk.find("target")
+        driver = disk.find("driver")
+        disks.append({
+            "target": target.get("dev") if target is not None else None,
+            "bus": target.get("bus") if target is not None else None,
+            "device": disk.get("device", "disk"),
+            "format": driver.get("type") if driver is not None else None,
+            "readonly": disk.find("readonly") is not None,
+            "source": disk_source(disk),
+        })
+    interfaces = []
+    for interface in root.findall("devices/interface"):
+        mac = interface.find("mac")
+        source = interface.find("source")
+        model = interface.find("model")
+        target = interface.find("target")
+        interfaces.append({
+            "mac": (mac.get("address") or "").lower() if mac is not None else None,
+            "type": interface.get("type"),
+            "network": source.get("network") if source is not None else None,
+            "bridge": source.get("bridge") if source is not None else None,
+            "model": model.get("type") if model is not None else None,
+            "tap": target.get("dev") if target is not None else None,
+        })
+    return {
+        "uuid": uuid,
+        "name": root.findtext("name") or "",
+        "title": (root.findtext("title") or "").strip(),
+        "description": (root.findtext("description") or "").strip(),
+        "vcpus": current,
+        "maxVcpus": maximum,
+        "memoryMiB": mib(to_bytes(root.find("currentMemory")) or to_bytes(root.find("memory"))),
+        "maxMemoryMiB": mib(to_bytes(root.find("memory"))),
+        "firmware": "UEFI" if efi else "BIOS",
+        "machine": os_type.get("machine") if os_type is not None else None,
+        "arch": os_type.get("arch") if os_type is not None else None,
+        "disks": disks,
+        "interfaces": interfaces,
+        "graphics": [item.get("type") for item in root.findall("devices/graphics") if item.get("type")],
+        # Layouts KVM Edge doesn't edit: changing the CPU or memory count would need them redone.
+        "fixedLayout": {
+            "vcpus": root.find("vcpus") is not None,
+            "memory": root.find("cpu/numa/cell") is not None,
+        },
+    }
+
+
+def parse_domstats(text):
+    """`virsh domstats` output as {name: {field: value}}, numbers converted."""
+    stats, current = {}, None
+    for line in (text or "").splitlines():
+        heading = re.fullmatch(r"Domain: '(.*)'", line.strip())
+        if heading:
+            current = stats.setdefault(heading.group(1), {})
+            continue
+        key, separator, value = line.strip().partition("=")
+        if current is None or not separator:
+            continue
+        try:
+            current[key] = int(value)
+        except ValueError:
+            try:
+                current[key] = float(value)
+            except ValueError:
+                current[key] = value
+    return stats
+
+
+def counted(stats, group, field):
+    """The sum of a per-device counter, such as block.N.rd.bytes, over every device."""
+    total = 0
+    for index in range(stats.get(f"{group}.count", 0) if isinstance(stats.get(f"{group}.count"), int) else 0):
+        value = stats.get(f"{group}.{index}.{field}")
+        total += value if isinstance(value, int) else 0
+    return total
+
+
+def disk_sizes(stats):
+    """{target: {capacity, allocation}} in bytes, from domstats' block group."""
+    sizes = {}
+    count = stats.get("block.count")
+    for index in range(count if isinstance(count, int) else 0):
+        name = stats.get(f"block.{index}.name")
+        if isinstance(name, str):
+            sizes[name] = {key: stats.get(f"block.{index}.{key}") for key in ("capacity", "allocation")
+                           if isinstance(stats.get(f"block.{index}.{key}"), int)}
+    return sizes
+
+
+def memory_used(stats):
+    """Memory in use, as {mib, by}: the guest's own count when its balloon driver
+    reports one, else what QEMU holds on the host."""
+    available, unused = stats.get("balloon.available"), stats.get("balloon.unused")
+    if isinstance(available, int) and isinstance(unused, int) and available >= unused:
+        return {"mib": (available - unused) // 1024, "by": "guest"}
+    if isinstance(stats.get("balloon.rss"), int):
+        return {"mib": stats["balloon.rss"] // 1024, "by": "host"}
+    return None
+
+
+class Usage:
+    """Rates between two readings of a VM's counters."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.previous = {}
+
+    def update(self, uuid, stats, vcpus):
+        now = self.clock()
+        sample = {
+            "cpu": stats.get("cpu.time") if isinstance(stats.get("cpu.time"), int) else None,
+            "read": counted(stats, "block", "rd.bytes"), "written": counted(stats, "block", "wr.bytes"),
+            "received": counted(stats, "net", "rx.bytes"), "sent": counted(stats, "net", "tx.bytes"),
+        }
+        before = self.previous.get(uuid)
+        self.previous[uuid] = (now, sample)
+        rates = {"cpuPercent": None, "readPerSecond": None, "writtenPerSecond": None,
+                 "receivedPerSecond": None, "sentPerSecond": None}
+        if not before or now - before[0] < 0.5:
+            return rates
+        seconds = now - before[0]
+        old = before[1]
+        if sample["cpu"] is not None and old["cpu"] is not None and sample["cpu"] >= old["cpu"]:
+            share = (sample["cpu"] - old["cpu"]) / 1e9 / seconds / max(1, vcpus) * 100
+            rates["cpuPercent"] = round(min(100.0, share), 1)
+        for key, rate in (("read", "readPerSecond"), ("written", "writtenPerSecond"),
+                          ("received", "receivedPerSecond"), ("sent", "sentPerSecond")):
+            if sample[key] >= old[key]:  # Counters restart with the VM.
+                rates[rate] = round((sample[key] - old[key]) / seconds)
+        return rates
+
+    def forget(self, keep):
+        for uuid in list(self.previous):
+            if uuid not in keep:
+                del self.previous[uuid]
+
+
+def host_capacity():
+    """This host's logical CPUs and memory, the most one VM can be given."""
+    memory = None
+    try:
+        with open("/proc/meminfo") as source:
+            for line in source:
+                if line.startswith("MemTotal:"):
+                    memory = int(line.split()[1]) // 1024
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    return {"cpus": os.cpu_count() or 1, "memoryMiB": memory}
+
+
+def lines(output):
+    return [line.strip() for line in (output or "").splitlines() if line.strip()]
+
+
+def describe(live, saved, state, stats, autostart, persistent, usage):
+    """One VM for the UI: the running definition, and what changes at its next start."""
+    vm = {**live, "state": state, "autostart": autostart, "persistent": persistent}
+    sizes = disk_sizes(stats)
+    for disk in vm["disks"]:
+        disk.update(sizes.get(disk["target"], {}))
+    vm["next"] = {}
+    if saved and state not in ("shut-off", "crashed"):
+        for key in ("vcpus", "memoryMiB", "name"):
+            if saved[key] != live[key]:
+                vm["next"][key] = saved[key]
+    if saved:
+        vm["fixedLayout"] = saved["fixedLayout"]
+    vm["usage"] = None
+    if state in ("running", "paused", "shutting-down"):
+        vm["usage"] = {**usage.update(live["uuid"], stats, live["vcpus"]), "memory": memory_used(stats)}
+    return vm
+
+
+def gather(virsh=discovery.virsh, usage=None):
+    """Every VM, or {"available": False} when libvirt can't be read."""
+    usage = usage or Usage()
+    listing = virsh("list", "--all", "--uuid")
+    if listing is None:
+        return {"available": False, "host": host_capacity(), "vms": []}
+    uuids = [uuid for uuid in lines(listing) if UUID.fullmatch(uuid)][:MAX_DOMAINS]
+    autostart = set(lines(virsh("list", "--all", "--uuid", "--autostart")))
+    persistent = set(lines(virsh("list", "--all", "--uuid", "--persistent")))
+    stats = parse_domstats(virsh("domstats", "--state", "--cpu-total", "--balloon", "--interface", "--block"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        live = list(pool.map(lambda uuid: parse_domain(virsh("dumpxml", uuid) or ""), uuids))
+        saved = list(pool.map(lambda uuid: parse_domain(virsh("dumpxml", "--inactive", uuid) or "")
+                              if uuid in persistent else None, uuids))
+    vms = []
+    for uuid, definition, inactive in zip(uuids, live, saved):
+        if not definition:
+            continue  # Removed between the listing and reading it.
+        domain_stats = stats.get(definition["name"], {})
+        state = STATES.get(domain_stats.get("state.state"), "unknown")
+        vms.append(describe(definition, inactive, state, domain_stats, uuid in autostart, uuid in persistent, usage))
+    usage.forget({vm["uuid"] for vm in vms})
+    vms.sort(key=lambda vm: vm["name"].lower())
+    return {"available": True, "host": host_capacity(), "vms": vms}
+
+
+def volume_pool(path, virsh=discovery.virsh):
+    """The storage pool holding a file, or None when it isn't a pool volume."""
+    pool = virsh("vol-pool", path) if path and path.startswith("/") else None
+    return (pool.strip() or None) if pool else None
+
+
+def removable_disks(uuid, vms, virsh=discovery.virsh):
+    """A VM's disks, saying which the agent may delete along with it: volumes in a
+    storage pool that no other VM uses."""
+    vm = next((item for item in vms if item["uuid"] == uuid), None)
+    if vm is None:
+        return None
+    used = {}
+    for other in vms:
+        if other["uuid"] == uuid:
+            continue
+        for disk in other["disks"]:
+            if disk["source"].get("path"):
+                used.setdefault(disk["source"]["path"], []).append(other["name"])
+    disks = []
+    for disk in vm["disks"]:
+        if disk["device"] != "disk":
+            continue
+        source = disk["source"]
+        path = source.get("path")
+        if source["kind"] == "volume":
+            pool = source.get("pool")
+            found = virsh("vol-path", "--pool", pool, source.get("volume")) if pool and source.get("volume") else None
+            path = found.strip() if found else None
+        else:
+            pool = volume_pool(path, virsh)
+        reason = None
+        if not path or not path.startswith("/"):
+            reason = "It isn't a file KVM Edge can delete."
+        elif not pool:
+            reason = "It isn't in a libvirt storage pool, so KVM Edge leaves it alone."
+        elif used.get(path):
+            reason = f"{', '.join(used[path])} also uses it."
+        disks.append({"target": disk["target"], "path": path, "pool": pool, "capacity": disk.get("capacity"),
+                      "removable": reason is None, "reason": reason})
+    return disks
+
+
+class Reader:
+    """The VM list, shared by every browser polling it, with usage rates kept between readings."""
+
+    def __init__(self, virsh=discovery.virsh, seconds=CACHE_SECONDS, clock=time.monotonic):
+        self.virsh = virsh
+        self.seconds = seconds
+        self.clock = clock
+        self.usage = Usage(clock)
+        self.lock = threading.Lock()
+        self.cached = None
+        self.at = 0.0
+
+    def get(self, refresh=False):
+        with self.lock:
+            if refresh or self.cached is None or self.clock() - self.at > self.seconds:
+                self.cached = gather(self.virsh, self.usage)
+                self.at = self.clock()
+            return self.cached
+
+    def disks(self, uuid):
+        return removable_disks(uuid, self.get()["vms"], self.virsh)

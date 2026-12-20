@@ -2,6 +2,7 @@
 
 import { esc, guestById, store } from "./api.js";
 import { isPrivate, serviceName, wwwAlias } from "./net.js";
+import { cardPower, otherVmsSection, vmForGuest } from "./vms.js";
 
 export const pages = {
   overview: "Overview",
@@ -198,9 +199,12 @@ export function button(label, action, data = {}, style = "") {
 }
 
 export function field({ scope, name, label, value = "", type = "text", placeholder = "", hint = "",
-  optional = false, wide = false, list = "", after = "", only = "", autocomplete = "off", readonly = false, maxlength = 253 }) {
+  optional = false, wide = false, list = "", after = "", only = "", autocomplete = "off", readonly = false, maxlength = 253,
+  min = 1, max = 65535, step = null }) {
   const id = `f-${scope}-${name}`;
-  const limits = type === "number" ? ' min="1" max="65535" inputmode="numeric"' : ` maxlength="${maxlength}"`;
+  const limits = type === "number"
+    ? ` min="${min}" max="${max}"${step ? ` step="${step}" inputmode="decimal"` : ' inputmode="numeric"'}`
+    : ` maxlength="${maxlength}"`;
   return `<div class="field${wide ? " wide" : ""}" data-field="${name}"${only ? ` data-only="${only}"` : ""}>
     <label for="${id}">${label}${optional ? ' <span class="optional">optional</span>' : ""}</label>
     <div class="input-row"><input id="${id}" name="${name}" type="${type}" value="${esc(value)}"
@@ -302,8 +306,11 @@ function liveNote(result) {
     ? `<p class="live-note ${result.status}">${esc(result.message)}</p>` : "";
 }
 
+// Whether the VM answers, from live status; failing that, libvirt's state, unless
+// the card's power line already shows it.
 function guestBadge(guest) {
-  return live("guests", guest.id) ? liveBadge(live("guests", guest.id)) : libvirtStatus(guest);
+  if (live("guests", guest.id)) return liveBadge(live("guests", guest.id));
+  return vmForGuest(guest) ? "" : libvirtStatus(guest);
 }
 
 function routeNotes(route) {
@@ -561,6 +568,7 @@ function vmCard(guest) {
         <p><code>${esc(guest.ip)}</code><span aria-hidden="true">·</span><code>${esc(guest.mac)}</code></p></div>
       ${guestBadge(guest)}
     </header>
+    ${cardPower(guest)}
     ${inlineWarnings("guests", guest.id)}${liveNote(live("guests", guest.id)) ? `<div class="vm-note">${liveNote(live("guests", guest.id))}</div>` : ""}
     ${serviceList(guest)}
     <footer>
@@ -593,7 +601,8 @@ export function guestsPage() {
     const cards = guests.map(vmCard).join("");
     return `${heading("Virtual machines", GUEST_DESCRIPTIONS[networks[0].type], guests.length ? add : "")}
       ${cards ? `<div class="vm-grid">${cards}</div>` : `<section class="panel">${emptyState("▤", "No VMs yet",
-        emptyNetworkText(networks[0]), add)}</section>`}`;
+        emptyNetworkText(networks[0]), add)}</section>`}
+      ${otherVmsSection()}`;
   }
   const groups = networks.map(network => {
     const members = guests.filter(guest => networkOf(guest).id === network.id);
@@ -608,7 +617,8 @@ export function guestsPage() {
     </section>`;
   }).join("");
   return `${heading("Virtual machines", "Each VM gets a fixed address on its network. A VM with an interface on two networks is listed under each.", add)}
-    ${groups}`;
+    ${groups}
+    ${otherVmsSection()}`;
 }
 
 export function forwardsPage() {

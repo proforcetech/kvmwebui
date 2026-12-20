@@ -25,6 +25,7 @@ import time
 from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
 from . import certlog
+from .machines import Machines, VmError
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .renderers import DEFAULT_UI_PORT
 
@@ -40,6 +41,10 @@ COMMANDS = {
     "confirm": ("revision",),
     "rollback": (),
     "certificates": ("names",),
+    # Virtual machines, acted on at once rather than through revisions.
+    "vm-power": ("uuid", "action"),
+    "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
+    "vm-delete": ("uuid", "disks"),
 }
 MAX_NAMES = 40
 
@@ -106,8 +111,9 @@ class AgentState:
 
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
-                 ui_port=DEFAULT_UI_PORT):
+                 ui_port=DEFAULT_UI_PORT, machines=None):
         self.applier = applier
+        self.machines = machines or Machines(lambda *command, **options: applier.host.run(*command, **options))
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -140,8 +146,8 @@ class Agent:
                 raise AgentError(f"{command} takes: {', '.join(COMMANDS[command]) or 'no arguments'}.")
             if "revision" in arguments and (type(arguments["revision"]) is not int or arguments["revision"] < 1):
                 raise AgentError("Revision must be a positive integer.")
-            return {"ok": True, **getattr(self, command)(**arguments)}
-        except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed) as error:
+            return {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
+        except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError) as error:
             return {"ok": False, "error": str(error), **self.status()}
 
     # ---------- commands
@@ -168,6 +174,18 @@ class Agent:
         for name in names:
             hostname(name)  # Raises InvalidConfig for anything else.
         return {"certificates": certlog.reasons(self.applier.host.caddy_log(), names)}
+
+    # VM actions don't take the apply lock: libvirt orders them itself, and a VM can
+    # be started or stopped while a network change waits for confirmation.
+
+    def vm_power(self, uuid, action):
+        return self.machines.power(uuid, action)
+
+    def vm_settings(self, uuid, name, vcpus, memoryMiB, autostart):
+        return self.machines.settings(uuid, name, vcpus, memoryMiB, autostart)
+
+    def vm_delete(self, uuid, disks):
+        return self.machines.delete(uuid, disks)
 
     def plan(self):
         with self.lock:

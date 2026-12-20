@@ -149,3 +149,27 @@ Deliberately left out: DNS-01 challenges (they need a Caddy build with a DNS plu
 ## Phase 5d and later
 
 IPv6, starting with a prefix the provider routes to the host: public addresses for VMs, with the firewall deciding what may connect in.
+
+## Phase 6: Virtual machines (6a done)
+
+Cockpit-style management of the host's VMs, decided 2026-12-19. Every change goes through the root agent, as new commands with checked arguments, and the UI process stays unprivileged, reading libvirt through its read-only socket. VM actions take effect directly rather than through revisions: libvirt already keeps VM definitions, and starting or stopping a VM isn't configuration. Networking (address reservations, port forwards, websites) keeps the save, apply, and confirm-or-roll-back flow, and VMs link to it by their interfaces' MAC addresses.
+
+- **6a: Power, settings, and usage (done).**
+  - `kvmedge/vms.py` (UI, read-only) lists every VM on `qemu:///system` from `virsh -r`: `list --all --uuid` (with `--autostart` and `--persistent`), `dumpxml` (and `--inactive` for running VMs, to show changes waiting for the next start), and one `domstats --state --cpu-total --balloon --interface --block` for all of them. CPU, disk, and network use are rates between two readings, kept in the UI process; the list is cached for 2 seconds and polled every 3 while the page is open, and use figures update in place so the page doesn't redraw under the cursor.
+  - `kvmedge/machines.py` (agent) adds three commands, each naming a VM by UUID: `vm-power` (start, shutdown, reboot, reset, forceoff, pause, resume; a guest that suspended itself is woken with `dompmwakeup`), `vm-settings` (name, vCPUs, memory, autostart; `null` leaves one as it is), and `vm-delete` (disk names to delete with it). Actions that don't fit the VM's state are refused with an explanation before virsh runs.
+  - Settings are written by editing the inactive definition (read with `--security-info`, so passwords survive, and keeping namespaced metadata's prefixes) and `virsh define`; vCPU and maximum are kept equal, and a CPU topology is adjusted to multiply to the new count. Running VMs also get `setvcpus --live` and `setmem --live` when the value fits what they started with. Definitions with a `<vcpus>` list or NUMA cells are refused, with `virsh edit` suggested.
+  - Deleting is `undefine --managed-save --snapshots-metadata --checkpoints-metadata --nvram`, then `vol-delete` for each chosen disk, which must be a pool volume no other VM uses directly or as a backing file (checked across every pool's volumes).
+  - The UI: power and use on each KVM Edge VM's card, a table of other VMs on the host with **Give it an address**, and a page per VM (`#guests/<uuid>`) with power, use, settings, disks, interfaces, and delete. Force off and force reset ask first; force off is offered when a shutdown hasn't finished after 30 seconds.
+  - Command syntax and output formats were checked against libvirt 12's `test:///default` driver, including which commands a read-only connection may run.
+- **6b: Storage and new VMs.** Storage pools and volumes, an ISO library, adding, resizing, and removing disks, inserting and ejecting CD-ROMs, and adding, moving, and removing interfaces. New VMs from an installer ISO or a cloud image (Debian and Ubuntu, checksums verified) with cloud-init settings (user, SSH key, hostname), on a KVM Edge network with its address reserved in the same save. Disks may only use files in storage pools, so the agent never hands an arbitrary host file to a VM.
+- **6c: Console.** noVNC (MPL-2.0, pinned and vendored under `static/vendor/`, with its licence) for the graphical console, the first third-party code in KVM Edge; everything on the Python side stays standard library. VNC listens only on a local socket, the UI bridges it to a WebSocket written in-house, and opening a console needs a signed-in session. A text console over the serial port uses the same bridge.
+- **6d: Snapshots.** Take, list, revert to, and delete snapshots for each VM, with the VM's state and memory when it runs.
+
+## Phase 7: Firewall rules (planned)
+
+KVM Edge's nftables table today only filters traffic in and out of its own bridges. Phase 7, decided 2026-12-19, adds rules for the host and for VMs:
+
+- **The host's own ports.** An opt-in input chain that drops new connections to the host except the ports allowed, each from anywhere or from listed addresses and subnets. Replies, loopback, and what KVM Edge itself needs (DHCP and DNS from its bridges, Caddy's ports while websites or remote access exist) are always allowed. Other firewalls (ufw, firewalld, Docker) keep working: a packet any table drops stays dropped.
+- **VM traffic.** Sources allowed for each port forward, inbound rules per VM on routed networks, blocking or limiting a VM's outbound traffic, and allowed traffic between two of KVM Edge's networks.
+- **Lockout protection.** Firewall changes are confirmed or rolled back like every apply, and a save that would block SSH, or the UI, from the address you're connecting from is refused.
+- Every rule shows its packet counter, so it's clear which rules match traffic.
