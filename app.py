@@ -63,7 +63,10 @@ STORAGE_ACTIONS = {
     "/api/storage/volumes/delete": ("volume-delete", {"pool": None, "name": None}),
     "/api/storage/download": ("storage-download", {"pool": None, "url": None, "name": None, "sha256": None}),
     "/api/storage/jobs/cancel": ("storage-cancel", {"job": None}),
+    "/api/storage/cloud-image": ("storage-cloud-image", {"image": None}),
 }
+VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firmware": "bios", "disk": None,
+                           "install": None, "network": None, "mac": None, "autostart": False, "start": True})
 MAX_UPLOAD = 64 * 1024 ** 3
 UPLOAD_CHUNK = 1024 * 1024
 AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
@@ -621,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
         vm = VM_PATH.fullmatch(path)
         vm = vm if vm and vm.group(2) in VM_ACTIONS else None
         known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
-                 or path in ROUTER_ACTIONS or path == "/api/validate" or restore or vm)
+                 or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
         if path == "/api/storage/upload":
             return self.upload()
         if not known:
@@ -635,6 +638,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.vm_action(vm.group(1), vm.group(2), payload)
         if path in STORAGE_ACTIONS:
             return self.storage_action(*STORAGE_ACTIONS[path], payload)
+        if path == "/api/vms/create":
+            return self.vm_create(payload)
         if path in ROUTER_ACTIONS:
             try:
                 return self.send_json(HTTPStatus.OK, getattr(self.server.watcher, ROUTER_ACTIONS[path])())
@@ -711,6 +716,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(HTTPStatus.OK, {**{key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS},
                                        **self.server.vms.get(refresh=True)})
+
+    def vm_create(self, payload):
+        """A new VM, answered with the VM list and storage as they are afterwards."""
+        reply = self.call_agent(*VM_CREATE, payload)
+        discovery.forget()
+        if reply is None:
+            return
+        self.send_json(HTTPStatus.OK, {"vm": reply.get("vm"), "notes": reply.get("notes", []),
+                                       **self.server.vms.get(refresh=True),
+                                       "storage": {**self.server.storage.get(refresh=True),
+                                                   "jobs": storage_jobs(self.server.agent)}})
 
     def storage_action(self, command, defaults, payload):
         """A storage change, answered with storage as it is afterwards."""

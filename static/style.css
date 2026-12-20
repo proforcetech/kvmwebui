@@ -484,3 +484,17 @@ input[readonly] { background: #f4f6fa; color: #25344d; }
   .pool .panel-head { flex-direction: column; align-items: stretch; }
   .pool td:first-child { word-break: break-word; }
 }
+
+/* New VM */
+.field textarea { width: 100%; border: 1px solid #ced9e9; border-radius: 6px; padding: 7px 9px; background: #fff; color: #162640;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; resize: vertical; }
+.field textarea:focus { outline: 3px solid #9fb8f2; outline-offset: 1px; border-color: #2957c8; }
+.type-option.image-option { grid-template-columns: auto 1fr auto; }
+.image-option strong { grid-column: 2; grid-row: 1; }
+.image-option small { grid-column: 2; grid-row: 2; }
+.image-option button { grid-column: 3; grid-row: 1 / 3; align-self: center; }
+.image-option:has(input:disabled) { cursor: default; background: #fbfcfe; }
+.image-option:has(input:disabled) strong { color: #51607a; }
+.image-option button { position: relative; z-index: 1; }
+#new-vm-form section h3 { margin: 16px 0 8px; font-size: 13px; }
+#new-vm-form .images { margin-bottom: 8px; }

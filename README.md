@@ -91,7 +91,7 @@ To fill in settings and spot mistakes, the UI runs read-only commands as the use
 
 1. **Get started.** On first launch, KVM Edge proposes settings: the interface with the default route and its address, plus a libvirt network name, bridge, and private subnet that don't collide with anything on the host. Choose a [network type](#network-types) (NAT unless you have a reason not to), review the settings, and save. If the host's address is private because it sits behind a home router, KVM Edge finds your public address itself; see [Behind a home router](#behind-a-home-router).
    You can add more networks later under **Network settings**; see [Several networks](#several-networks).
-2. **Add a VM.** In **Virtual machines**, choose **Add VM**. If libvirt is readable, pick the VM from the list and its name and MAC address fill in. Otherwise paste the MAC from `virsh domiflist VM`, or select **Generate** and use that MAC when you create the VM. The next free address is suggested. In the VM's settings, attach that interface to the KVM Edge network (with several networks, choose which one in the dialog) and set the guest to use DHCP. The network has no dynamic pool, so only reserved MACs get addresses. On a bridged network, enter the address the VM uses on your LAN instead.
+2. **Add a VM.** To make a new one, see [Create VMs](#create-vms): KVM Edge reserves its address for you. For a VM that already exists, choose **Add existing VM** in **Virtual machines**. If libvirt is readable, pick the VM from the list and its name and MAC address fill in. Otherwise paste the MAC from `virsh domiflist VM`, or select **Generate** and use that MAC when you create the VM. The next free address is suggested. In the VM's settings, attach that interface to the KVM Edge network (with several networks, choose which one in the dialog) and set the guest to use DHCP. The network has no dynamic pool, so only reserved MACs get addresses. On a bridged network, enter the address the VM uses on your LAN instead.
 3. **Expose a service.** On a VM's card, choose **Expose a service**:
    - **Website**: give the VM's web server its own hostname, such as `app.example.com` → port 8080 and `docs.example.com` → port 8000 on another VM. Every hostname shares the host's ports 80 and 443, and Caddy obtains HTTPS certificates automatically. Point each hostname's DNS `A` record at your public address, or [connect Cloudflare](#dns) and KVM Edge does it for you. The Domain routes page shows whether each record is correct, and flags stray `AAAA` records. Under **Options**, a website can also:
      - **connect to the VM over HTTPS**, for web servers that only offer HTTPS, such as Proxmox or Cockpit. Caddy accepts the VM's own certificate, even a self-signed one: the connection stays on this host's network, so it's no weaker than the plain HTTP used otherwise.
@@ -109,7 +109,7 @@ Caddy terminates TLS and forwards plain HTTP to the guest, unless the website co
 
 ## Manage VMs
 
-The **Virtual machines** page also shows every VM libvirt runs on the host (`qemu:///system`), not just the ones with a KVM Edge address. Each VM card shows the VM's state, CPU and memory use, and a **Start** or **Shut down** button. VMs without a KVM Edge address are listed under **Other VMs on this host**, where **Give it an address** opens the Add VM dialog with its name and MAC address filled in.
+The **Virtual machines** page also shows every VM libvirt runs on the host (`qemu:///system`), not just the ones with a KVM Edge address. Each VM card shows the VM's state, CPU and memory use, and a **Start** or **Shut down** button. VMs without a KVM Edge address are listed under **Other VMs on this host**, where **Give it an address** opens the Add existing VM dialog with its name and MAC address filled in.
 
 **Manage** opens a VM's own page:
 
@@ -120,7 +120,7 @@ The **Virtual machines** page also shows every VM libvirt runs on the host (`qem
 - **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**.
 
 Disk and interface changes apply to the running VM at once where it allows, and are always saved for its next start; when the running VM can't take a change, the page says it applies at the next start.
-- **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
+- **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too, including the cloud-init seed of a VM made from a cloud image; installer ISOs in its CD-ROM drives always stay. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
 
 ### Storage
 
@@ -131,6 +131,19 @@ The **Storage** page shows libvirt's storage pools with their free space, and ea
 - **New volume** creates an empty qcow2 or raw volume, and **Delete** removes a volume no VM uses, directly or as the base image of another volume.
 
 Downloads and uploads run in the background, so you can leave the page; the page lists them with their progress and lets you cancel them. ISOs are readable by everyone on the host; disk images stay readable by root only, and libvirt gives them to a VM when it starts.
+
+### Create VMs
+
+**New VM** on the **Virtual machines** page makes a VM in one form:
+
+- **From a cloud image**: Debian 13 or 12, or Ubuntu 24.04 or 22.04. Choose **Download** beside an image the first time: the host fetches it from `cloud.debian.org` or `cloud-images.ubuntu.com` over HTTPS and checks it against the checksum list the distribution publishes beside it, deleting it if they differ. The VM's disk is a copy-on-write layer over the image, so the image stays unchanged for the next VM (and can't be deleted while a VM is built on it). You give a user name, your SSH public keys, and optionally a password for the console; cloud-init sets them up at first boot, along with the host name and the QEMU guest agent. The user gets `sudo` without a password, and SSH accepts keys only.
+- **From an installer ISO** in your storage pools, for any system. **Linux or BSD** gets virtio devices; **Windows** gets devices its installer knows (SATA, e1000e), UEFI with Secure Boot, and an emulated TPM when the host has `swtpm` (`sudo apt install swtpm swtpm-tools`). The VM boots from its disk and falls back to the ISO while the disk is empty, so an installed system starts by itself; install it through the VM's graphical console, for now with virt-manager over SSH.
+
+On a KVM Edge network, the form reserves the VM's address (the next free one is filled in), and saves it as a revision. Because these networks only give addresses to reserved MAC addresses, the VM waits: **Apply and start** applies the revision and then starts it, so its first boot finds its address. On a bridged network or libvirt's own networks, the VM starts at once.
+
+New VMs are q35 machines with the host's CPU model, a serial console, the guest agent channel, and spare PCIe slots so disks and interfaces can be added while they run. Their graphical console listens only on a local socket, never on a network port. UEFI firmware needs the `ovmf` package. KVM Edge creates VMs on x86-64 hosts only for now.
+
+KVM Edge never gives a VM a volume whose qcow2 base image lies outside libvirt's storage pools. A qcow2 file names its own base, so a hostile image, or a raw disk a guest has written a qcow2 header into, could otherwise point at `/etc/shadow` or a host disk.
 
 ### How VM changes are made
 

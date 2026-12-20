@@ -14,7 +14,7 @@ import secrets
 import tempfile
 from xml.etree import ElementTree as ET
 
-from .vms import UUID, host_capacity, parse_domain, to_bytes
+from .vms import UUID, host_capacity, owned, parse_domain, to_bytes
 
 
 LIBVIRT_URI = "qemu:///system"
@@ -229,9 +229,10 @@ class Machines:
         return notes
 
     def domain_disks(self, uuid, saved=True):
-        """A VM's name and every disk source in its definition, as (name, {target: path}), volumes
-        resolved to paths. Another VM's disks come from its running definition, which transient
-        VMs also have."""
+        """A VM's name and the sources of the devices it owns (its disks and cloud-init seed),
+        as (name, {target: path}), volumes resolved to paths. Other VMs (saved=False) are read
+        from their running definition, which transient VMs also have, and every device of
+        theirs counts, CD-ROMs included."""
         if saved:
             parsed = parse_domain(self.must("Couldn't read the VM's disks", "dumpxml", "--inactive", uuid)) or {}
         else:
@@ -239,7 +240,7 @@ class Machines:
             parsed = (parse_domain(result.stdout) if result.returncode == 0 else None) or {}
         found = {}
         for disk in parsed.get("disks", []):
-            if disk["device"] != "disk":
+            if saved and not owned(disk):
                 continue
             source = disk["source"]
             path = source.get("path")
@@ -359,6 +360,24 @@ class Machines:
         kind = root.find("target/format")
         return path, (kind.get("type") if kind is not None else None) or "raw"
 
+    def check_chain(self, path, name, depth=8):
+        """Refuse a volume whose qcow2 backing chain leaves libvirt's storage pools.
+
+        A qcow2 file names its own base image, and qemu reads that file as the
+        bottom of the disk. A downloaded image, or a raw disk a guest has written a
+        qcow2 header into, could name /etc/shadow or a host disk, so every link
+        has to be a volume libvirt manages."""
+        for _ in range(depth):
+            result = self.virsh("vol-dumpxml", path)
+            if result.returncode != 0:
+                raise VmError(f"{name} is built on {path}, which isn't in a storage pool, so KVM Edge won't give it "
+                              "to a VM: a base image outside the pools could be any file on the host.")
+            backing = ET.fromstring(result.stdout).findtext("backingStore/path")
+            if not backing:
+                return
+            path = backing
+        raise VmError(f"{name} is built on a chain of more than {depth} images.")
+
     def used_paths(self, except_uuid=None):
         """{path: [VM names]} over every VM's saved and running disks."""
         used = {}
@@ -407,6 +426,7 @@ class Machines:
             using = self.used_paths().get(path)
             if using:
                 raise VmError(f"{name} is already used by {', '.join(using)}.")
+            self.check_chain(path, name)
         try:
             notes = self.change_device(vm, f"Couldn't attach {name} to {vm['name']}", "attach-disk", uuid, path, target,
                                        "--driver", "qemu", "--subdriver", kind, "--targetbus", "virtio")

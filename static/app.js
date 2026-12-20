@@ -12,6 +12,7 @@ import {
   totpSetupBody, upstreamVia,
 } from "./views.js";
 import { deleteBody, formatBytes, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
+import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import {
   downloadBody, isoVolumes, runningJobs, spareVolumes, storagePage, uploadBody, volumeBody,
 } from "./storage.js";
@@ -284,32 +285,54 @@ function reserveVm(uuid, mac) {
 
 let storageTimer = null;
 let loadingStorage = false;
+let runningJobIds = new Set();
+
+// Whether a download or upload seen running has ended, so its file is now in a pool.
+function jobsEnded() {
+  const now = new Set(runningJobs().map(job => job.id));
+  const ended = [...runningJobIds].some(id => !now.has(id));
+  runningJobIds = now;
+  return ended;
+}
 
 async function refreshStorage(force = false) {
   if (loadingStorage) return;
   loadingStorage = true;
   clearTimeout(storageTimer);
+  let ended = false;
   try {
     store.storage = await getJSON(`/api/storage${force ? "?refresh=1" : ""}`);
+    ended = jobsEnded();
   } catch (error) {
     if (!store.storage) setNotice(error.message, true);
   } finally {
     loadingStorage = false;
   }
+  if (ended && !force) {
+    refreshStorage(true);  // Past the server's short cache, so the new file shows.
+    return;
+  }
   scheduleStorage();  // First, so the render below doesn't start another load.
-  if (currentPage() === "storage" && safeToRender()) render();
+  if ((currentPage() === "storage" || onNewVm()) && safeToRender()) render();
+  if (onNewVm()) showImages();
+}
+
+function onNewVm() {
+  return currentPage() === "guests" && pageArgument() === NEW_VM;
 }
 
 // Follow downloads and uploads closely; otherwise look again now and then.
 function scheduleStorage() {
   clearTimeout(storageTimer);
-  storageTimer = currentPage() === "storage" && !document.hidden
+  storageTimer = (currentPage() === "storage" || onNewVm()) && !document.hidden
     ? setTimeout(() => { storageTimer = null; refreshStorage(); }, runningJobs().length ? 1500 : 15_000) : null;
 }
 
 async function sendStorage(path, body) {
   const answer = await sendJSON(path, "POST", body);
   store.storage = answer.storage;
+  for (const job of runningJobs()) runningJobIds.add(job.id);
+  if (answer.job) runningJobIds.add(answer.job.id);
   return answer;
 }
 
@@ -375,6 +398,7 @@ function uploadDialog(pool) {
           return;
         }
         store.storage = answer.storage;
+        if (answer.job) runningJobIds.add(answer.job.id);
         setNotice(`Uploaded ${name}. It's being added to ${value(dialogFields, "pool")}.`);
         render();
         scheduleStorage();
@@ -570,6 +594,119 @@ function nicRemoveDialog(uuid, mac) {
     done: () => `Removed interface ${mac} from ${vm.name}.`,
   });
 }
+
+// ---------- new VMs
+
+// Download progress and finished images, updated in place so typing isn't lost.
+function showImages() {
+  for (const image of store.storage?.catalog || []) {
+    const option = view.querySelector(`[data-image="${CSS.escape(image.id)}"]`);
+    if (!option) continue;
+    const status = imageStatus(image);
+    option.querySelector("[data-image-status]").textContent = status.text;
+    option.querySelector("button").hidden = status.ready || status.busy;
+    const radio = option.querySelector("input");
+    radio.disabled = !status.ready;
+    if (status.ready && !view.querySelector('[name="image"]:checked')) radio.checked = true;
+  }
+}
+
+function syncNewVm(form, changed) {
+  const kind = form.querySelector('[name="kind"]:checked').value;
+  form.dataset.kind = kind;
+  for (const section of form.querySelectorAll("[data-section]")) section.hidden = section.dataset.section !== kind;
+  const windows = kind === "iso" && value(form, "guest") === "windows";
+  if (changed === "guest" || changed === "kind") {
+    form.querySelector('[name="firmware"]').value = windows ? "uefi" : "bios";
+    if (windows) {
+      if (number(form, "memory") < 4) form.querySelector('[name="memory"]').value = 4;
+      if (number(form, "disk") < 64) form.querySelector('[name="disk"]').value = 64;
+    }
+  }
+  if (changed === "network") {
+    const network = store.saved.config.networks.find(item => item.name === value(form, "network")) || null;
+    form.querySelector("[data-reserve]").hidden = !reserves(network);
+    if (reserves(network)) form.querySelector('[name="ip"]').value = suggestedIp(network, null);
+    form.querySelector("[data-network-note]").textContent = networkNote(network);
+  }
+}
+
+function newVmProblem(form, payload) {
+  if (!payload.name) return ["vmname", "Give the VM a name."];
+  if (payload.install.kind === "cloud") {
+    if (!payload.install.name) return [null, "Choose a cloud image, and download it if it isn't ready yet."];
+    if (!payload.install.sshKeys.length && !payload.install.password) {
+      return ["keys", "Give an SSH public key or a password, or you won't be able to sign in."];
+    }
+  } else if (!payload.install.name) {
+    return ["iso", "Choose an ISO. Download or upload one on the Storage page."];
+  }
+  if (!payload.vcpus || !payload.memoryMiB || !payload.disk.sizeGiB) return ["vcpus", "Fill in the VM's size."];
+  return null;
+}
+
+async function createVm(form) {
+  const box = form.querySelector(".form-error");
+  box.hidden = true;
+  const kind = form.querySelector('[name="kind"]:checked').value;
+  const networkName = value(form, "network");
+  const network = store.saved.config.networks.find(item => item.name === networkName) || null;
+  const mac = randomMac();
+  const image = (store.storage?.catalog || []).find(item => item.id === form.querySelector('[name="image"]:checked')?.value);
+  const [isoPool, ...isoName] = value(form, "iso").split("/");
+  const payload = {
+    name: value(form, "vmname"),
+    vcpus: number(form, "vcpus"),
+    memoryMiB: Math.round((number(form, "memory") || 0) * 1024),
+    firmware: value(form, "firmware"),
+    disk: { pool: value(form, "pool"), sizeGiB: number(form, "disk") },
+    install: kind === "cloud"
+      ? { kind, pool: image?.volume?.pool || null, name: image?.volume?.name || null, user: value(form, "user"),
+        sshKeys: form.querySelector('[name="keys"]').value.split("\n").map(line => line.trim()).filter(Boolean),
+        password: form.querySelector('[name="password"]').value || null }
+      : { kind, pool: isoPool || null, name: isoName.join("/") || null, guest: value(form, "guest") },
+    network: networkName, mac,
+    autostart: checked(form, "autostart"),
+    start: !reserves(network),
+  };
+  const problem = newVmProblem(form, payload);
+  if (problem) {
+    failure(box, { message: problem[1] });
+    if (problem[0]) form.querySelector(`[name="${problem[0]}"]`)?.focus();
+    return;
+  }
+  let answer;
+  try {
+    answer = await sendJSON("/api/vms/create", "POST", payload);
+  } catch (error) {
+    failure(box, error);
+    return;
+  }
+  store.vms = { available: answer.available, host: answer.host, vms: answer.vms };
+  store.storage = answer.storage;
+  const { uuid, name } = answer.vm;
+  form.removeAttribute("data-form");  // Leaving the page; nothing left to keep.
+  const notes = answer.notes.join(" ");
+  keepNotice = true;
+  if (!reserves(network)) setNotice(`Created ${name}. ${notes}`);
+  location.hash = `#guests/${uuid}`;
+  if (!reserves(network)) return;
+  const guest = { id: newId(), networkId: network.id, name: toHostname(name), mac, ip: value(form, "ip") };
+  try {
+    await save(withEntries("guests", [guest]), "");
+  } catch (error) {
+    setNotice(`Created ${name}, but its address wasn't saved: ${error.message} Give it one from its card, apply, then start it.`, true);
+    return;
+  }
+  setNoticeHTML(`Created ${esc(name)} with address <code>${esc(guest.ip)}</code>, saved as revision ${store.saved.revision}.
+    It starts once you apply. ${esc(notes)}
+    <button class="button primary small" type="button" data-action="apply-start" data-uuid="${esc(uuid)}">Apply and start ${esc(name)}</button>`);
+}
+
+view.addEventListener("change", event => {
+  const form = event.target.closest("#new-vm-form");
+  if (form && ["kind", "guest", "network"].includes(event.target.name)) syncNewVm(form, event.target.name);
+});
 
 // Live status takes a few seconds to gather, so it never holds up the page.
 async function refreshStatus(force = false) {
@@ -916,7 +1053,8 @@ function render() {
   const machine = page === "guests" && pageArgument();
   $("#breadcrumb").textContent = setup ? "Get started"
     : editing ? `${pages[page]} / ${network ? network.name : "New network"}`
-      : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}` : pages[page];
+      : machine === NEW_VM ? `${pages[page]} / New VM`
+        : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -927,14 +1065,16 @@ function render() {
   typeMemory = {};
   const renderers = {
     overview: setup ? setupPage : overview,
-    guests: () => (machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
+    guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
+      : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage,
   };
   view.innerHTML = renderers[page]();
   // Bar widths come from script: the page's security policy refuses inline styles.
   for (const element of view.querySelectorAll("[data-width]")) element.style.width = `${element.dataset.width}%`;
-  if (page === "storage" && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
-  else if (page === "storage" && !storageTimer) scheduleStorage();
+  const storageShown = page === "storage" || machine === NEW_VM;
+  if (storageShown && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
+  else if (storageShown && !storageTimer) scheduleStorage();
   renderedVms = vmShape();
   if (page === "guests") {
     showUsage();
@@ -942,8 +1082,8 @@ function render() {
   }
   renderSidebarFoot();
   const form = view.querySelector("form[data-form]");
-  if (form) {
-    const drafts = { network: networkDraft, ingress: ingressDraft, access: accessDraft };
+  const drafts = { network: networkDraft, ingress: ingressDraft, access: accessDraft };
+  if (form && drafts[form.dataset.form]) {
     pageValidator = liveValidator(form, () => drafts[form.dataset.form](form));
     syncRouterFields(form);
     pageValidator.run();
@@ -1042,12 +1182,19 @@ async function apply() {
   const revision = store.saved.revision;
   store.applying = true;
   render();
+  let applied = false;
   await agentAction("/api/apply", { revision }, status => {
+    applied = true;
     // While a change is pending, the banner at the top says what to do next.
     setNotice(status.pending ? "" : status.lastResult?.message || `Revision ${revision} is applied.`);
   });
   store.applying = false;
   if (safeToRender()) render();
+  // A new VM waiting for its address starts now that the network hands it out.
+  const waiting = store.startAfterApply;
+  store.startAfterApply = null;
+  const vm = waiting && vmByUuid(waiting);
+  if (applied && vm?.state === "shut-off") runPower(vm, "start").catch(error => setNotice(error.message, true));
 }
 
 function applyDialog() {
@@ -2155,6 +2302,13 @@ const actions = {
     .then(() => { setNotice(`Created storage pool ${name}.`); render(); })
     .catch(error => setNotice(error.message, true)),
   "volume-new": ({ pool }) => volumeDialog(pool),
+  "cloud-image": ({ image }) => sendStorage("/api/storage/cloud-image", { image })
+    .then(() => { showImages(); scheduleStorage(); })
+    .catch(error => setNotice(error.message, true)),
+  "apply-start": ({ uuid }) => {
+    store.startAfterApply = uuid;
+    applyDialog();
+  },
   "volume-delete": ({ pool, name }) => volumeDeleteDialog(pool, name),
   "storage-download": ({ pool }) => downloadDialog(pool),
   "storage-upload": ({ pool }) => uploadDialog(pool),
@@ -2409,6 +2563,18 @@ view.addEventListener("submit", async event => {
   const submit = form.querySelector('[type="submit"]');
   if (submit.disabled) return;
   submit.disabled = true;
+  if (form.dataset.form === "newvm") {
+    submit.textContent = "Creating…";
+    try {
+      await createVm(form);
+    } finally {
+      if (submit.isConnected) {
+        submit.disabled = false;
+        submit.textContent = "Create VM";
+      }
+    }
+    return;
+  }
   pageValidator?.cancel();
   if (form.dataset.form === "ingress") {
     try {

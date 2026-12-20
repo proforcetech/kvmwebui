@@ -27,12 +27,13 @@ from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
 from . import certlog
 from .machines import Machines, VmError
+from .newvm import Creator
 from .volumes import Storage
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .renderers import DEFAULT_UI_PORT
 
 
-MAX_REQUEST = 4096
+MAX_REQUEST = 16384  # A new VM's request carries its SSH public keys.
 MAX_CONFIG = 2 * 1024 * 1024
 CONFIRM_SECONDS = 60
 COMMANDS = {
@@ -54,6 +55,7 @@ COMMANDS = {
     "vm-nic-add": ("uuid", "network"),
     "vm-nic-remove": ("uuid", "mac"),
     "vm-nic-move": ("uuid", "mac", "network"),
+    "vm-create": ("name", "vcpus", "memoryMiB", "firmware", "disk", "install", "network", "mac", "autostart", "start"),
     # Storage. Downloads and uploads run in the background; storage-jobs follows them.
     "pool-create": ("name",),
     "volume-create": ("pool", "name", "sizeGiB", "format"),
@@ -62,6 +64,7 @@ COMMANDS = {
     "storage-import": ("upload", "pool", "name"),
     "storage-jobs": (),
     "storage-cancel": ("job",),
+    "storage-cloud-image": ("image",),
 }
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
@@ -135,6 +138,7 @@ class Agent:
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
+        self.creator = Creator(self.machines, self.storage)
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -232,6 +236,12 @@ class Agent:
 
     def vm_nic_move(self, uuid, mac, network):
         return self.machines.nic_move(uuid, mac, network)
+
+    def vm_create(self, name, vcpus, memoryMiB, firmware, disk, install, network, mac, autostart, start):
+        return self.creator.create(name, vcpus, memoryMiB, firmware, disk, install, network, mac, autostart, start)
+
+    def storage_cloud_image(self, image):
+        return self.storage.cloud_image(image)
 
     def pool_create(self, name):
         return self.storage.pool_create(name)

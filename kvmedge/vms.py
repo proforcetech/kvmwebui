@@ -276,6 +276,15 @@ def volume_pool(path, virsh=discovery.virsh):
     return (pool.strip() or None) if pool else None
 
 
+def owned(disk):
+    """Whether a device belongs to its VM alone, so it may go when the VM is deleted:
+    a disk, or the cloud-init seed KVM Edge made for it (never a shared installer ISO)."""
+    if disk["device"] == "disk":
+        return True
+    name = (disk["source"].get("path") or disk["source"].get("volume") or "").rsplit("/", 1)[-1]
+    return disk["device"] == "cdrom" and name.endswith("-cidata.iso")
+
+
 def removable_disks(uuid, vms, virsh=discovery.virsh):
     """A VM's disks, saying which the agent may delete along with it: volumes in a
     storage pool that no other VM uses."""
@@ -291,7 +300,7 @@ def removable_disks(uuid, vms, virsh=discovery.virsh):
                 used.setdefault(disk["source"]["path"], []).append(other["name"])
     disks = []
     for disk in vm["disks"]:
-        if disk["device"] != "disk":
+        if not owned(disk):
             continue
         source = disk["source"]
         path = source.get("path")

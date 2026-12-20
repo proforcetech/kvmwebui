@@ -27,7 +27,7 @@ import urllib.request
 from xml.etree import ElementTree as ET
 
 from .machines import LIBVIRT_URI, VmError, libvirt_message
-from .storage import POOL_NAME, STANDARD_POOLS, VOLUME_NAME
+from .storage import CLOUD_IMAGES, POOL_NAME, STANDARD_POOLS, VOLUME_NAME
 from .vms import parse_domain
 
 
@@ -35,6 +35,8 @@ GIB = 1024 ** 3
 MAX_VOLUME_GIB = 64 * 1024
 MAX_DOWNLOAD = 64 * GIB
 MAX_JOBS = 20
+MAX_SUMS = 1024 * 1024
+DIGESTS = {"sha256": re.compile(r"[0-9a-f]{64}"), "sha512": re.compile(r"[0-9a-f]{128}")}
 UPLOAD_ID = re.compile(r"[0-9a-f]{32}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CHUNK = 1024 * 1024
@@ -245,11 +247,40 @@ class Storage:
             raise VmError("Name the file with letters, numbers, dots, hyphens, underscores, or plus signs.")
         if sha256 is not None and (not isinstance(sha256, str) or not SHA256.fullmatch(sha256.strip().lower())):
             raise VmError("A SHA-256 checksum is 64 hexadecimal characters.")
+        return self.fetch(pool, url, name, "sha256", sha256.strip().lower() if sha256 else None)
+
+    def cloud_image(self, image):
+        """Download one of the catalog's cloud images into the default pool, creating
+        the pool if needed, checked against the distribution's published checksum."""
+        entry = CLOUD_IMAGES.get(image) if isinstance(image, str) else None
+        if entry is None:
+            raise VmError(f"KVM Edge offers these cloud images: {', '.join(CLOUD_IMAGES)}.")
+        if self.virsh("pool-info", "default").returncode != 0:
+            self.pool_create("default")
+        try:
+            with self.opener.open(urllib.request.Request(entry["base"] + entry["sums"],
+                                                         headers={"User-Agent": "kvm-edge"}), timeout=30) as response:
+                listing = response.read(MAX_SUMS + 1)
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise VmError(f"Couldn't fetch {entry['label']}'s checksum list: {getattr(error, 'reason', error)}") from error
+        if len(listing) > MAX_SUMS:
+            raise VmError(f"{entry['label']}'s checksum list is larger than expected.")
+        expected = None
+        for line in listing.decode("utf-8", "replace").splitlines():
+            words = line.split()
+            if len(words) == 2 and words[1].lstrip("*") == entry["file"] \
+                    and DIGESTS[entry["algorithm"]].fullmatch(words[0].lower()):
+                expected = words[0].lower()
+        if expected is None:
+            raise VmError(f"{entry['label']}'s checksum list doesn't mention {entry['file']}. Try again later.")
+        return self.fetch("default", entry["base"] + entry["file"], entry["file"], entry["algorithm"], expected)
+
+    def fetch(self, pool, url, name, algorithm, expected):
         final, partial = self.target(pool, name)
         job = Job("download", pool, name)
 
         def work(job):
-            digest = hashlib.sha256()
+            digest = hashlib.new(algorithm)
             try:
                 with self.opener.open(urllib.request.Request(url, headers={"User-Agent": "kvm-edge"}), timeout=30) as response:
                     length = response.headers.get("Content-Length")
@@ -270,9 +301,10 @@ class Storage:
                             destination.write(chunk)
                 if job.total and job.done != job.total:
                     raise VmError("The download ended early. Try again.")
-                if sha256 and digest.hexdigest() != sha256.strip().lower():
-                    raise VmError(f"The file's SHA-256 is {digest.hexdigest()}, not the one you gave, so it was "
-                                  "deleted. Check the address and checksum.")
+                if expected and digest.hexdigest() != expected:
+                    label = algorithm.upper().replace("SHA", "SHA-")
+                    raise VmError(f"The file's {label} checksum doesn't match, so it was deleted. Expected {expected}, "
+                                  f"got {digest.hexdigest()}.")
                 self.place(job, partial, final)
             except (urllib.error.URLError, OSError, ValueError) as error:
                 raise VmError(f"Couldn't download {name}: {getattr(error, 'reason', error)}") from error
@@ -331,6 +363,22 @@ class Storage:
                 Path(partial).unlink(missing_ok=True)
 
         return self.start(job, work)
+
+    def write_file(self, pool, name, data):
+        """Put a small file KVM Edge made, such as a cloud-init seed, into a directory
+        pool, readable by root only. Returns its path."""
+        final, partial = self.target(pool, name)
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as destination:
+                destination.write(data)
+            if os.path.lexists(final):
+                raise VmError(f"{pool} gained a file called {name} meanwhile.")
+            os.rename(partial, final)
+        finally:
+            Path(partial).unlink(missing_ok=True)
+        self.virsh("pool-refresh", pool)
+        return final
 
     def list_jobs(self):
         with self.lock:
