@@ -96,7 +96,7 @@ COMMANDS = {
     "backup-list": ("destination",),
     "backup-info": ("destination", "name"),
     "backup-delete": ("destination", "name"),
-    "backup-restore": ("destination", "name", "vmName", "pool", "passphrase"),
+    "backup-restore": ("destination", "name", "vmName", "pool", "passphrase", "replace"),
     # Docker, through its socket, which only the agent may open.
     "docker-state": (),
     "docker-stats": (),
@@ -450,8 +450,8 @@ class Agent:
     def backup_delete(self, destination, name):
         return self.backups.delete(destination, name)
 
-    def backup_restore(self, destination, name, vmName, pool, passphrase):
-        return self.backups.restore(destination, name, vmName, pool, passphrase)
+    def backup_restore(self, destination, name, vmName, pool, passphrase, replace):
+        return self.backups.restore(destination, name, vmName, pool, passphrase, replace)
 
     def plan(self):
         with self.lock:

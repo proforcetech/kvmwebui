@@ -248,6 +248,11 @@ Left for later, then done in 8c to 8f: speed limits, alerts when a backup fails,
 - `kvmedge/alerts.py`: webhooks (JSON, Slack/Mattermost, Discord, ntfy) through `urllib`, https unless the host is private, and email through `smtplib` with STARTTLS or TLS (plain SMTP only to private hosts), with addresses checked so nothing can be added to the headers. Each channel is tried three times, 5 and 30 seconds apart.
 - Failed scheduled backups always alert; failures of backups made by hand and finished scheduled backups only if asked. Alerts go out from their own thread, so the next backup isn't held up, and the result of the last one is kept for the page. The webhook URL and SMTP password stay in the agent's state.
 
+### 8e: Restoring over a VM (done)
+
+- `restore(..., replace=True)` puts a backup back over the VM it was made from, keeping its UUID, name, and MACs. It refuses a VM that's running, has snapshots, or has a backup or restore waiting, and disks that aren't plain files or that another volume uses as its base image.
+- Each disk the VM has is unpacked beside the file it replaces under a temporary name, on the same filesystem; once the HMAC matches, each takes the old file's place with one rename and its owner and mode. UEFI variables replace the VM's own through a rename, and TPM state is swapped. Disks the backup has that the VM no longer does go into the chosen pool; disks the VM has that the backup doesn't are detached and kept.
+
 ## Phase 9: Docker containers
 
 Built into KVM Edge rather than integrating Portainer or Dockge, or forking one: a second UI would mean a second sign-in and another app holding Docker's root-equivalent socket, and a fork brings another language stack to maintain. The root agent talks to the Docker Engine API on its unix socket with a fixed set of calls, and the UI never gets the socket.
