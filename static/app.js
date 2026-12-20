@@ -11,7 +11,7 @@ import {
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
   totpSetupBody, upstreamVia,
 } from "./views.js";
-import { deleteBody, formatBytes, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
+import { deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import {
@@ -83,6 +83,7 @@ let vmTimer = null;
 let loadingVms = false;
 let renderedVms = null;  // the VM list's shape when the page was last drawn
 let activeConsole = null;  // the console being shown, kept across redraws of its page
+const loadingSnapshots = new Set();
 
 async function refreshVms(force = false) {
   if (loadingVms) return;
@@ -453,7 +454,8 @@ function hardwareDialog({ uuid, title, body, submitLabel = "Save", danger = fals
         const [action, payload] = request();
         if (!action) return false;
         const answer = await sendVm(uuid, action, payload);
-        const message = [done(answer), ...answer.notes].join(" ");
+        if (answer.snapshots) store.snapshots[uuid] = answer.snapshots;
+        const message = [done(answer), ...(answer.notes || [])].join(" ");
         store.storage = null;  // Volumes changed users; read them again when needed.
         render();
         if (answer.mac && store.saved.config.networks.some(network => network.name === answer.network)) {
@@ -517,6 +519,83 @@ function diskResizeDialog(uuid, target) {
         Cloud images do that themselves at their next boot.</p>`,
     request: () => ["disk-resize", { target, sizeGiB: number(dialogFields, "size") }],
     done: () => "",
+  });
+}
+
+// ---------- snapshots
+
+async function loadSnapshots(uuid) {
+  if (loadingSnapshots.has(uuid) || !vmByUuid(uuid)) return;
+  loadingSnapshots.add(uuid);
+  try {
+    store.snapshots[uuid] = await getJSON(`/api/vms/${encodeURIComponent(uuid)}/snapshots`);
+  } catch (error) {
+    store.snapshots[uuid] = { snapshots: [], current: null, method: null, reason: error.message };
+  } finally {
+    loadingSnapshots.delete(uuid);
+  }
+  if (currentPage() === "guests" && pageArgument() === uuid && safeToRender()) render();
+}
+
+function snapshotName() {
+  const now = new Date();
+  const pad = number => String(number).padStart(2, "0");
+  return `snapshot-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+}
+
+function snapshotCreateDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  const listing = store.snapshots[uuid];
+  if (!vm || !listing?.method) return;
+  const running = vm.state === "running" || vm.state === "paused";
+  hardwareDialog({
+    uuid, title: `Take a snapshot of ${vm.name}`, submitLabel: "Take snapshot",
+    body: `${field({ scope: "snap", name: "snapshot", label: "Name", value: snapshotName(), wide: true, maxlength: 64,
+        hint: "Letters, numbers, dots, hyphens, and underscores." })}
+      ${field({ scope: "snap", name: "description", label: "Description", optional: true, wide: true, maxlength: 500,
+        placeholder: "Before upgrading to Debian 13" })}
+      <p class="wide dialog-note">${running
+        ? `${esc(vm.name)} is running, so the snapshot includes its memory. The VM pauses while that's saved, for a few seconds per GiB.`
+        : `${esc(vm.name)} is shut off, so the snapshot holds its disks and settings.`}${listing.method === "external"
+        ? " Each disk continues in a new file next to it, so the disks' pool needs room for what changes from now on." : ""}</p>`,
+    request: () => {
+      const name = value(dialogFields, "snapshot").trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
+        failure(dialogError, new Error("Name the snapshot with letters, numbers, dots, hyphens, and underscores, starting with a letter or number."));
+        return [null];
+      }
+      return ["snapshot-create", { name, description: value(dialogFields, "description").trim() }];
+    },
+    done: answer => `Took snapshot ${answer.snapshot.name} of ${vm.name}.`,
+  });
+}
+
+function snapshotRevertDialog(uuid, name) {
+  const vm = vmByUuid(uuid);
+  const item = store.snapshots[uuid]?.snapshots.find(snapshot => snapshot.name === name);
+  if (!vm || !item) return;
+  const afterwards = item.state === "running" ? "It will be running afterwards, from the moment the snapshot was taken."
+    : item.state === "paused" ? "It will be paused afterwards; resume it to carry on."
+      : "It will be shut off afterwards.";
+  hardwareDialog({
+    uuid, title: `Revert ${vm.name} to ${name}?`, submitLabel: "Revert", danger: true,
+    body: `<p class="wide">${esc(vm.name)} goes back to how it was on ${esc(formatTime(item.created))}: its disks${item.memory ? ", memory," : ""}
+      and settings. Everything since then is lost, unless you take a snapshot of it first. ${afterwards}</p>`,
+    request: () => ["snapshot-revert", { name }],
+    done: () => `Reverted ${vm.name} to ${name}.`,
+  });
+}
+
+function snapshotDeleteDialog(uuid, name) {
+  const vm = vmByUuid(uuid);
+  const item = store.snapshots[uuid]?.snapshots.find(snapshot => snapshot.name === name);
+  if (!vm || !item) return;
+  hardwareDialog({
+    uuid, title: `Delete snapshot ${name}?`, submitLabel: "Delete snapshot", danger: true,
+    body: `<p class="wide">${esc(vm.name)} stays as it is now; you just can't go back to ${esc(name)} any more.${item.external
+      ? " libvirt merges the snapshot's files into the disks, which takes a while for large disks." : ""}</p>`,
+    request: () => ["snapshot-delete", { name }],
+    done: () => `Deleted snapshot ${name} of ${vm.name}.`,
   });
 }
 
@@ -1091,6 +1170,7 @@ function render() {
   if (storageShown && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
   else if (storageShown && !storageTimer) scheduleStorage();
   renderedVms = vmShape();
+  if (page === "guests" && machine && machine !== NEW_VM && !onConsole && !store.snapshots[machine]) loadSnapshots(machine);
   if (page === "guests") {
     showUsage();
     if (!vmTimer && !loadingVms) refreshVms();
@@ -2312,6 +2392,9 @@ const actions = {
   "vm-delete": ({ uuid }) => vmDeleteDialog(uuid),
   "vm-reserve": ({ uuid, mac }) => reserveVm(uuid, mac),
   "vm-disk-add": ({ uuid }) => diskAddDialog(uuid),
+  "snapshot-create": ({ uuid }) => snapshotCreateDialog(uuid),
+  "snapshot-revert": ({ uuid, name }) => snapshotRevertDialog(uuid, name),
+  "snapshot-delete": ({ uuid, name }) => snapshotDeleteDialog(uuid, name),
   "vm-disk-resize": ({ uuid, target }) => diskResizeDialog(uuid, target),
   "vm-disk-detach": ({ uuid, target }) => diskDetachDialog(uuid, target),
   "vm-cdrom": ({ uuid, target }) => cdromDialog(uuid, target),

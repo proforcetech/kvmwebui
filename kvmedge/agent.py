@@ -27,6 +27,7 @@ from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
 from . import certlog
 from .console import Consoles
+from .snapshots import Snapshots
 from .machines import Machines, VmError
 from .newvm import Creator
 from .volumes import Storage
@@ -58,6 +59,9 @@ COMMANDS = {
     "vm-nic-move": ("uuid", "mac", "network"),
     # Opens a running VM's console and passes the open file back with the reply.
     "vm-console": ("uuid", "kind"),
+    "vm-snapshot-create": ("uuid", "name", "description"),
+    "vm-snapshot-revert": ("uuid", "name"),
+    "vm-snapshot-delete": ("uuid", "name"),
     "vm-create": ("name", "vcpus", "memoryMiB", "firmware", "disk", "install", "network", "mac", "autostart", "start"),
     # Storage. Downloads and uploads run in the background; storage-jobs follows them.
     "pool-create": ("name",),
@@ -144,6 +148,7 @@ class Agent:
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
         self.creator = Creator(self.machines, self.storage)
         self.consoles = Consoles(self.machines)
+        self.snapshots = Snapshots(self.machines)
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -219,7 +224,19 @@ class Agent:
         return self.machines.settings(uuid, name, vcpus, memoryMiB, autostart)
 
     def vm_delete(self, uuid, disks):
-        return self.machines.delete(uuid, disks)
+        self.snapshots.check_delete_vm(uuid)
+        result = self.machines.delete(uuid, disks)
+        self.snapshots.forget_vm(uuid)
+        return result
+
+    def vm_snapshot_create(self, uuid, name, description):
+        return self.snapshots.create(uuid, name, description)
+
+    def vm_snapshot_revert(self, uuid, name):
+        return self.snapshots.revert(uuid, name)
+
+    def vm_snapshot_delete(self, uuid, name):
+        return self.snapshots.delete(uuid, name)
 
     def vm_disk_add(self, uuid, pool, name, sizeGiB):
         return self.machines.disk_add(uuid, pool, name, sizeGiB)

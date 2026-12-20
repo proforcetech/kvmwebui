@@ -119,8 +119,9 @@ The **Virtual machines** page also shows every VM libvirt runs on the host (`qem
 - **Disks:** **Add disk** creates a new qcow2 volume in a storage pool (it only takes space as the guest fills it) or attaches a spare volume; **Grow** enlarges a disk that's a pool volume (disks never shrink: afterwards, grow the partition inside the guest, which cloud images do themselves at boot); **Detach** removes a disk from the VM but keeps its volume. CD-ROM drives take an ISO from your storage pools with **Insert** and **Eject**; **Add CD-ROM drive** needs the VM shut down, because running VMs can't gain one.
 - **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**.
 
-- **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too, including the cloud-init seed of a VM made from a cloud image; installer ISOs in its CD-ROM drives always stay. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
+- **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too, including the cloud-init seed of a VM made from a cloud image; installer ISOs in its CD-ROM drives always stay. A VM with external snapshots (see below) has to have them deleted first, so their files go too. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
 - **Console**: the VM's screen or its serial console in the browser. See [Console](#console).
+- **Snapshots**: take one, revert to it, or delete it. See [Snapshots](#snapshots).
 
 Disk and interface changes apply to the running VM at once where it allows, and are always saved for its next start; when the running VM can't take a change, the page says it applies at the next start.
 
@@ -157,6 +158,17 @@ KVM Edge never gives a VM a volume whose qcow2 base image lies outside libvirt's
 The agent opens the VM's console as root and passes the open connection to the UI, which carries it to the browser over a WebSocket. The UI never gets access to qemu's or libvirt's sockets itself, and the agent opens only what libvirt reports for that VM: the socket libvirt made for its display (`/var/lib/libvirt/qemu/domain-*/vnc.sock`), a VNC port qemu listens on, or a `/dev/pts` pty. Opening a console needs a signed-in session. The WebSocket accepts only the UI's own pages and a single-use ticket that expires after 30 seconds, and the console closes when you sign out. Up to 8 consoles can be open at once.
 
 noVNC (MPL 2.0) is the only third-party code in KVM Edge: release 1.7.0, unchanged, in `static/vendor/novnc` with its licences and a note on checking it against the release.
+
+### Snapshots
+
+**Take snapshot** on a VM's page saves its disks and settings, and its memory when it's running, so **Revert** later brings it back exactly as it was, running or shut off. Everything that happened since is lost when you revert, so take another snapshot first if you might want it. **Delete** removes a snapshot and leaves the VM as it is.
+
+KVM Edge picks how snapshots are kept, and the panel says which:
+
+- **Inside the qcow2 disks** (internal snapshots) for a VM that boots with BIOS and has only qcow2 disks, which is every Linux VM made from a cloud image or ISO in KVM Edge. Taking one of a running VM pauses it while its memory is saved, a few seconds per GiB.
+- **In separate files** (external snapshots) for VMs that boot with UEFI, as Windows VMs do, or have raw disks; libvirt can't keep snapshots inside those. Each disk continues in a new qcow2 file next to it in its pool, on top of the snapshot, and a running VM's memory goes to `/var/lib/libvirt/qemu/snapshot-memory`. Reverting to these needs libvirt 9.9 or newer (Debian 13 and Ubuntu 24.04 have it); on older hosts the panel explains why there's no **Take snapshot** button. Deleting one merges its file back, which takes a while for large disks.
+
+CD-ROMs, read-only disks, and shared disks aren't part of a snapshot.
 
 ### How VM changes are made
 

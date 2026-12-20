@@ -551,3 +551,10 @@ input[readonly] { background: #f4f6fa; color: #25344d; }
   .console-screen { height: 60vh; min-height: 260px; }
   .terminal { font-size: 12px; }
 }
+
+/* Snapshots */
+.snapshot-description { white-space: pre-line; }
+@media (max-width: 560px) {
+  .snapshots th:nth-child(3), .snapshots td:nth-child(3) { display: none; }
+  .snapshots td:first-child { word-break: break-word; }
+}

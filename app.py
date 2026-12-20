@@ -24,9 +24,10 @@ import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
+from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, discovery, dns, health, qr, storage, vms, websocket
+from kvmedge import agent as agent_protocol, discovery, dns, health, qr, snapshots, storage, vms, websocket
 from kvmedge.tickets import Busy, Tickets
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
@@ -62,6 +63,9 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "nic-add": ("vm-nic-add", {"network": None}),
     "nic-remove": ("vm-nic-remove", {"mac": None}),
     "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
+    "snapshot-create": ("vm-snapshot-create", {"name": None, "description": ""}),
+    "snapshot-revert": ("vm-snapshot-revert", {"name": None}),
+    "snapshot-delete": ("vm-snapshot-delete", {"name": None}),
 }
 STORAGE_ACTIONS = {
     "/api/storage/pools": ("pool-create", {"name": None}),
@@ -529,6 +533,11 @@ class Handler(BaseHTTPRequestHandler):
                 if disks is None:
                     return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
                 return self.send_json(HTTPStatus.OK, {"disks": disks})
+            if vm and vm.group(2) == "snapshots":
+                found = self.snapshot_list(vm.group(1))
+                if found is None:
+                    return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
+                return self.send_json(HTTPStatus.OK, found)
             if path == "/api/revisions":
                 return self.send_json(HTTPStatus.OK, {"revisions": self.server.store.history()})
             if path == "/api/bundle":
@@ -746,8 +755,15 @@ class Handler(BaseHTTPRequestHandler):
         discovery.forget()  # VM cards show libvirt's state from the host facts.
         if reply is None:
             return
+        extra = {"snapshots": self.snapshot_list(uuid)} if action.startswith("snapshot-") else {}
         self.send_json(HTTPStatus.OK, {**{key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS},
-                                       **self.server.vms.get(refresh=True)})
+                                       **self.server.vms.get(refresh=True), **extra})
+
+    def snapshot_list(self, uuid):
+        try:
+            return snapshots.read(uuid, self.server.vms.virsh)
+        except ET.ParseError:
+            return None
 
     def vm_create(self, payload):
         """A new VM, answered with the VM list and storage as they are afterwards."""
