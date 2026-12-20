@@ -214,3 +214,25 @@ KVM Edge's nftables table used to filter only traffic in and out of its own brid
 - The `vmRules` section holds incoming and outgoing rules: a VM, TCP, UDP, both, or all traffic, a port or range, and IPv4 addresses. A rule that can't take effect (an outgoing rule for an unrestricted VM, an incoming rule on a NAT network or an open routed one, a network rule involving an isolated or bridged network) is kept, left out of the table, and marked with the reason, so changing a network never fails because of a rule.
 - Every rule, and every port forward, carries a `kvm-edge:<id>` comment; the agent's `firewall-counters` reads both tables.
 - The UI: a **VM traffic** tab on the Firewall page, with each VM's incoming and outgoing state, its rules, and rules between networks. Port forwards gain **Allow only from** and a connection count. Removing a VM or a network removes its rules.
+
+## Phase 8: VMs from elsewhere, more storage, and backups
+
+Asked for on 2026-12-20, after Phase 5d: adopting VMs made before KVM Edge or with other tools, storage pools beyond libvirt's standard two, and backups to remote storage.
+
+### 8a: Bringing VMs over, and pools anywhere (done)
+
+- **Bring onto KVM Edge.** The Add existing VM dialog, opened from **Other VMs on this host**, offers to move the VM's interface to the chosen KVM Edge network after saving its address. It uses the same `update-device` change as **Move**, keeps the MAC address, and switches a running VM at once if libvirt allows it. A network that isn't on the host yet, or a temporary (transient) VM, is explained instead.
+- **Pools.** `pool-create` takes a kind: `standard` (the old two), `dir` (any directory, checked after following links against the system's trees, KVM Edge's state, `/var` outside libvirt's storage, home directories themselves, hidden directories, and other pools), or `netfs` (an NFS share libvirt mounts, at an empty or new mount point). A pool that fails to build or start is undefined again. Downloads and uploads work into NFS pools too.
+- **Start** and **Remove** for pools. Removing stops and undefines a pool no VM uses, and never deletes files.
+- Agent refusals no longer offer "Reload latest", which only fits a revision conflict.
+
+Left out: LVM, iSCSI, and other pool kinds; checking NFS exports from the UI (`showmount`); renaming pools.
+
+### 8b: Backups (planned)
+
+Full-VM backups: each VM's disks, taken consistently through a temporary external snapshot (or with the VM shut off), plus its definition, so it can be restored on another host. On demand and on a schedule (daily or weekly), keeping the last N per destination. Always encrypted on the host before leaving it (the host's `openssl`, with a passphrase the user keeps; a lost passphrase means lost backups). Destinations: SFTP and FTP(S), S3-compatible object storage (AWS S3, Wasabi, Linode, Backblaze B2, MinIO) signed with SigV4 from the standard library, and a local or mounted network directory. Restore creates the VM again from a chosen backup.
+
+## Phase 9: Docker containers (planned)
+
+Built into KVM Edge rather than integrating Portainer or Dockge, or forking one: a second UI would mean a second sign-in and another app holding Docker's root-equivalent socket, and a fork brings another language stack to maintain. The root agent talks to the Docker Engine API on its unix socket with a fixed set of calls; the UI gets containers (start, stop, restart, logs, a shell through the existing browser console, stats), images (pull, remove, prune), and Compose stacks (`docker compose` with files KVM Edge keeps). Docker publishes ports around the host firewall, so KVM Edge shows which container ports are reachable from outside, and can put containers behind Caddy websites like VMs.
+

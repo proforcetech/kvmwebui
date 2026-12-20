@@ -161,12 +161,12 @@ export function otherVmsSection() {
     <td>${vm.usage ? usageSpan(vm, "summary") : '<span class="muted">—</span>'}</td>
     <td>${connections(vm)}</td>
     <td class="row-actions">${powerButtons(vm, true)}
-      ${vm.interfaces.length && store.saved.config.networks.length ? `<button class="text-button" type="button" data-action="vm-reserve" data-uuid="${esc(vm.uuid)}">Give it an address</button>` : ""}
+      ${vm.interfaces.length && store.saved.config.networks.length ? `<button class="text-button" type="button" data-action="vm-reserve" data-uuid="${esc(vm.uuid)}">Bring onto KVM Edge</button>` : ""}
       <a class="text-button" href="#guests/${esc(vm.uuid)}">Manage</a></td>
   </tr>`).join("");
   return `<section class="panel other-vms" aria-labelledby="other-vms">
     <div class="panel-head"><div><h2 id="other-vms">Other VMs on this host</h2>
-      <p>Running on libvirt without a KVM Edge address. Give one an address to expose its services.</p></div></div>
+      <p>VMs on libvirt without a KVM Edge address, such as ones made in virt-manager or Cockpit. Bring one onto KVM Edge to give it a fixed address, connect it to a KVM Edge network, and expose its services.</p></div></div>
     <div class="table-wrap"><table>
       <thead><tr><th scope="col">Name</th><th scope="col">State</th><th scope="col">Size</th><th scope="col">Use</th>
         <th scope="col">Connected to</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>

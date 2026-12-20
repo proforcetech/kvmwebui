@@ -1,9 +1,12 @@
 """Changing libvirt storage, for the root agent: pools, volumes, and files brought in.
 
-KVM Edge only creates its two standard directory pools, so a request can never
-turn an arbitrary host directory into storage whose files could then be
-deleted or attached to a VM. Volumes are named, never given as paths. Files
-come in two ways, each as a background job the UI follows:
+Pools are libvirt's standard two, a directory you choose, or an NFS share
+libvirt mounts. A pool's files can be deleted or attached to a VM, so chosen
+directories are checked (after following links) to stay out of the system's
+own trees, KVM Edge's state, home directories themselves, hidden directories,
+and other pools. Removing a pool only forgets it: its files stay. Volumes are
+named, never given as paths. Files come in two ways, each as a background job
+the UI follows:
 
 - downloaded over HTTPS by the agent, optionally checked against a SHA-256, or
 - uploaded through the browser to the UI's own state directory, then taken
@@ -41,6 +44,52 @@ UPLOAD_ID = re.compile(r"[0-9a-f]{32}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CHUNK = 1024 * 1024
 FORMATS = ("qcow2", "raw")
+POOL_KINDS = ("standard", "dir", "netfs")
+# Where a pool's files could be system files, KVM Edge's own, or libvirt's.
+SYSTEM_TREES = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/root", "/run",
+                "/sbin", "/sys", "/usr", "/tmp", "/var/tmp", "/var/lib/kvm-edge", "/var/lib/kvm-edge-agent",
+                "/opt/kvm-edge", "/snap")
+TOO_BROAD = ("/", "/home", "/srv", "/mnt", "/media", "/opt", "/var", "/var/lib", "/var/lib/libvirt", "/data")
+# Under /var, only libvirt's own storage directories.
+LIBVIRT_INTERNAL = ("qemu", "dnsmasq", "network", "swtpm", "lxc", "sanlock", "ch")
+SAFE_PATH = re.compile(r"/[A-Za-z0-9._@+/-]{1,254}")
+HOSTNAME = re.compile(r"(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+NETFS_ROOT = "/var/lib/libvirt/pools"
+
+
+def under(path, tree):
+    return path == tree or path.startswith(tree.rstrip("/") + "/")
+
+
+def pool_dir(text, what="the directory"):
+    """A directory a pool may use: absolute, plain, and away from system files, also after following links."""
+    if not isinstance(text, str) or not text.strip():
+        raise VmError(f"Enter {what}, such as /srv/vms.")
+    text = text.strip().rstrip("/") or "/"
+    if not SAFE_PATH.fullmatch(text) and text != "/":
+        raise VmError(f"Write {what} as an absolute path, like /srv/vms, with letters, numbers, dots, hyphens, "
+                      "underscores, @ and +.")
+    parts = text.split("/")[1:] if text != "/" else []
+    if any(part in ("", ".", "..") for part in parts):
+        raise VmError(f"Write {what} without //, . or .. in it.")
+    if any(part.startswith(".") for part in parts):
+        raise VmError("Hidden directories can't be pools.")
+    for path in dict.fromkeys((text, os.path.realpath(text))):
+        if path in TOO_BROAD:
+            raise VmError(f"{path} is too broad to be a pool: every file in it would become a volume. "
+                          f"Use a directory inside it, such as {path.rstrip('/')}/vms.")
+        if any(under(path, tree) for tree in SYSTEM_TREES):
+            raise VmError(f"{path} holds files the system or KVM Edge needs, so it can't be a pool.")
+        if path.count("/") == 2 and under(path, "/home"):
+            raise VmError(f"{path} is a home directory. Use a directory inside it, such as {path}/vms.")
+        if under(path, "/var") and not (under(path, "/var/lib/libvirt") and path.split("/")[4:5] != []
+                                         and path.split("/")[4] not in LIBVIRT_INTERNAL):
+            raise VmError(f"Under /var, pools go in /var/lib/libvirt, such as /var/lib/libvirt/{path.rsplit('/', 1)[-1]}.")
+    return text
+
+
+def nfs_client():
+    return any(os.path.exists(path) for path in ("/sbin/mount.nfs", "/usr/sbin/mount.nfs"))
 
 
 class HttpsOnly(urllib.request.HTTPRedirectHandler):
@@ -116,7 +165,7 @@ class Storage:
         if name not in [line.strip() for line in self.virsh("pool-list", "--name").stdout.splitlines()]:
             raise VmError(f"Storage pool {name} isn't running. Start it with: virsh pool-start {name}")
         path = root.findtext("target/path")
-        if directory and (root.get("type") != "dir" or not path or not path.startswith("/")):
+        if directory and (root.get("type") not in ("dir", "netfs") or not path or not path.startswith("/")):
             raise VmError(f"Files can only be brought into directory pools, and {name} isn't one.")
         return {"type": root.get("type"), "path": path}
 
@@ -163,18 +212,116 @@ class Storage:
 
     # ---------- pools and volumes
 
-    def pool_create(self, name):
-        if name not in STANDARD_POOLS:
-            raise VmError(f"KVM Edge creates only these pools: {', '.join(STANDARD_POOLS)}.")
+    def pool_paths(self):
+        """{name: directory} of every pool libvirt has, running or not."""
+        found = {}
+        for name in [line.strip() for line in self.virsh("pool-list", "--all", "--name").stdout.splitlines()][:64]:
+            result = self.virsh("pool-dumpxml", name) if POOL_NAME.fullmatch(name) else None
+            if result is not None and result.returncode == 0:
+                path = ET.fromstring(result.stdout).findtext("target/path")
+                if path:
+                    found[name] = path
+        return found
+
+    def pool_create(self, name, kind="standard", path="", host="", export=""):
+        if kind not in POOL_KINDS:
+            raise VmError("Choose a directory on this host or an NFS share.")
+        if kind == "standard":
+            if name not in STANDARD_POOLS:
+                raise VmError(f"libvirt's standard pools are {', '.join(STANDARD_POOLS)}.")
+            path = STANDARD_POOLS[name]["path"]
+        elif not isinstance(name, str) or not POOL_NAME.fullmatch(name):
+            raise VmError("Name the pool with letters, numbers, dots, hyphens, or underscores, such as vms or nas.")
         if self.virsh("pool-info", name).returncode == 0:
             raise VmError(f"Storage pool {name} already exists.")
-        path = STANDARD_POOLS[name]["path"]
-        self.must(f"Couldn't create pool {name}", "pool-define-as", name, "dir", "--target", path)
-        self.must(f"Couldn't create {path}", "pool-build", name)
+        notes = []
+        if kind == "dir":
+            path = pool_dir(path)
+            if os.path.exists(path) and not os.path.isdir(path):
+                raise VmError(f"{path} is a file, not a directory.")
+            if not os.path.isdir(os.path.dirname(path)):
+                raise VmError(f"{os.path.dirname(path)} doesn't exist. If it's a disk, mount it first.")
+            if os.path.isdir(path):
+                notes.append(f"Files already in {path} show up as its volumes.")
+        if kind == "netfs":
+            host, export = self.nfs_source(host, export)
+            path = pool_dir(path or f"{NETFS_ROOT}/{name}", "the mount point")
+            if os.path.isdir(path) and any(os.scandir(path)):
+                raise VmError(f"{path} isn't empty, and mounting the share there would hide its files. "
+                              "Choose an empty or new directory.")
+            if not nfs_client():
+                raise VmError("This host can't mount NFS shares yet. Install its NFS client "
+                              "(apt install nfs-common, or dnf install nfs-utils), then try again.")
+        for other, other_path in self.pool_paths().items():
+            if under(path, other_path) or under(other_path, path):
+                raise VmError(f"{path} overlaps pool {other} ({other_path}). Pools need directories of their own.")
+        if kind == "netfs":
+            self.must(f"Couldn't create pool {name}", "pool-define-as", name, "netfs", "--source-host", host,
+                      "--source-path", export, "--source-format", "nfs", "--target", path)
+        else:
+            self.must(f"Couldn't create pool {name}", "pool-define-as", name, "dir", "--target", path)
+        try:
+            if not os.path.isdir(path):
+                self.must(f"Couldn't create {path}", "pool-build", name)
+            self.must(f"Couldn't {'mount the share for' if kind == 'netfs' else 'start'} pool {name}", "pool-start", name)
+            self.must(f"Couldn't make pool {name} start with the host", "pool-autostart", name)
+        except VmError:
+            self.virsh("pool-undefine", name)  # Leave nothing half made.
+            raise
+        where = f"{host}:{export} at {path}" if kind == "netfs" else path
+        self.log(f"Storage pool {name} created: {kind} {where}")
+        return {"pool": name, "notes": notes}
+
+    def nfs_source(self, host, export):
+        if not isinstance(host, str) or not host.strip():
+            raise VmError("Enter the NFS server's name or address.")
+        host = host.strip().strip("[]")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if not HOSTNAME.fullmatch(host):
+                raise VmError("Enter the NFS server as a hostname or an IP address, such as nas.lan or 192.168.1.20.")
+        if not isinstance(export, str) or not SAFE_PATH.fullmatch(export.strip().rstrip("/") or "/") \
+                or ".." in export.split("/"):
+            raise VmError("Enter the share's path on the server, such as /export/vms (showmount -e SERVER lists them).")
+        return host, export.strip().rstrip("/") or "/"
+
+    def pool_start(self, name):
+        self.named(name)
         self.must(f"Couldn't start pool {name}", "pool-start", name)
-        self.must(f"Couldn't make pool {name} start with the host", "pool-autostart", name)
-        self.log(f"Storage pool {name} created at {path}")
+        self.log(f"Storage pool {name} started")
         return {"pool": name, "notes": []}
+
+    def named(self, name):
+        if not isinstance(name, str) or not POOL_NAME.fullmatch(name) or self.virsh("pool-info", name).returncode != 0:
+            raise VmError(f"There's no storage pool called {name}.")
+        return name
+
+    def pool_remove(self, name):
+        """Forgets a pool, keeping its files. Refused while a VM uses anything in it."""
+        self.named(name)
+        path = self.pool_paths().get(name)
+        server = ET.fromstring(self.must("Couldn't read the pool", "pool-dumpxml", name)).find("source/host")
+        using = []
+        for uuid in [line.strip() for line in self.virsh("list", "--all", "--uuid").stdout.splitlines() if line.strip()]:
+            for flags in (["--inactive"], []):
+                result = self.virsh("dumpxml", *flags, uuid)
+                parsed = parse_domain(result.stdout) if result.returncode == 0 else None
+                for disk in (parsed or {}).get("disks", []):
+                    source = disk["source"]
+                    if source.get("pool") == name or (path and source.get("path") and under(source["path"], path)):
+                        if parsed["name"] not in using:
+                            using.append(parsed["name"])
+        if using:
+            raise VmError(f"{', '.join(using)} {'use' if len(using) > 1 else 'uses'} disks or ISOs in {name}. "
+                          "Detach them first.")
+        if name in [line.strip() for line in self.virsh("pool-list", "--name").stdout.splitlines()]:
+            self.must(f"Couldn't stop pool {name}", "pool-destroy", name)
+        self.must(f"Couldn't remove pool {name}", "pool-undefine", name)
+        self.log(f"Storage pool {name} removed; its files were kept")
+        if server is not None:
+            return {"pool": name, "notes": [f"Its files are still on {server.get('name')}."]}
+        return {"pool": name, "notes": [f"Its files are still in {path}."] if path else []}
 
     def volume_create(self, pool, name, sizeGiB, format):
         self.pool(pool)

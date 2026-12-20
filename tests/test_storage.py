@@ -17,7 +17,7 @@ import urllib.request
 from xml.etree import ElementTree as ET
 
 import app
-from kvmedge import storage, vms
+from kvmedge import storage, vms, volumes
 from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
 from kvmedge.machines import Machines, VmError
@@ -88,6 +88,10 @@ class PoolAndVolumeTests(unittest.TestCase):
         self.handle = tempfile.TemporaryDirectory()
         self.libvirt = FakeLibvirt()
         self.storage = Storage(self.libvirt.run, Path(self.handle.name) / "uploads", log=lambda _: None)
+        # Temporary directories live in /tmp, which pools otherwise can't use.
+        trees = mock.patch.object(volumes, "SYSTEM_TREES", tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp"))
+        trees.start()
+        self.addCleanup(trees.stop)
 
     def tearDown(self):
         self.handle.cleanup()
@@ -98,8 +102,85 @@ class PoolAndVolumeTests(unittest.TestCase):
                                                      "autostart": True})
         with self.assertRaisesRegex(VmError, "already exists"):
             self.storage.pool_create("isos")
-        with self.assertRaisesRegex(VmError, "only these pools"):
+        with self.assertRaisesRegex(VmError, "standard pools are"):
             self.storage.pool_create("etc")
+
+    def test_a_directory_you_choose_becomes_a_pool(self):
+        root = Path(self.handle.name) / "disk"
+        (root / "vms").mkdir(parents=True)
+        answer = self.storage.pool_create("vms", "dir", f"{root}/vms/", "", "")
+        self.assertEqual(self.libvirt.pools["vms"], {"path": f"{root}/vms", "type": "dir", "active": True, "autostart": True})
+        self.assertIn("show up as its volumes", answer["notes"][0])
+        self.assertNotIn(["pool-build", "vms"], self.libvirt.commands)  # An existing directory is used as it is.
+        self.storage.pool_create("fresh", "dir", f"{root}/fresh", "", "")
+        self.assertIn(["pool-build", "fresh"], self.libvirt.commands)
+        for path, message in [(f"{root}/vms/inner", "overlaps pool vms"), (f"{root}/missing/x", "doesn't exist"),
+                              ("relative/dir", "absolute path"), (f"{root}/../etc", "without //"),
+                              (f"{root}/.hidden", "Hidden directories")]:
+            with self.subTest(path=path), self.assertRaisesRegex(VmError, message):
+                self.storage.pool_create("other", "dir", path, "", "")
+        self.assertNotIn("other", self.libvirt.pools)
+
+    def test_system_directories_cant_be_pools(self):
+        for path, message in [("/", "too broad"), ("/etc", "system or KVM Edge"), ("/usr/share/x", "system or KVM Edge"),
+                              ("/var/lib/kvm-edge", "system or KVM Edge"), ("/home", "too broad"),
+                              ("/home/aaron", "home directory"), ("/srv", "too broad"), ("/var/log/vms", "Under /var"),
+                              ("/var/lib/libvirt/qemu", "Under /var"), ("/var/lib/libvirt", "too broad"),
+                              ("/var/tmp/vms", "system or KVM Edge"), ("/root/vms", "system or KVM Edge")]:
+            with self.subTest(path=path), self.assertRaisesRegex(VmError, message):
+                volumes.pool_dir(path)
+        for path in ("/srv/vms", "/home/aaron/vms", "/var/lib/libvirt/images2", "/mnt/disk/vms", "/data/vms"):
+            self.assertEqual(volumes.pool_dir(path), path)
+
+    def test_links_into_system_directories_are_followed(self):
+        link = Path(self.handle.name) / "sneaky"
+        link.symlink_to("/etc")
+        with self.assertRaisesRegex(VmError, "/etc holds files the system"):
+            self.storage.pool_create("sneaky", "dir", str(link), "", "")
+
+    def test_an_nfs_share_is_mounted_by_libvirt(self):
+        mount = Path(self.handle.name) / "nas"
+        with mock.patch.object(volumes, "nfs_client", return_value=True):
+            self.storage.pool_create("nas", "netfs", str(mount), "nas.lan", "/export/vms/")
+        pool = self.libvirt.pools["nas"]
+        self.assertEqual((pool["type"], pool["path"], pool["source"]), ("netfs", str(mount), ("nas.lan", "/export/vms", "nfs")))
+        self.assertTrue(pool["active"] and pool["autostart"])
+        with mock.patch.object(volumes, "nfs_client", return_value=True):
+            for host, export, message in [("", "/x", "server's name"), ("bad host", "/x", "hostname or an IP"),
+                                          ("nas.lan", "export", "share's path"), ("nas.lan", "/a/../b", "share's path")]:
+                with self.subTest(host=host, export=export), self.assertRaisesRegex(VmError, message):
+                    self.storage.pool_create("nas2", "netfs", "", host, export)
+            full = Path(self.handle.name) / "full"
+            full.mkdir()
+            (full / "keep").write_text("x")
+            with self.assertRaisesRegex(VmError, "isn't empty"):
+                self.storage.pool_create("nas2", "netfs", str(full), "192.168.1.20", "/export")
+        with mock.patch.object(volumes, "nfs_client", return_value=False), self.assertRaisesRegex(VmError, "nfs-common"):
+            self.storage.pool_create("nas2", "netfs", str(Path(self.handle.name) / "nas2"), "nas.lan", "/export")
+
+    def test_a_pool_that_wont_start_is_not_left_behind(self):
+        self.libvirt.refuse["pool-start"] = "mount.nfs: access denied by server"
+        with mock.patch.object(volumes, "nfs_client", return_value=True), self.assertRaisesRegex(VmError, "access denied"):
+            self.storage.pool_create("nas", "netfs", str(Path(self.handle.name) / "nas"), "nas.lan", "/export")
+        self.assertNotIn("nas", self.libvirt.pools)
+        del self.libvirt.refuse["pool-start"]
+        with mock.patch.object(volumes, "nfs_client", return_value=True):
+            self.storage.pool_create("nas", "netfs", str(Path(self.handle.name) / "nas"), "nas.lan", "/export")
+        self.assertEqual(self.storage.pool_remove("nas")["notes"], ["Its files are still on nas.lan."])
+
+    def test_removing_a_pool_keeps_its_files_and_waits_for_vms(self):
+        self.libvirt.add_volume("/images/web.qcow2")
+        self.libvirt.add_volume("/spare/old.qcow2", pool="spare")
+        self.libvirt.add("web", WEB, disks=[("vda", "/images/web.qcow2", "disk", "qcow2")])
+        with self.assertRaisesRegex(VmError, "web uses disks"):
+            self.storage.pool_remove("default")
+        answer = self.storage.pool_remove("spare")
+        self.assertNotIn("spare", self.libvirt.pools)
+        self.assertIn(["pool-destroy", "spare"], self.libvirt.commands)
+        self.assertEqual(answer["notes"], ["Its files are still in /spare."])
+        self.assertFalse(any(words[0] == "vol-delete" for words in self.libvirt.commands))
+        with self.assertRaisesRegex(VmError, "no storage pool called"):
+            self.storage.pool_remove("spare")
 
     def test_volumes_are_created_and_deleted_by_name(self):
         self.libvirt.add_volume("/images/keep.qcow2")
