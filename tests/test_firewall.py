@@ -150,7 +150,8 @@ class TableTests(unittest.TestCase):
         host.write_file("/nft", old)
         snapshot = applier.snapshot(Desired.from_config(config(rule("a"))))
         self.assertEqual(snapshot.firewall, old + "# The host firewall is off.\nadd table inet kvmwebui_host\n"
-                                                  "delete table inet kvmwebui_host\n")
+                                                  "delete table inet kvmwebui_host\n"
+                                                  "add table ip6 kvmwebui6\ndelete table ip6 kvmwebui6\n")
         current = nftables(config(rule("a")))
         host.write_file("/nft", current)
         self.assertEqual(applier.snapshot(Desired.from_config(config(rule("a")))).firewall, current)

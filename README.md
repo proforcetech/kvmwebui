@@ -208,7 +208,7 @@ VMs on NAT and routed networks reach the internet and your LAN through this host
 - **Between networks.** VMs on two of KVM Edge's networks can't connect to each other, except through port forwards. A rule allows new connections from VMs on one network to VMs on another, for all traffic or some ports; replies always get back. Allow the other direction with a second rule.
 - **Limit who can use a port forward.** In a port forward's settings, **Allow only from** lists the addresses and subnets that may connect. From anywhere else the port isn't forwarded. VMs and the host itself can always use it. The Port forwarding page shows how many connections each forward has had.
 
-A rule that can't do anything in the current configuration, such as an outgoing rule for a VM that isn't restricted, or an incoming rule for a VM on a NAT network, is kept and marked **Not in effect** with the reason. VM traffic rules work for IPv4, like KVM Edge's networks. They live in the `ip kvmwebui` table: see them with `sudo nft list table ip kvmwebui`.
+A rule that can't do anything in the current configuration, such as an outgoing rule for a VM that isn't restricted, or an incoming rule for a VM on a NAT network, is kept and marked **Not in effect** with the reason. VM traffic rules work for IPv4 and, on networks with an [IPv6 subnet](#ipv6), IPv6: a rule applies to whichever its addresses are, or both when it lists none. Restricted VMs are recognised by their MAC address, so changing their own address doesn't get them past. The rules live in the `ip kvmwebui` and `ip6 kvmwebui6` tables: see them with `sudo nft list table ip kvmwebui` and `sudo nft list table ip6 kvmwebui6`.
 
 ## DNS
 
@@ -264,6 +264,17 @@ On a routed network, this host is the VMs' gateway and forwards their traffic wi
 
 If Docker runs on the host, KVM Edge also lets the bridge through Docker's firewall; see [Docker on the same host](#docker-on-the-same-host).
 
+### IPv6
+
+NAT and routed networks can give VMs public IPv6 addresses from a /64 your provider routes to this host. Enter it as the network's **IPv6 subnet** in its settings. If your provider routes a larger prefix, such as a /56, give each network its own /64 from it. Hosting providers usually show the routed prefix in their control panel. Home connections often delegate one to the router instead, which then has to route a /64 on to this host.
+
+- **Addresses.** This host takes `::1`, and advertises the subnet to the VMs. Each VM gets a reserved address, suggested to match its IPv4 one (`192.168.120.10` gets `::10`); change it in the VM's settings, or leave it empty. VMs without a reservation get one from `::8000` to `::ffff`. libvirt reserves IPv6 addresses by **hostname**, not MAC address, so a VM gets its reserved address when it asks for one with its name, as Debian and Ubuntu cloud images, NetworkManager, systemd-networkd, and Windows do.
+- **Names.** Each VM's name inside the network answers with both addresses.
+- **What can reach them.** IPv6 isn't translated, so every VM's address is public, and KVM Edge's `ip6 kvmwebui6` table decides what may connect in. On a NAT network nothing outside can start a connection to a VM except as [incoming rules on the Firewall page](#vm-traffic) allow, as with IPv4 behind NAT. Ping and the error messages IPv6 needs always get through. On a routed network IPv6 follows **Incoming connections**, like IPv4. VMs can connect out unless you [restrict them](#vm-traffic); outgoing rules can list IPv6 addresses too. Port forwards stay IPv4: over IPv6, connect to the VM's own address.
+- **On the host.** Applying turns on IPv6 forwarding. A host that forwards normally stops listening to router advertisements, and would lose its own IPv6 default route, so KVM Edge first sets `accept_ra` to 2 on the ingress interface when it was 1 (libvirt refuses to start the network otherwise). Both settings are kept in `/etc/sysctl.d/91-kvm-edge-ipv6.conf`.
+
+Remote access can also be limited to IPv6 addresses and subnets. Public DNS records for websites are still IPv4 (`A`) only.
+
 ### Bridged networks
 
 A bridged network needs a bridge on the host that contains its wired LAN interface. KVM Edge doesn't create it, because moving the host's address onto a bridge can cut off your SSH session, and how it's configured depends on the host's network manager. Network settings lists the bridges it finds, with the interfaces in each.
@@ -318,8 +329,8 @@ When you choose **Apply**, the agent reads the latest saved revision from the UI
 
 | Change | What happens |
 |---|---|
-| Add, change, or remove a VM reservation | `virsh net-update … ip-dhcp-host --live --config`. The network keeps running. |
-| Port forwards, a VM's address, switching between NAT and routed, a routed network's incoming connections, or the host firewall | The `ip kvmwebui` and `inet kvmwebui_host` nftables tables are replaced atomically, from one file. Nothing else in the firewall is touched. |
+| Add, change, or remove a VM reservation | `virsh net-update … ip-dhcp-host --live --config` (with `--parent-index` for IPv6). The network keeps running. |
+| Port forwards, a VM's address, switching between NAT and routed, a routed network's incoming connections, firewall rules, or IPv6 | The `ip kvmwebui`, `ip6 kvmwebui6`, and `inet kvmwebui_host` nftables tables are replaced atomically, from one file. Nothing else in the firewall is touched. |
 | Websites, or remote access | `/etc/kvm-edge/caddy/kvm-edge.caddy` is rewritten, readable only by root and the `caddy` group because it holds website password hashes. Caddy's whole configuration is validated, and Caddy is reloaded. Certificates Caddy already has are kept. |
 | Network type, subnet, gateway, bridge, or the first reservation | The libvirt network is redefined and restarted. The plan names the running VMs affected and asks before applying. The agent reattaches their interfaces to the bridge afterwards; after a subnet change, guests must renew their DHCP lease. |
 

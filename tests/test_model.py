@@ -15,6 +15,7 @@ def example_config():
     data["network"]["ingressAddress"] = "192.0.2.10"
     data["guests"] = [{
         "id": GUEST_ID, "networkId": NETWORK_ID, "name": "web", "mac": "52:54:00:00:00:01", "ip": "192.168.120.10",
+        "ip6": "",
     }]
     data["forwards"] = [{
         "id": "1" * 32, "guestId": GUEST_ID, "protocol": "tcp",
@@ -134,7 +135,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_duplicates_are_reported_on_every_record_involved(self):
         self.data["guests"].append({
-            "id": "5" * 32, "networkId": NETWORK_ID, "name": "db", "mac": "52:54:00:00:00:02", "ip": "192.168.120.10",
+            "id": "5" * 32, "networkId": NETWORK_ID, "name": "db", "mac": "52:54:00:00:00:02", "ip": "192.168.120.10", "ip6": "",
         })
         located = [(p["id"], p["field"]) for p in self.problems()]
         self.assertEqual(sorted(located), [(GUEST_ID, "ip"), ("5" * 32, "ip")])

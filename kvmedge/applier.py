@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 import ipaddress
 import re
 from typing import Callable
+from xml.etree import ElementTree as ET
 
 from .host import dns_host_element, dns_txt_element, host_element, parse_network
 from .model import TYPE_LABELS, network_uuid
@@ -20,7 +21,7 @@ NFT_PATH = "/etc/kvm-edge/kvmwebui.nft"
 CADDY_PATH = "/etc/kvm-edge/caddy/kvm-edge.caddy"
 STRUCTURE_LABELS = {
     "forward": "network type", "bridge": "bridge", "address": "gateway",
-    "prefix": "subnet size", "dhcp": "DHCP", "domain": "domain for VM names",
+    "prefix": "subnet size", "dhcp": "DHCP", "domain": "domain for VM names", "address6": "IPv6 subnet",
 }
 
 
@@ -59,6 +60,8 @@ class Desired:
     upstream_routes: list = field(default_factory=list)
     remote_access: bool = False
     host_rules: int | None = None  # None: the host firewall is off.
+    ipv6: bool = False  # Whether any network routes an IPv6 subnet, which needs IPv6 forwarding.
+    wan: str = ""
     # Matches for KVM Edge's accept rules in Docker's DOCKER-USER chain, if Docker is there.
     docker_rules: list = field(default_factory=list)
 
@@ -82,9 +85,12 @@ class Desired:
             routes=len(config["routes"]),
             kinds={network["name"]: network["type"] for network in networks},
             inbound={network["name"]: network["inbound"] for network in networks if network["type"] == "routed"},
-            upstream_routes=[f"{network['subnet']} via {via}" for network in networks if network["type"] == "routed"],
+            upstream_routes=[f"{network['subnet']} via {via}" for network in networks if network["type"] == "routed"]
+            + [f"{network['subnet6']} to this host" for network in firewalled(config) if network["subnet6"]],
             remote_access=config["access"]["mode"] != "off",
             host_rules=len(config["hostRules"]) if host_on(config) else None,
+            ipv6=any(network["subnet6"] for network in firewalled(config)),
+            wan=ingress["wanInterface"],
             docker_rules=docker_rules(config),
         )
 
@@ -211,6 +217,9 @@ class Applier:
         if firewall is not None and HOST_TABLE[1] not in firewall:
             # A file from before the host firewall existed: going back to it turns the host firewall off.
             firewall += host_table({})
+        if firewall is not None and "kvmwebui6" not in firewall:
+            # From before IPv6: going back to it removes the IPv6 table.
+            firewall += "add table ip6 kvmwebui6\ndelete table ip6 kvmwebui6\n"
         return Desired(
             networks=networks,
             firewall=firewall,
@@ -226,13 +235,17 @@ class Applier:
         forwards = not desired.kinds or any(kind in ("nat", "routed") for kind in desired.kinds.values())
         if desired.firewall is not None and forwards and not self.host.ip_forward_enabled():
             steps.append(Step("system", "Turn on IPv4 forwarding", self.host.enable_ip_forward))
+        if desired.ipv6 and not self.host.ip6_forward_enabled():
+            steps.append(Step("system", f"Turn on IPv6 forwarding, still taking router advertisements on {desired.wan}",
+                              lambda: self.host.enable_ip6_forward(desired.wan)))
         self.plan_firewall(desired, steps, blockers)
         self.plan_docker(desired, steps, notes)
         self.plan_networks(desired, steps, blockers, notes)
         self.plan_proxy(desired, steps, blockers)
         if desired.upstream_routes and any(step.component in ("firewall", "network") for step in steps):
             routes = " and ".join(desired.upstream_routes)
-            whose = "these VMs" if len(desired.kinds) <= 1 else "VMs on routed networks"
+            whose = ("VMs at their own addresses" if desired.ipv6
+                     else "these VMs" if len(desired.kinds) <= 1 else "VMs on routed networks")
             notes.append(f"Outside traffic reaches {whose}, and their replies get back, only if your router "
                          f"or provider routes {routes}.")
         return Plan(steps, blockers, notes)
@@ -366,6 +379,9 @@ class Applier:
             for summary, operations in self.dhcp_changes(current["hosts"], want["hosts"]):
                 steps.append(Step("network", summary + where,
                                   lambda ops=operations: self.update_reservations(name, ops, live)))
+            for summary, operations in self.dhcp6_changes(current["hosts6"], want["hosts6"]):
+                steps.append(Step("network", summary + where,
+                                  lambda ops=operations: self.update_reservations(name, ops, live, want["index6"])))
             dns = self.dns_changes(current["dns"], want["dns"])
             if dns:
                 summary, operations = dns
@@ -411,10 +427,15 @@ class Applier:
         for ip, names in wanted["hosts"].items():
             if current["hosts"].get(ip) != names:
                 additions.append(("add-last", "dns-host", dns_host_element(ip, names)))
-        old = {name: ip for ip, names in current["hosts"].items() for name in names}
-        new = {name: ip for ip, names in wanted["hosts"].items() for name in names}
-        parts += [f"{name} → {ip}" for name, ip in new.items() if old.get(name) != ip]
-        parts += [f"remove {name}" for name in old if name not in new]
+        # A name can have an IPv4 and an IPv6 address, so compare (name, address) pairs.
+        old = {(name, ip) for ip, names in current["hosts"].items() for name in names}
+        new = {(name, ip) for ip, names in wanted["hosts"].items() for name in names}
+        kept = {name for name, _ in new}
+        parts += [f"{name} → {ip}" for name, ip in sorted(new - old)]
+        parts += [f"remove {name}" for name in sorted({name for name, _ in old} - kept)]
+        parts += [f"remove {name} → {ip}" for name, ip in sorted(old - new) if name in kept
+                  and not any(other == name and ipaddress.ip_address(ip).version == ipaddress.ip_address(new_ip).version
+                              for other, new_ip in new - old)]
         for name, value in current["txt"].items():
             if wanted["txt"].get(name) != value:
                 removals.append(("delete", "dns-txt", dns_txt_element(name, value)))
@@ -433,9 +454,22 @@ class Applier:
         for operation, section, xml in operations:
             self.host.update_network(name, operation, section, xml, live)
 
-    def update_reservations(self, name, operations, live):
+    def update_reservations(self, name, operations, live, parent=None):
         for operation, xml in operations:
-            self.host.update_dhcp_host(name, operation, xml, live)
+            self.host.update_dhcp_host(name, operation, xml, live, parent)
+
+    @staticmethod
+    def dhcp6_changes(current, wanted):
+        """IPv6 reservation edits, keyed by hostname, like dhcp_changes."""
+        found = []
+        element = lambda name, ip: ET.tostring(ET.Element("host", name=name, ip=ip), encoding="unicode")  # noqa: E731
+        for name, ip in current.items():
+            if wanted.get(name) != ip:
+                found.append((f"Remove the IPv6 reservation for {name} ({ip})", [("delete", element(name, ip))]))
+        for name, ip in wanted.items():
+            if current.get(name) != ip:
+                found.append((f"Reserve {ip} for {name}", [("add-last", element(name, ip))]))
+        return found
 
     def affected(self, network):
         return sorted({nic["domain"] for nic in self.host.running_interfaces(network)})

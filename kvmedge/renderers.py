@@ -3,8 +3,8 @@
 import ipaddress
 from xml.etree import ElementTree as ET
 
-from .firewall import COMMENT, addresses, host_table, in_effect, traffic
-from .model import internal_dns, network_uuid, validate, www_alias
+from .firewall import COMMENT, addresses, host_table, rule_versions, traffic
+from .model import dhcp6_range, internal_dns, ipv6_gateway, network_uuid, validate, www_alias
 
 
 DEFAULT_UI_PORT = 8080
@@ -55,6 +55,16 @@ def libvirt_xml(data, network):
             dhcp = ET.SubElement(ip, "dhcp")
             for guest in guests:
                 ET.SubElement(dhcp, "host", mac=guest["mac"], name=guest["name"], ip=guest["ip"])
+        if network.get("subnet6") and kind in ("nat", "routed"):
+            # The host advertises the subnet and hands out addresses with DHCPv6. libvirt's
+            # IPv6 reservations go by hostname, the name the VM sends when it asks.
+            ip6 = ET.SubElement(root, "ip", family="ipv6", address=ipv6_gateway(network["subnet6"]), prefix="64")
+            dhcp6 = ET.SubElement(ip6, "dhcp")
+            first, last = dhcp6_range(network["subnet6"])
+            ET.SubElement(dhcp6, "range", start=first, end=last)
+            for guest in guests:
+                if guest.get("ip6"):
+                    ET.SubElement(dhcp6, "host", name=guest["name"], ip=guest["ip6"])
     ET.indent(root)
     return ET.tostring(root, encoding="unicode") + "\n"
 
@@ -67,7 +77,7 @@ def firewalled(data):
 
 def nftables(data):
     """The whole firewall file: VM traffic, then the host's own ports."""
-    return network_table(data) + host_table(data)
+    return network_table(data) + network6_table(data) + host_table(data)
 
 
 def network_table(data):
@@ -129,10 +139,7 @@ def network_table(data):
               + "  }\n") if local else ""
 
     forward, masquerade = [], []
-    rules_in = [rule for rule in data["vmRules"] if rule["direction"] == "in" and not in_effect(rule, data)]
-    rules_out = [rule for rule in data["vmRules"] if rule["direction"] == "out" and not in_effect(rule, data)]
-    between = [rule for rule in data["networkRules"] if not in_effect(rule, data)]
-    restricted = set(data["firewall"]["restrictOutbound"])
+    between = [rule for rule in data["networkRules"] if 4 in rule_versions(rule, data)]
     if between:
         # Replies to connections a rule below let through from one network to another.
         forward.append(f"    iifname {all_bridges} oifname {all_bridges} ct state {{ established, related }} counter accept\n")
@@ -143,17 +150,7 @@ def network_table(data):
     for network in networks:
         bridge, subnet = network["bridge"], network["subnet"]
         forward.append(f'    iifname "{bridge}" ip saddr != {subnet} counter drop\n')
-        for guest in data["guests"]:
-            if guest["networkId"] != network["id"] or guest["id"] not in restricted:
-                continue
-            # This VM opens only the connections its rules allow; replies to others still go out.
-            for rule in rules_out:
-                if rule["guestId"] == guest["id"]:
-                    forward.append(f'    iifname "{bridge}" oifname "{wan}" ip saddr {guest["ip"]} '
-                                   f'{addresses("daddr", rule["addresses"])}{traffic(rule["protocol"], rule["ports"])}'
-                                   f'ct state new counter accept comment "{COMMENT}{rule["id"]}"\n')
-            forward.append(f'    iifname "{bridge}" oifname "{wan}" ip saddr {guest["ip"]} ct state new '
-                           f'counter drop comment "{COMMENT}out-{guest["id"]}"\n')
+        forward += restriction_lines(data, network, 4, wan)
         forward += [
             f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} ct state {{ new, established, related }} counter accept\n',
             f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} ct state {{ established, related }} counter accept\n',
@@ -163,12 +160,7 @@ def network_table(data):
             # hosts reach them directly once the upstream router sends the subnet here.
             if network["inbound"] == "open":
                 forward.append(f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} counter accept\n')
-            guests_here = {guest["id"]: guest["ip"] for guest in data["guests"] if guest["networkId"] == network["id"]}
-            for rule in rules_in:
-                if rule["guestId"] in guests_here:
-                    forward.append(f'    iifname "{wan}" oifname "{bridge}" {addresses("saddr", rule["addresses"])}'
-                                   f'ip daddr {guests_here[rule["guestId"]]} {traffic(rule["protocol"], rule["ports"])}'
-                                   f'counter accept comment "{COMMENT}{rule["id"]}"\n')
+            forward += incoming_lines(data, network, 4, wan)
         else:
             masquerade.append(f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} counter masquerade\n')
         if data["forwards"]:
@@ -177,12 +169,7 @@ def network_table(data):
             # in as the sender.
             masquerade.append(f'    iifname "{bridge}" oifname "{bridge}" ct status dnat counter masquerade\n')
     forward += allowed
-    by_id = {network["id"]: network for network in networks}
-    for rule in between:
-        source, target = by_id[rule["fromNetworkId"]], by_id[rule["toNetworkId"]]
-        forward.append(f'    iifname "{source["bridge"]}" oifname "{target["bridge"]}" ip saddr {source["subnet"]} '
-                       f'ip daddr {target["subnet"]} {traffic(rule["protocol"], rule["ports"])}ct state new '
-                       f'counter accept comment "{COMMENT}{rule["id"]}"\n')
+    forward += between_lines(data, 4)
     for network in networks:
         # Between VMs on the bridge. Usually switched without reaching this chain,
         # but with br_netfilter loaded (Docker loads it) it passes through here too.
@@ -211,6 +198,94 @@ def network_table(data):
         + "  }\n"
         + postrouting
         + "}\n"
+    )
+
+
+def restriction_lines(data, network, version, wan):
+    """Restricted VMs open only the connections their rules allow; replies to others still go out.
+    They're matched by MAC address, so changing their own address doesn't get them past."""
+    lines, bridge = [], network["bridge"]
+    for guest in data["guests"]:
+        if guest["networkId"] != network["id"] or guest["id"] not in data["firewall"]["restrictOutbound"]:
+            continue
+        for rule in data["vmRules"]:
+            if rule["guestId"] == guest["id"] and rule["direction"] == "out" and version in rule_versions(rule, data):
+                lines.append(f'    iifname "{bridge}" oifname "{wan}" ether saddr {guest["mac"]} '
+                             f'{addresses("daddr", rule["addresses"], version)}{traffic(rule["protocol"], rule["ports"])}'
+                             f'ct state new counter accept comment "{COMMENT}{rule["id"]}"\n')
+        lines.append(f'    iifname "{bridge}" oifname "{wan}" ether saddr {guest["mac"]} ct state new '
+                     f'counter drop comment "{COMMENT}out-{guest["id"]}"\n')
+    return lines
+
+
+def incoming_lines(data, network, version, wan):
+    """Incoming rules: outside machines reaching one VM directly at its own address."""
+    lines, key = [], "ip" if version == 4 else "ip6"
+    guests = {guest["id"]: guest[key] for guest in data["guests"] if guest["networkId"] == network["id"]}
+    for rule in data["vmRules"]:
+        if rule["direction"] == "in" and rule["guestId"] in guests and version in rule_versions(rule, data):
+            lines.append(f'    iifname "{wan}" oifname "{network["bridge"]}" {addresses("saddr", rule["addresses"], version)}'
+                         f'{key} daddr {guests[rule["guestId"]]} {traffic(rule["protocol"], rule["ports"])}'
+                         f'counter accept comment "{COMMENT}{rule["id"]}"\n')
+    return lines
+
+
+def between_lines(data, version):
+    """New connections from VMs on one network to another, as rules allow."""
+    lines, family = [], "ip" if version == 4 else "ip6"
+    key = "subnet" if version == 4 else "subnet6"
+    networks = {network["id"]: network for network in data["networks"]}
+    for rule in data["networkRules"]:
+        if version not in rule_versions(rule, data):
+            continue
+        source, target = networks[rule["fromNetworkId"]], networks[rule["toNetworkId"]]
+        lines.append(f'    iifname "{source["bridge"]}" oifname "{target["bridge"]}" {family} saddr {source[key]} '
+                     f'{family} daddr {target[key]} {traffic(rule["protocol"], rule["ports"])}ct state new '
+                     f'counter accept comment "{COMMENT}{rule["id"]}"\n')
+    return lines
+
+
+def network6_table(data):
+    """IPv6 for VMs: routed, never translated, so every VM has a public address and
+    this table decides what may connect to it. A NAT network lets in only what rules
+    allow; a routed network follows its setting for incoming connections."""
+    networks = [network for network in firewalled(data) if network["subnet6"]]
+    head = "add table ip6 kvmwebui6\ndelete table ip6 kvmwebui6\n"
+    if not networks:
+        return "# No network has an IPv6 subnet.\n" + head
+    wan = data["network"]["wanInterface"]
+    every = [network["bridge"] for network in firewalled(data)]
+    all_bridges = f'"{every[0]}"' if len(every) == 1 else "{ " + ", ".join(f'"{name}"' for name in every) + " }"
+    forward = []
+    if between_lines(data, 6):
+        forward.append(f"    iifname {all_bridges} oifname {all_bridges} ct state {{ established, related }} counter accept\n")
+    for network in networks:
+        bridge, subnet = network["bridge"], network["subnet6"]
+        forward.append(f'    iifname "{bridge}" ip6 saddr != {subnet} counter drop\n')
+        forward += restriction_lines(data, network, 6, wan)
+        forward += [
+            f'    iifname "{bridge}" oifname "{wan}" ip6 saddr {subnet} ct state {{ new, established, related }} counter accept\n',
+            f'    iifname "{wan}" oifname "{bridge}" ip6 daddr {subnet} ct state {{ established, related }} counter accept\n',
+            # Ping, and the error messages IPv6 needs, such as "packet too big".
+            f'    iifname "{wan}" oifname "{bridge}" ip6 daddr {subnet} icmpv6 type {{ echo-request, destination-unreachable, '
+            "packet-too-big, time-exceeded, parameter-problem } counter accept\n",
+        ]
+        if network["type"] == "routed" and network["inbound"] == "open":
+            forward.append(f'    iifname "{wan}" oifname "{bridge}" ip6 daddr {subnet} counter accept\n')
+        forward += incoming_lines(data, network, 6, wan)
+    forward += between_lines(data, 6)
+    for network in networks:
+        forward.append(f'    iifname "{network["bridge"]}" oifname "{network["bridge"]}" counter accept\n')
+    forward += [f"    iifname {all_bridges} counter drop\n", f"    oifname {all_bridges} counter drop\n"]
+    return (
+        "# IPv6 for VMs: their addresses are public, so this decides what reaches them.\n"
+        + head
+        + "table ip6 kvmwebui6 {\n"
+        "  chain forward {\n"
+        "    type filter hook forward priority filter; policy accept;\n"
+        + "".join(forward)
+        + "  }\n"
+        "}\n"
     )
 
 

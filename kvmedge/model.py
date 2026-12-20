@@ -37,8 +37,23 @@ NETWORK_DEFAULTS = {
     # networks get one; older configurations are upgraded with none, so their
     # network isn't restarted.
     "domain": "internal",
+    # An IPv6 /64 the provider routes to this host, for NAT and routed networks; empty for none.
+    # VMs get public addresses from it: IPv6 has no NAT here, so the firewall decides what reaches them.
+    "subnet6": "",
 }
 MAX_NETWORKS = 16
+# In each IPv6 subnet the host is ::1, and DHCPv6 hands out ::8000 to ::ffff to VMs without a
+# reservation. Reserved addresses go below, such as ::10 for the VM at 192.168.120.10.
+DHCP6_FIRST, DHCP6_LAST = 0x8000, 0xFFFF
+
+
+def ipv6_gateway(subnet6):
+    return str(ipaddress.IPv6Network(subnet6)[1])
+
+
+def dhcp6_range(subnet6):
+    network = ipaddress.IPv6Network(subnet6)
+    return str(network[DHCP6_FIRST]), str(network[DHCP6_LAST])
 
 
 def network_uuid(name):
@@ -86,7 +101,8 @@ SECTIONS = ("networks", "guests", "forwards", "routes", "dnsRecords", "hostRules
 TOP_LEVEL = ("network", "access", "firewall", *SECTIONS)
 RECORD_FIELDS = {
     "networks": ("id", *NETWORK_DEFAULTS),
-    "guests": ("id", "networkId", "name", "mac", "ip"),
+    # ip6 is reserved by hostname: libvirt's DHCPv6 can't match a VM by its MAC address.
+    "guests": ("id", "networkId", "name", "mac", "ip", "ip6"),
     "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort", "from"),
     "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth"),
     "dnsRecords": ("id", "networkId", "type", "name", "value"),
@@ -241,6 +257,11 @@ def upgrade(config):
         config["firewall"].setdefault("restrictOutbound", [])
     for section in ("hostRules", "vmRules", "networkRules"):
         config.setdefault(section, [])
+    for section, key in (("networks", "subnet6"), ("guests", "ip6")):
+        if isinstance(config.get(section), list):
+            for entry in config[section]:
+                if isinstance(entry, dict):
+                    entry.setdefault(key, "")
     if isinstance(config.get("forwards"), list):
         for rule in config["forwards"]:
             if isinstance(rule, dict):
@@ -422,6 +443,9 @@ def validate(data):
             problems.add("This is the host's own address.", *where("ip"))
         elif ip:
             claim("ip", ip, where("ip"))
+        ip6 = validate_guest_ip6(guest["ip6"], info, where("ip6"), problems)
+        if ip6:
+            claim("ip6", ip6, where("ip6"))
         if name and info:
             # Names are per network: each network's DNS server answers its own.
             claim("name", (guest["networkId"], name), where("name"))
@@ -473,6 +497,8 @@ def validate(data):
     here = " on this network" if len(networks) > 1 else ""
     duplicate = {
         "ip": "This IP address is already reserved.",
+        "ip6": "This IPv6 address is already reserved.",
+        "subnet6": "Another network already uses this IPv6 subnet.",
         "name": f"Another VM{here} already has this name.",
         "mac": "This MAC address already has a reservation.",
         "forward": "This ingress port and protocol already have a forward.",
@@ -542,6 +568,9 @@ def validate_network(network, nid, data, wan, ingress, guests, claim, problems):
                      f"forward{'s' if count != 1 else ''} to VMs on this network first, or choose NAT or routed.",
                      *at("type"))
 
+    subnet6 = validate_subnet6(network["subnet6"], kind, at("subnet6"), problems)
+    if subnet6:
+        claim("subnet6", subnet6, at("subnet6"))
     domain = validate_domain(network, nid, data, claim, problems)
     records = [record for record in data["dnsRecords"] if record.get("networkId") == nid]
     if records and bridged:
@@ -551,7 +580,79 @@ def validate_network(network, nid, data, wan, ingress, guests, claim, problems):
                      "another network type.", *at("type"))
     elif records and network["domain"] == "":
         problems.add("Enter a domain for VM names, such as internal, before adding DNS records.", *at("domain"))
-    return {"kind": kind, "name": name or "this network", "subnet": subnet, "gateway": gateway, "domain": domain}
+    return {"kind": kind, "name": name or "this network", "subnet": subnet, "gateway": gateway, "domain": domain,
+            "subnet6": subnet6}
+
+
+def validate_subnet6(text, kind, where, problems):
+    """A network's IPv6 subnet, or None when it has none or it's invalid."""
+    if text == "":
+        return None
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9A-Fa-f:]{2,39}/[0-9]{1,3}", text, re.ASCII):
+        problems.add("Enter an IPv6 subnet, such as 2001:db8:1:2::/64.", *where)
+        return None
+    try:
+        subnet = ipaddress.IPv6Network(text)
+    except ValueError:
+        try:
+            loose = ipaddress.IPv6Network(text, strict=False)
+        except ValueError:
+            problems.add(f"{text} isn't an IPv6 subnet.", *where)
+            return None
+        problems.add(f"{text} isn't the start of a subnet. Use {loose}.", *where)
+        return None
+    if subnet.prefixlen != 64:
+        problems.add("Use a /64: VMs need one to configure IPv6. If your provider routes a larger prefix, such "
+                     "as a /56, give each network one /64 from it.", *where)
+        return None
+    if (subnet.is_multicast or subnet.is_link_local or subnet.is_loopback or subnet.is_unspecified
+            or subnet.is_site_local or subnet.network_address.ipv4_mapped):
+        problems.add("Use a global IPv6 subnet that your provider routes to this host.", *where)
+        return None
+    if kind not in ("nat", "routed"):
+        problems.add("IPv6 subnets work on NAT and routed networks. On a bridged network your router hands out "
+                     "IPv6 addresses.", *where)
+        return None
+    if str(subnet) != text:
+        problems.add(f"Write it as {subnet}.", *where)
+        return None
+    return subnet
+
+
+def validate_guest_ip6(text, info, where, problems):
+    """A VM's reserved IPv6 address, or None."""
+    if text == "":
+        return None
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9A-Fa-f:]{2,39}", text, re.ASCII):
+        problems.add("Enter an IPv6 address, such as 2001:db8:1:2::10, or leave this empty.", *where)
+        return None
+    try:
+        ip6 = ipaddress.IPv6Address(text)
+    except ValueError:
+        problems.add(f"{text} isn't an IPv6 address.", *where)
+        return None
+    if info is None:
+        return None
+    subnet6 = info.get("subnet6")
+    if subnet6 is None:
+        problems.add(f"Network {info['name']} has no IPv6 subnet. Add one in Network settings, or leave this empty.",
+                     *where)
+        return None
+    if ip6 not in subnet6:
+        problems.add(f"Use an address in {info['name']}'s IPv6 subnet, {subnet6}.", *where)
+        return None
+    host = int(ip6) - int(subnet6.network_address)
+    if host in (0, 1):
+        problems.add("This address belongs to the network itself. Use another, such as ::10.", *where)
+        return None
+    if DHCP6_FIRST <= host <= DHCP6_LAST:
+        problems.add("Addresses from ::8000 to ::ffff go to VMs without a reservation. Use a lower one, such as ::10.",
+                     *where)
+        return None
+    if str(ip6) != text:
+        problems.add(f"Write it as {ip6}.", *where)
+        return None
+    return ip6
 
 
 def validate_basic_auth(auth, where, problems):
@@ -655,18 +756,21 @@ def internal_dns(data, network):
 
     def add(name, ip):
         hosts.setdefault(ip, []).append(f"{name}.{domain}")
-        addresses[name] = ip
+        addresses.setdefault(name, []).append(ip)
 
     for guest in data["guests"]:
         if guest["networkId"] == network["id"]:
             add(guest["name"], guest["ip"])
+            if guest.get("ip6") and network.get("subnet6"):
+                add(guest["name"], guest["ip6"])
     records = [record for record in data.get("dnsRecords", []) if record["networkId"] == network["id"]]
     for record in records:
         if record["type"] == "A":
             add(record["name"], record["value"])
     for record in records:
         if record["type"] == "alias" and record["value"] in addresses:
-            add(record["name"], addresses[record["value"]])
+            for ip in list(addresses[record["value"]]):
+                add(record["name"], ip)
         elif record["type"] == "TXT":
             txt[f"{record['name']}.{domain}"] = record["value"]
     return hosts, txt
@@ -758,7 +862,7 @@ def validate_host_rules(firewall, data, record_id, claim, problems):
 
 def check_addresses(entries, problems, where, ipv4=False):
     """A rule's list of addresses and subnets as a frozenset, or None after reporting what's wrong.
-    KVM Edge's VM networks are IPv4 only, so their rules take IPv4 addresses."""
+    Port forwards are IPv4 only, since IPv6 isn't translated."""
     if not isinstance(entries, list) or len(entries) > MAX_RULE_SOURCES:
         problems.add(f"List up to {MAX_RULE_SOURCES} addresses or subnets.", *where)
         return None
@@ -770,7 +874,8 @@ def check_addresses(entries, problems, where, ipv4=False):
             problems.add(error.errors[0]["message"], *where)
             return None
         if ipv4 and network.version != 4:
-            problems.add("VMs on KVM Edge's networks use IPv4, so enter IPv4 addresses or subnets.", *where)
+            problems.add("Port forwards are for IPv4: VMs' IPv6 addresses are reached directly. Enter IPv4 "
+                         "addresses or subnets.", *where)
             return None
         if network in seen:
             problems.add(f"{entry} is listed twice.", *where)
@@ -813,7 +918,7 @@ def validate_vm_rules(firewall, data, record_id, claim, problems):
         direction = problems.check(where("direction"), choice, rule["direction"], VM_RULE_DIRECTIONS, "direction")
         protocol = problems.check(where("protocol"), choice, rule["protocol"], VM_RULE_PROTOCOLS, "protocol")
         ports = rule_ports(protocol, rule["ports"], problems, where("ports")) if protocol else None
-        seen = check_addresses(rule["addresses"], problems, where("addresses"), ipv4=True)
+        seen = check_addresses(rule["addresses"], problems, where("addresses"))
         if direction and protocol and ports is not None and seen is not None:
             claim("vm-rule", (rule["guestId"], direction, protocol, ports, seen), where("ports"))
     for rule in data["networkRules"]:
@@ -834,20 +939,8 @@ def validate_vm_rules(firewall, data, record_id, claim, problems):
 
 
 def allow_from_entry(text):
-    """An address or subnet remote access may come from, or raise InvalidConfig."""
-    if not isinstance(text, str) or not re.fullmatch(r"[0-9./]{7,18}", text, re.ASCII):
-        raise InvalidConfig("Enter IPv4 addresses or subnets, such as 203.0.113.7 or 198.51.100.0/24.")
-    try:
-        network = ipaddress.IPv4Network(text)
-    except ValueError as error:
-        try:
-            loose = ipaddress.IPv4Network(text, strict=False)
-        except ValueError:
-            raise InvalidConfig(f"{text} isn't an IPv4 address or subnet.") from error
-        raise InvalidConfig(f"{text} isn't the start of a subnet. Use {loose}.") from error
-    if network.prefixlen == 0:
-        raise InvalidConfig("0.0.0.0/0 is every address. Leave the list empty to allow any address.")
-    return network
+    """An address or subnet remote access may come from, IPv4 or IPv6, or raise InvalidConfig."""
+    return source_entry(text)
 
 
 def validate_allow_from(entries, add, where):
@@ -934,7 +1027,7 @@ def describe(section, entry, config):
         return f"Network {entry['name']} ({TYPE_LABELS.get(entry['type'], entry['type'])}, {entry['subnet']}, " \
                f"{place} {entry['bridge']})"
     if section == "guests":
-        text = f"VM {entry['name']} ({entry['ip']}, {entry['mac']})"
+        text = f"VM {entry['name']} ({entry['ip']}, {entry['ip6'] + ', ' if entry.get('ip6') else ''}{entry['mac']})"
         network = network_of(config, entry["networkId"])
         return f"{text} on {network['name']}" if network and len(config["networks"]) > 1 else text
     if section == "forwards":
@@ -983,7 +1076,7 @@ INGRESS_LABELS = {"wanInterface": "Ingress interface", "ingressAddress": "Ingres
                   "upnp": "Open router ports with UPnP"}
 NETWORK_LABELS = {
     "name": "name", "type": "type", "inbound": "incoming connections", "bridge": "bridge", "subnet": "subnet",
-    "gateway": "gateway", "domain": "domain for VM names",
+    "gateway": "gateway", "domain": "domain for VM names", "subnet6": "IPv6 subnet",
 }
 
 

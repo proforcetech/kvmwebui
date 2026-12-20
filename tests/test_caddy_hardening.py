@@ -39,13 +39,14 @@ def errors(config):
 
 class AllowFromTests(unittest.TestCase):
     def test_addresses_and_subnets(self):
-        self.assertEqual(errors(remote(allowFrom=["203.0.113.7", "198.51.100.0/24", "10.0.0.0/8"])), [])
+        self.assertEqual(errors(remote(allowFrom=["203.0.113.7", "198.51.100.0/24", "10.0.0.0/8", "2001:db8::1",
+                                                  "2001:db8:5::/48"])), [])
         cases = {
-            "203.0.113.300": "203.0.113.300 isn't an IPv4 address or subnet.",
+            "203.0.113.300": "203.0.113.300 isn't an address or subnet.",
             "198.51.100.5/24": "198.51.100.5/24 isn't the start of a subnet. Use 198.51.100.0/24.",
             "0.0.0.0/0": "0.0.0.0/0 is every address. Leave the list empty to allow any address.",
-            "2001:db8::1": "Enter IPv4 addresses or subnets, such as 203.0.113.7 or 198.51.100.0/24.",
-            "kvm.example.com": "Enter IPv4 addresses or subnets, such as 203.0.113.7 or 198.51.100.0/24.",
+            "::/0": "::/0 is every address. Leave the list empty to allow any address.",
+            "kvm.example.com": "Enter addresses or subnets, such as 203.0.113.7, 198.51.100.0/24, or 2001:db8::/48.",
         }
         for entry, message in cases.items():
             with self.subTest(entry):

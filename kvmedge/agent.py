@@ -211,8 +211,15 @@ class Agent:
         firewall's, port forwards', and VM traffic rules'. Rule ids are distinct across tables."""
         host = self.applier.host.nft_listing(firewall.HOST_TABLE)
         vms = self.applier.host.nft_listing(firewall.VM_TABLE)
-        return {"loaded": host is not None, "vmLoaded": vms is not None,
-                "counters": {**firewall.counters(vms), **firewall.counters(host)}}
+        vms6 = self.applier.host.nft_listing(firewall.VM6_TABLE)
+        # A rule for both IPv4 and IPv6 has a counter in each table: they add up.
+        total = {}
+        for listing in (vms, vms6, host):
+            for key, counted in firewall.counters(listing).items():
+                into = total.setdefault(key, {"packets": 0, "bytes": 0})
+                into["packets"] += counted["packets"]
+                into["bytes"] += counted["bytes"]
+        return {"loaded": host is not None, "vmLoaded": vms is not None, "counters": total}
 
     def certificates(self, names):
         """Why Caddy has no certificate for some hostnames, from its log. Only the

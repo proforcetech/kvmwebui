@@ -146,9 +146,17 @@ A review of how KVM Edge drives Caddy found the generated Caddyfile safe from in
 
 Deliberately left out: DNS-01 challenges (they need a Caddy build with a DNS plugin; worth it later for hosts behind carrier-grade NAT, and for wildcard certificates that keep hostnames out of Certificate Transparency logs), certificate reasons for the remote-access hostname itself, and IPv6 entries in the allowlist (with Phase 5d).
 
-## Phase 5d and later
+## Phase 5d: IPv6 (done)
 
-IPv6, starting with a prefix the provider routes to the host: public addresses for VMs, with the firewall deciding what may connect in.
+Built 2026-12-20, after Phase 7, starting with a prefix the provider routes to the host: public addresses for VMs, with the firewall deciding what may connect in.
+
+- **Networks.** NAT and routed networks take an optional `subnet6`, a /64. libvirt's network gets a second `<ip family="ipv6">` with the host at `::1` and DHCPv6 handing out `::8000`–`::ffff`. Adding, changing, or removing it restarts the network.
+- **VMs.** Each VM takes an optional `ip6`, reserved in libvirt by hostname, since libvirt refuses MAC addresses in IPv6 reservations. Reservations change live with `net-update --parent-index`. The UI suggests addresses that mirror the IPv4 ones (`.10` gets `::10`), fills them in when a network gets a subnet, and moves them when it changes. Internal DNS answers both A and AAAA.
+- **Firewall.** A new `ip6 kvmwebui6` table, no NAT66. NAT networks let nothing in except ICMPv6 and incoming rules; routed networks follow their incoming setting. VM rules, restrictions, and rules between networks apply to each IP version their addresses allow, and counters add up across tables. Restricted VMs are now matched by MAC address (`ether saddr`) in both tables, so a VM can't get past by changing its address.
+- **Host.** IPv6 forwarding is turned on when needed, after setting `accept_ra=2` on the ingress interface if it was 1, so the host keeps its own default route. Both are written to `/etc/sysctl.d/91-kvm-edge-ipv6.conf`.
+- Remote access `allowFrom` takes IPv6 addresses and subnets.
+
+Left for later: public AAAA records for websites and remote access, isolated networks with IPv6 (ULA), NDP proxying for providers that put a single /64 on the link instead of routing it, and showing which address a VM actually got.
 
 ## Phase 6: Virtual machines (done)
 

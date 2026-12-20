@@ -60,8 +60,9 @@ KVM Edge's services and program files are removed. These were kept:
   $STATE              saved configuration and revision history
   /var/lib/kvm-edge-agent   record of what was applied
   $CONF               firewall rules and Caddy websites
-  /etc/sysctl.d/90-kvm-edge.conf
-The libvirt network, the loaded nftables table (ip kvmwebui), and the
+  /etc/sysctl.d/90-kvm-edge.conf (and 91-kvm-edge-ipv6.conf, if VMs had IPv6)
+The libvirt network, the loaded nftables tables (ip kvmwebui, ip6 kvmwebui6,
+inet kvmwebui_host), and the
 "$IMPORT_LINE" line in $CADDYFILE are also still in place.
 Remove them by hand if you no longer want them. Caddy's admin API stays on
 its private socket ($CADDY_DROPIN and the "admin" line in

@@ -191,23 +191,55 @@ export function trafficText(protocol, ports) {
   return protocol === "any" ? "All traffic" : `${PROTOCOLS[protocol] || protocol} ${ports}`;
 }
 
-// Why a VM traffic rule does nothing in this configuration, or "" when it's in effect (kvmedge/firewall.py).
-export function idleReason(rule, config = store.saved.config) {
+const isIp6 = entry => entry.includes(":");
+const applies = (entries, six) => !entries.length || entries.some(entry => isIp6(entry) === six);
+
+// The IP versions a VM traffic rule takes effect for, as kvmedge/firewall.py works them out.
+export function ruleVersions(rule, config = store.saved.config) {
+  const found = new Set();
   if ("guestId" in rule) {
     const guest = guestById(config, rule.guestId);
     const network = guest && networkById(config, guest.networkId);
-    if (!network || !FILTERED.includes(network.type)) return "Only VMs on NAT and routed networks pass through KVM Edge's firewall.";
+    if (!network || !FILTERED.includes(network.type)) return found;
+    const ipv6 = Boolean(network.subnet6);
     if (rule.direction === "in") {
-      if (network.type !== "routed") return "VMs on a NAT network are reached through port forwards instead.";
-      if (network.inbound === "open") return `Network ${network.name} lets every incoming connection in.`;
-    } else if (!config.firewall.restrictOutbound.includes(guest.id)) {
-      return `${guest.name} can connect anywhere: its outgoing traffic isn't restricted.`;
+      const closed = network.type === "routed" && network.inbound === "closed";
+      if (closed && applies(rule.addresses, false)) found.add(4);
+      if (ipv6 && guest.ip6 && (closed || network.type === "nat") && applies(rule.addresses, true)) found.add(6);
+    } else if (config.firewall.restrictOutbound.includes(guest.id)) {
+      if (applies(rule.addresses, false)) found.add(4);
+      if (ipv6 && applies(rule.addresses, true)) found.add(6);
     }
-    return "";
+    return found;
   }
-  const both = [rule.fromNetworkId, rule.toNetworkId].map(id => networkById(config, id));
-  return both.every(network => network && FILTERED.includes(network.type)) ? ""
-    : "Only NAT and routed networks pass through KVM Edge's firewall.";
+  const pair = [rule.fromNetworkId, rule.toNetworkId].map(id => networkById(config, id));
+  if (pair.every(network => network && FILTERED.includes(network.type))) {
+    found.add(4);
+    if (pair.every(network => network.subnet6)) found.add(6);
+  }
+  return found;
+}
+
+// Why a VM traffic rule does nothing in this configuration, or "" when it's in effect.
+export function idleReason(rule, config = store.saved.config) {
+  if (ruleVersions(rule, config).size) return "";
+  if (!("guestId" in rule)) return "Only NAT and routed networks pass through KVM Edge's firewall.";
+  const guest = guestById(config, rule.guestId);
+  const network = guest && networkById(config, guest.networkId);
+  if (!network || !FILTERED.includes(network.type)) return "Only VMs on NAT and routed networks pass through KVM Edge's firewall.";
+  const only6 = rule.addresses.length && rule.addresses.every(isIp6);
+  if (rule.direction === "out") {
+    return config.firewall.restrictOutbound.includes(guest.id)
+      ? `It lists only IPv6 addresses, and network ${network.name} has no IPv6 subnet.`
+      : `${guest.name} can connect anywhere: its outgoing traffic isn't restricted.`;
+  }
+  if (network.type === "nat") {
+    return network.subnet6 && guest.ip6
+      ? "On a NAT network only IPv6 connections reach VMs directly. List IPv6 addresses, or use a port forward."
+      : "VMs on a NAT network are reached through port forwards, or directly over IPv6 once the network has an IPv6 subnet and the VM an IPv6 address.";
+  }
+  if (network.inbound === "open") return `Network ${network.name} lets every incoming connection in.`;
+  return only6 ? `It lists only IPv6 addresses, and ${guest.name} has no IPv6 address.` : "This rule doesn't match any traffic.";
 }
 
 export function restricted(guestId, config = store.saved.config) {
@@ -216,8 +248,9 @@ export function restricted(guestId, config = store.saved.config) {
 
 function incomingText(config, guest, network) {
   const count = config.vmRules.filter(rule => rule.guestId === guest.id && rule.direction === "in").length;
-  if (network.type !== "routed") return "Port forwards and websites";
-  if (network.inbound === "open") return "Open to everyone";
+  if (network.type === "routed" && network.inbound === "open") return "Open to everyone";
+  // On a NAT network, rules can only let IPv6 in, at the VM's own address.
+  if (network.type === "nat" && !(network.subnet6 && guest.ip6)) return "Port forwards and websites";
   return count ? `Port forwards, websites, and ${count} rule${count > 1 ? "s" : ""}` : "Port forwards and websites";
 }
 
@@ -247,7 +280,7 @@ function vmTrafficPage() {
   const vmRows = members.map(guest => {
     const network = networkById(config, guest.networkId);
     const limited = restricted(guest.id, config);
-    return `<tr><td><strong>${esc(guest.name)}</strong> <span class="muted">${esc(guest.ip)}</span></td>
+    return `<tr><td><strong>${esc(guest.name)}</strong> <span class="muted">${esc(guest.ip)}${guest.ip6 ? `, ${esc(guest.ip6)}` : ""}</span></td>
       ${several ? `<td data-label="Network">${esc(network.name)}</td>` : ""}
       <td data-label="Incoming">${esc(incomingText(config, guest, network))}</td>
       <td data-label="Outgoing">${outgoingBadge(config, guest)}</td>
@@ -322,9 +355,10 @@ export function vmRuleBody(rule, config, field, selectField) {
       maxlength: 11, optional: true, hint: "Leave empty for all traffic." })}
     ${field({ scope: "fwvm", name: "addresses", label: "Addresses", value: rule.addresses.join(", "), optional: true, wide: true,
       maxlength: 800, placeholder: "203.0.113.7, 198.51.100.0/24",
-      hint: "IPv4 addresses or subnets: where an outgoing connection may go, or where an incoming one may come from. Leave empty for anywhere." })}
+      hint: "IPv4 or IPv6 addresses or subnets: where an outgoing connection may go, or where an incoming one may come from. Leave empty for anywhere." })}
     <p class="wide dialog-note">An outgoing rule restricts its VM: once it has one, the VM opens only the connections its outgoing
-      rules allow. Incoming rules work for VMs on routed networks that are closed to incoming connections.</p>`;
+      rules allow. Incoming rules work for VMs on routed networks that are closed to incoming connections, and for VMs'
+      IPv6 addresses on NAT networks.</p>`;
 }
 
 export function networkRuleBody(rule, config, field, selectField) {
