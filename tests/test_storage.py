@@ -1,0 +1,368 @@
+"""Storage pools, volumes, files brought in, and VM disks, CD-ROMs, and interfaces."""
+
+from http.client import HTTPConnection
+import grp
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.request
+from xml.etree import ElementTree as ET
+
+import app
+from kvmedge import storage, vms
+from kvmedge.agent import Agent, AgentServer
+from kvmedge.applier import Applier
+from kvmedge.machines import Machines, VmError
+from kvmedge.volumes import HttpsOnly, Storage, check_url
+from tests.fakes import FakeHost, FakeLibvirt
+
+
+WEB = "11111111-2222-3333-4444-555555555555"
+DB = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+
+def wait(job_list, job_id):
+    for _ in range(200):
+        job = next(item for item in job_list()["jobs"] if item["id"] == job_id)
+        if job["state"] != "running":
+            return job
+        time.sleep(0.01)
+    raise AssertionError("The job didn't finish.")
+
+
+class Response(io.BytesIO):
+    def __init__(self, data, length=True):
+        super().__init__(data)
+        self.headers = {"Content-Length": str(len(data))} if length else {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *details):
+        self.close()
+
+
+class Opener:
+    def __init__(self, data):
+        self.data = data
+        self.requests = []
+
+    def open(self, request, timeout):
+        self.requests.append(request.full_url)
+        return Response(self.data)
+
+
+class ReadingTests(unittest.TestCase):
+    def test_pools_list_volumes_with_their_users_and_bases(self):
+        libvirt = FakeLibvirt()
+        libvirt.add_volume("/images/base.qcow2")
+        libvirt.add_volume("/images/web.qcow2", backing="/images/base.qcow2")
+        libvirt.add_volume("/isos/debian.iso", pool="isos", format="iso")
+        libvirt.add("web", WEB, disks=[("vda", "/images/web.qcow2", "disk", "qcow2"), ("sda", "/isos/debian.iso", "cdrom", "raw")])
+        listing = storage.gather(vms.gather(libvirt.read)["vms"], libvirt.read)
+        pools = {pool["name"]: pool for pool in listing["pools"]}
+        self.assertEqual(set(pools), {"default", "isos"})
+        self.assertEqual((pools["default"]["path"], pools["default"]["capacity"], pools["default"]["active"]),
+                         ("/images", 100 * 2 ** 30, True))
+        volumes = {volume["name"]: volume for volume in pools["default"]["volumes"]}
+        self.assertEqual(volumes["web.qcow2"]["usedBy"], ["web"])
+        self.assertEqual(volumes["base.qcow2"]["baseOf"], ["default/web.qcow2"])
+        self.assertEqual((volumes["web.qcow2"]["iso"], pools["isos"]["volumes"][0]["iso"]), (False, True))
+        self.assertEqual(pools["isos"]["volumes"][0]["usedBy"], ["web"])
+        self.assertIn("isos", listing["standard"])
+
+    def test_without_libvirt_storage_says_so(self):
+        self.assertFalse(storage.gather([], lambda *arguments: None)["available"])
+
+
+class PoolAndVolumeTests(unittest.TestCase):
+    def setUp(self):
+        self.handle = tempfile.TemporaryDirectory()
+        self.libvirt = FakeLibvirt()
+        self.storage = Storage(self.libvirt.run, Path(self.handle.name) / "uploads", log=lambda _: None)
+
+    def tearDown(self):
+        self.handle.cleanup()
+
+    def test_only_the_standard_pools_can_be_created(self):
+        self.storage.pool_create("isos")
+        self.assertEqual(self.libvirt.pools["isos"], {"path": "/var/lib/libvirt/isos", "type": "dir", "active": True,
+                                                     "autostart": True})
+        with self.assertRaisesRegex(VmError, "already exists"):
+            self.storage.pool_create("isos")
+        with self.assertRaisesRegex(VmError, "only these pools"):
+            self.storage.pool_create("etc")
+
+    def test_volumes_are_created_and_deleted_by_name(self):
+        self.libvirt.add_volume("/images/keep.qcow2")
+        self.storage.volume_create("default", "data.qcow2", 20, "qcow2")
+        self.assertEqual(self.libvirt.volumes["/images/data.qcow2"]["capacity"], 20 * 2 ** 30)
+        for arguments, message in [(("default", "data.qcow2", 20, "qcow2"), "already has"),
+                                   (("default", "../../etc/x", 1, "qcow2"), "Name volumes"),
+                                   (("default", "x.img", 0, "raw"), "between 1 and"),
+                                   (("default", "x.img", 1, "vmdk"), "qcow2"),
+                                   (("nope", "x.img", 1, "raw"), "no storage pool called nope")]:
+            with self.subTest(arguments), self.assertRaisesRegex(VmError, message):
+                self.storage.volume_create(*arguments)
+        self.storage.volume_delete("default", "data.qcow2")
+        self.assertNotIn("/images/data.qcow2", self.libvirt.volumes)
+
+    def test_volumes_in_use_stay(self):
+        self.libvirt.add_volume("/images/base.qcow2")
+        self.libvirt.add_volume("/images/web.qcow2", backing="/images/base.qcow2")
+        self.libvirt.add("web", WEB, disks=[("vda", "/images/web.qcow2", "disk", "qcow2")])
+        with self.assertRaisesRegex(VmError, "used by web"):
+            self.storage.volume_delete("default", "web.qcow2")
+        with self.assertRaisesRegex(VmError, "base image of default/web.qcow2"):
+            self.storage.volume_delete("default", "base.qcow2")
+
+
+class BringingFilesInTests(unittest.TestCase):
+    def setUp(self):
+        self.handle = tempfile.TemporaryDirectory()
+        root = Path(self.handle.name)
+        self.pool = root / "isos"
+        self.pool.mkdir()
+        self.uploads = root / "uploads"
+        self.uploads.mkdir()
+        self.libvirt = FakeLibvirt()
+        self.libvirt.pools["isos"] = {"path": str(self.pool), "type": "dir", "active": True, "autostart": True}
+        self.data = b"installer" * 1000
+        self.opener = Opener(self.data)
+        self.storage = Storage(self.libvirt.run, self.uploads, opener=self.opener, log=lambda _: None)
+
+    def tearDown(self):
+        self.handle.cleanup()
+
+    def test_a_download_lands_in_the_pool_after_its_checksum_matches(self):
+        job = self.storage.download("isos", "https://example.org/d/debian.iso", None,
+                                    hashlib.sha256(self.data).hexdigest())["job"]
+        done = wait(self.storage.list_jobs, job["id"])
+        self.assertEqual((done["state"], done["done"], done["total"], done["name"]), ("done", 9000, 9000, "debian.iso"))
+        self.assertEqual((self.pool / "debian.iso").read_bytes(), self.data)
+        self.assertEqual(oct((self.pool / "debian.iso").stat().st_mode & 0o777), "0o644")
+        self.assertIn(["pool-refresh", "isos"], self.libvirt.commands)
+
+    def test_downloaded_disk_images_stay_private(self):
+        job = self.storage.download("isos", "https://example.org/cloud.qcow2", None, None)["job"]
+        self.assertEqual(wait(self.storage.list_jobs, job["id"])["state"], "done")
+        self.assertEqual(oct((self.pool / "cloud.qcow2").stat().st_mode & 0o777), "0o600")
+
+    def test_redirects_must_stay_on_https(self):
+        handler = HttpsOnly()
+        request = urllib.request.Request("https://example.org/debian.iso")
+        with self.assertRaisesRegex(urllib.error.URLError, "non-HTTPS"):
+            handler.redirect_request(request, None, 302, "Found", {}, "http://example.org/debian.iso")
+        self.assertEqual(handler.redirect_request(request, None, 302, "Found", {}, "https://cdn.example.org/d.iso").full_url,
+                         "https://cdn.example.org/d.iso")
+
+    def test_a_wrong_checksum_deletes_the_download(self):
+        job = self.storage.download("isos", "https://example.org/debian.iso", "debian.iso", "0" * 64)["job"]
+        done = wait(self.storage.list_jobs, job["id"])
+        self.assertEqual(done["state"], "failed")
+        self.assertIn("not the one you gave", done["error"])
+        self.assertEqual(list(self.pool.iterdir()), [])
+
+    def test_addresses_and_names_are_checked(self):
+        for url, message in [("http://example.org/x.iso", "https://"), ("file:///etc/shadow", "https://"),
+                             ("https://127.0.0.1/x.iso", "public"), ("https://10.0.0.5/x.iso", "public")]:
+            with self.subTest(url), self.assertRaisesRegex(VmError, message):
+                check_url(url)
+        with self.assertRaisesRegex(VmError, "Name the file"):
+            self.storage.download("isos", "https://example.org/", None, None)
+        (self.pool / "taken.iso").write_bytes(b"")
+        with self.assertRaisesRegex(VmError, "already has a file called taken.iso"):
+            self.storage.download("isos", "https://example.org/taken.iso", None, None)
+        self.libvirt.pools["default"] = {"path": "/images", "type": "logical", "active": True, "autostart": True}
+        with self.assertRaisesRegex(VmError, "directory pools"):
+            self.storage.download("default", "https://example.org/x.iso", None, None)
+
+    def test_an_upload_is_taken_from_the_uis_directory(self):
+        (self.uploads / f"{'a' * 32}.part").write_bytes(self.data)
+        job = self.storage.import_upload("a" * 32, "isos", "win.iso")["job"]
+        done = wait(self.storage.list_jobs, job["id"])
+        self.assertEqual(done["state"], "done", done["error"])
+        self.assertEqual((self.pool / "win.iso").read_bytes(), self.data)
+        self.assertFalse((self.uploads / f"{'a' * 32}.part").exists())
+
+    def test_an_upload_that_is_a_link_is_refused(self):
+        secret = Path(self.handle.name) / "secret"
+        secret.write_text("root's file")
+        (self.uploads / f"{'b' * 32}.part").symlink_to(secret)
+        with self.assertRaisesRegex(VmError, "isn't there any more"):
+            self.storage.import_upload("b" * 32, "isos", "x.iso")
+        os.link(secret, self.uploads / f"{'c' * 32}.part")
+        with self.assertRaisesRegex(VmError, "isn't a plain file"):
+            self.storage.import_upload("c" * 32, "isos", "x.iso")
+        with self.assertRaisesRegex(VmError, "isn't an upload"):
+            self.storage.import_upload("../../etc/shadow", "isos", "x.iso")
+        self.assertEqual(list(self.pool.iterdir()), [])
+
+
+class HardwareTests(unittest.TestCase):
+    def setUp(self):
+        self.libvirt = FakeLibvirt()
+        self.libvirt.add_volume("/images/web.qcow2")
+        self.libvirt.add_volume("/isos/debian.iso", pool="isos", format="iso")
+        self.libvirt.add("web", WEB, disks=[("vda", "/images/web.qcow2", "disk", "qcow2")],
+                         interfaces=[("52:54:00:00:00:01", "default")])
+        self.machines = Machines(self.libvirt.run, capacity=lambda: {"cpus": 8, "memoryMiB": 16384}, log=lambda _: None)
+
+    def saved(self):
+        return vms.parse_domain(self.libvirt.domains[WEB]["xml"])
+
+    def test_a_new_disk_is_created_and_attached(self):
+        result = self.machines.disk_add(WEB, "default", None, 30)
+        self.assertEqual(result["target"], "vdb")
+        self.assertEqual(self.libvirt.volumes["/images/web-vdb.qcow2"]["capacity"], 30 * 2 ** 30)
+        self.assertIn(("vdb", "/images/web-vdb.qcow2"), [(d["target"], d["source"]["path"]) for d in self.saved()["disks"]])
+
+    def test_an_existing_volume_can_be_attached_once(self):
+        self.libvirt.add_volume("/images/data.qcow2")
+        self.machines.disk_add(WEB, "default", "data.qcow2", None)
+        with self.assertRaisesRegex(VmError, "already used by web"):
+            self.machines.disk_add(WEB, "default", "data.qcow2", None)
+        with self.assertRaisesRegex(VmError, "is an ISO"):
+            self.machines.disk_add(WEB, "isos", "debian.iso", None)
+
+    def test_a_running_vm_that_cant_take_a_disk_gets_it_at_next_start(self):
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.libvirt.no_live.add("attach-disk")
+        result = self.machines.disk_add(WEB, "default", None, 5)
+        self.assertIn("when it next starts", result["notes"][0])
+        self.assertEqual(len(self.saved()["disks"]), 2)
+
+    def test_disks_only_grow(self):
+        result = self.machines.disk_resize(WEB, "vda", 40)
+        self.assertEqual(self.libvirt.volumes["/images/web.qcow2"]["capacity"], 40 * 2 ** 30)
+        self.assertIn("Grow its partition", result["notes"][0])
+        with self.assertRaisesRegex(VmError, "can only grow"):
+            self.machines.disk_resize(WEB, "vda", 40)
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.machines.disk_resize(WEB, "vda", 50)
+        self.assertIn(["blockresize", WEB, "vda", "50G"], self.libvirt.commands)
+
+    def test_detaching_keeps_the_volume(self):
+        result = self.machines.disk_detach(WEB, "vda")
+        self.assertEqual(self.saved()["disks"], [])
+        self.assertIn("/images/web.qcow2", self.libvirt.volumes)
+        self.assertIn("is kept", result["notes"][0])
+        with self.assertRaisesRegex(VmError, "no disk called vdz"):
+            self.machines.disk_detach(WEB, "vdz")
+
+    def test_a_cdrom_drive_is_added_then_used(self):
+        result = self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        self.assertEqual(result["target"], "sda")  # The VM is q35, so the drive is SATA.
+        cdrom = next(d for d in self.saved()["disks"] if d["device"] == "cdrom")
+        self.assertEqual(cdrom["source"]["path"], "/isos/debian.iso")
+        self.machines.cdrom(WEB, "sda", None, None)
+        cdrom = next(d for d in self.saved()["disks"] if d["device"] == "cdrom")
+        self.assertIsNone(cdrom["source"]["path"])
+        self.libvirt.domains[WEB]["state"] = "running"
+        with self.assertRaisesRegex(VmError, "Shut down web to add a CD-ROM drive"):
+            self.machines.cdrom(WEB, None, "isos", "debian.iso")
+
+    def test_interfaces_are_added_moved_and_removed(self):
+        mac = self.machines.nic_add(WEB, "kvm-edge")["mac"]
+        self.assertRegex(mac, r"52:54:00(:[0-9a-f]{2}){3}")
+        self.machines.nic_move(WEB, "52:54:00:00:00:01", "kvm-edge")
+        self.assertEqual([(n["mac"], n["network"]) for n in self.saved()["interfaces"]],
+                         [("52:54:00:00:00:01", "kvm-edge"), (mac, "kvm-edge")])
+        self.machines.nic_remove(WEB, mac)
+        self.assertEqual(len(self.saved()["interfaces"]), 1)
+        with self.assertRaisesRegex(VmError, "no libvirt network called lan"):
+            self.machines.nic_add(WEB, "lan")
+        with self.assertRaisesRegex(VmError, "no interface with MAC"):
+            self.machines.nic_remove(WEB, "52:54:00:99:99:99")
+
+    def test_moving_a_bridged_interface_keeps_its_mac_and_model(self):
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        nic = root.find("devices/interface")
+        nic.set("type", "bridge")
+        nic.find("source").attrib = {"bridge": "br0"}
+        nic.find("model").set("type", "e1000")
+        self.libvirt.domains[WEB]["xml"] = self.libvirt.domains[WEB]["live"] = ET.tostring(root, encoding="unicode")
+        self.machines.nic_move(WEB, "52:54:00:00:00:01", "kvm-edge")
+        moved = self.saved()["interfaces"][0]
+        self.assertEqual((moved["type"], moved["network"], moved["bridge"], moved["model"]),
+                         ("network", "kvm-edge", None, "e1000"))
+
+
+class UploadEndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.handle = tempfile.TemporaryDirectory()
+        root = Path(self.handle.name)
+        self.pool = root / "isos"
+        self.pool.mkdir()
+        self.libvirt = FakeLibvirt()
+        self.libvirt.pools["isos"] = {"path": str(self.pool), "type": "dir", "active": True, "autostart": True}
+        machines = Machines(self.libvirt.run, log=lambda _: None)
+        volumes = Storage(self.libvirt.run, root / "ui" / "uploads", log=lambda _: None)
+        self.agent = Agent(Applier(FakeHost(), "/nft", "/caddy"), root / "ui", root / "agent.json", 60,
+                           machines=machines, storage=volumes)
+        self.agent_server = AgentServer(root / "agent.sock", self.agent, grp.getgrgid(os.getgid()).gr_name)
+        threading.Thread(target=self.agent_server.serve_forever, daemon=True).start()
+        self.server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        app.setup(self.server, root / "ui", root / "agent.sock")
+        self.server.vms = vms.Reader(self.libvirt.read)
+        self.server.storage = storage.Reader(self.server.vms, self.libvirt.read)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.quiet = mock.patch.object(app.Handler, "log_message")
+        self.quiet.start()
+
+    def tearDown(self):
+        self.quiet.stop()
+        self.agent.stop()
+        self.agent_server.shutdown()
+        self.agent_server.server_close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.handle.cleanup()
+
+    def post(self, path, data, kind="application/octet-stream", origin=True):
+        port = self.server.server_port
+        connection = HTTPConnection("127.0.0.1", port, timeout=5)
+        headers = {"Host": f"127.0.0.1:{port}", "Content-Type": kind}
+        if origin:
+            headers["Origin"] = f"http://127.0.0.1:{port}"
+        connection.request("POST", path, body=data, headers=headers)
+        response = connection.getresponse()
+        answer = json.loads(response.read())
+        connection.close()
+        return response.status, answer
+
+    def test_an_upload_ends_up_in_the_pool(self):
+        status, answer = self.post("/api/storage/upload?pool=isos&name=win.iso", b"x" * 5000)
+        self.assertEqual(status, 200, answer)
+        done = wait(lambda: self.agent.handle({"command": "storage-jobs"}), answer["job"]["id"])
+        self.assertEqual(done["state"], "done", done["error"])
+        self.assertEqual((self.pool / "win.iso").read_bytes(), b"x" * 5000)
+
+    def test_uploads_from_elsewhere_or_as_forms_are_refused(self):
+        self.assertEqual(self.post("/api/storage/upload?pool=isos&name=a.iso", b"x", origin=False)[0], 403)
+        self.assertEqual(self.post("/api/storage/upload?pool=isos&name=a.iso", b"x", kind="text/plain")[0], 415)
+        self.assertEqual(self.post("/api/storage/upload?pool=isos&name=../a", b"x")[0], 422)
+        self.assertEqual(list(self.pool.iterdir()), [])
+
+    def test_storage_actions_answer_with_storage(self):
+        port = self.server.server_port
+        connection = HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("POST", "/api/storage/pools", body=json.dumps({"name": "default"}), headers={
+            "Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"})
+        response = connection.getresponse()
+        answer = json.loads(response.read())
+        self.assertEqual(response.status, 200, answer)
+        self.assertIn("default", [pool["name"] for pool in answer["storage"]["pools"]])
+        self.assertNotIn("applied", answer)
+
+
+if __name__ == "__main__":
+    unittest.main()

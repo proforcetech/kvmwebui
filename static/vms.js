@@ -224,8 +224,24 @@ function diskSource(disk) {
   return `<code>${esc(source.path)}</code>`;
 }
 
+function diskActions(vm, disk) {
+  if (!vm.persistent) return "";
+  const data = `data-uuid="${esc(vm.uuid)}" data-target="${esc(disk.target)}"`;
+  if (disk.device === "cdrom") {
+    return `<button class="text-button" type="button" data-action="vm-cdrom" ${data}>${disk.source.path ? "Change" : "Insert"}</button>
+      ${disk.source.path ? `<button class="text-button" type="button" data-action="vm-eject" ${data}>Eject</button>` : ""}`;
+  }
+  if (disk.device !== "disk") return "";
+  return `<button class="text-button" type="button" data-action="vm-disk-resize" ${data}>Grow</button>
+    <button class="text-button remove" type="button" data-action="vm-disk-detach" ${data}>Detach</button>`;
+}
+
 function disksPanel(vm) {
   const kinds = { disk: "Disk", cdrom: "CD-ROM", floppy: "Floppy", lun: "LUN" };
+  const off = vm.state === "shut-off" || vm.state === "crashed";
+  const hasDrive = vm.disks.some(disk => disk.device === "cdrom");
+  const actions = vm.persistent ? `${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
+    ${!hasDrive && off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}` : "";
   const rows = vm.disks.map(disk => `<tr>
     <td><code>${esc(disk.target)}</code></td>
     <td>${esc(kinds[disk.device] || disk.device)}${disk.readonly && disk.device !== "cdrom" ? " (read-only)" : ""}</td>
@@ -233,11 +249,14 @@ function disksPanel(vm) {
     <td>${disk.capacity ? `${esc(formatBytes(disk.capacity))}${disk.allocation !== undefined && disk.device === "disk"
       ? `<br><small class="muted">${esc(formatBytes(disk.allocation))} used on the host</small>` : ""}` : '<span class="muted">—</span>'}</td>
     <td>${esc(disk.bus || "")}${disk.format ? ` <small class="muted">${esc(disk.format)}</small>` : ""}</td>
+    <td class="row-actions">${diskActions(vm, disk)}</td>
   </tr>`).join("");
-  return `<section class="panel"><div class="panel-head"><div><h2>Disks</h2></div></div>
+  return `<section class="panel"><div class="panel-head"><div><h2>Disks</h2>
+      <p>${!hasDrive && !off && vm.persistent ? "Shut the VM down to add a CD-ROM drive." : "Disks come from your storage pools."}</p></div>
+      <div class="heading-actions">${actions}</div></div>
     <div class="table-wrap"><table><thead><tr><th scope="col">Device</th><th scope="col">Kind</th><th scope="col">Source</th>
-      <th scope="col">Size</th><th scope="col">Bus</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="5">No disks.</td></tr>'}</tbody></table></div></section>`;
+      <th scope="col">Size</th><th scope="col">Bus</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="6">No disks.</td></tr>'}</tbody></table></div></section>`;
 }
 
 function interfacesPanel(vm) {
@@ -250,13 +269,18 @@ function interfacesPanel(vm) {
       <td>${guest ? `<a href="#guests"><strong>${esc(guest.name)}</strong></a> <code>${esc(guest.ip)}</code>`
         : store.saved.config.networks.length ? `<button class="text-button" type="button" data-action="vm-reserve" data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Give it an address</button>` : "—"}</td>
       <td>${esc(nic.model || "")}</td>
+      <td class="row-actions">${vm.persistent && nic.mac ? `<button class="text-button" type="button" data-action="vm-nic-move"
+        data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Move</button>
+        <button class="text-button remove" type="button" data-action="vm-nic-remove" data-uuid="${esc(vm.uuid)}"
+        data-mac="${esc(nic.mac)}">Remove</button>` : ""}</td>
     </tr>`;
   }).join("");
   return `<section class="panel"><div class="panel-head"><div><h2>Network interfaces</h2>
-      <p>A KVM Edge address gives an interface a fixed IP, port forwards, and websites.</p></div></div>
+      <p>A KVM Edge address gives an interface a fixed IP, port forwards, and websites.</p></div>
+      <div class="heading-actions">${vm.persistent ? button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small") : ""}</div></div>
     <div class="table-wrap"><table><thead><tr><th scope="col">MAC address</th><th scope="col">Connected to</th>
-      <th scope="col">KVM Edge address</th><th scope="col">Model</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="4">No network interfaces.</td></tr>'}</tbody></table></div></section>`;
+      <th scope="col">KVM Edge address</th><th scope="col">Model</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="5">No network interfaces.</td></tr>'}</tbody></table></div></section>`;
 }
 
 function stalledNotice(vm) {

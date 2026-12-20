@@ -1,5 +1,6 @@
 """An in-memory host that behaves like the parts of libvirt, nftables, and Caddy KVM Edge uses."""
 
+import os
 from xml.etree import ElementTree as ET
 
 from kvmedge.host import HostError
@@ -211,17 +212,41 @@ class FakeLibvirt:
 
     def __init__(self):
         self.domains = {}   # uuid -> {"name", "state", "persistent", "autostart", "xml", "live", "stats"}
-        self.volumes = {}   # path -> {"pool", "name", "backing"}
+        self.volumes = {}   # path -> {"pool", "name", "backing", "format", "capacity"}
+        self.pools = {}     # name -> {"path", "type", "active", "autostart"}
+        self.networks = {"kvm-edge", "default"}
         self.commands = []
         self.refuse = {}    # virsh subcommand -> error message
+        self.no_live = set()  # subcommands a running VM can't take with --live
 
     def add(self, name, uuid, state="shut off", persistent=True, autostart=False, stats=None, **xml):
         definition = domain_xml(name, uuid, **xml)
         self.domains[uuid] = {"name": name, "state": state, "persistent": persistent, "autostart": autostart,
                               "xml": definition, "live": definition, "stats": stats or {}}
 
-    def add_volume(self, path, pool="default", backing=None):
-        self.volumes[path] = {"pool": pool, "name": path.rsplit("/", 1)[-1], "backing": backing}
+    def add_volume(self, path, pool="default", backing=None, format="qcow2", capacity=10 * 2 ** 30):
+        directory = path.rsplit("/", 1)[0]
+        self.pools.setdefault(pool, {"path": directory, "type": "dir", "active": True, "autostart": True})
+        self.volumes[path] = {"pool": pool, "name": path.rsplit("/", 1)[-1], "backing": backing, "format": format,
+                              "capacity": capacity}
+
+    def volume(self, pool, name):
+        return next((path for path, v in self.volumes.items() if v["pool"] == pool and v["name"] == name), None)
+
+    def change_xml(self, domain, flags, change):
+        """Apply change(root) to the saved and/or running definition, as --config and --live say."""
+        keys = (["xml"] if "--config" in flags else []) + (["live"] if "--live" in flags else [])
+        if "--live" in flags and domain["state"] == "shut off":
+            return Result(1, stderr="error: Requested operation is not valid: domain is not running")
+        for key in keys:
+            root = ET.fromstring(domain[key])
+            problem = change(root)
+            if problem:
+                return Result(1, stderr=f"error: {problem}")
+            domain[key] = ET.tostring(root, encoding="unicode")
+        if domain["state"] == "shut off":
+            domain["live"] = domain["xml"]
+        return Result(0)
 
     def find(self, key):
         for uuid, domain in self.domains.items():
@@ -256,7 +281,45 @@ class FakeLibvirt:
                 text += f"Domain: '{d['name']}'\n" + "".join(f"  {k}={v}\n" for k, v in fields.items()) + "\n"
             return Result(0, text)
         if name == "pool-list":
-            return Result(0, "\n".join(sorted({v["pool"] for v in self.volumes.values()})))
+            chosen = [n for n, p in self.pools.items() if ("--all" in flags or p["active"])
+                      and ("--autostart" not in flags or p["autostart"])]
+            return Result(0, "\n".join(sorted(chosen)))
+        if name in ("pool-dumpxml", "pool-info"):
+            pool = self.pools.get(plain[0])
+            if not pool:
+                return Result(1, stderr="error: failed to get pool")
+            return Result(0, f"<pool type='{pool['type']}'><name>{plain[0]}</name><capacity unit='bytes'>{100 * 2 ** 30}"
+                             f"</capacity><allocation unit='bytes'>{30 * 2 ** 30}</allocation><available unit='bytes'>"
+                             f"{70 * 2 ** 30}</available><target><path>{pool['path']}</path></target></pool>")
+        if name == "pool-define-as":
+            self.pools[plain[0]] = {"path": plain[2], "type": plain[1], "active": False, "autostart": False}
+            return Result(0)
+        if name == "pool-build":
+            return Result(0)
+        if name == "pool-refresh":  # Files placed in a real directory become volumes.
+            pool = self.pools[plain[0]]
+            if os.path.isdir(pool["path"]):
+                for entry in os.scandir(pool["path"]):
+                    if entry.is_file() and not entry.name.startswith(".") and entry.path not in self.volumes:
+                        self.add_volume(entry.path, plain[0], format="iso" if entry.name.endswith(".iso") else "raw",
+                                        capacity=entry.stat().st_size)
+            return Result(0)
+        if name == "pool-start":
+            self.pools[plain[0]]["active"] = True
+            return Result(0)
+        if name == "pool-autostart":
+            self.pools[plain[0]]["autostart"] = True
+            return Result(0)
+        if name == "vol-create-as":
+            pool, volume, size = plain[:3]
+            path = f"{self.pools[pool]['path']}/{volume}"
+            self.add_volume(path, pool, format=rest[rest.index("--format") + 1], capacity=int(size[:-1]) * 2 ** 30)
+            return Result(0)
+        if name == "vol-resize":
+            self.volumes[plain[0]]["capacity"] = int(plain[1][:-1]) * 2 ** 30
+            return Result(0)
+        if name == "net-info":
+            return Result(0, "Active: yes") if plain[0] in self.networks else Result(1, stderr="error: no network")
         if name == "vol-list":
             pool = plain[0]
             return Result(0, "\n".join(f" {v['name']}   {path}" for path, v in self.volumes.items() if v["pool"] == pool))
@@ -268,15 +331,17 @@ class FakeLibvirt:
             path = next((p for p, v in self.volumes.items() if v["pool"] == pool and v["name"] == volume), None)
             return Result(0, path) if path else Result(1, stderr="error: failed to get vol")
         if name == "vol-dumpxml":
-            pool, volume = plain
-            path = next((p for p, v in self.volumes.items() if v["pool"] == pool and v["name"] == volume), None)
-            if not path:
+            path = plain[0] if len(plain) == 1 else self.volume(*plain)
+            if path not in self.volumes:
                 return Result(1, stderr="error: failed to get vol")
-            backing = self.volumes[path]["backing"]
-            return Result(0, f"<volume><name>{volume}</name><target><path>{path}</path></target>"
+            v = self.volumes[path]
+            backing = v["backing"]
+            return Result(0, f"<volume><name>{v['name']}</name><capacity unit='bytes'>{v['capacity']}</capacity>"
+                             f"<target><path>{path}</path><format type='{v['format']}'/></target>"
                              + (f"<backingStore><path>{backing}</path></backingStore>" if backing else "") + "</volume>")
         if name == "vol-delete":
-            return Result(0) if self.volumes.pop(plain[0], None) else Result(1, stderr="error: failed to get vol")
+            path = plain[0] if len(plain) == 1 else self.volume(*plain)
+            return Result(0) if self.volumes.pop(path, None) else Result(1, stderr="error: failed to get vol")
         if name == "define":
             with open(plain[0]) as source:
                 xml = source.read()
@@ -309,6 +374,59 @@ class FakeLibvirt:
             domain["name"] = plain[1]
             return Result(0)
         if name in ("setvcpus", "setmem"):
+            return Result(0)
+        if name in self.no_live and "--live" in flags:
+            return Result(1, stderr="error: Operation not supported: hotplug isn't possible here")
+        if name == "attach-disk":
+            source, target = plain[1], plain[2]
+            device = rest[rest.index("--type") + 1] if "--type" in rest else "disk"
+            def attach(root):
+                disk = ET.SubElement(root.find("devices"), "disk", type="file", device=device)
+                ET.SubElement(disk, "source", file=source)
+                ET.SubElement(disk, "target", dev=target, bus=rest[rest.index("--targetbus") + 1])
+            return self.change_xml(domain, flags, attach)
+        if name == "detach-disk":
+            def detach(root):
+                devices = root.find("devices")
+                found = [d for d in devices.findall("disk") if d.find("target").get("dev") == plain[1]]
+                if not found:
+                    return f"No disk found whose source path or target is {plain[1]}"
+                devices.remove(found[0])
+            return self.change_xml(domain, flags, detach)
+        if name == "change-media":
+            def media(root):
+                disk = next(d for d in root.findall("devices/disk") if d.find("target").get("dev") == plain[1])
+                for old in disk.findall("source"):
+                    disk.remove(old)
+                if "--eject" not in flags:
+                    disk.insert(0, ET.Element("source", file=plain[2]))
+            return self.change_xml(domain, flags, media)
+        if name == "attach-interface":
+            def attach_nic(root):
+                nic = ET.SubElement(root.find("devices"), "interface", type=plain[1])
+                ET.SubElement(nic, "mac", address=rest[rest.index("--mac") + 1])
+                ET.SubElement(nic, "source", network=plain[2])
+            return self.change_xml(domain, flags, attach_nic)
+        if name == "detach-interface":
+            mac = rest[rest.index("--mac") + 1]
+            def detach_nic(root):
+                devices = root.find("devices")
+                found = [n for n in devices.findall("interface") if n.find("mac").get("address") == mac]
+                if not found:
+                    return f"No interface with MAC address {mac} was found"
+                devices.remove(found[0])
+            return self.change_xml(domain, flags, detach_nic)
+        if name == "update-device":
+            with open(plain[1]) as source:
+                new = ET.fromstring(source.read())
+            mac = new.find("mac").get("address")
+            def update(root):
+                devices = root.find("devices")
+                old = next(n for n in devices.findall("interface") if n.find("mac").get("address") == mac)
+                devices.insert(list(devices).index(old), new)
+                devices.remove(old)
+            return self.change_xml(domain, flags, update)
+        if name == "blockresize":
             return Result(0)
         if name == "undefine":
             del self.domains[uuid]

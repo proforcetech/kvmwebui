@@ -16,6 +16,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, discovery, dns, health, qr, vms
+from kvmedge import agent as agent_protocol, discovery, dns, health, qr, storage, vms
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
@@ -43,12 +44,28 @@ CONTENT_TYPES = {
 }
 STATIC_FILE = re.compile(r"/([a-z0-9-]+\.(?:js|css))")
 RESTORE = re.compile(r"/api/revisions/([1-9][0-9]{0,8})/restore")
-VM_PATH = re.compile(r"/api/vms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(\w+)")
+VM_PATH = re.compile(r"/api/vms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([a-z-]+)")
 VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their defaults)
     "power": ("vm-power", {"action": None}),
     "settings": ("vm-settings", {"name": None, "vcpus": None, "memoryMiB": None, "autostart": None}),
     "delete": ("vm-delete", {"disks": []}),
+    "disk-add": ("vm-disk-add", {"pool": None, "name": None, "sizeGiB": None}),
+    "disk-resize": ("vm-disk-resize", {"target": None, "sizeGiB": None}),
+    "disk-detach": ("vm-disk-detach", {"target": None}),
+    "cdrom": ("vm-cdrom", {"target": None, "pool": None, "name": None}),
+    "nic-add": ("vm-nic-add", {"network": None}),
+    "nic-remove": ("vm-nic-remove", {"mac": None}),
+    "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
 }
+STORAGE_ACTIONS = {
+    "/api/storage/pools": ("pool-create", {"name": None}),
+    "/api/storage/volumes": ("volume-create", {"pool": None, "name": None, "sizeGiB": None, "format": "qcow2"}),
+    "/api/storage/volumes/delete": ("volume-delete", {"pool": None, "name": None}),
+    "/api/storage/download": ("storage-download", {"pool": None, "url": None, "name": None, "sha256": None}),
+    "/api/storage/jobs/cancel": ("storage-cancel", {"job": None}),
+}
+MAX_UPLOAD = 64 * 1024 ** 3
+UPLOAD_CHUNK = 1024 * 1024
 AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
     "/api/apply": ("apply", True),
     "/api/confirm": ("confirm", True),
@@ -287,6 +304,9 @@ def setup(server, state_dir, agent_socket):
     server.agent = AgentClient(agent_socket)
     server.status = StatusCache(lambda: live_status(server))
     server.vms = vms.Reader()
+    server.storage = storage.Reader(server.vms)
+    server.uploads = Path(state_dir) / "uploads"
+    clear_uploads(server.uploads)
     server.accounts = Accounts(Path(state_dir) / "auth.json")
     server.sessions = Sessions()
     server.throttle = Throttle()
@@ -298,6 +318,23 @@ def setup(server, state_dir, agent_socket):
                              deploy=lambda before, revision: deploy_detected(server, before, revision),
                              follow_dns=lambda old, new: follow_dns(server, old, new),
                              gateway_address=default_gateway)
+
+
+def clear_uploads(directory, age=24 * 3600):
+    """Remove uploads the agent never took, such as after a closed browser tab."""
+    try:
+        for item in Path(directory).glob("*.part"):
+            if time.time() - item.stat().st_mtime > age:
+                item.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def storage_jobs(agent):
+    try:
+        return agent.call("storage-jobs").get("jobs", [])
+    except (AgentUnavailable, AgentRefused):
+        return []
 
 
 def public_names(config):
@@ -450,6 +487,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.deploy_state(with_plan="plan" in query))
             if path == "/api/vms":
                 return self.send_json(HTTPStatus.OK, self.server.vms.get(refresh="refresh" in query))
+            if path == "/api/storage":
+                return self.send_json(HTTPStatus.OK, {**self.server.storage.get(refresh="refresh" in query),
+                                                      "jobs": storage_jobs(self.server.agent)})
             vm = VM_PATH.fullmatch(path)
             if vm and vm.group(2) == "disks":
                 disks = self.server.vms.disks(vm.group(1))
@@ -580,8 +620,10 @@ class Handler(BaseHTTPRequestHandler):
         restore = RESTORE.fullmatch(path)
         vm = VM_PATH.fullmatch(path)
         vm = vm if vm and vm.group(2) in VM_ACTIONS else None
-        known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS
+        known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
                  or path in ROUTER_ACTIONS or path == "/api/validate" or restore or vm)
+        if path == "/api/storage/upload":
+            return self.upload()
         if not known:
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
         payload = self.json_body()
@@ -591,6 +633,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.agent_action(path, payload)
         if vm:
             return self.vm_action(vm.group(1), vm.group(2), payload)
+        if path in STORAGE_ACTIONS:
+            return self.storage_action(*STORAGE_ACTIONS[path], payload)
         if path in ROUTER_ACTIONS:
             try:
                 return self.send_json(HTTPStatus.OK, getattr(self.server.watcher, ROUTER_ACTIONS[path])())
@@ -645,24 +689,92 @@ class Handler(BaseHTTPRequestHandler):
         self.server.watcher.wake()  # The router may need to forward different ports now.
         self.send_json(HTTPStatus.OK, public_status(reply))
 
-    def vm_action(self, uuid, action, payload):
-        """Pass a VM change to the agent, which checks every value again, and answer
-        with the VM list as it is afterwards."""
-        command, defaults = VM_ACTIONS[action]
+    def call_agent(self, command, defaults, payload, **fixed):
+        """Pass a request's fields to the agent, which checks every value again. Returns
+        its reply, or None after answering with the problem."""
         if not isinstance(payload, dict) or set(payload) - set(defaults):
-            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY,
-                                  {"error": f"Send a JSON object with: {', '.join(defaults)}."})
+            self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": f"Send a JSON object with: {', '.join(defaults)}."})
+            return None
         try:
-            reply = self.server.agent.call(command, uuid=uuid, **{**defaults, **payload})
+            return self.server.agent.call(command, **fixed, **{**defaults, **payload})
         except AgentUnavailable as error:
-            return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
+            self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
         except AgentRefused as error:
-            return self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
-        finally:
-            discovery.forget()  # VM cards show libvirt's state from the host facts.
-        self.send_json(HTTPStatus.OK, {"vm": reply.get("vm"), "notes": reply.get("notes", []),
-                                       "deletedDisks": reply.get("deletedDisks", []),
+            self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+        return None
+
+    def vm_action(self, uuid, action, payload):
+        """A VM change, answered with the VM list as it is afterwards."""
+        reply = self.call_agent(*VM_ACTIONS[action], payload, uuid=uuid)
+        discovery.forget()  # VM cards show libvirt's state from the host facts.
+        if reply is None:
+            return
+        self.send_json(HTTPStatus.OK, {**{key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS},
                                        **self.server.vms.get(refresh=True)})
+
+    def storage_action(self, command, defaults, payload):
+        """A storage change, answered with storage as it is afterwards."""
+        reply = self.call_agent(command, defaults, payload)
+        if reply is None:
+            return
+        self.send_json(HTTPStatus.OK, {**{key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS},
+                                       "storage": {**self.server.storage.get(refresh=True),
+                                                   "jobs": storage_jobs(self.server.agent)}})
+
+    def upload(self):
+        """Receive a file from the browser into the UI's own state directory, then
+        ask the agent to take it into a storage pool."""
+        query = parse_qs(urlsplit(self.path).query)
+        pool, name = query.get("pool", [""])[0], query.get("name", [""])[0]
+        # The same checks as JSON writes: another site can't make a browser send this,
+        # and octet-stream isn't a type a cross-site form can post without asking first.
+        if self.headers.get_all("Origin") != [self.origin()]:
+            self.close_connection = True
+            return self.send_json(HTTPStatus.FORBIDDEN, {"error": "Uploads require the UI's own origin."})
+        if self.headers.get_content_type() != "application/octet-stream":
+            self.close_connection = True
+            return self.send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Send the file as application/octet-stream."})
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > 12:
+            self.close_connection = True
+            return self.send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "Send the file's length."})
+        length = int(lengths[0])
+        if not 0 < length <= MAX_UPLOAD:
+            self.close_connection = True
+            return self.send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                  {"error": f"Upload files up to {MAX_UPLOAD // 1024 ** 3} GiB."})
+        if not storage.POOL_NAME.fullmatch(pool) or not storage.VOLUME_NAME.fullmatch(name):
+            self.close_connection = True
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {
+                "error": "Name the file with letters, numbers, dots, hyphens, underscores, or plus signs."})
+        self.server.uploads.mkdir(mode=0o700, exist_ok=True)
+        if shutil.disk_usage(self.server.uploads).free < length:
+            self.close_connection = True
+            return self.send_json(HTTPStatus.INSUFFICIENT_STORAGE, {"error": "This host doesn't have room for the file."})
+        upload = secrets.token_hex(16)
+        target = self.server.uploads / f"{upload}.part"
+        self.connection.settimeout(60)  # A browser that stops sending mustn't hold this thread forever.
+        try:
+            with open(target, "xb") as destination:
+                left = length
+                while left:
+                    chunk = self.rfile.read(min(UPLOAD_CHUNK, left))
+                    if not chunk:
+                        raise OSError("the upload stopped before the whole file arrived")
+                    destination.write(chunk)
+                    left -= len(chunk)
+        except OSError as error:
+            target.unlink(missing_ok=True)
+            self.close_connection = True
+            return self.send_json(HTTPStatus.BAD_REQUEST, {"error": f"The upload failed: {error}"})
+        reply = self.call_agent("storage-import", {"upload": None, "pool": None, "name": None},
+                                {"upload": upload, "pool": pool, "name": name})
+        if reply is None:
+            target.unlink(missing_ok=True)
+            return
+        self.send_json(HTTPStatus.OK, {"job": reply.get("job"),
+                                       "storage": {**self.server.storage.get(refresh=True),
+                                                   "jobs": storage_jobs(self.server.agent)}})
 
     def validate_draft(self, payload):
         """Report every error and warning for a draft without saving it."""

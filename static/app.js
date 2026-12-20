@@ -11,7 +11,10 @@ import {
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
   totpSetupBody, upstreamVia,
 } from "./views.js";
-import { deleteBody, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
+import { deleteBody, formatBytes, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
+import {
+  downloadBody, isoVolumes, runningJobs, spareVolumes, storagePage, uploadBody, volumeBody,
+} from "./storage.js";
 
 const $ = selector => document.querySelector(selector);
 const view = $("#view");
@@ -275,6 +278,297 @@ function reserveVm(uuid, mac) {
   if (!nic) return;
   const network = config.networks.find(item => item.name === nic.network || (nic.bridge && item.bridge === nic.bridge));
   vmDialog(null, network?.id || null, { name: vm.name, mac: nic.mac });
+}
+
+// ---------- storage
+
+let storageTimer = null;
+let loadingStorage = false;
+
+async function refreshStorage(force = false) {
+  if (loadingStorage) return;
+  loadingStorage = true;
+  clearTimeout(storageTimer);
+  try {
+    store.storage = await getJSON(`/api/storage${force ? "?refresh=1" : ""}`);
+  } catch (error) {
+    if (!store.storage) setNotice(error.message, true);
+  } finally {
+    loadingStorage = false;
+  }
+  scheduleStorage();  // First, so the render below doesn't start another load.
+  if (currentPage() === "storage" && safeToRender()) render();
+}
+
+// Follow downloads and uploads closely; otherwise look again now and then.
+function scheduleStorage() {
+  clearTimeout(storageTimer);
+  storageTimer = currentPage() === "storage" && !document.hidden
+    ? setTimeout(() => { storageTimer = null; refreshStorage(); }, runningJobs().length ? 1500 : 15_000) : null;
+}
+
+async function sendStorage(path, body) {
+  const answer = await sendJSON(path, "POST", body);
+  store.storage = answer.storage;
+  return answer;
+}
+
+function storageDialog({ title, body, submitLabel = "Save", danger = false, send, done }) {
+  openDialog({
+    title, body, submitLabel, danger,
+    submit: async () => {
+      try {
+        const answer = await send();
+        if (answer === null) return false;
+        setNotice(done(answer));
+        render();
+        scheduleStorage();
+        return true;
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+function downloadDialog(pool) {
+  storageDialog({
+    title: "Download a file to the host", body: downloadBody(pool, field, selectField), submitLabel: "Download",
+    send: () => sendStorage("/api/storage/download", {
+      pool: value(dialogFields, "pool"), url: value(dialogFields, "url"),
+      name: value(dialogFields, "filename") || null, sha256: value(dialogFields, "sha256").toLowerCase() || null,
+    }),
+    done: answer => `Downloading ${answer.job.name}. Its progress shows on this page.`,
+  });
+}
+
+function uploadDialog(pool) {
+  openDialog({
+    title: "Upload a file to the host", body: uploadBody(pool, selectField), submitLabel: "Upload",
+    submit: () => new Promise(resolve => {
+      const file = dialogFields.querySelector('[name="file"]').files[0];
+      if (!file) {
+        failure(dialogError, { message: "Choose a file." });
+        resolve(false);
+        return;
+      }
+      const name = file.name.replace(/[^A-Za-z0-9_.+-]/g, "-").replace(/^[^A-Za-z0-9]+/, "");
+      const progress = dialogFields.querySelector(".upload-progress");
+      const bar = progress.querySelector("i");
+      const label = progress.querySelector("small");
+      progress.hidden = false;
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/storage/upload?pool=${encodeURIComponent(value(dialogFields, "pool"))}&name=${encodeURIComponent(name)}`);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.upload.onprogress = event => {
+        if (!event.lengthComputable) return;
+        bar.style.width = `${Math.round(event.loaded / event.total * 100)}%`;
+        label.textContent = `${formatBytes(event.loaded)} of ${formatBytes(event.total)}`;
+      };
+      xhr.onload = () => {
+        let answer = {};
+        try { answer = JSON.parse(xhr.responseText); } catch { /* reported below */ }
+        if (xhr.status !== 200) {
+          failure(dialogError, { message: answer.error || "The upload failed." });
+          resolve(false);
+          return;
+        }
+        store.storage = answer.storage;
+        setNotice(`Uploaded ${name}. It's being added to ${value(dialogFields, "pool")}.`);
+        render();
+        scheduleStorage();
+        resolve(true);
+      };
+      dialog.addEventListener("close", () => xhr.abort(), { once: true });
+      xhr.onabort = () => resolve(false);
+      xhr.onerror = () => {
+        failure(dialogError, { message: "The upload stopped. Check your connection to KVM Edge and try again." });
+        resolve(false);
+      };
+      label.textContent = "Starting…";
+      xhr.send(file);
+    }),
+  });
+}
+
+function volumeDialog(pool) {
+  storageDialog({
+    title: "New volume", body: volumeBody(pool, field, selectField), submitLabel: "Create",
+    send: () => sendStorage("/api/storage/volumes", {
+      pool: value(dialogFields, "pool"), name: value(dialogFields, "volume"),
+      sizeGiB: number(dialogFields, "size"), format: value(dialogFields, "format"),
+    }),
+    done: answer => `Created ${answer.name}.`,
+  });
+}
+
+function volumeDeleteDialog(pool, name) {
+  storageDialog({
+    title: `Delete ${name}?`, danger: true, submitLabel: "Delete",
+    body: `<p class="wide">This deletes <strong>${esc(name)}</strong> from pool ${esc(pool)} on the host. It can't be undone.</p>`,
+    send: () => sendStorage("/api/storage/volumes/delete", { pool, name }),
+    done: () => `Deleted ${name}.`,
+  });
+}
+
+// ---------- a VM's disks, CD-ROMs, and interfaces
+
+async function withStorage() {
+  if (!store.storage) await refreshStorage();
+  return store.storage;
+}
+
+function hardwareDialog({ uuid, title, body, submitLabel = "Save", danger = false, request, done }) {
+  openDialog({
+    title, body, submitLabel, danger,
+    submit: async () => {
+      try {
+        const [action, payload] = request();
+        if (!action) return false;
+        const answer = await sendVm(uuid, action, payload);
+        const message = [done(answer), ...answer.notes].join(" ");
+        store.storage = null;  // Volumes changed users; read them again when needed.
+        render();
+        if (answer.mac && store.saved.config.networks.some(network => network.name === answer.network)) {
+          setNoticeHTML(`${esc(message)} <button class="text-button" type="button" data-action="vm-reserve"
+            data-uuid="${esc(uuid)}" data-mac="${esc(answer.mac)}">Give it an address</button>`);
+        } else {
+          setNotice(message);
+        }
+        return true;
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+async function diskAddDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  await withStorage();
+  const pools = (store.storage?.pools || []).filter(pool => pool.active);
+  if (!pools.length) {
+    openDialog({ title: "Add a disk", body: `<p class="wide">There's no storage pool to put a disk in yet.
+      <a href="#storage">Create one on the Storage page.</a></p>` });
+    return;
+  }
+  const spare = spareVolumes();
+  hardwareDialog({
+    uuid, title: `Add a disk to ${vm.name}`, submitLabel: "Add disk",
+    body: `${selectField({ scope: "disk", name: "source", label: "Disk", wide: true, value: "new",
+        options: [["new", "A new, empty disk"], ...spare.map(volume => [`${volume.pool}/${volume.name}`,
+          `${volume.pool}/${volume.name} · ${formatBytes(volume.capacity)}`])] })}
+      <div class="form-grid wide nested" data-new>
+        ${selectField({ scope: "disk", name: "pool", label: "In pool", value: pools.find(pool => pool.name === "default")?.name || pools[0].name,
+          options: pools.map(pool => [pool.name, `${pool.name} · ${formatBytes(pool.available)} free`]) })}
+        ${field({ scope: "disk", name: "size", label: "Size, GiB", type: "number", value: 20, min: 1, max: 65536 })}
+      </div>
+      <p class="wide dialog-note">New disks are qcow2 files that only take space as the guest fills them. The guest
+        sees an empty disk to partition and format.</p>`,
+    request: () => {
+      const source = value(dialogFields, "source");
+      if (source === "new") return ["disk-add", { pool: value(dialogFields, "pool"), name: null, sizeGiB: number(dialogFields, "size") }];
+      const [pool, ...rest] = source.split("/");
+      return ["disk-add", { pool, name: rest.join("/"), sizeGiB: null }];
+    },
+    done: answer => `Added disk ${answer.target} to ${vm.name}.`,
+  });
+}
+
+function diskResizeDialog(uuid, target) {
+  const vm = vmByUuid(uuid);
+  const disk = vm?.disks.find(item => item.target === target);
+  if (!disk) return;
+  const current = disk.capacity ? Math.ceil(disk.capacity / 1024 ** 3) : 1;
+  hardwareDialog({
+    uuid, title: `Grow ${target}`, submitLabel: "Grow disk",
+    body: `${field({ scope: "grow", name: "size", label: "New size, GiB", type: "number", value: current + 10, min: current + 1, max: 65536,
+        hint: disk.capacity ? `Now ${esc(formatBytes(disk.capacity))}. Disks can only grow.` : "Disks can only grow." })}
+      <p class="wide dialog-note">Afterwards, grow the partition and file system inside the guest to use the space.
+        Cloud images do that themselves at their next boot.</p>`,
+    request: () => ["disk-resize", { target, sizeGiB: number(dialogFields, "size") }],
+    done: () => "",
+  });
+}
+
+function diskDetachDialog(uuid, target) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  hardwareDialog({
+    uuid, title: `Detach ${target} from ${vm.name}?`, submitLabel: "Detach", danger: true,
+    body: `<p class="wide">${esc(vm.name)} loses this disk${vm.state === "running" ? " (unmount it inside the guest first)" : ""}.
+      The volume itself stays in its pool, so you can attach it again or delete it from Storage.</p>`,
+    request: () => ["disk-detach", { target }],
+    done: () => `Detached ${target} from ${vm.name}.`,
+  });
+}
+
+async function cdromDialog(uuid, target) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  await withStorage();
+  const isos = isoVolumes();
+  if (!isos.length) {
+    openDialog({ title: "Insert an ISO", body: `<p class="wide">There are no ISOs on this host yet.
+      <a href="#storage">Download or upload one on the Storage page.</a></p>` });
+    return;
+  }
+  hardwareDialog({
+    uuid, title: target ? `Insert an ISO in ${target}` : `Add a CD-ROM drive to ${vm.name}`, submitLabel: "Insert",
+    body: selectField({ scope: "cd", name: "iso", label: "ISO", wide: true, value: "",
+      options: isos.map(volume => [`${volume.pool}/${volume.name}`, `${volume.name} · ${volume.pool}`]) }),
+    request: () => {
+      const [pool, ...rest] = value(dialogFields, "iso").split("/");
+      return ["cdrom", { target: target || null, pool, name: rest.join("/") }];
+    },
+    done: answer => `Inserted it in ${answer.target}.`,
+  });
+}
+
+function networkChoices() {
+  const names = new Set([...(store.host?.libvirt?.networks || []).map(network => network.name),
+    ...store.saved.config.networks.map(network => network.name)]);
+  return [...names].sort().map(name => [name, store.saved.config.networks.some(network => network.name === name)
+    ? `${name} (KVM Edge)` : name]);
+}
+
+function nicDialog(uuid, mac = null) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  const choices = networkChoices();
+  const current = mac && vm.interfaces.find(nic => nic.mac === mac)?.network;
+  const guest = mac && store.saved.config.guests.find(item => item.mac === mac);
+  hardwareDialog({
+    uuid, title: mac ? `Move ${mac}` : `Add an interface to ${vm.name}`, submitLabel: mac ? "Move" : "Add interface",
+    body: `${selectField({ scope: "nic", name: "network", label: "libvirt network", wide: true,
+        value: choices.find(([name]) => name !== current && store.saved.config.networks.some(n => n.name === name))?.[0] || choices[0]?.[0],
+        options: choices, hint: "A KVM Edge network appears here once you've applied it." })}
+      ${mac ? '<p class="wide dialog-note">The guest keeps its MAC address. It needs to renew its DHCP lease (or reboot) to get an address on the new network.</p>' : ""}
+      ${guest ? `<div class="wide callout warning"><p>Its KVM Edge address (<code>${esc(guest.ip)}</code>, ${esc(guest.name)}) belongs to
+        ${esc(networkById(guest.networkId)?.name || "its network")}. Moved elsewhere, it stops getting that address, its port
+        forwards, and its websites until you move it back or remove the address from the VM's card.</p></div>` : ""}`,
+    request: () => [mac ? "nic-move" : "nic-add", mac ? { mac, network: value(dialogFields, "network") } : { network: value(dialogFields, "network") }],
+    done: answer => {
+      answer.network = value(dialogFields, "network");
+      return mac ? `Moved ${mac} to ${answer.network}.` : `Added interface ${answer.mac} on ${answer.network}.`;
+    },
+  });
+}
+
+function nicRemoveDialog(uuid, mac) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  const guest = store.saved.config.guests.find(item => item.mac === mac);
+  hardwareDialog({
+    uuid, title: `Remove interface ${mac}?`, submitLabel: "Remove", danger: true,
+    body: `<p class="wide">${esc(vm.name)} loses this network interface.${guest ? ` Its KVM Edge address
+      (<code>${esc(guest.ip)}</code>, ${esc(guest.name)}) stays until you remove it from the VM's card.` : ""}</p>`,
+    request: () => ["nic-remove", { mac }],
+    done: () => `Removed interface ${mac} from ${vm.name}.`,
+  });
 }
 
 // Live status takes a few seconds to gather, so it never holds up the page.
@@ -634,9 +928,13 @@ function render() {
   const renderers = {
     overview: setup ? setupPage : overview,
     guests: () => (machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
-    access: accessPage, deploy: deployPage,
+    access: accessPage, deploy: deployPage, storage: storagePage,
   };
   view.innerHTML = renderers[page]();
+  // Bar widths come from script: the page's security policy refuses inline styles.
+  for (const element of view.querySelectorAll("[data-width]")) element.style.width = `${element.dataset.width}%`;
+  if (page === "storage" && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
+  else if (page === "storage" && !storageTimer) scheduleStorage();
   renderedVms = vmShape();
   if (page === "guests") {
     showUsage();
@@ -1843,6 +2141,25 @@ const actions = {
   "vm-settings": ({ uuid }) => vmSettingsDialog(uuid),
   "vm-delete": ({ uuid }) => vmDeleteDialog(uuid),
   "vm-reserve": ({ uuid, mac }) => reserveVm(uuid, mac),
+  "vm-disk-add": ({ uuid }) => diskAddDialog(uuid),
+  "vm-disk-resize": ({ uuid, target }) => diskResizeDialog(uuid, target),
+  "vm-disk-detach": ({ uuid, target }) => diskDetachDialog(uuid, target),
+  "vm-cdrom": ({ uuid, target }) => cdromDialog(uuid, target),
+  "vm-eject": ({ uuid, target }) => sendVm(uuid, "cdrom", { target, pool: null, name: null })
+    .then(answer => { setNotice([`Ejected the disc from ${target}.`, ...answer.notes].join(" ")); render(); })
+    .catch(error => setNotice(error.message, true)),
+  "vm-nic-add": ({ uuid }) => nicDialog(uuid),
+  "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
+  "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
+  "pool-create": ({ name }) => sendStorage("/api/storage/pools", { name })
+    .then(() => { setNotice(`Created storage pool ${name}.`); render(); })
+    .catch(error => setNotice(error.message, true)),
+  "volume-new": ({ pool }) => volumeDialog(pool),
+  "volume-delete": ({ pool, name }) => volumeDeleteDialog(pool, name),
+  "storage-download": ({ pool }) => downloadDialog(pool),
+  "storage-upload": ({ pool }) => uploadDialog(pool),
+  "storage-cancel": ({ job }) => sendStorage("/api/storage/jobs/cancel", { job })
+    .then(() => render()).catch(error => setNotice(error.message, true)),
   expose: ({ guest, service, mode }) => {
     if (service) exposeForm({ guestId: guest, service });
     else exposeDialog({ guestId: guest, mode });
@@ -2005,6 +2322,9 @@ function websiteOption(input) {
 }
 
 dialogFields.addEventListener("change", event => {
+  if (event.target.name === "source") {
+    dialogFields.querySelector("[data-new]").hidden = event.target.value !== "new";
+  }
   const input = event.target;
   const tidy = active?.context?.record ? {} : { name: toHostname, mac: normalizeMac, domain: normalizeDomain };
   if (tidy[input.name] && input.value.trim()) input.value = tidy[input.name](input.value);
@@ -2138,6 +2458,7 @@ window.addEventListener("hashchange", () => {
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && store.saved && currentPage() === "guests") refreshVms();
+  if (!document.hidden && store.saved && currentPage() === "storage") refreshStorage();
   if (!document.hidden && store.saved && Date.now() - Date.parse(store.status?.checkedAt || 0) > STATUS_EVERY) {
     refreshStatus();
   }

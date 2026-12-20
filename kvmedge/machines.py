@@ -6,9 +6,11 @@ through virsh with fixed arguments, so a request can never pass libvirt raw XML
 or a file path of its choosing.
 """
 
+from copy import deepcopy
 import io
 import os
 import re
+import secrets
 import tempfile
 from xml.etree import ElementTree as ET
 
@@ -18,6 +20,10 @@ from .vms import UUID, host_capacity, parse_domain, to_bytes
 LIBVIRT_URI = "qemu:///system"
 VM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}")
 DISK_TARGET = re.compile(r"[a-z]{2,3}[a-z0-9]{1,4}")
+POOL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+VOLUME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
+NETWORK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 MIN_MEMORY_MIB = 128
 MAX_DISKS = 32
 # virsh domstate's words, and the action each state allows.
@@ -196,13 +202,9 @@ class Machines:
         return {"vm": {"uuid": uuid, "name": name or vm["name"]}, "notes": notes}
 
     def define(self, vm, xml):
-        fd, path = tempfile.mkstemp(prefix="kvm-edge-vm-", suffix=".xml")
-        try:
-            with os.fdopen(fd, "w") as destination:
-                destination.write(xml)
-            self.must(f"libvirt refused the new settings for {vm['name']}", "define", path)
-        finally:
-            os.unlink(path)
+        result = self.with_xml(xml, lambda path: self.virsh("define", path))
+        if result.returncode != 0:
+            raise VmError(f"libvirt refused the new settings for {vm['name']}: {libvirt_message(result)}")
 
     def live_changes(self, vm, vcpus, memory_mib):
         """Apply new vCPU and memory counts to a running VM where it can take them."""
@@ -316,3 +318,246 @@ class Machines:
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes,
                 "deletedDisks": [path for target, path in paths
                                  if not any(note.startswith(f"Couldn't delete disk {target} ") for note in notes)]}
+
+    # ---------- hardware
+
+    def change_device(self, vm, failure, *arguments):
+        """Change a device in the saved definition, and at once when the VM runs. If the
+        running VM can't take it, the saved definition still changes; returns notes."""
+        if vm["state"] not in INACTIVE:
+            if self.virsh(*arguments, "--config", "--live").returncode == 0:
+                return []
+            self.must(failure, *arguments, "--config")
+            return [f"{vm['name']} gets this change when it next starts: shut it down, then start it."]
+        self.must(failure, *arguments, "--config")
+        return []
+
+    def saved(self, vm):
+        parsed = parse_domain(self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", vm["uuid"]))
+        if parsed is None:
+            raise VmError(f"libvirt returned settings for {vm['name']} that KVM Edge can't read.")
+        return parsed
+
+    def editable(self, uuid):
+        vm = self.find(uuid)
+        if not vm["persistent"]:
+            raise VmError(f"{vm['name']} only exists while it runs, so its hardware can't be saved.")
+        return vm
+
+    def pool_volume(self, pool, name):
+        """(path, format) of a volume named by pool and name."""
+        if not isinstance(pool, str) or not POOL_NAME.fullmatch(pool) or not isinstance(name, str) \
+                or not VOLUME_NAME.fullmatch(name):
+            raise VmError("Choose a volume from a storage pool.")
+        result = self.virsh("vol-dumpxml", "--pool", pool, name)
+        if result.returncode != 0:
+            raise VmError(f"{pool} has no volume called {name}.")
+        root = ET.fromstring(result.stdout)
+        path = root.findtext("target/path")
+        if not path or not path.startswith("/"):
+            raise VmError(f"{pool}/{name} isn't a file KVM Edge can attach.")
+        kind = root.find("target/format")
+        return path, (kind.get("type") if kind is not None else None) or "raw"
+
+    def used_paths(self, except_uuid=None):
+        """{path: [VM names]} over every VM's saved and running disks."""
+        used = {}
+        for uuid in [line.strip() for line in self.virsh("list", "--all", "--uuid").stdout.splitlines() if line.strip()]:
+            if uuid == except_uuid:
+                continue
+            for flags in (["--inactive"], []):
+                result = self.virsh("dumpxml", *flags, uuid)
+                parsed = parse_domain(result.stdout) if result.returncode == 0 else None
+                for disk in (parsed or {}).get("disks", []):
+                    path = disk["source"].get("path")
+                    if path and parsed["name"] not in used.setdefault(path, []):
+                        used[path].append(parsed["name"])
+        return used
+
+    @staticmethod
+    def free_target(disks, prefix):
+        taken = {disk["target"] for disk in disks}
+        for letter in "abcdefghijklmnopqrstuvwxyz":
+            if f"{prefix}{letter}" not in taken:
+                return f"{prefix}{letter}"
+        raise VmError("This VM has no free disk names left.")
+
+    def disk_add(self, uuid, pool, name, sizeGiB):
+        """Attach a new volume of sizeGiB in pool, or the existing volume `name`."""
+        vm = self.editable(uuid)
+        saved = self.saved(vm)
+        target = self.free_target(saved["disks"], "vd")
+        created = None
+        if name is None:
+            if not isinstance(pool, str) or not POOL_NAME.fullmatch(pool):
+                raise VmError("Choose a storage pool.")
+            if type(sizeGiB) is not int or not 1 <= sizeGiB <= 64 * 1024:
+                raise VmError("Choose a size between 1 and 65536 GiB.")
+            base = f"{vm['name']}-{target}"
+            name = next((candidate for candidate in [f"{base}.qcow2"] + [f"{base}-{n}.qcow2" for n in range(2, 100)]
+                         if self.virsh("vol-path", "--pool", pool, candidate).returncode != 0), None)
+            if name is None:
+                raise VmError(f"{pool} has no free name for a new disk of {vm['name']}.")
+            self.must(f"Couldn't create a disk in {pool}", "vol-create-as", pool, name, f"{sizeGiB}G", "--format", "qcow2")
+            created = name
+        path, kind = self.pool_volume(pool, name)
+        if kind == "iso":
+            raise VmError(f"{name} is an ISO. Insert it in a CD-ROM drive instead.")
+        if not created:
+            using = self.used_paths().get(path)
+            if using:
+                raise VmError(f"{name} is already used by {', '.join(using)}.")
+        try:
+            notes = self.change_device(vm, f"Couldn't attach {name} to {vm['name']}", "attach-disk", uuid, path, target,
+                                       "--driver", "qemu", "--subdriver", kind, "--targetbus", "virtio")
+        except VmError:
+            if created:
+                self.virsh("vol-delete", "--pool", pool, created)
+            raise
+        self.log(f"VM {vm['name']} ({uuid}): disk {target} = {path}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "target": target, "notes": notes}
+
+    def disk(self, vm, target, devices=("disk",)):
+        if not isinstance(target, str) or not DISK_TARGET.fullmatch(target):
+            raise VmError("That isn't a disk's name, such as vda.")
+        disk = next((item for item in self.saved(vm)["disks"] if item["target"] == target), None)
+        if disk is None or disk["device"] not in devices:
+            raise VmError(f"{vm['name']} has no {'disk' if devices == ('disk',) else 'drive'} called {target}.")
+        return disk
+
+    def disk_resize(self, uuid, target, sizeGiB):
+        vm = self.editable(uuid)
+        disk = self.disk(vm, target)
+        source = disk["source"]
+        if source["kind"] == "volume":
+            path, _ = self.pool_volume(source.get("pool"), source.get("volume"))
+        else:
+            path = source.get("path")
+        info = self.virsh("vol-dumpxml", path) if path and path.startswith("/") else None
+        if not info or info.returncode != 0:
+            raise VmError(f"{target} isn't a volume in a libvirt storage pool, so KVM Edge doesn't resize it.")
+        capacity = to_bytes(ET.fromstring(info.stdout).find("capacity")) or 0
+        if type(sizeGiB) is not int or not 1 <= sizeGiB <= 64 * 1024:
+            raise VmError("Choose a size between 1 and 65536 GiB.")
+        if sizeGiB * 1024 ** 3 <= capacity:
+            raise VmError(f"{target} is already {capacity / 1024 ** 3:.1f} GiB. Disks can only grow: shrinking would "
+                          "cut off the guest's data.")
+        if vm["state"] not in INACTIVE:
+            self.must(f"Couldn't grow {target}", "blockresize", uuid, target, f"{sizeGiB}G")
+        else:
+            self.must(f"Couldn't grow {target}", "vol-resize", path, f"{sizeGiB}G")
+        self.log(f"VM {vm['name']} ({uuid}): disk {target} grown to {sizeGiB} GiB")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": [
+            f"{target} is now {sizeGiB} GiB. Grow its partition and file system inside the guest to use the space "
+            "(cloud images do this themselves when they boot)."]}
+
+    def disk_detach(self, uuid, target):
+        vm = self.editable(uuid)
+        disk = self.disk(vm, target)
+        notes = self.change_device(vm, f"Couldn't detach {target}", "detach-disk", uuid, target)
+        self.log(f"VM {vm['name']} ({uuid}): disk {target} detached")
+        kept = disk["source"].get("path") or f"{disk['source'].get('pool')}/{disk['source'].get('volume')}"
+        return {"vm": {"uuid": uuid, "name": vm["name"]},
+                "notes": notes + [f"The volume ({kept}) is kept; delete it from Storage if you no longer need it."]}
+
+    def cdrom(self, uuid, target, pool, name):
+        """Insert the ISO pool/name into a CD-ROM drive, or eject it when pool and name are None.
+        With no drive (target None), one is added to a shut-off VM."""
+        vm = self.editable(uuid)
+        active = vm["state"] not in INACTIVE
+        path = None
+        if pool is not None or name is not None:
+            path, kind = self.pool_volume(pool, name)
+        if target is not None:
+            self.disk(vm, target, devices=("cdrom",))
+            if path:
+                notes = self.change_device(vm, f"Couldn't insert {name}", "change-media", uuid, target, path, "--update")
+            else:
+                notes = self.change_device(vm, "Couldn't eject the disc", "change-media", uuid, target, "--eject")
+        else:
+            if not path:
+                raise VmError("Choose an ISO to insert.")
+            if active:
+                raise VmError(f"Shut down {vm['name']} to add a CD-ROM drive: running VMs can't gain one.")
+            saved = self.saved(vm)
+            q35 = "q35" in (saved["machine"] or "")
+            target = self.free_target(saved["disks"], "sd" if q35 else "hd")
+            notes = self.change_device(vm, f"Couldn't add a CD-ROM drive to {vm['name']}", "attach-disk", uuid, path,
+                                       target, "--type", "cdrom", "--mode", "readonly",
+                                       "--targetbus", "sata" if q35 else "ide")
+        self.log(f"VM {vm['name']} ({uuid}): CD-ROM {target} = {path or 'empty'}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "target": target, "notes": notes}
+
+    def network(self, name):
+        if not isinstance(name, str) or not NETWORK.fullmatch(name):
+            raise VmError("Choose a libvirt network.")
+        if self.virsh("net-info", name).returncode != 0:
+            raise VmError(f"There's no libvirt network called {name}. Apply KVM Edge's changes first if it's new.")
+        return name
+
+    def nic_add(self, uuid, network):
+        vm = self.editable(uuid)
+        network = self.network(network)
+        mac = "52:54:00:" + ":".join(f"{byte:02x}" for byte in secrets.token_bytes(3))
+        notes = self.change_device(vm, f"Couldn't add an interface to {vm['name']}", "attach-interface", uuid, "network",
+                                   network, "--model", "virtio", "--mac", mac)
+        self.log(f"VM {vm['name']} ({uuid}): interface {mac} on {network}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "mac": mac, "notes": notes}
+
+    def interface(self, vm, mac, text):
+        if not isinstance(mac, str) or not MAC.fullmatch(mac):
+            raise VmError("That isn't a MAC address.")
+        root = ET.fromstring(text)
+        for element in root.findall("devices/interface"):
+            found = element.find("mac")
+            if found is not None and (found.get("address") or "").lower() == mac:
+                return element
+        return None
+
+    def nic_remove(self, uuid, mac):
+        vm = self.editable(uuid)
+        element = self.interface(vm, mac, self.must("Couldn't read the VM", "dumpxml", "--inactive", uuid))
+        if element is None:
+            raise VmError(f"{vm['name']} has no interface with MAC address {mac}.")
+        notes = self.change_device(vm, f"Couldn't remove interface {mac}", "detach-interface", uuid,
+                                   element.get("type", "network"), "--mac", mac)
+        self.log(f"VM {vm['name']} ({uuid}): interface {mac} removed")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def moved(self, element, network):
+        """An interface definition attached to another network, keeping its MAC, model, and address."""
+        element = deepcopy(element)
+        element.set("type", "network")
+        for tag in ("source", "target", "alias", "virtualport", "vlan"):
+            for child in element.findall(tag):
+                element.remove(child)
+        source = ET.Element("source", network=network)
+        element.insert(1 if element.find("mac") is not None else 0, source)
+        return ET.tostring(element, encoding="unicode")
+
+    def nic_move(self, uuid, mac, network):
+        vm = self.editable(uuid)
+        network = self.network(network)
+        element = self.interface(vm, mac, self.must("Couldn't read the VM", "dumpxml", "--inactive", uuid))
+        if element is None:
+            raise VmError(f"{vm['name']} has no interface with MAC address {mac}.")
+        notes = []
+        with_file = lambda xml, *flags: self.with_xml(xml, lambda path: self.virsh("update-device", uuid, path, *flags))  # noqa: E731
+        result = with_file(self.moved(element, network), "--config")
+        if result.returncode != 0:
+            raise VmError(f"Couldn't move interface {mac}: {libvirt_message(result)}")
+        if vm["state"] not in INACTIVE:
+            live = self.interface(vm, mac, self.must("Couldn't read the VM", "dumpxml", uuid))
+            if live is None or with_file(self.moved(live, network), "--live").returncode != 0:
+                notes.append(f"{vm['name']} moves to {network} when it next starts: shut it down, then start it.")
+        self.log(f"VM {vm['name']} ({uuid}): interface {mac} moved to {network}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def with_xml(self, xml, action):
+        fd, path = tempfile.mkstemp(prefix="kvm-edge-device-", suffix=".xml")
+        try:
+            with os.fdopen(fd, "w") as destination:
+                destination.write(xml)
+            return action(path)
+        finally:
+            os.unlink(path)

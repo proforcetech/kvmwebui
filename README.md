@@ -85,7 +85,7 @@ Problems show beside each VM, port forward, and website, and on the Overview und
 
 ## What KVM Edge reads from the host
 
-To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, and which storage pool holds a disk, through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
+To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, storage pools and their volumes, through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
 
 ## Set up your network and VMs
 
@@ -116,10 +116,25 @@ The **Virtual machines** page also shows every VM libvirt runs on the host (`qem
 - **Power:** start, shut down, reboot, pause and resume, plus **Force reset** and **Force off**, which ask first because the guest loses anything it hasn't written to disk. Shutting down asks the guest operating system, which decides when. If the VM is still running after 30 seconds, the page offers **Force off**; a guest needs ACPI support or the QEMU guest agent to act on shutdown requests.
 - **Use**, updated every few seconds while the VM runs: CPU as a share of the VM's vCPUs, memory in use, and disk and network traffic. Memory comes from the guest when its balloon driver reports it (Linux has one built in); otherwise the page shows what the VM holds on the host, and says so.
 - **Settings:** name, vCPUs, memory, and whether the VM starts with the host. New vCPU and memory counts are saved in libvirt, and take effect at once when the VM runs and the new value fits within what it started with. Otherwise the page shows the new value "at next start": shut the VM down and start it again (rebooting from inside the guest isn't enough). A running VM can't be renamed. A VM that describes its vCPUs one by one or splits its memory into NUMA cells has to be changed with `virsh edit`, and the page says so.
-- **Disks and network interfaces**, with each disk's size and each interface's network and KVM Edge address.
+- **Disks:** **Add disk** creates a new qcow2 volume in a storage pool (it only takes space as the guest fills it) or attaches a spare volume; **Grow** enlarges a disk that's a pool volume (disks never shrink: afterwards, grow the partition inside the guest, which cloud images do themselves at boot); **Detach** removes a disk from the VM but keeps its volume. CD-ROM drives take an ISO from your storage pools with **Insert** and **Eject**; **Add CD-ROM drive** needs the VM shut down, because running VMs can't gain one.
+- **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**.
+
+Disk and interface changes apply to the running VM at once where it allows, and are always saved for its next start; when the running VM can't take a change, the page says it applies at the next start.
 - **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
 
-Every VM action goes through the root agent, which checks each value again (a VM is named only by its UUID, and settings are numbers within this host's CPU count and memory) and runs `virsh` with fixed arguments. The UI never passes libvirt XML or file paths. VM actions take effect at once and aren't revisions: libvirt keeps each VM's definition itself. The agent logs each action to its journal (`journalctl -u kvm-edge-agent`).
+### Storage
+
+The **Storage** page shows libvirt's storage pools with their free space, and each pool's volumes with their size and the VMs that use them. On a host without pools, it offers to create libvirt's usual two: `default` for disk images in `/var/lib/libvirt/images`, and `isos` for installer ISOs in `/var/lib/libvirt/isos`. KVM Edge creates no other pools, so it never turns an arbitrary directory into storage.
+
+- **Download** has the host fetch a file over HTTPS (redirects must stay on HTTPS), up to 64 GiB. Paste the file's SHA-256 from the download page and KVM Edge deletes the file if it doesn't match.
+- **Upload** sends a file from your browser, with a progress bar. Over an SSH tunnel that's as fast as your connection, so for large ISOs a download on the host is usually quicker. The UI writes the file to its own state directory, and the agent copies it into the pool, opening it without following links.
+- **New volume** creates an empty qcow2 or raw volume, and **Delete** removes a volume no VM uses, directly or as the base image of another volume.
+
+Downloads and uploads run in the background, so you can leave the page; the page lists them with their progress and lets you cancel them. ISOs are readable by everyone on the host; disk images stay readable by root only, and libvirt gives them to a VM when it starts.
+
+### How VM changes are made
+
+Every VM action goes through the root agent, which checks each value again (a VM is named only by its UUID, and settings are numbers within this host's CPU count and memory) and runs `virsh` with fixed arguments. The UI never passes libvirt XML or file paths: disks and ISOs are named by storage pool and volume name, and networks by name. VM actions take effect at once and aren't revisions: libvirt keeps each VM's definition itself. The agent logs each action to its journal (`journalctl -u kvm-edge-agent`).
 
 ## Behind a home router
 
