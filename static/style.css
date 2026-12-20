@@ -459,3 +459,28 @@ input[readonly] { background: #f4f6fa; color: #25344d; }
   .vm-detail { grid-template-columns: 1fr; }
   .other-vms .row-actions { flex-wrap: wrap; }
 }
+
+/* Storage */
+.pools { display: grid; gap: 15px; }
+.pool-space { display: grid; gap: 5px; padding: 0 18px 14px; }
+.pool-space small { color: var(--muted); font-size: 11px; }
+.pools-missing { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.pools-missing p { flex: 1 1 340px; }
+.jobs { margin-bottom: 15px; }
+.job-list { list-style: none; margin: 0; padding: 0 18px 10px; }
+.job { display: grid; gap: 6px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.job-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.job-head .muted { margin: 0; }
+.job-head .text-button { margin-left: auto; }
+.job-state { color: var(--muted); font-size: 12px; }
+.job.failed .job-state { color: #8e2530; }
+.job.done .job-state { color: #18634d; }
+.upload-progress { display: grid; gap: 5px; }
+.upload-progress small { color: var(--muted); font-size: 12px; }
+.form-grid.nested { padding: 0; gap: 15px; }
+.row-actions .text-button + .text-button { margin-left: 2px; }
+@media (max-width: 760px) {
+  .pool th:nth-child(3), .pool td:nth-child(3) { display: none; }
+  .pool .panel-head { flex-direction: column; align-items: stretch; }
+  .pool td:first-child { word-break: break-word; }
+}

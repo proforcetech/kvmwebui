@@ -1,0 +1,145 @@
+"""libvirt storage pools and their volumes, read through the read-only socket.
+
+The UI shows each pool's space and volumes, which VMs use each volume, and
+which volumes are installer ISOs. Changing storage is the agent's job (volumes.py).
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+from xml.etree import ElementTree as ET
+
+from . import discovery
+from .machines import POOL_NAME, VOLUME_NAME
+from .vms import to_bytes
+
+
+CACHE_SECONDS = 5
+MAX_POOLS = 64
+MAX_VOLUMES = 500
+# The pools KVM Edge offers to create: libvirt's usual place for disk images, and one for installer ISOs.
+STANDARD_POOLS = {
+    "default": {"path": "/var/lib/libvirt/images", "purpose": "Disk images"},
+    "isos": {"path": "/var/lib/libvirt/isos", "purpose": "Installer ISOs"},
+}
+
+
+def lines(output):
+    return [line.strip() for line in (output or "").splitlines() if line.strip()]
+
+
+def parse_pool(text):
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    return {
+        "name": root.findtext("name") or "",
+        "type": root.get("type"),
+        "path": root.findtext("target/path"),
+        "capacity": to_bytes(root.find("capacity")),
+        "allocation": to_bytes(root.find("allocation")),
+        "available": to_bytes(root.find("available")),
+    }
+
+
+def parse_volume(text):
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    format_element = root.find("target/format")
+    return {
+        "name": root.findtext("name") or "",
+        "path": root.findtext("target/path"),
+        "capacity": to_bytes(root.find("capacity")),
+        "allocation": to_bytes(root.find("allocation")),
+        "format": format_element.get("type") if format_element is not None else None,
+        "backing": root.findtext("backingStore/path"),
+    }
+
+
+def is_iso(volume):
+    return volume["format"] == "iso" or (volume["name"] or "").lower().endswith(".iso")
+
+
+def volume_names(output):
+    """Names from `virsh vol-list --pool P`: name, then path, separated by spaces."""
+    names = []
+    for line in lines(output):
+        name = line.split()[0]
+        if VOLUME_NAME.fullmatch(name):
+            names.append(name)
+    return names
+
+
+def users(vms):
+    """{path: [VM names]} for every disk and CD-ROM of every VM."""
+    found = {}
+    for vm in vms:
+        for disk in vm["disks"]:
+            source = disk["source"]
+            key = source.get("path") or (f"{source['pool']}/{source['volume']}" if source.get("pool") else None)
+            if key:
+                found.setdefault(key, [])
+                if vm["name"] not in found[key]:
+                    found[key].append(vm["name"])
+    return found
+
+
+def gather(vms, virsh=discovery.virsh):
+    """Every pool with its volumes, or {"available": False} when libvirt can't be read."""
+    listing = virsh("pool-list", "--all", "--name")
+    if listing is None:
+        return {"available": False, "pools": [], "standard": STANDARD_POOLS}
+    names = [name for name in lines(listing) if POOL_NAME.fullmatch(name)][:MAX_POOLS]
+    active = set(lines(virsh("pool-list", "--name")))
+    autostart = set(lines(virsh("pool-list", "--all", "--name", "--autostart")))
+    used = users(vms)
+
+    def read_pool(name):
+        pool = parse_pool(virsh("pool-dumpxml", name) or "")
+        if pool is None:
+            return None
+        pool.update(active=name in active, autostart=name in autostart, volumes=[])
+        if pool["active"]:
+            volumes = volume_names(virsh("vol-list", "--pool", name))[:MAX_VOLUMES]
+            for volume_name in volumes:
+                volume = parse_volume(virsh("vol-dumpxml", "--pool", name, volume_name) or "")
+                if volume:
+                    pool["volumes"].append(volume)
+        return pool
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        pools = [pool for pool in executor.map(read_pool, names) if pool]
+    bases = {}
+    for pool in pools:
+        for volume in pool["volumes"]:
+            if volume["backing"]:
+                bases.setdefault(volume["backing"], []).append(f"{pool['name']}/{volume['name']}")
+    for pool in pools:
+        for volume in pool["volumes"]:
+            volume["iso"] = is_iso(volume)
+            volume["usedBy"] = used.get(volume["path"], []) + used.get(f"{pool['name']}/{volume['name']}", [])
+            volume["baseOf"] = bases.get(volume["path"], [])
+        pool["volumes"].sort(key=lambda volume: volume["name"].lower())
+    pools.sort(key=lambda pool: pool["name"].lower())
+    return {"available": True, "pools": pools, "standard": STANDARD_POOLS}
+
+
+class Reader:
+    def __init__(self, vms_reader, virsh=discovery.virsh, seconds=CACHE_SECONDS, clock=time.monotonic):
+        self.vms = vms_reader
+        self.virsh = virsh
+        self.seconds = seconds
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.cached = None
+        self.at = 0.0
+
+    def get(self, refresh=False):
+        with self.lock:
+            if refresh or self.cached is None or self.clock() - self.at > self.seconds:
+                self.cached = gather(self.vms.get(refresh)["vms"], self.virsh)
+                self.at = self.clock()
+            return self.cached

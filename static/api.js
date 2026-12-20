@@ -13,7 +13,8 @@ export const store = {
   status: null,     // live status: whether VMs and services answer, and drift from the applied revision
   session: null,    // { account, signedIn, stage, remote, accessUrl, username, totp, recoveryLeft }
   vms: null,        // libvirt's VMs: { available, host: { cpus, memoryMiB }, vms }
-  vmShutdowns: {},  // uuid -> when a shutdown was asked for, to offer force off if the guest ignores it
+  vmShutdowns: {},
+  storage: null,    // storage pools, their volumes, and downloads and uploads under way  // uuid -> when a shutdown was asked for, to offer force off if the guest ignores it
   pendingDeadline: 0,
   applying: false,
 };

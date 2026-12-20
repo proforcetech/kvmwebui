@@ -7,6 +7,7 @@ import { cardPower, otherVmsSection, vmForGuest } from "./vms.js";
 export const pages = {
   overview: "Overview",
   guests: "Virtual machines",
+  storage: "Storage",
   forwards: "Port forwarding",
   routes: "Domain routes",
   dns: "DNS",

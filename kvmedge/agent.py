@@ -21,11 +21,13 @@ import stat
 import tempfile
 import threading
 import time
+from xml.etree import ElementTree as ET
 
 from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
 from . import certlog
 from .machines import Machines, VmError
+from .volumes import Storage
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .renderers import DEFAULT_UI_PORT
 
@@ -45,8 +47,25 @@ COMMANDS = {
     "vm-power": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
     "vm-delete": ("uuid", "disks"),
+    "vm-disk-add": ("uuid", "pool", "name", "sizeGiB"),
+    "vm-disk-resize": ("uuid", "target", "sizeGiB"),
+    "vm-disk-detach": ("uuid", "target"),
+    "vm-cdrom": ("uuid", "target", "pool", "name"),
+    "vm-nic-add": ("uuid", "network"),
+    "vm-nic-remove": ("uuid", "mac"),
+    "vm-nic-move": ("uuid", "mac", "network"),
+    # Storage. Downloads and uploads run in the background; storage-jobs follows them.
+    "pool-create": ("name",),
+    "volume-create": ("pool", "name", "sizeGiB", "format"),
+    "volume-delete": ("pool", "name"),
+    "storage-download": ("pool", "url", "name", "sha256"),
+    "storage-import": ("upload", "pool", "name"),
+    "storage-jobs": (),
+    "storage-cancel": ("job",),
 }
 MAX_NAMES = 40
+# What every reply carries about applying, which VM and storage answers leave out.
+STATUS_KEYS = ("ok", "applied", "pending", "lastResult", "confirmSeconds")
 
 
 class AgentError(RuntimeError):
@@ -111,9 +130,11 @@ class AgentState:
 
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
-                 ui_port=DEFAULT_UI_PORT, machines=None):
+                 ui_port=DEFAULT_UI_PORT, machines=None, storage=None):
         self.applier = applier
-        self.machines = machines or Machines(lambda *command, **options: applier.host.run(*command, **options))
+        run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
+        self.machines = machines or Machines(run)
+        self.storage = storage or Storage(run, Path(state_dir) / "uploads")
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -149,6 +170,10 @@ class Agent:
             return {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
         except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError) as error:
             return {"ok": False, "error": str(error), **self.status()}
+        except ET.ParseError as error:
+            return {"ok": False, "error": f"libvirt returned XML KVM Edge can't read: {error}", **self.status()}
+        except OSError as error:
+            return {"ok": False, "error": f"The host refused: {error.strerror or error}", **self.status()}
 
     # ---------- commands
 
@@ -186,6 +211,48 @@ class Agent:
 
     def vm_delete(self, uuid, disks):
         return self.machines.delete(uuid, disks)
+
+    def vm_disk_add(self, uuid, pool, name, sizeGiB):
+        return self.machines.disk_add(uuid, pool, name, sizeGiB)
+
+    def vm_disk_resize(self, uuid, target, sizeGiB):
+        return self.machines.disk_resize(uuid, target, sizeGiB)
+
+    def vm_disk_detach(self, uuid, target):
+        return self.machines.disk_detach(uuid, target)
+
+    def vm_cdrom(self, uuid, target, pool, name):
+        return self.machines.cdrom(uuid, target, pool, name)
+
+    def vm_nic_add(self, uuid, network):
+        return self.machines.nic_add(uuid, network)
+
+    def vm_nic_remove(self, uuid, mac):
+        return self.machines.nic_remove(uuid, mac)
+
+    def vm_nic_move(self, uuid, mac, network):
+        return self.machines.nic_move(uuid, mac, network)
+
+    def pool_create(self, name):
+        return self.storage.pool_create(name)
+
+    def volume_create(self, pool, name, sizeGiB, format):
+        return self.storage.volume_create(pool, name, sizeGiB, format)
+
+    def volume_delete(self, pool, name):
+        return self.storage.volume_delete(pool, name)
+
+    def storage_download(self, pool, url, name, sha256):
+        return self.storage.download(pool, url, name, sha256)
+
+    def storage_import(self, upload, pool, name):
+        return self.storage.import_upload(upload, pool, name)
+
+    def storage_jobs(self):
+        return self.storage.list_jobs()
+
+    def storage_cancel(self, job):
+        return self.storage.cancel(job)
 
     def plan(self):
         with self.lock:
