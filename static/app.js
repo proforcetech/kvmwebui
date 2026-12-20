@@ -588,7 +588,8 @@ function destinationDialog(id) {
     context: { destination: { hostKeys: existing?.hostKeys || null }, freeText: true },
     send: () => {
       const kind = value(dialogFields, "kind");
-      const entry = { id: existing?.id || null, kind, name: value(dialogFields, "name") };
+      const limit = value(dialogFields, "limitMbps");
+      const entry = { id: existing?.id || null, kind, name: value(dialogFields, "name"), limitMbps: limit ? Number(limit) : null };
       if (kind === "local") entry.path = value(dialogFields, "path");
       if (kind === "sftp" || kind === "ftp") {
         Object.assign(entry, { host: value(dialogFields, "host"), port: number(dialogFields, "port"),
