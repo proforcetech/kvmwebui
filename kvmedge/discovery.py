@@ -290,6 +290,12 @@ def host_facts(refresh=False):
         return _cache["facts"]
 
 
+def forget():
+    """Read the host again next time, after something changed it."""
+    with _cache_lock:
+        _cache["at"] = 0.0
+
+
 def service_name(port):
     return f" ({WELL_KNOWN[port]})" if port in WELL_KNOWN else ""
 

@@ -11,6 +11,7 @@ import {
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
   totpSetupBody, upstreamVia,
 } from "./views.js";
+import { deleteBody, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
 
 const $ = selector => document.querySelector(selector);
 const view = $("#view");
@@ -68,6 +69,213 @@ const STATUS_EVERY = 60_000;
 let statusTimer = null;
 let checkingStatus = false;
 let statusQueued = false;
+
+// ---------- virtual machines
+
+// libvirt's VMs, read every few seconds while the Virtual machines page is open.
+const VMS_EVERY = 3000;
+let vmTimer = null;
+let loadingVms = false;
+let renderedVms = null;  // the VM list's shape when the page was last drawn
+
+async function refreshVms(force = false) {
+  if (loadingVms) return;
+  loadingVms = true;
+  clearTimeout(vmTimer);
+  try {
+    store.vms = await getJSON(`/api/vms${force ? "?refresh=1" : ""}`);
+  } catch {
+    // Keep showing the last reading; the next one may work.
+  } finally {
+    loadingVms = false;
+  }
+  showVms();
+  scheduleVms();
+}
+
+function scheduleVms() {
+  clearTimeout(vmTimer);
+  vmTimer = currentPage() === "guests" && !document.hidden ? setTimeout(refreshVms, VMS_EVERY) : null;
+}
+
+// A new reading: update use figures in place, or redraw when anything else changed.
+function showVms() {
+  for (const uuid of Object.keys(store.vmShutdowns)) {
+    if (vmByUuid(uuid)?.state !== "running") delete store.vmShutdowns[uuid];
+  }
+  if (currentPage() !== "guests") return;
+  if (vmShape() !== renderedVms) {
+    if (safeToRender()) render();
+    return;
+  }
+  showUsage();
+}
+
+function showUsage() {
+  for (const element of view.querySelectorAll("[data-usage]")) {
+    const [uuid, key] = element.dataset.usage.split(":");
+    const vm = vmByUuid(uuid);
+    if (!vm) continue;
+    const shown = usageValue(vm, key);
+    if (element.hasAttribute("data-bar")) element.style.width = `${Number(shown)}%`;
+    else if (element.textContent !== shown) element.textContent = shown;
+  }
+}
+
+async function sendVm(uuid, action, body) {
+  const answer = await sendJSON(`/api/vms/${encodeURIComponent(uuid)}/${action}`, "POST", body);
+  store.vms = { available: answer.available, host: answer.host, vms: answer.vms };
+  return answer;
+}
+
+const POWER_DONE = {
+  start: name => `Started ${name}.`,
+  shutdown: name => `Asked ${name} to shut down. Its guest operating system decides when.`,
+  reboot: name => `Asked ${name} to reboot.`,
+  reset: name => `Reset ${name}.`,
+  forceoff: name => `Turned ${name} off.`,
+  pause: name => `Paused ${name}. It keeps its memory, but gets no CPU time until you resume it.`,
+  resume: name => `Resumed ${name}.`,
+};
+
+async function runPower(vm, power) {
+  const answer = await sendVm(vm.uuid, "power", { action: power });
+  if (power === "shutdown") store.vmShutdowns[vm.uuid] = Date.now();
+  else delete store.vmShutdowns[vm.uuid];
+  setNotice(POWER_DONE[power](answer.vm?.name || vm.name));
+  render();
+  scheduleVms();
+}
+
+function vmPower(uuid, power) {
+  const vm = vmByUuid(uuid);
+  if (!vm || !Object.hasOwn(POWER_DONE, power)) return;
+  if (power === "forceoff" || power === "reset") {
+    const force = power === "forceoff";
+    openDialog({
+      title: force ? `Force ${vm.name} off?` : `Reset ${vm.name}?`,
+      body: `<p class="wide">${force ? "This cuts the VM's power at once, like pulling the plug."
+        : "This restarts the VM at once, like pressing its reset button."}
+        Anything its guest hasn't written to disk is lost, and its file systems may need checking.
+        ${vm.state === "running" ? "Try <strong>Shut down</strong> first if the guest still responds." : ""}</p>`,
+      submitLabel: force ? "Force off" : "Reset",
+      danger: true,
+      submit: async () => {
+        try {
+          await runPower(vm, power);
+          return true;
+        } catch (error) {
+          failure(dialogError, error);
+          return false;
+        }
+      },
+    });
+    return;
+  }
+  runPower(vm, power).catch(error => setNotice(error.message, true));
+}
+
+function vmSettingsDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  const host = store.vms.host;
+  const before = { name: vm.next.name ?? vm.name, vcpus: vm.next.vcpus ?? vm.vcpus,
+    memoryMiB: vm.next.memoryMiB ?? vm.memoryMiB, autostart: vm.autostart };
+  openDialog({
+    title: `${vm.name} settings`,
+    body: settingsBody(vm, host, field, checkField),
+    submit: async () => {
+      const after = {
+        name: value(dialogFields, "name"),
+        vcpus: number(dialogFields, "vcpus"),
+        memoryMiB: number(dialogFields, "memory") === null ? null : Math.round(number(dialogFields, "memory") * 1024),
+        autostart: checked(dialogFields, "autostart"),
+      };
+      const problem = !after.name ? "Give the VM a name."
+        : !Number.isInteger(after.vcpus) || after.vcpus < 1 || after.vcpus > host.cpus ? `Choose between 1 and ${host.cpus} vCPUs.`
+          : !Number.isFinite(after.memoryMiB) || after.memoryMiB < 128 ? "Give the VM at least 0.125 GiB (128 MiB) of memory."
+            : null;
+      if (problem) {
+        failure(dialogError, { message: problem });
+        return false;
+      }
+      const changed = Object.fromEntries(Object.entries(after).filter(([key, item]) => item !== before[key]));
+      if (!Object.keys(changed).length) return true;
+      try {
+        const answer = await sendVm(uuid, "settings", changed);
+        if (changed.name) store.vmShutdowns = {};
+        setNotice([`Saved ${answer.vm.name}.`, ...answer.notes].join(" "));
+        render();
+        return true;
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+async function vmDeleteDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  const title = `Delete ${vm.name}?`;
+  openDialog({ title, body: '<p class="wide">Checking its disks…</p>' });
+  let disks;
+  try {
+    disks = (await getJSON(`/api/vms/${encodeURIComponent(uuid)}/disks`)).disks;
+  } catch (error) {
+    if (dialog.open) failure(dialogError, error);
+    return;
+  }
+  if (!dialog.open) return;
+  const guests = guestsOf(vm);
+  openDialog({
+    title, body: deleteBody(vm, disks, guests), submitLabel: "Delete VM", danger: true,
+    submit: async () => {
+      const chosen = [...dialogFields.querySelectorAll('input[name="disk"]:checked')].map(input => input.value);
+      const forget = guests.length && checked(dialogFields, "forget");
+      let answer;
+      try {
+        answer = await sendVm(uuid, "delete", { disks: chosen });
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+      const count = answer.deletedDisks.length;
+      const message = [`Deleted ${vm.name}${count ? ` and ${count} disk${count > 1 ? "s" : ""}` : ""}.`, ...answer.notes].join(" ");
+      keepNotice = location.hash !== "#guests";
+      if (forget) {
+        const ids = new Set(guests.map(guest => guest.id));
+        const next = structuredClone(store.saved.config);
+        next.guests = next.guests.filter(guest => !ids.has(guest.id));
+        next.forwards = next.forwards.filter(rule => !ids.has(rule.guestId));
+        next.routes = next.routes.filter(route => !ids.has(route.guestId));
+        try {
+          await save(next, `${message} Its KVM Edge address was removed too.`);
+        } catch (error) {
+          setNotice(`${message} Its KVM Edge address couldn't be removed: ${error.message}`, true);
+        }
+      } else {
+        setNotice(message);
+      }
+      location.hash = "#guests";
+      render();
+      return true;
+    },
+  });
+}
+
+// Give one of a libvirt VM's interfaces a KVM Edge address, on the network it's attached to.
+function reserveVm(uuid, mac) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  const { config } = store.saved;
+  const reserved = new Set(config.guests.map(guest => guest.mac));
+  const nic = vm.interfaces.find(item => item.mac === mac) || vm.interfaces.find(item => !reserved.has(item.mac));
+  if (!nic) return;
+  const network = config.networks.find(item => item.name === nic.network || (nic.bridge && item.bridge === nic.bridge));
+  vmDialog(null, network?.id || null, { name: vm.name, mac: nic.mac });
+}
 
 // Live status takes a few seconds to gather, so it never holds up the page.
 async function refreshStatus(force = false) {
@@ -411,8 +619,10 @@ function render() {
   const setup = store.saved.revision === 0 && page === "overview";
   const editing = page === "network" && pageArgument();
   const network = editing && networkById(pageArgument());
+  const machine = page === "guests" && pageArgument();
   $("#breadcrumb").textContent = setup ? "Get started"
-    : editing ? `${pages[page]} / ${network ? network.name : "New network"}` : pages[page];
+    : editing ? `${pages[page]} / ${network ? network.name : "New network"}`
+      : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -423,10 +633,15 @@ function render() {
   typeMemory = {};
   const renderers = {
     overview: setup ? setupPage : overview,
-    guests: guestsPage, forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
+    guests: () => (machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage,
   };
   view.innerHTML = renderers[page]();
+  renderedVms = vmShape();
+  if (page === "guests") {
+    showUsage();
+    if (!vmTimer && !loadingVms) refreshVms();
+  }
   renderSidebarFoot();
   const form = view.querySelector("form[data-form]");
   if (form) {
@@ -912,11 +1127,11 @@ function suggestedIp(network, exceptId) {
   return nextFreeIp(network.subnet, network.gateway, used);
 }
 
-function vmDialog(id, networkId = null) {
+function vmDialog(id, networkId = null, prefill = null) {
   const { config } = store.saved;
   const guest = id ? guestById(id) : null;
   const guestId = id || newId();
-  const candidates = id ? [] : libvirtCandidates(id);
+  const candidates = id || prefill ? [] : libvirtCandidates(id);
   const network = guest ? networkOf(guest) : networkById(networkId) || config.networks[0];
   const text = vmNetworkText(network, Boolean(guest));
   const ip = guest?.ip || suggestedIp(network, guestId);
@@ -931,9 +1146,9 @@ function vmDialog(id, networkId = null) {
     hint: "Fills in the hostname and MAC address for you.",
   }) : "";
   const body = `${picker}${networkSelect}
-    ${field({ scope: "vm", name: "name", label: "Hostname", value: guest?.name, placeholder: "app-server", wide: true,
+    ${field({ scope: "vm", name: "name", label: "Hostname", value: guest?.name ?? (prefill ? toHostname(prefill.name) : ""), placeholder: "app-server", wide: true,
       hint: "Lowercase letters, numbers, and hyphens. Spaces are converted for you." })}
-    ${field({ scope: "vm", name: "mac", label: "MAC address", value: guest?.mac, placeholder: "52:54:00:12:34:56",
+    ${field({ scope: "vm", name: "mac", label: "MAC address", value: guest?.mac ?? prefill?.mac ?? "", placeholder: "52:54:00:12:34:56",
       after: '<button class="button" type="button" data-action="generate-mac">Generate</button>',
       hint: "Find it with <code>virsh domiflist VM</code>, or generate one to use when you create the VM." })}
     ${field({ scope: "vm", name: "ip", label: text.ipLabel, value: ip, placeholder: text.ipPlaceholder, hint: text.ipHint })}
@@ -1624,6 +1839,10 @@ const actions = {
   "add-vm": ({ network }) => vmDialog(null, network),
   "edit-vm": ({ id }) => vmDialog(id),
   "remove-vm": ({ id }) => removeVmDialog(id),
+  "vm-power": ({ uuid, power }) => vmPower(uuid, power),
+  "vm-settings": ({ uuid }) => vmSettingsDialog(uuid),
+  "vm-delete": ({ uuid }) => vmDeleteDialog(uuid),
+  "vm-reserve": ({ uuid, mac }) => reserveVm(uuid, mac),
   expose: ({ guest, service, mode }) => {
     if (service) exposeForm({ guestId: guest, service });
     else exposeDialog({ guestId: guest, mode });
@@ -1918,6 +2137,7 @@ window.addEventListener("hashchange", () => {
 });
 
 document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && store.saved && currentPage() === "guests") refreshVms();
   if (!document.hidden && store.saved && Date.now() - Date.parse(store.status?.checkedAt || 0) > STATUS_EVERY) {
     refreshStatus();
   }

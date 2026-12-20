@@ -24,7 +24,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, discovery, dns, health, qr
+from kvmedge import agent as agent_protocol, discovery, dns, health, qr, vms
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
@@ -43,6 +43,12 @@ CONTENT_TYPES = {
 }
 STATIC_FILE = re.compile(r"/([a-z0-9-]+\.(?:js|css))")
 RESTORE = re.compile(r"/api/revisions/([1-9][0-9]{0,8})/restore")
+VM_PATH = re.compile(r"/api/vms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(\w+)")
+VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their defaults)
+    "power": ("vm-power", {"action": None}),
+    "settings": ("vm-settings", {"name": None, "vcpus": None, "memoryMiB": None, "autostart": None}),
+    "delete": ("vm-delete", {"disks": []}),
+}
 AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
     "/api/apply": ("apply", True),
     "/api/confirm": ("confirm", True),
@@ -280,6 +286,7 @@ def setup(server, state_dir, agent_socket):
     server.store = Store(state_dir)
     server.agent = AgentClient(agent_socket)
     server.status = StatusCache(lambda: live_status(server))
+    server.vms = vms.Reader()
     server.accounts = Accounts(Path(state_dir) / "auth.json")
     server.sessions = Sessions()
     server.throttle = Throttle()
@@ -441,6 +448,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.server.status.get(saved["revision"], "refresh" in query))
             if path == "/api/deploy":
                 return self.send_json(HTTPStatus.OK, self.deploy_state(with_plan="plan" in query))
+            if path == "/api/vms":
+                return self.send_json(HTTPStatus.OK, self.server.vms.get(refresh="refresh" in query))
+            vm = VM_PATH.fullmatch(path)
+            if vm and vm.group(2) == "disks":
+                disks = self.server.vms.disks(vm.group(1))
+                if disks is None:
+                    return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
+                return self.send_json(HTTPStatus.OK, {"disks": disks})
             if path == "/api/revisions":
                 return self.send_json(HTTPStatus.OK, {"revisions": self.server.store.history()})
             if path == "/api/bundle":
@@ -563,8 +578,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.begin(path, "POST"):
             return
         restore = RESTORE.fullmatch(path)
+        vm = VM_PATH.fullmatch(path)
+        vm = vm if vm and vm.group(2) in VM_ACTIONS else None
         known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS
-                 or path in ROUTER_ACTIONS or path == "/api/validate" or restore)
+                 or path in ROUTER_ACTIONS or path == "/api/validate" or restore or vm)
         if not known:
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
         payload = self.json_body()
@@ -572,6 +589,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in AGENT_ACTIONS:
             return self.agent_action(path, payload)
+        if vm:
+            return self.vm_action(vm.group(1), vm.group(2), payload)
         if path in ROUTER_ACTIONS:
             try:
                 return self.send_json(HTTPStatus.OK, getattr(self.server.watcher, ROUTER_ACTIONS[path])())
@@ -625,6 +644,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.CONFLICT, {"error": str(error), **public_status(error.status)})
         self.server.watcher.wake()  # The router may need to forward different ports now.
         self.send_json(HTTPStatus.OK, public_status(reply))
+
+    def vm_action(self, uuid, action, payload):
+        """Pass a VM change to the agent, which checks every value again, and answer
+        with the VM list as it is afterwards."""
+        command, defaults = VM_ACTIONS[action]
+        if not isinstance(payload, dict) or set(payload) - set(defaults):
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY,
+                                  {"error": f"Send a JSON object with: {', '.join(defaults)}."})
+        try:
+            reply = self.server.agent.call(command, uuid=uuid, **{**defaults, **payload})
+        except AgentUnavailable as error:
+            return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
+        except AgentRefused as error:
+            return self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+        finally:
+            discovery.forget()  # VM cards show libvirt's state from the host facts.
+        self.send_json(HTTPStatus.OK, {"vm": reply.get("vm"), "notes": reply.get("notes", []),
+                                       "deletedDisks": reply.get("deletedDisks", []),
+                                       **self.server.vms.get(refresh=True)})
 
     def validate_draft(self, payload):
         """Report every error and warning for a draft without saving it."""

@@ -1,6 +1,6 @@
 # KVM Edge
 
-KVM Edge is a web UI for KVM guest networking on a Debian host. It sets up a NAT, isolated, routed, or bridged network for your VMs, gives guests fixed addresses, forwards TCP and UDP ports to them, and serves many HTTPS websites from one public IP address. It checks your settings against what's actually on the host, shows exactly what will change, and applies it, with a confirmation step that rolls back automatically if a change locks you out. Afterwards it keeps checking that your VMs, port forwards, and websites answer, and tells you if someone changed the host behind its back. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
+KVM Edge is a web UI for KVM guest networking on a Debian host, and for the VMs themselves: starting and stopping them, changing their CPUs and memory, and watching what they use. It sets up a NAT, isolated, routed, or bridged network for your VMs, gives guests fixed addresses, forwards TCP and UDP ports to them, and serves many HTTPS websites from one public IP address. It checks your settings against what's actually on the host, shows exactly what will change, and applies it, with a confirmation step that rolls back automatically if a change locks you out. Afterwards it keeps checking that your VMs, port forwards, and websites answer, and tells you if someone changed the host behind its back. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
 
 ## Install
 
@@ -85,7 +85,7 @@ Problems show beside each VM, port forward, and website, and on the Overview und
 
 ## What KVM Edge reads from the host
 
-To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, and `virsh -r -c qemu:///system` (libvirt networks and VMs through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
+To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, and which storage pool holds a disk, through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
 
 ## Set up your network and VMs
 
@@ -106,6 +106,20 @@ With an upstream router, forward TCP 80 and 443 to the Debian host for Caddy, pl
 Caddy terminates TLS and forwards plain HTTP to the guest, unless the website connects over HTTPS. Ports 80 and 443 (TCP and UDP) are reserved for Caddy while any website exists. The current design uses one IPv4 ingress interface and address, which guest egress also uses.
 
 **Hairpin NAT.** VMs and the host itself reach port forwards at the same address and port as everyone else, so one hostname works from everywhere. With a public address set, connections from VMs and the host to the public address are handled on the host too, for port forwards and websites, so this works even when your router doesn't loop its LAN's traffic back in. A VM reaching another VM through a port forward sees the connection come from the network's gateway address. One exception: on hosts with `br_netfilter` loaded (Docker loads it), a VM can't reach *its own* port forward through the host's address; use `localhost` inside the VM instead. Its own websites still work, because Caddy on the host serves them.
+
+## Manage VMs
+
+The **Virtual machines** page also shows every VM libvirt runs on the host (`qemu:///system`), not just the ones with a KVM Edge address. Each VM card shows the VM's state, CPU and memory use, and a **Start** or **Shut down** button. VMs without a KVM Edge address are listed under **Other VMs on this host**, where **Give it an address** opens the Add VM dialog with its name and MAC address filled in.
+
+**Manage** opens a VM's own page:
+
+- **Power:** start, shut down, reboot, pause and resume, plus **Force reset** and **Force off**, which ask first because the guest loses anything it hasn't written to disk. Shutting down asks the guest operating system, which decides when. If the VM is still running after 30 seconds, the page offers **Force off**; a guest needs ACPI support or the QEMU guest agent to act on shutdown requests.
+- **Use**, updated every few seconds while the VM runs: CPU as a share of the VM's vCPUs, memory in use, and disk and network traffic. Memory comes from the guest when its balloon driver reports it (Linux has one built in); otherwise the page shows what the VM holds on the host, and says so.
+- **Settings:** name, vCPUs, memory, and whether the VM starts with the host. New vCPU and memory counts are saved in libvirt, and take effect at once when the VM runs and the new value fits within what it started with. Otherwise the page shows the new value "at next start": shut the VM down and start it again (rebooting from inside the guest isn't enough). A running VM can't be renamed. A VM that describes its vCPUs one by one or splits its memory into NUMA cells has to be changed with `virsh edit`, and the page says so.
+- **Disks and network interfaces**, with each disk's size and each interface's network and KVM Edge address.
+- **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
+
+Every VM action goes through the root agent, which checks each value again (a VM is named only by its UUID, and settings are numbers within this host's CPU count and memory) and runs `virsh` with fixed arguments. The UI never passes libvirt XML or file paths. VM actions take effect at once and aren't revisions: libvirt keeps each VM's definition itself. The agent logs each action to its journal (`journalctl -u kvm-edge-agent`).
 
 ## Behind a home router
 
