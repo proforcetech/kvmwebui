@@ -14,6 +14,7 @@ export const store = {
   session: null,    // { account, signedIn, stage, remote, accessUrl, username, totp, recoveryLeft }
   vms: null,        // libvirt's VMs: { available, host: { cpus, memoryMiB }, vms }
   vmShutdowns: {},
+  firewall: null,   // SSH ports and sessions, and each host firewall rule's packet counter
   snapshots: {},    // uuid -> the VM's snapshots, read when its page opens
   storage: null,    // storage pools, their volumes, and downloads and uploads under way  // uuid -> when a shutdown was asked for, to offer force off if the guest ignores it
   pendingDeadline: 0,

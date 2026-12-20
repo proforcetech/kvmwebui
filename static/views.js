@@ -12,6 +12,7 @@ export const pages = {
   routes: "Domain routes",
   dns: "DNS",
   network: "Network settings",
+  firewall: "Firewall",
   access: "Remote access",
   deploy: "Deployments",
 };
@@ -243,15 +244,18 @@ export function datalist(id, values) {
 }
 
 export function problemLabel(problem, config = store.saved.config) {
-  const record = problem.section && problem.section !== "network"
-    && config[problem.section]?.find(entry => entry.id === problem.id);
+  const records = problem.section && problem.section !== "network" ? config[problem.section] : null;
+  const record = Array.isArray(records) && records.find(entry => entry.id === problem.id);
   if (problem.section === "network") return "Ingress settings";
+  if (problem.section === "firewall") return "";
   if (problem.section === "networks" && !record) return "Networks";
   if (!record) return "";
   if (problem.section === "networks") return `Network ${record.name}`;
   if (problem.section === "guests") return `VM ${record.name}`;
   if (problem.section === "forwards") return `${record.protocol.toUpperCase()} ${record.externalPort}`;
   if (problem.section === "dnsRecords") return `DNS ${record.name}`;
+  if (problem.section === "hostRules") return `Firewall rule ${record.name || record.ports}`;
+  if (problem.section === "vmRules" || problem.section === "networkRules") return `Firewall rule ${record.name || ""}`.trim();
   return record.domain;
 }
 
@@ -639,11 +643,13 @@ export function forwardsPage() {
   const add = button('<span aria-hidden="true">+</span> Add port forward', "expose", { mode: "ports" }, "primary");
   const rows = forwards.map(rule => `<tr>
     <td><span class="pill">${esc(rule.protocol.toUpperCase())}</span></td>
-    <td><code>${esc(rule.externalPort)}</code></td>
+    <td><code>${esc(rule.externalPort)}</code>${rule.from.length
+      ? `<small class="forward-from">only from ${rule.from.map(entry => `<code>${esc(entry)}</code>`).join(" ")}</small>` : ""}</td>
     <td>${guestName(rule.guestId)}${several() ? ` <span class="muted">on ${esc(networkOf(guestById(rule.guestId))?.name || "")}</span>` : ""}</td>
     <td><code>${esc(rule.targetPort)}</code>${serviceName(rule) ? ` <span class="service-name">${esc(serviceName(rule))}</span>` : ""}
       ${inlineWarnings("forwards", rule.id)}${liveNote(live("forwards", rule.id))}</td>
-    <td>${liveBadge(live("forwards", rule.id)) || '<span class="muted">—</span>'}</td>
+    <td>${liveBadge(live("forwards", rule.id)) || '<span class="muted">—</span>'}${store.firewall?.counters?.[rule.id]
+      ? `<small class="forward-packets muted"><span data-counter="${esc(rule.id)}">${esc(store.firewall.counters[rule.id].packets.toLocaleString())}</span> connections</small>` : ""}</td>
     ${rowActions("forwards", rule.id)}
   </tr>`).join("");
   const routed = usable.filter(network => network.type === "routed").map(network => {
@@ -1192,7 +1198,7 @@ export function accessPage() {
               ${field({ scope: "access", name: "address", label: "Address", value: access.address, list: "access-addresses",
                 placeholder: "192.168.1.5", only: "address", hint: "One of this host's addresses, usually its LAN address." })}
               ${field({ scope: "access", name: "port", label: "Port", value: access.port, type: "number", only: "address",
-                hint: "Allow it in the host's firewall if it has one." })}
+                hint: "KVM Edge's host firewall allows it; allow it in any other firewall the host has." })}
               ${field({ scope: "access", name: "allowFrom", label: "Allow only from", value: access.allowFrom.join(", "),
                 placeholder: "203.0.113.7, 198.51.100.0/24", optional: true, wide: true, only: "hostname address", maxlength: 800,
                 hint: allowFromHint(session) })}

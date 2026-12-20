@@ -114,7 +114,10 @@ class BridgeTests(unittest.TestCase):
         self.vm.settimeout(5)
 
     def tearDown(self):
-        for sock in (self.browser, self.server_side, self.vm):
+        # The browser going away ends the bridge; only then close what it was using.
+        self.browser.close()
+        self.thread.join(5)
+        for sock in (self.server_side, self.vm):
             sock.close()
 
     def test_bytes_go_both_ways(self):

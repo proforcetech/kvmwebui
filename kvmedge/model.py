@@ -59,23 +59,42 @@ def default_network(name="kvm-edge", **values):
 ACCESS_MODES = ("off", "hostname", "address")
 ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443, "allowFrom": []}
 MAX_ALLOW_FROM = 32
+# The host's own firewall: off until turned on, then only what rules allow gets in.
+# VMs listed in restrictOutbound may only open the outgoing connections their rules allow.
+FIREWALL_DEFAULTS = {"hostInput": False, "restrictOutbound": []}
+HOST_RULE_PROTOCOLS = ("tcp", "udp", "both")
+# Rules for VM traffic can also match every protocol, with no ports.
+VM_RULE_PROTOCOLS = ("any", "tcp", "udp", "both")
+VM_RULE_DIRECTIONS = ("in", "out")
+MAX_HOST_RULES = 64
+MAX_VM_RULES = 256
+MAX_RULE_SOURCES = 32
 DEFAULT_STATE = {
     "network": INGRESS_DEFAULTS,
     "networks": [default_network()],
     "access": ACCESS_DEFAULTS,
+    "firewall": FIREWALL_DEFAULTS,
     "guests": [],
     "forwards": [],
     "routes": [],
     "dnsRecords": [],
+    "hostRules": [],
+    "vmRules": [],
+    "networkRules": [],
 }
-SECTIONS = ("networks", "guests", "forwards", "routes", "dnsRecords")
-TOP_LEVEL = ("network", "access", *SECTIONS)
+SECTIONS = ("networks", "guests", "forwards", "routes", "dnsRecords", "hostRules", "vmRules", "networkRules")
+TOP_LEVEL = ("network", "access", "firewall", *SECTIONS)
 RECORD_FIELDS = {
     "networks": ("id", *NETWORK_DEFAULTS),
     "guests": ("id", "networkId", "name", "mac", "ip"),
-    "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort"),
+    "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort", "from"),
     "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth"),
     "dnsRecords": ("id", "networkId", "type", "name", "value"),
+    "hostRules": ("id", "name", "protocol", "ports", "from"),
+    # Incoming (from outside, to a VM on a routed network) or outgoing (from a VM).
+    "vmRules": ("id", "name", "guestId", "direction", "protocol", "ports", "addresses"),
+    # New connections from VMs on one of KVM Edge's networks to another.
+    "networkRules": ("id", "name", "fromNetworkId", "toNetworkId", "protocol", "ports"),
 }
 # Extra names libvirt's DNS server answers inside the network. An alias answers
 # with the address of a VM or A record, so it follows that address as it changes.
@@ -217,6 +236,15 @@ def upgrade(config):
     if isinstance(config["access"], dict):
         config["access"].setdefault("allowFrom", [])
     config.setdefault("dnsRecords", [])
+    config.setdefault("firewall", {"hostInput": False})
+    if isinstance(config["firewall"], dict):
+        config["firewall"].setdefault("restrictOutbound", [])
+    for section in ("hostRules", "vmRules", "networkRules"):
+        config.setdefault(section, [])
+    if isinstance(config.get("forwards"), list):
+        for rule in config["forwards"]:
+            if isinstance(rule, dict):
+                rule.setdefault("from", [])
     if isinstance(config.get("routes"), list):
         for route in config["routes"]:
             if isinstance(route, dict):
@@ -306,6 +334,7 @@ def validate(data):
     fields(data, *TOP_LEVEL)
     ingress_settings = fields(data["network"], *INGRESS_DEFAULTS, section="network")
     access = fields(data["access"], *ACCESS_DEFAULTS, section="access")
+    firewall = fields(data["firewall"], *FIREWALL_DEFAULTS, section="firewall")
     for section in SECTIONS:
         records(data, section)
     if len(data["networks"]) > MAX_NETWORKS:
@@ -408,6 +437,7 @@ def validate(data):
         protocol = problems.check(where("protocol"), match, rule["protocol"], r"tcp|udp", "protocol")
         external = problems.check(where("externalPort"), port, rule["externalPort"], "Ingress port")
         problems.check(where("targetPort"), port, rule["targetPort"], "Guest port")
+        check_addresses(rule["from"], problems, where("from"), ipv4=True)
         if external in (80, 443) and (data["routes"] or access["mode"] == "hostname"):
             problems.add("Ports 80 and 443 are reserved for Caddy while websites or remote access by "
                          "hostname exist.", *where("externalPort"))
@@ -436,6 +466,8 @@ def validate(data):
 
     validate_records(data, networks, record_id, claim, problems)
     validate_access(access, data, problems)
+    validate_host_rules(firewall, data, record_id, claim, problems)
+    validate_vm_rules(firewall, data, record_id, claim, problems)
 
     # Names only need to be unique within a network, which is worth saying once there are several.
     here = " on this network" if len(networks) > 1 else ""
@@ -448,6 +480,9 @@ def validate(data):
         "record": f"Another record{here} already has this name.",
         "txt": f"Another TXT record{here} already has this name.",
         "network": "Another network already has this name.",
+        "host-rule": "Another rule already allows this.",
+        "vm-rule": "Another rule already allows this.",
+        "network-rule": "Another rule already allows this.",
         "bridge": "Another network already uses this bridge.",
         "local-domain": "Another network already uses this domain. Give each network its own, such as "
                         "lab.internal.",
@@ -672,6 +707,132 @@ def validate_access(access, data, problems):
     validate_allow_from(access["allowFrom"], problems.add, at("allowFrom"))
 
 
+def port_range(text):
+    """A rule's ports, "22" or "60000-61000", as (first, last), or raise InvalidConfig."""
+    found = re.fullmatch(r"([0-9]{1,5})(?:-([0-9]{1,5}))?", text, re.ASCII) if isinstance(text, str) else None
+    if not found:
+        raise InvalidConfig("Enter a port, such as 22, or a range, such as 60000-61000.")
+    first, last = int(found.group(1)), int(found.group(2) or found.group(1))
+    if not (1 <= first <= 65535 and 1 <= last <= 65535):
+        raise InvalidConfig("Ports go from 1 to 65535.")
+    if last < first:
+        raise InvalidConfig(f"Put the lower port first: {last}-{first}.")
+    if last == first and found.group(2):
+        raise InvalidConfig(f"That's one port. Enter {first}.")
+    return first, last
+
+
+def source_entry(text):
+    """An IPv4 or IPv6 address or subnet a rule allows, or raise InvalidConfig."""
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9A-Fa-f.:/]{2,43}", text, re.ASCII):
+        raise InvalidConfig("Enter addresses or subnets, such as 203.0.113.7, 198.51.100.0/24, or 2001:db8::/48.")
+    try:
+        network = ipaddress.ip_network(text)
+    except ValueError as error:
+        try:
+            loose = ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            raise InvalidConfig(f"{text} isn't an address or subnet.") from error
+        raise InvalidConfig(f"{text} isn't the start of a subnet. Use {loose}.") from error
+    if network.prefixlen == 0:
+        raise InvalidConfig(f"{text} is every address. Leave the list empty to allow any address.")
+    return network
+
+
+def validate_host_rules(firewall, data, record_id, claim, problems):
+    if type(firewall["hostInput"]) is not bool:
+        problems.add("Choose on or off.", "firewall", None, "hostInput")
+    if len(data["hostRules"]) > MAX_HOST_RULES:
+        problems.add(f"Keep to {MAX_HOST_RULES} firewall rules. A range or a subnet covers several.", "hostRules")
+        return
+    for rule in data["hostRules"]:
+        hid = record_id("hostRules", rule)
+        where = lambda field: ("hostRules", hid, field)  # noqa: E731
+        rule_name(rule, problems, where("name"))
+        protocol = problems.check(where("protocol"), choice, rule["protocol"], HOST_RULE_PROTOCOLS, "protocol")
+        ports = problems.check(where("ports"), port_range, rule["ports"])
+        seen = check_addresses(rule["from"], problems, where("from"))
+        if protocol and ports and seen is not None:
+            claim("host-rule", (protocol, ports, seen), where("ports"))
+
+
+def check_addresses(entries, problems, where, ipv4=False):
+    """A rule's list of addresses and subnets as a frozenset, or None after reporting what's wrong.
+    KVM Edge's VM networks are IPv4 only, so their rules take IPv4 addresses."""
+    if not isinstance(entries, list) or len(entries) > MAX_RULE_SOURCES:
+        problems.add(f"List up to {MAX_RULE_SOURCES} addresses or subnets.", *where)
+        return None
+    seen = set()
+    for entry in entries:
+        try:
+            network = source_entry(entry)
+        except InvalidConfig as error:
+            problems.add(error.errors[0]["message"], *where)
+            return None
+        if ipv4 and network.version != 4:
+            problems.add("VMs on KVM Edge's networks use IPv4, so enter IPv4 addresses or subnets.", *where)
+            return None
+        if network in seen:
+            problems.add(f"{entry} is listed twice.", *where)
+            return None
+        seen.add(network)
+    return frozenset(seen)
+
+
+def rule_ports(protocol, ports, problems, where):
+    """A VM or network rule's ports: none for any protocol, otherwise a port or range."""
+    if protocol == "any":
+        if ports != "":
+            problems.add("Choose TCP, UDP, or both to limit the rule to some ports.", *where)
+            return None
+        return ()
+    return problems.check(where, port_range, ports)
+
+
+def rule_name(rule, problems, where):
+    if not isinstance(rule["name"], str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{0,64}", rule["name"]):
+        problems.add("Name the rule in up to 64 characters.", *where)
+
+
+def validate_vm_rules(firewall, data, record_id, claim, problems):
+    guests = {guest["id"] for guest in data["guests"] if isinstance(guest, dict)}
+    networks = {network["id"] for network in data["networks"] if isinstance(network, dict)}
+    restricted = firewall["restrictOutbound"]
+    if (not isinstance(restricted, list) or len(set(map(str, restricted))) != len(restricted)
+            or any(not isinstance(item, str) or item not in guests for item in restricted)):
+        problems.add("Restrict outgoing traffic only for VMs that exist, each once.", "firewall", None, "restrictOutbound")
+    if len(data["vmRules"]) + len(data["networkRules"]) > MAX_VM_RULES:
+        problems.add(f"Keep to {MAX_VM_RULES} rules for VM traffic. A range or a subnet covers several.", "vmRules")
+        return
+    for rule in data["vmRules"]:
+        vid = record_id("vmRules", rule)
+        where = lambda field: ("vmRules", vid, field)  # noqa: E731
+        rule_name(rule, problems, where("name"))
+        if rule["guestId"] not in guests:
+            problems.add("Choose one of your VMs.", *where("guestId"))
+        direction = problems.check(where("direction"), choice, rule["direction"], VM_RULE_DIRECTIONS, "direction")
+        protocol = problems.check(where("protocol"), choice, rule["protocol"], VM_RULE_PROTOCOLS, "protocol")
+        ports = rule_ports(protocol, rule["ports"], problems, where("ports")) if protocol else None
+        seen = check_addresses(rule["addresses"], problems, where("addresses"), ipv4=True)
+        if direction and protocol and ports is not None and seen is not None:
+            claim("vm-rule", (rule["guestId"], direction, protocol, ports, seen), where("ports"))
+    for rule in data["networkRules"]:
+        nid = record_id("networkRules", rule)
+        where = lambda field: ("networkRules", nid, field)  # noqa: E731
+        rule_name(rule, problems, where("name"))
+        if rule["fromNetworkId"] not in networks:
+            problems.add("Choose one of your networks.", *where("fromNetworkId"))
+        if rule["toNetworkId"] not in networks:
+            problems.add("Choose one of your networks.", *where("toNetworkId"))
+        elif rule["toNetworkId"] == rule["fromNetworkId"]:
+            problems.add("VMs on the same network already reach each other. Choose another network.",
+                         *where("toNetworkId"))
+        protocol = problems.check(where("protocol"), choice, rule["protocol"], VM_RULE_PROTOCOLS, "protocol")
+        ports = rule_ports(protocol, rule["ports"], problems, where("ports")) if protocol else None
+        if protocol and ports is not None:
+            claim("network-rule", (rule["fromNetworkId"], rule["toNetworkId"], protocol, ports), where("ports"))
+
+
 def allow_from_entry(text):
     """An address or subnet remote access may come from, or raise InvalidConfig."""
     if not isinstance(text, str) or not re.fullmatch(r"[0-9./]{7,18}", text, re.ASCII):
@@ -760,6 +921,13 @@ def network_of(config, network_id):
     return next((n for n in config.get("networks", []) if n.get("id") == network_id), None)
 
 
+def traffic_text(protocol, ports):
+    if protocol == "any":
+        return "all traffic"
+    label = {"both": "TCP and UDP"}.get(protocol, protocol.upper())
+    return f"{label} {'ports' if '-' in ports else 'port'} {ports}"
+
+
 def describe(section, entry, config):
     if section == "networks":
         place = "on host bridge" if entry["type"] == "bridged" else "on bridge"
@@ -770,8 +938,26 @@ def describe(section, entry, config):
         network = network_of(config, entry["networkId"])
         return f"{text} on {network['name']}" if network and len(config["networks"]) > 1 else text
     if section == "forwards":
-        return (f"{entry['protocol'].upper()} {entry['externalPort']} → "
+        text = (f"{entry['protocol'].upper()} {entry['externalPort']} → "
                 f"{guest_label(config, entry['guestId'])}:{entry['targetPort']}")
+        return f"{text} (only from {', '.join(entry['from'])})" if entry.get("from") else text
+    if section == "vmRules":
+        what = traffic_text(entry["protocol"], entry["ports"])
+        places = ", ".join(entry["addresses"]) or "anywhere"
+        guest = guest_label(config, entry["guestId"])
+        text = (f"Firewall: allow {what} to {guest} from {places}" if entry["direction"] == "in"
+                else f"Firewall: allow {guest} {what} to {places}")
+        return f"{text} ({entry['name']})" if entry["name"] else text
+    if section == "networkRules":
+        name = lambda network_id: (network_of(config, network_id) or {}).get("name", "?")  # noqa: E731
+        text = (f"Firewall: allow {traffic_text(entry['protocol'], entry['ports'])} from network "
+                f"{name(entry['fromNetworkId'])} to network {name(entry['toNetworkId'])}")
+        return f"{text} ({entry['name']})" if entry["name"] else text
+    if section == "hostRules":
+        protocol = {"both": "TCP and UDP"}.get(entry["protocol"], entry["protocol"].upper())
+        ports = f"{'ports' if '-' in entry['ports'] else 'port'} {entry['ports']}"
+        text = f"Firewall: allow {protocol} {ports} from {', '.join(entry['from']) or 'anywhere'}"
+        return f"{text} ({entry['name']})" if entry["name"] else text
     if section == "dnsRecords":
         network = network_of(config, entry["networkId"]) or {}
         domain = network.get("domain", "")
@@ -839,6 +1025,20 @@ def changes(before, after):
     if now and list(old_allow) != list(new_allow):
         summary.append({"kind": "changed", "text": "Remote access allowed from: "
                                                    f"{', '.join(old_allow) or 'anywhere'} → {', '.join(new_allow) or 'anywhere'}"})
+    was_on = before.get("firewall", {}).get("hostInput", False)
+    now_on = after.get("firewall", {}).get("hostInput", False)
+    if was_on != now_on:
+        summary.append({"kind": "changed", "text": "Host firewall: "
+                                                   f"{'on' if was_on else 'off'} → {'on' if now_on else 'off'}"})
+    was_kept = set(before.get("firewall", {}).get("restrictOutbound", []))
+    now_kept = set(after.get("firewall", {}).get("restrictOutbound", []))
+    for guest_id in sorted(now_kept - was_kept, key=lambda item: guest_label(after, item)):
+        summary.append({"kind": "changed", "text": f"VM {guest_label(after, guest_id)} outgoing connections: "
+                                                   "anywhere → only what its rules allow"})
+    for guest_id in sorted((was_kept - now_kept) & {guest["id"] for guest in after["guests"]},
+                           key=lambda item: guest_label(after, item)):
+        summary.append({"kind": "changed", "text": f"VM {guest_label(after, guest_id)} outgoing connections: "
+                                                   "only what its rules allow → anywhere"})
     for section in SECTIONS:
         old = {entry["id"]: entry for entry in before.get(section, [])}
         new = {entry["id"]: entry for entry in after[section]}

@@ -185,6 +185,31 @@ When the ingress address is a private one (`10.x`, `172.16–31.x`, `192.168.x`,
 - **Routed networks** behind a home router need a static route on the router, and many home routers only give their own LAN internet access, so VMs on a routed subnet may have none. A NAT network avoids this.
 - **Devices on your LAN** reach your websites and port forwards at the public address only if the router supports NAT loopback (hairpin NAT). VMs and the host always can, through KVM Edge's own hairpin rules.
 
+## Firewall
+
+The **Firewall** page has two tabs: **This host**, for the host's own ports, and **VM traffic**, for what VMs can connect to and what can connect to them. Every rule shows how many packets it has matched since the rules were loaded, refreshed every few seconds.
+
+### This host
+
+The **This host** tab chooses which of this host's ports other machines can open connections to. It's off until you turn it on; then new connections to the host are dropped unless a rule allows them. Each rule allows TCP, UDP, or both, on a port or a range such as `60000-61000`, from anywhere or only from the addresses and subnets you list (IPv4 or IPv6).
+
+Some things are always allowed, and the page lists them: replies to connections the host makes, loopback, ICMP (ping, and the messages IPv6 needs to work), the host's own DHCP replies, DHCP and DNS from VMs on KVM Edge's and libvirt's own NAT, routed, and isolated networks, TCP 80 and 443 and UDP 443 while there are websites or remote access by hostname, and remote access's own port when it's reached by address. Port forwards and websites for VMs don't need rules here.
+
+**You can't lock yourself out by saving.** KVM Edge is reached through an SSH tunnel, so turning the firewall on offers to add a rule for SSH (the port in `/etc/ssh/sshd_config`, usually 22). A save, or a restored revision, that would block SSH from an address with an SSH session open right now is refused, and so is one that allows SSH from nowhere when no session is open. Applying works like any other change: you confirm within a minute that you can still reach KVM Edge, or the host goes back to how it was.
+
+The page also lists the services listening on the host's outside addresses, with what the firewall does with each (a blocked one has an **Allow** button), and every rule's packet count, refreshed every few seconds, so you can see which rules match traffic and how much is dropped. The rules live in their own nftables table, `inet kvmwebui_host`, so other firewalls (ufw, firewalld, Docker) keep working alongside it: a packet any of them drops stays dropped. Check it with `sudo nft list table inet kvmwebui_host`.
+
+### VM traffic
+
+VMs on NAT and routed networks reach the internet and your LAN through this host, so KVM Edge's firewall can decide what they connect to. (VMs on isolated networks reach nothing outside, and bridged VMs are on the LAN like any other machine, so their traffic doesn't pass through it.)
+
+- **Restrict a VM's outgoing traffic.** By default a VM can connect anywhere. Choose **Restrict outgoing**, and it can only open the connections its outgoing rules allow, such as TCP 443 for package updates, or anything to `192.168.1.0/24`. With no rules it can't connect to anything outside its network. Replies still go out, so its port forwards and websites keep working, and it still gets DHCP and DNS from this host. Adding a VM's first outgoing rule restricts it.
+- **Let outside machines in, a VM at a time.** A routed network that's closed to incoming connections only lets in replies and port forwards. An incoming rule lets outside machines connect to one VM on it directly, on some ports and from some addresses, or for all traffic.
+- **Between networks.** VMs on two of KVM Edge's networks can't connect to each other, except through port forwards. A rule allows new connections from VMs on one network to VMs on another, for all traffic or some ports; replies always get back. Allow the other direction with a second rule.
+- **Limit who can use a port forward.** In a port forward's settings, **Allow only from** lists the addresses and subnets that may connect. From anywhere else the port isn't forwarded. VMs and the host itself can always use it. The Port forwarding page shows how many connections each forward has had.
+
+A rule that can't do anything in the current configuration, such as an outgoing rule for a VM that isn't restricted, or an incoming rule for a VM on a NAT network, is kept and marked **Not in effect** with the reason. VM traffic rules work for IPv4, like KVM Edge's networks. They live in the `ip kvmwebui` table: see them with `sudo nft list table ip kvmwebui`.
+
 ## DNS
 
 The **DNS** page handles two kinds of names.
@@ -294,11 +319,11 @@ When you choose **Apply**, the agent reads the latest saved revision from the UI
 | Change | What happens |
 |---|---|
 | Add, change, or remove a VM reservation | `virsh net-update … ip-dhcp-host --live --config`. The network keeps running. |
-| Port forwards, a VM's address, switching between NAT and routed, or a routed network's incoming connections | The `ip kvmwebui` nftables table is replaced atomically. Nothing else in the firewall is touched. |
+| Port forwards, a VM's address, switching between NAT and routed, a routed network's incoming connections, or the host firewall | The `ip kvmwebui` and `inet kvmwebui_host` nftables tables are replaced atomically, from one file. Nothing else in the firewall is touched. |
 | Websites, or remote access | `/etc/kvm-edge/caddy/kvm-edge.caddy` is rewritten, readable only by root and the `caddy` group because it holds website password hashes. Caddy's whole configuration is validated, and Caddy is reloaded. Certificates Caddy already has are kept. |
 | Network type, subnet, gateway, bridge, or the first reservation | The libvirt network is redefined and restarted. The plan names the running VMs affected and asks before applying. The agent reattaches their interfaces to the bridge afterwards; after a subnet change, guests must renew their DHCP lease. |
 
-The agent checks the generated firewall rules with `nft -c` before changing anything. It stops with an explanation if something would get in the way: Caddy missing while websites are configured, Caddy not importing KVM Edge's sites, a libvirt network of the same name that KVM Edge didn't create, or a bridged network whose host bridge doesn't exist. Isolated and bridged networks need no KVM Edge firewall rules, so switching to one removes the `ip kvmwebui` table.
+The agent checks the generated firewall rules with `nft -c` before changing anything. It stops with an explanation if something would get in the way: Caddy missing while websites are configured, Caddy not importing KVM Edge's sites, a libvirt network of the same name that KVM Edge didn't create, or a bridged network whose host bridge doesn't exist. Isolated and bridged networks need no KVM Edge firewall rules, so switching to one removes the `ip kvmwebui` table; turning the host firewall off removes `inet kvmwebui_host`.
 
 ### Docker on the same host
 
@@ -306,7 +331,7 @@ Docker sets the firewall's forward policy to drop, in its own `ip filter` table.
 
 If another firewall drops forwarded traffic by default, such as an `inet filter` table in `/etc/nftables.conf` with `policy drop`, KVM Edge doesn't edit it; the plan on Deployments names the table and the rules it needs.
 
-Every firewall rule KVM Edge writes counts its packets. To see where traffic stops, run `sudo nft list table ip kvmwebui` while you test.
+Every firewall rule KVM Edge writes counts its packets. To see where traffic stops, run `sudo nft list table ip kvmwebui` (and `inet kvmwebui_host` for the host firewall) while you test.
 
 **Every apply must be confirmed.** After applying, a bar at the top of every page counts down 60 seconds. Check that your VMs and websites still work, then choose **Keep changes**. If you choose **Roll back now**, or do nothing, the agent puts back the firewall rules, network definition, and Caddy sites exactly as they were before. The same happens if any step fails partway, and if the agent restarts before you confirmed. To return to an older configuration later, restore that revision under **Revision history** and apply it.
 
@@ -333,7 +358,7 @@ sudo apt install qemu-system-x86 libvirt-daemon-system libvirt-clients nftables
 sudo apt install caddy
 ```
 
-Unpack the bundle in a staging directory. Review the files, choose whether to apply Caddy, and take backups of the active network and firewall configuration. The generated nftables file replaces only the `ip kvmwebui` table. Ensure the table name is available and that other firewall chains permit the required routed traffic. Existing input policy must allow guest DHCP and any libvirt DNS traffic you use on the bridge, as well as inbound TCP 80 and 443 to the host if you use Caddy. Keep access to other host services governed by the host's input policy.
+Unpack the bundle in a staging directory. Review the files, choose whether to apply Caddy, and take backups of the active network and firewall configuration. The generated nftables file replaces only the `ip kvmwebui` table, and the `inet kvmwebui_host` table for the host firewall (or removes it when that is off). Ensure the table name is available and that other firewall chains permit the required routed traffic. Existing input policy must allow guest DHCP and any libvirt DNS traffic you use on the bridge, as well as inbound TCP 80 and 443 to the host if you use Caddy. Keep access to other host services governed by the host's input policy.
 
 The bundle has one libvirt definition per network, named after it, such as `kvm-edge.xml`. From the staging directory, run the relevant validation commands. Caddy validation is needed when deploying its routes.
 
