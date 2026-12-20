@@ -1,0 +1,1181 @@
+"""Full-VM backups, for the root agent: on demand and on a schedule, always encrypted.
+
+A backup is one file: a tar stream of the VM's definition, its disks (as qcow2,
+with any base images folded in), and its UEFI variables and TPM state, through
+zstd when the host has it, then encrypted by the host's openssl (AES-256-CBC,
+key from the passphrase with PBKDF2-SHA256). A small index file beside it
+carries an HMAC-SHA256 of the encrypted bytes, under a second key from the same
+passphrase, so a restore notices a corrupted or altered backup before it
+defines anything.
+
+Disks are copied consistently:
+
+- a running VM through libvirt's backup job (`virsh backup-begin`), which
+  captures every disk at the moment it starts while the VM keeps running. When
+  the QEMU guest agent answers, the guest's filesystems are frozen for that
+  moment, so they're clean rather than as after a power cut;
+- a shut-off VM with `qemu-img convert`, whose image lock keeps the VM from
+  starting until the copy is done.
+
+Copies go to a work directory, then stream straight to the destination, so the
+host needs room for the disks' contents once, not for the archive too.
+
+Settings live in the agent's own state directory, readable by root only: the
+passphrase (needed to run scheduled backups unattended), destinations with
+their passwords and keys, and schedules. The UI is told which secrets are set,
+never what they are.
+"""
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import uuid as uuids
+from xml.etree import ElementTree as ET
+
+from . import destinations
+from .destinations import DestinationError
+from .machines import DISK_TARGET, INACTIVE, UUID, VM_NAME, VmError, libvirt_message, preserve_namespaces
+from .vms import parse_domain
+from .volumes import SAFE_PATH, SYSTEM_TREES, under
+
+
+FORMAT = "kvm-edge-backup/1"
+SUFFIX = ".kvmbackup"
+INDEX = ".json"
+KDF_ITERATIONS = 600_000
+CIPHER = ["-aes-256-cbc", "-pbkdf2", "-iter", str(KDF_ITERATIONS), "-md", "sha256"]
+ID = re.compile(r"[0-9a-f]{32}")
+TIME = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
+STAMP = re.compile(r"[0-9]{8}T[0-9]{6}Z")
+TAG = re.compile(r"manual|[0-9a-f]{8}")
+DESTINATION_KINDS = ("local", "sftp", "ftp", "s3")
+SECRETS = {"ftp": "password", "s3": "secretKey"}
+MAX_DESTINATIONS = 16
+MAX_SCHEDULES = 32
+MAX_KEEP = 100
+MAX_HISTORY = 100
+MIN_PASSPHRASE = 12
+NVRAM_DIR = "/var/lib/libvirt/qemu/nvram"
+SWTPM_DIR = "/var/lib/libvirt/swtpm"
+MEMBER_DISK = re.compile(r"disks/([a-z]{2,3}[a-z0-9]{1,4})\.qcow2")
+MEMBER_SAFE = re.compile(r"[A-Za-z0-9_.+-]{1,128}")
+UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4}
+POLL_SECONDS = 2
+
+
+def stamp(when):
+    return datetime.fromtimestamp(when, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def iso(when):
+    return datetime.fromtimestamp(when, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def backup_name(vm_name, vm_uuid, when, tag):
+    """`web.1a2b3c4d.20261220T031500Z.manual.kvmbackup`: the VM, when, and what made it."""
+    return f"{vm_name}.{vm_uuid[:8]}.{stamp(when)}.{tag}{SUFFIX}"
+
+
+def parse_backup_name(name):
+    """{vm, uuid8, stamp, tag} from a backup's file name, or None."""
+    if not name.endswith(SUFFIX):
+        return None
+    parts = name[:-len(SUFFIX)].rsplit(".", 3)
+    if len(parts) != 4 or not VM_NAME.fullmatch(parts[0]) or not re.fullmatch(r"[0-9a-f]{8}", parts[1]) \
+            or not STAMP.fullmatch(parts[2]) or not TAG.fullmatch(parts[3]):
+        return None
+    return {"vm": parts[0], "uuid8": parts[1], "stamp": parts[2], "tag": parts[3]}
+
+
+def derive(passphrase, salt):
+    return hashlib.pbkdf2_hmac("sha256", passphrase.encode(), salt, KDF_ITERATIONS)
+
+
+def key_check(key):
+    return hmac.new(key, b"kvm-edge backup key check", hashlib.sha256).hexdigest()[:16]
+
+
+def most_recent(schedule, now):
+    """The latest moment at or before now (epoch seconds) the schedule asks for, in the host's time zone."""
+    hour, minute = (int(part) for part in schedule["time"].split(":"))
+    local = datetime.fromtimestamp(now)
+    candidate = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if schedule["frequency"] == "weekly":
+        candidate -= timedelta(days=(candidate.weekday() - schedule["weekday"]) % 7)
+        if candidate.timestamp() > now:
+            candidate -= timedelta(days=7)
+    elif candidate.timestamp() > now:
+        candidate -= timedelta(days=1)
+    return candidate.timestamp()
+
+
+def next_run(schedule, now):
+    """The next moment after now the schedule asks for."""
+    step = timedelta(days=7 if schedule["frequency"] == "weekly" else 1)
+    return (datetime.fromtimestamp(most_recent(schedule, now)) + step).timestamp()
+
+
+def check_text(value, what, limit=64):
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > limit \
+            or any(ord(ch) < 32 for ch in value):
+        raise VmError(f"Enter {what}, up to {limit} characters.")
+    return value.strip()
+
+
+def check_directory(path, what="the directory"):
+    """A directory backups may be written to or worked in: existing, absolute, and not the system's."""
+    if not isinstance(path, str) or not SAFE_PATH.fullmatch(path.strip().rstrip("/") or "/"):
+        raise VmError(f"Write {what} as an absolute path, such as /mnt/backups.")
+    path = path.strip().rstrip("/")
+    if any(part in ("", ".", "..") for part in path.split("/")[1:]):
+        raise VmError(f"Write {what} without //, . or .. in it.")
+    for candidate in dict.fromkeys((path, os.path.realpath(path))):
+        if candidate == "/" or any(under(candidate, tree) for tree in SYSTEM_TREES if tree != "/var/lib/kvm-edge-agent"):
+            raise VmError(f"{candidate} holds files the system or KVM Edge needs. Choose another directory, "
+                          "such as /mnt/backups or /srv/backups.")
+        if under(candidate, "/home"):
+            raise VmError("KVM Edge's agent can't use home directories. Choose another directory, such as /srv/backups.")
+    if not os.path.isdir(path):
+        raise VmError(f"{path} doesn't exist. Create it, or mount the disk or share there, first.")
+    return path
+
+
+class HmacReader:
+    """Reads a stream, keeping an HMAC and a count of what passed through."""
+
+    def __init__(self, stream, key, job=None):
+        self.stream, self.mac, self.job, self.count = stream, hmac.new(key, digestmod=hashlib.sha256), job, 0
+
+    def read(self, size=destinations.CHUNK):
+        if self.job and self.job.cancelled.is_set():
+            raise VmError("Cancelled.")
+        data = self.stream.read(size)
+        self.mac.update(data)
+        self.count += len(data)
+        if self.job:
+            self.job.done = self.count
+        return data
+
+
+class Job:
+    def __init__(self, kind, vm, destination, **extra):
+        self.id = secrets.token_hex(8)
+        self.kind, self.vm, self.destination = kind, vm, destination
+        self.extra = extra
+        self.state, self.phase, self.error, self.notes = "queued", "Waiting", None, []
+        self.done, self.total, self.name = 0, None, None
+        self.started, self.finished = time.time(), None
+        self.cancelled = threading.Event()
+        self.processes = []
+
+    def describe(self):
+        return {"id": self.id, "kind": self.kind, "vm": self.vm["name"], "vmUuid": self.vm.get("uuid"),
+                "destination": self.destination["name"], "destinationId": self.destination["id"],
+                "state": self.state, "phase": self.phase, "error": self.error, "notes": self.notes,
+                "done": self.done, "total": self.total, "name": self.name, "schedule": self.extra.get("schedule"),
+                "started": iso(self.started), "finished": iso(self.finished) if self.finished else None}
+
+
+class Backups:
+    def __init__(self, machines, storage, state_dir, log=print, clock=time.time, tools=None, popen=subprocess.Popen,
+                 run=subprocess.run, start_threads=True):
+        self.machines, self.storage = machines, storage
+        self.state_dir = Path(state_dir)
+        self.path = self.state_dir / "backups.json"
+        self.keys = self.state_dir / "backup-keys"
+        self.log, self.clock, self.popen, self.run = log, clock, popen, run
+        self.tools = tools or {name: shutil.which(name) for name in ("openssl", "qemu-img", "zstd", "ssh", "ssh-keygen")}
+        self.lock = threading.RLock()
+        self.jobs, self.queue = [], []
+        self.wake = threading.Event()
+        self.stopping = threading.Event()
+        self.data = self.load()
+        self.threads = []
+        if start_threads:
+            self.start()
+
+    def start(self):
+        """The worker that runs jobs one at a time, and the scheduler that queues them."""
+        if self.threads:
+            return
+        for target in (self.worker, self.scheduler):
+            thread = threading.Thread(target=target, daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    # ---------- settings
+
+    def load(self):
+        data = {"passphrase": None, "workDir": str(self.state_dir / "backup-work"), "destinations": {}, "schedules": {},
+                "lastRuns": {}, "history": []}
+        if self.path.exists():
+            data.update(json.loads(self.path.read_text()))
+        return data
+
+    def save(self):
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, pending = tempfile.mkstemp(dir=self.state_dir, prefix=".backups-")
+        try:
+            with os.fdopen(fd, "w") as destination:
+                json.dump(self.data, destination, indent=2)
+                destination.flush()
+                os.fsync(destination.fileno())
+            os.replace(pending, self.path)
+        finally:
+            Path(pending).unlink(missing_ok=True)
+
+    def public_destination(self, destination):
+        shown = {key: value for key, value in destination.items() if key not in ("password", "secretKey")}
+        if destination["kind"] in SECRETS:
+            shown[f"{SECRETS[destination['kind']]}Set"] = bool(destination.get(SECRETS[destination["kind"]]))
+        if destination["kind"] == "sftp":
+            public = self.keys / f"{destination['id']}.pub"
+            shown["publicKey"] = public.read_text().strip() if public.exists() else None
+        return shown
+
+    def state(self):
+        with self.lock:
+            now = self.clock()
+            schedules = [{**schedule, "lastRun": self.data["lastRuns"].get(schedule["id"]),
+                          "nextRun": iso(next_run(schedule, now))} for schedule in self.data["schedules"].values()]
+            return {
+                "passphraseSet": bool(self.data["passphrase"]),
+                "workDir": self.data["workDir"],
+                "tools": {"openssl": bool(self.tools.get("openssl")), "qemuImg": bool(self.tools.get("qemu-img")),
+                          "zstd": bool(self.tools.get("zstd")), "ssh": bool(self.tools.get("ssh"))},
+                "destinations": [self.public_destination(item) for item in self.data["destinations"].values()],
+                "schedules": sorted(schedules, key=lambda item: item["name"].lower()),
+                "jobs": [job.describe() for job in self.jobs[-20:]][::-1],
+                "history": self.data["history"][-MAX_HISTORY:][::-1],
+            }
+
+    def set_passphrase(self, passphrase, current):
+        if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE or len(passphrase) > 1024:
+            raise VmError(f"Use a passphrase of at least {MIN_PASSPHRASE} characters: several words are easy to "
+                          "remember and hard to guess.")
+        with self.lock:
+            if self.data["passphrase"] and not hmac.compare_digest(str(current or ""), self.data["passphrase"]):
+                raise VmError("Enter the current passphrase to change it.")
+            changed = bool(self.data["passphrase"])
+            self.data["passphrase"] = passphrase
+            self.save()
+        self.log("Backup passphrase " + ("changed" if changed else "set"))
+        notes = ["Backups made before keep needing the old passphrase to restore."] if changed else []
+        return {"notes": notes, "backups": self.state()}
+
+    def set_work_dir(self, path):
+        path = str(self.state_dir / "backup-work") if not path else check_directory(path, "the work directory")
+        with self.lock:
+            self.data["workDir"] = path
+            self.save()
+        return {"notes": [], "backups": self.state()}
+
+    def destination_check(self, entry):
+        if not isinstance(entry, dict):
+            raise VmError("Send the destination's settings.")
+        kind = entry.get("kind")
+        if kind not in DESTINATION_KINDS:
+            raise VmError("Choose a directory, SFTP, FTP, or S3-compatible storage.")
+        existing = self.data["destinations"].get(entry.get("id")) if entry.get("id") else None
+        if entry.get("id") and (existing is None or existing["kind"] != kind):
+            raise VmError("That destination doesn't exist any more. Reload the page.")
+        clean = {"id": existing["id"] if existing else secrets.token_hex(16), "kind": kind,
+                 "name": check_text(entry.get("name"), "a name for the destination")}
+        try:
+            if kind == "local":
+                clean["path"] = check_directory(entry.get("path"))
+            elif kind == "sftp":
+                clean["host"] = destinations.check_host(entry.get("host"))
+                clean["port"] = destinations.check_port(entry.get("port"), 22)
+                if not isinstance(entry.get("user"), str) or not destinations.USER.fullmatch(entry["user"]):
+                    raise VmError("Enter the user name on the server.")
+                clean["user"] = entry["user"]
+                clean["path"] = destinations.check_remote_dir(entry.get("path"))
+                keys = entry.get("hostKeys")
+                if not isinstance(keys, list) or not keys or len(keys) > 8 or not all(
+                        isinstance(key, str) and re.fullmatch(r"(ssh-[a-z0-9-]+|ecdsa-sha2-nistp[0-9]+) [A-Za-z0-9+/=]{20,2048}", key)
+                        for key in keys):
+                    raise VmError("Check the server's key first, and confirm its fingerprint.")
+                clean["hostKeys"] = keys
+            elif kind == "ftp":
+                clean["host"] = destinations.check_host(entry.get("host"))
+                clean["port"] = destinations.check_port(entry.get("port"), 21)
+                clean["user"] = check_text(entry.get("user"), "the user name", 128)
+                clean["path"] = destinations.check_remote_dir(entry.get("path"))
+                clean["tls"] = entry.get("tls") is not False
+                clean["verify"] = entry.get("verify") is not False
+                clean["password"] = entry.get("password") or (existing or {}).get("password")
+                if not isinstance(clean["password"], str) or not clean["password"] or len(clean["password"]) > 256:
+                    raise VmError("Enter the password.")
+            else:
+                clean["endpoint"] = destinations.check_endpoint(entry.get("endpoint"))
+                clean["region"] = entry.get("region") or "us-east-1"
+                clean["bucket"] = entry.get("bucket")
+                clean["prefix"] = entry.get("prefix") or ""
+                clean["accessKey"] = entry.get("accessKey")
+                clean["addressing"] = entry.get("addressing") or "auto"
+                clean["secretKey"] = entry.get("secretKey") or (existing or {}).get("secretKey")
+                destinations.S3(clean["endpoint"], clean["region"], clean["bucket"], clean["prefix"],
+                                clean["accessKey"], clean["secretKey"] or "", clean["addressing"])
+        except DestinationError as error:
+            raise VmError(str(error)) from error
+        return clean
+
+    def save_destination(self, entry):
+        with self.lock:
+            clean = self.destination_check(entry)
+            if clean["id"] not in self.data["destinations"] and len(self.data["destinations"]) >= MAX_DESTINATIONS:
+                raise VmError(f"KVM Edge keeps up to {MAX_DESTINATIONS} destinations.")
+            if clean["kind"] == "sftp":
+                self.ssh_key(clean["id"])
+                where = clean["host"] if clean["port"] == 22 else f"[{clean['host']}]:{clean['port']}"
+                (self.keys / f"{clean['id']}.known").write_text("".join(f"{where} {key}\n" for key in clean["hostKeys"]))
+            self.data["destinations"][clean["id"]] = clean
+            self.save()
+        self.log(f"Backup destination {clean['name']} ({clean['kind']}) saved")
+        return {"id": clean["id"], "notes": [], "backups": self.state()}
+
+    def ssh_key(self, destination_id):
+        """The destination's own SSH key, made once."""
+        self.keys.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private = self.keys / destination_id
+        if not private.exists():
+            result = self.run([self.tools.get("ssh-keygen") or "ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                               "-C", f"kvm-edge-backup@{os.uname().nodename}", "-f", str(private)],
+                              capture_output=True, text=True)
+            if result.returncode != 0:
+                raise VmError(f"Couldn't make an SSH key: {result.stderr.strip() or 'ssh-keygen failed'}.")
+        return private
+
+    def remove_destination(self, destination_id):
+        with self.lock:
+            destination = self.destination(destination_id)
+            using = [item["name"] for item in self.data["schedules"].values() if item["destination"] == destination_id]
+            if using:
+                raise VmError(f"Schedule {', '.join(using)} backs up to {destination['name']}. Change or remove it first.")
+            if any(job.destination["id"] == destination_id and job.state in ("queued", "running") for job in self.jobs):
+                raise VmError(f"A backup to {destination['name']} is running. Wait for it, or cancel it.")
+            del self.data["destinations"][destination_id]
+            self.save()
+            for suffix in ("", ".pub", ".known"):
+                (self.keys / f"{destination_id}{suffix}").unlink(missing_ok=True)
+        self.log(f"Backup destination {destination['name']} removed; its backups were kept")
+        return {"notes": [f"Backups already in {destination['name']} are still there."], "backups": self.state()}
+
+    def destination(self, destination_id):
+        if not isinstance(destination_id, str) or destination_id not in self.data["destinations"]:
+            raise VmError("That destination doesn't exist any more. Reload the page.")
+        return self.data["destinations"][destination_id]
+
+    def open_destination(self, destination):
+        kind = destination["kind"]
+        if kind == "local":
+            return destinations.Directory(destination["path"])
+        if kind == "sftp":
+            if not self.tools.get("ssh"):
+                raise VmError("This host has no ssh client. Install it (apt install openssh-client).")
+            return destinations.Sftp(destination["host"], destination["port"], destination["user"], destination["path"],
+                                     self.keys / destination["id"], self.keys / f"{destination['id']}.known",
+                                     popen=self.popen)
+        if kind == "ftp":
+            return destinations.Ftp(destination["host"], destination["port"], destination["user"],
+                                    destination["password"], destination["path"], destination["tls"],
+                                    destination["verify"])
+        return destinations.S3(destination["endpoint"], destination["region"], destination["bucket"],
+                               destination["prefix"], destination["accessKey"], destination["secretKey"],
+                               destination["addressing"])
+
+    def test_destination(self, destination_id):
+        destination = self.destination(destination_id)
+        target = self.open_destination(destination)
+        name = f"kvm-edge-test-{secrets.token_hex(4)}.tmp"
+        data = secrets.token_bytes(64)
+        try:
+            target.put_bytes(name, data)
+            if name not in target.list():
+                raise VmError(f"Wrote a test file to {destination['name']}, but it isn't listed there.")
+            stream = target.get(name)
+            try:
+                back = destinations.read_full(stream, 1024)
+            finally:
+                stream.close()
+            target.delete(name)
+            if back != data:
+                raise VmError(f"A test file written to {destination['name']} read back differently.")
+        except DestinationError as error:
+            raise VmError(str(error)) from error
+        finally:
+            target.close()
+        return {"notes": [f"{destination['name']} works: KVM Edge wrote, listed, read and deleted a test file."],
+                "backups": self.state()}
+
+    def host_keys(self, host, port):
+        try:
+            return {"keys": destinations.scan_host_keys(host, port, run=self.run), "notes": []}
+        except DestinationError as error:
+            raise VmError(str(error)) from error
+
+    def save_schedule(self, entry):
+        if not isinstance(entry, dict):
+            raise VmError("Send the schedule's settings.")
+        with self.lock:
+            existing = self.data["schedules"].get(entry.get("id")) if entry.get("id") else None
+            if entry.get("id") and existing is None:
+                raise VmError("That schedule doesn't exist any more. Reload the page.")
+            if existing is None and len(self.data["schedules"]) >= MAX_SCHEDULES:
+                raise VmError(f"KVM Edge keeps up to {MAX_SCHEDULES} schedules.")
+            clean = {"id": existing["id"] if existing else secrets.token_hex(16),
+                     "name": check_text(entry.get("name"), "a name for the schedule"),
+                     "destination": self.destination(entry.get("destination"))["id"],
+                     "all": entry.get("all") is True,
+                     "vms": [],
+                     "frequency": entry.get("frequency"),
+                     "weekday": entry.get("weekday") if entry.get("frequency") == "weekly" else 0,
+                     "time": entry.get("time"),
+                     "keep": entry.get("keep"),
+                     "created": existing["created"] if existing else iso(self.clock())}
+            if not clean["all"]:
+                chosen = entry.get("vms")
+                if not isinstance(chosen, list) or not chosen or len(chosen) > 256 or not all(
+                        isinstance(item, str) and UUID.fullmatch(item) for item in chosen):
+                    raise VmError("Choose the VMs to back up, or all of them.")
+                clean["vms"] = sorted(set(chosen))
+            if clean["frequency"] not in ("daily", "weekly"):
+                raise VmError("Choose daily or weekly.")
+            if type(clean["weekday"]) is not int or not 0 <= clean["weekday"] <= 6:
+                raise VmError("Choose a day of the week.")
+            if not isinstance(clean["time"], str) or not TIME.fullmatch(clean["time"]):
+                raise VmError("Enter a time of day, such as 03:30.")
+            if type(clean["keep"]) is not int or not 1 <= clean["keep"] <= MAX_KEEP:
+                raise VmError(f"Keep between 1 and {MAX_KEEP} backups of each VM.")
+            if not self.data["passphrase"]:
+                raise VmError("Set the backup passphrase first: scheduled backups use it.")
+            if existing is None:
+                # The schedule starts from now, rather than running at once for a time already passed today.
+                self.data["lastRuns"][clean["id"]] = iso(self.clock())
+            self.data["schedules"][clean["id"]] = clean
+            self.save()
+        self.log(f"Backup schedule {clean['name']} saved")
+        return {"id": clean["id"], "notes": [], "backups": self.state()}
+
+    def remove_schedule(self, schedule_id):
+        with self.lock:
+            if not isinstance(schedule_id, str) or schedule_id not in self.data["schedules"]:
+                raise VmError("That schedule doesn't exist any more. Reload the page.")
+            schedule = self.data["schedules"].pop(schedule_id)
+            self.data["lastRuns"].pop(schedule_id, None)
+            self.save()
+        return {"notes": [f"Backups {schedule['name']} made are kept until you delete them."], "backups": self.state()}
+
+    # ---------- running jobs
+
+    def enqueue(self, job, action):
+        with self.lock:
+            job.action = action
+            self.jobs.append(job)
+            self.jobs = [item for item in self.jobs if item.state in ("queued", "running")] + \
+                [item for item in self.jobs if item.state not in ("queued", "running")][-30:]
+            self.queue.append(job)
+        self.wake.set()
+        return job
+
+    def worker(self):
+        while not self.stopping.is_set():
+            self.wake.wait(5)
+            self.wake.clear()
+            while True:
+                with self.lock:
+                    job = self.queue.pop(0) if self.queue else None
+                if job is None:
+                    break
+                self.execute(job)
+
+    def execute(self, job):
+        if job.cancelled.is_set():
+            job.state, job.finished = "cancelled", self.clock()
+            return
+        job.state, job.started = "running", self.clock()
+        try:
+            job.action(job)
+            job.state, job.phase = "done", "Done"
+        except (VmError, DestinationError, OSError, subprocess.SubprocessError, tarfile.TarError, ET.ParseError) as error:
+            job.state = "cancelled" if job.cancelled.is_set() else "failed"
+            job.error = "Cancelled." if job.cancelled.is_set() else str(error)
+            job.phase = "Cancelled" if job.cancelled.is_set() else "Failed"
+            self.log(f"Backup job {job.id} ({job.kind} of {job.vm['name']}) {job.state}: {job.error}")
+        finally:
+            job.finished = self.clock()
+            with self.lock:
+                entry = job.describe()
+                entry.pop("done", None)
+                entry["size"] = job.done
+                self.data["history"] = (self.data["history"] + [entry])[-MAX_HISTORY:]
+                self.save()
+
+    def cancel(self, job_id):
+        with self.lock:
+            job = next((item for item in self.jobs if item.id == job_id), None)
+            if job is None or job.state not in ("queued", "running"):
+                raise VmError("That backup isn't running.")
+            job.cancelled.set()
+            if job in self.queue:
+                self.queue.remove(job)
+                job.state, job.phase, job.finished = "cancelled", "Cancelled", self.clock()
+        for process in list(job.processes):
+            if process.poll() is None:
+                process.terminate()
+        if job.extra.get("live"):
+            self.machines.virsh("domjobabort", job.vm["uuid"])
+        return {"notes": [], "backups": self.state()}
+
+    def run_now(self, uuid_list, destination_id):
+        if not self.data["passphrase"]:
+            raise VmError("Set the backup passphrase first.")
+        if not self.tools.get("openssl"):
+            raise VmError("This host has no openssl, which backups are encrypted with. Install it (apt install openssl).")
+        destination = self.destination(destination_id)
+        if not isinstance(uuid_list, list) or not uuid_list or len(uuid_list) > 256:
+            raise VmError("Choose the VMs to back up.")
+        vms = [self.machines.find(item) for item in dict.fromkeys(uuid_list)]
+        for vm in vms:
+            self.enqueue(Job("backup", vm, destination), lambda job: self.backup(job))
+        return {"notes": [], "backups": self.state()}
+
+    def scheduler(self):
+        while not self.stopping.wait(30):
+            try:
+                self.due()
+            except (VmError, OSError) as error:
+                self.log(f"Backup scheduler: {error}")
+
+    def due(self):
+        """Queue the backups any schedule asks for now, once, also after the host was off at that time."""
+        now = self.clock()
+        with self.lock:
+            for schedule in list(self.data["schedules"].values()):
+                moment = most_recent(schedule, now)
+                last = self.data["lastRuns"].get(schedule["id"])
+                if last and datetime.fromisoformat(last.replace("Z", "+00:00")).timestamp() >= moment:
+                    continue
+                self.data["lastRuns"][schedule["id"]] = iso(now)
+                self.save()
+                destination = self.data["destinations"].get(schedule["destination"])
+                if destination is None:
+                    continue
+                listing = [line.strip() for line in self.machines.virsh("list", "--all", "--uuid").stdout.splitlines()
+                           if line.strip()]
+                chosen = listing if schedule["all"] else [item for item in schedule["vms"] if item in listing]
+                for vm_uuid in chosen:
+                    try:
+                        vm = self.machines.find(vm_uuid)
+                    except VmError:
+                        continue
+                    self.enqueue(Job("backup", vm, destination, schedule=schedule["id"], keep=schedule["keep"]),
+                                 lambda job: self.backup(job))
+
+    def stop(self):
+        self.stopping.set()
+        self.wake.set()
+
+    # ---------- making a backup
+
+    def disks(self, vm_uuid, xml):
+        """The VM's disks to back up: (target, path) of each disk with a file or device behind it."""
+        parsed = parse_domain(xml)
+        if parsed is None:
+            raise VmError("libvirt returned a definition KVM Edge can't read.")
+        found, skipped = [], []
+        for disk in parsed["disks"]:
+            if disk["device"] != "disk" or not disk["target"] or not DISK_TARGET.fullmatch(disk["target"]):
+                continue
+            source = disk["source"]
+            path = source.get("path")
+            if source.get("kind") == "volume" and source.get("pool") and source.get("volume"):
+                result = self.machines.virsh("vol-path", "--pool", source["pool"], source["volume"])
+                path = result.stdout.strip() if result.returncode == 0 else None
+            if path and path.startswith("/"):
+                found.append({"target": disk["target"], "path": path, "format": disk["format"] or "raw"})
+            else:
+                skipped.append(disk["target"])
+        return found, skipped
+
+    def work_dir(self, job):
+        base = Path(self.data["workDir"])
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        work = base / job.id
+        work.mkdir(mode=0o700)
+        return work
+
+    @staticmethod
+    def size_on_disk(path):
+        try:
+            info = os.stat(path)
+            if info.st_blocks:
+                return info.st_blocks * 512
+            with open(path, "rb") as device:
+                return device.seek(0, os.SEEK_END)
+        except OSError:
+            return 0
+
+    def backup(self, job):
+        vm_uuid = job.vm["uuid"]
+        vm = self.machines.find(vm_uuid)
+        job.vm = vm
+        passphrase = self.data["passphrase"]
+        if not passphrase:
+            raise VmError("Set the backup passphrase first.")
+        xml = self.machines.must("Couldn't read the VM", "dumpxml", "--inactive", vm_uuid)
+        running = vm["state"] not in INACTIVE
+        disks, skipped = self.disks(vm_uuid, self.machines.must("Couldn't read the VM", "dumpxml", vm_uuid)
+                                    if running else xml)
+        if skipped:
+            job.notes.append(f"Disks {', '.join(skipped)} aren't files or devices on this host, so they're not in the backup.")
+        need = sum(self.size_on_disk(disk["path"]) for disk in disks)
+        job.total = need
+        work = self.work_dir(job)
+        try:
+            free = shutil.disk_usage(work).free
+            if free < need * 1.05 + 256 * 1024 ** 2:
+                raise VmError(f"The work directory {self.data['workDir']} has {free / 1024 ** 3:.1f} GiB free, and "
+                              f"{vm['name']}'s disks need about {need / 1024 ** 3:.1f} GiB. Choose a work directory on "
+                              "a larger disk in the backup settings.")
+            if running:
+                consistency = self.copy_running(job, vm, disks, work)
+            else:
+                consistency = "shut off"
+                self.copy_stopped(job, disks, work)
+            if job.cancelled.is_set():
+                raise VmError("Cancelled.")
+            self.upload(job, vm, xml, disks, work, consistency, passphrase)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        if job.extra.get("schedule"):
+            self.prune(job)
+
+    def copy_running(self, job, vm, disks, work):
+        """libvirt's backup job, which copies every disk as it was when the job began."""
+        job.phase = "Copying disks"
+        job.extra["live"] = True
+        live = ET.fromstring(self.machines.must("Couldn't read the VM", "dumpxml", vm["uuid"]))
+        included = {disk["target"] for disk in disks}
+        lines = []
+        for disk in live.findall("devices/disk"):
+            target = disk.find("target")
+            name = target.get("dev") if target is not None else None
+            if not name:
+                continue
+            if name in included:
+                lines.append(f"<disk name='{name}' backup='yes' type='file'><target file='{work}/{name}.qcow2'/>"
+                             "<driver type='qcow2'/></disk>")
+            else:
+                lines.append(f"<disk name='{name}' backup='no'/>")
+        backup_xml = f"<domainbackup mode='push'><disks>{''.join(lines)}</disks></domainbackup>"
+        (work / "backup.xml").write_text(backup_xml)
+        frozen = self.machines.virsh("domfsfreeze", vm["uuid"]).returncode == 0
+        try:
+            result = self.machines.virsh("backup-begin", vm["uuid"], str(work / "backup.xml"))
+        finally:
+            if frozen:
+                self.machines.virsh("domfsthaw", vm["uuid"])
+        if result.returncode != 0:
+            message = libvirt_message(result)
+            if "unsupported" in message.lower() or "not supported" in message.lower():
+                message += " (backing up a running VM needs libvirt 7.2 or newer with QEMU 4.2 or newer: shut it down to back it up)"
+            raise VmError(f"Couldn't start copying {vm['name']}'s disks: {message}")
+        while True:
+            if self.stopping.wait(POLL_SECONDS):
+                self.machines.virsh("domjobabort", vm["uuid"])
+                raise VmError("The agent stopped during the backup.")
+            info = self.job_info(self.machines.virsh("domjobinfo", vm["uuid"]).stdout)
+            if info.get("job type", "None") in ("None", "Completed", "Failed", "Cancelled"):
+                break
+            if info.get("data total"):
+                job.phase = f"Copying disks ({info.get('data processed', '?')} of {info['data total']})"
+        finished = self.machines.virsh("domjobinfo", vm["uuid"], "--completed")
+        state = self.job_info(finished.stdout).get("job type")
+        if job.cancelled.is_set():
+            raise VmError("Cancelled.")
+        if state not in (None, "Completed") or not all((work / f"{disk['target']}.qcow2").exists() for disk in disks):
+            raise VmError(f"libvirt couldn't copy {vm['name']}'s disks ({state or 'no result'}). If the VM shut down "
+                          "during the backup, try again.")
+        return "filesystems frozen" if frozen else "crash-consistent"
+
+    @staticmethod
+    def job_info(text):
+        info = {}
+        for line in (text or "").splitlines():
+            key, _, value = line.partition(":")
+            if value:
+                info[key.strip().lower()] = value.strip()
+        return info
+
+    def copy_stopped(self, job, disks, work):
+        if not self.tools.get("qemu-img"):
+            raise VmError("This host has no qemu-img, which copies a shut-off VM's disks. Install it (apt install qemu-utils).")
+        for index, disk in enumerate(disks, 1):
+            job.phase = f"Copying disk {disk['target']} ({index} of {len(disks)})"
+            process = self.popen([self.tools["qemu-img"], "convert", "-f", disk["format"], "-O", "qcow2",
+                                  disk["path"], str(work / f"{disk['target']}.qcow2")],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            job.processes.append(process)
+            _, error = process.communicate()
+            job.processes.remove(process)
+            if job.cancelled.is_set():
+                raise VmError("Cancelled.")
+            if process.returncode != 0:
+                text = error.decode(errors="replace").strip()
+                if "lock" in text:
+                    text = "the VM was started during the copy. Shut it down, or back it up while it runs."
+                raise VmError(f"Couldn't copy disk {disk['target']}: {text or 'qemu-img failed'}")
+
+    def extras(self, vm, xml):
+        """The VM's UEFI variables file and TPM state directory, if it has them."""
+        root = ET.fromstring(xml)
+        nvram = (root.findtext("os/nvram") or "").strip()
+        tpm = Path(SWTPM_DIR) / vm["uuid"]
+        return (Path(nvram) if nvram and os.path.isfile(nvram) else None,
+                tpm if root.find("devices/tpm/backend[@type='emulator']") is not None and tpm.is_dir() else None)
+
+    def upload(self, job, vm, xml, disks, work, consistency, passphrase):
+        job.phase = "Encrypting and uploading"
+        destination = job.destination
+        target = self.open_destination(destination)
+        now = self.clock()
+        tag = job.extra["schedule"][:8] if job.extra.get("schedule") else "manual"
+        name = backup_name(vm["name"], vm["uuid"], now, tag)
+        job.name = name
+        nvram, tpm = self.extras(vm, xml)
+        manifest = {"format": FORMAT, "vm": {"name": vm["name"], "uuid": vm["uuid"]}, "created": iso(now),
+                    "consistency": consistency, "host": os.uname().nodename,
+                    "disks": [{"target": disk["target"], "size": os.path.getsize(work / f"{disk['target']}.qcow2")}
+                              for disk in disks],
+                    "nvram": nvram.name if nvram else None, "tpm": bool(tpm)}
+        salt = secrets.token_bytes(16)
+        key = derive(passphrase, salt)
+        compression = "zstd" if self.tools.get("zstd") else None
+        reader, wait = self.encrypting(job, passphrase, compression,
+                                       lambda archive: self.write_archive(archive, manifest, xml, disks, work, nvram, tpm))
+        hashed = HmacReader(reader, key, job)
+        try:
+            if isinstance(target, destinations.S3):
+                target.put(name, hashed, expected_size=job.total)
+            else:
+                target.put(name, hashed)
+            wait()
+            index = {"format": FORMAT, "name": name, "vm": manifest["vm"], "created": manifest["created"],
+                     "consistency": consistency, "size": hashed.count, "compression": compression,
+                     "cipher": "aes-256-cbc/pbkdf2-sha256", "iterations": KDF_ITERATIONS, "salt": salt.hex(),
+                     "hmac": hashed.mac.hexdigest(), "keyCheck": key_check(key), "disks": manifest["disks"],
+                     "schedule": job.extra.get("schedule"), "host": manifest["host"]}
+            target.put_bytes(name + INDEX, json.dumps(index, indent=2).encode())
+        except BaseException:
+            for process in job.processes:
+                if process.poll() is None:
+                    process.kill()
+            try:
+                target.delete(name)
+            except (DestinationError, OSError):
+                pass
+            raise
+        finally:
+            target.close()
+        self.log(f"Backed up {vm['name']} to {destination['name']} as {name} ({hashed.count} bytes)")
+
+    def write_archive(self, archive, manifest, xml, disks, work, nvram, tpm):
+        with tarfile.open(fileobj=archive, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+            def add_bytes(member, data):
+                info = tarfile.TarInfo(member)
+                info.size, info.mode, info.mtime = len(data), 0o600, int(self.clock())
+                tar.addfile(info, _bytes_io(data))
+
+            add_bytes("manifest.json", json.dumps(manifest, indent=2).encode())
+            add_bytes("domain.xml", xml.encode())
+            for disk in disks:
+                tar.add(work / f"{disk['target']}.qcow2", arcname=f"disks/{disk['target']}.qcow2", recursive=False)
+            if nvram:
+                tar.add(nvram, arcname=f"nvram/{nvram.name}", recursive=False)
+            if tpm:
+                for path in sorted(tpm.rglob("*")):
+                    if path.is_file() and not path.is_symlink():
+                        tar.add(path, arcname=f"tpm/{path.relative_to(tpm)}", recursive=False)
+
+    def encrypting(self, job, passphrase, compression, write):
+        """Start tar (in a thread), zstd and openssl; returns openssl's output and a function that waits for all."""
+        read_pass, write_pass = os.pipe()
+        os.write(write_pass, passphrase.encode() + b"\n")
+        os.close(write_pass)
+        errors = tempfile.TemporaryFile()
+        try:
+            openssl = self.popen([self.tools["openssl"], "enc", "-e", *CIPHER, "-salt", "-pass", f"fd:{read_pass}"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, pass_fds=(read_pass,))
+        finally:
+            os.close(read_pass)
+        job.processes.append(openssl)
+        archive_input = openssl.stdin
+        compressor = None
+        if compression:
+            compressor = self.popen([self.tools["zstd"], "-q", "-T0", "-3", "-c"], stdin=subprocess.PIPE,
+                                    stdout=openssl.stdin, stderr=errors)
+            openssl.stdin.close()
+            job.processes.append(compressor)
+            archive_input = compressor.stdin
+        failure = []
+
+        def produce():
+            try:
+                write(archive_input)
+            except (OSError, tarfile.TarError) as error:
+                failure.append(error)
+            finally:
+                try:
+                    archive_input.close()
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=produce, daemon=True)
+        thread.start()
+
+        def wait():
+            thread.join()
+            codes = [process.wait() for process in ([compressor] if compressor else []) + [openssl]]
+            if failure:
+                raise VmError(f"Couldn't write the archive: {failure[0]}")
+            if any(codes):
+                errors.seek(0)
+                raise VmError(f"Couldn't encrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
+            errors.close()
+
+        return openssl.stdout, wait
+
+    def prune(self, job):
+        """Delete this schedule's oldest backups of the VM beyond what it keeps."""
+        keep = job.extra.get("keep")
+        if not keep:
+            return
+        target = self.open_destination(job.destination)
+        try:
+            names = target.list()
+            mine = sorted(name for name in names if (parsed := parse_backup_name(name))
+                          and parsed["uuid8"] == job.vm["uuid"][:8] and parsed["tag"] == job.extra["schedule"][:8])
+            for name in mine[:-keep]:
+                target.delete(name)
+                if name + INDEX in names:
+                    target.delete(name + INDEX)
+                job.notes.append(f"Deleted the older backup {name}.")
+        except DestinationError as error:
+            job.notes.append(f"Couldn't delete older backups: {error}")
+        finally:
+            target.close()
+
+    # ---------- what's in a destination
+
+    def list(self, destination_id):
+        destination = self.destination(destination_id)
+        target = self.open_destination(destination)
+        try:
+            names = target.list()
+        except DestinationError as error:
+            raise VmError(str(error)) from error
+        finally:
+            target.close()
+        found = []
+        for name in names:
+            parsed = parse_backup_name(name)
+            if parsed:
+                when = datetime.strptime(parsed["stamp"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                found.append({"name": name, "vm": parsed["vm"], "uuid8": parsed["uuid8"],
+                              "created": when.isoformat().replace("+00:00", "Z"),
+                              "schedule": None if parsed["tag"] == "manual" else parsed["tag"],
+                              "complete": name + INDEX in names})
+        found.sort(key=lambda item: item["created"], reverse=True)
+        return {"backups": found, "destination": destination_id, "notes": []}
+
+    def index(self, target, name):
+        if not parse_backup_name(name):
+            raise VmError("That isn't a backup's name.")
+        try:
+            stream = target.get(name + INDEX)
+            try:
+                text = destinations.read_full(stream, 1024 * 1024)
+            finally:
+                stream.close()
+            index = json.loads(text)
+        except (DestinationError, ValueError) as error:
+            raise VmError(f"Couldn't read {name}'s index: {error}. The backup may not have finished.") from error
+        if not isinstance(index, dict) or index.get("format") != FORMAT or index.get("name") != name:
+            raise VmError(f"{name} isn't a backup this version of KVM Edge can read.")
+        return index
+
+    def info(self, destination_id, name):
+        destination = self.destination(destination_id)
+        target = self.open_destination(destination)
+        try:
+            index = self.index(target, name)
+        finally:
+            target.close()
+        passphrase = self.data["passphrase"]
+        matches = bool(passphrase) and hmac.compare_digest(
+            key_check(derive(passphrase, bytes.fromhex(index["salt"]))), index["keyCheck"])
+        return {"backup": {key: index.get(key) for key in ("name", "vm", "created", "consistency", "size",
+                                                           "compression", "disks", "host", "schedule")},
+                "passphraseMatches": matches, "notes": []}
+
+    def delete(self, destination_id, name):
+        destination = self.destination(destination_id)
+        if not parse_backup_name(name):
+            raise VmError("That isn't a backup's name.")
+        target = self.open_destination(destination)
+        try:
+            names = target.list()
+            for item in (name, name + INDEX):
+                if item in names:
+                    target.delete(item)
+        except DestinationError as error:
+            raise VmError(str(error)) from error
+        finally:
+            target.close()
+        self.log(f"Deleted backup {name} from {destination['name']}")
+        return {"notes": [], **self.list(destination_id)}
+
+    # ---------- restoring
+
+    def restore(self, destination_id, name, vm_name, pool, passphrase):
+        destination = self.destination(destination_id)
+        if not self.tools.get("openssl"):
+            raise VmError("This host has no openssl, which backups are decrypted with. Install it (apt install openssl).")
+        if not isinstance(vm_name, str) or not VM_NAME.fullmatch(vm_name):
+            raise VmError("Name the VM with letters, numbers, dots, hyphens, underscores, or plus signs.")
+        if self.machines.virsh("dominfo", vm_name).returncode == 0:
+            raise VmError(f"There's already a VM called {vm_name}. Choose another name.")
+        pool_info = self.storage.pool(pool, directory=True)
+        target = self.open_destination(destination)
+        try:
+            index = self.index(target, name)
+        finally:
+            target.close()
+        passphrase = passphrase or self.data["passphrase"]
+        if not passphrase:
+            raise VmError("Enter the passphrase the backup was made with.")
+        key = derive(passphrase, bytes.fromhex(index["salt"]))
+        if not hmac.compare_digest(key_check(key), index["keyCheck"]):
+            raise VmError("That isn't the passphrase this backup was made with.")
+        if index.get("compression") not in (None, "zstd") or (index.get("compression") and not self.tools.get("zstd")):
+            raise VmError("This backup is compressed with zstd, which this host doesn't have. Install it (apt install zstd).")
+        for disk in index["disks"]:
+            path = Path(pool_info["path"]) / f"{vm_name}-{disk['target']}.qcow2"
+            if not DISK_TARGET.fullmatch(disk["target"]) or path.exists():
+                raise VmError(f"{path} already exists. Choose another name for the VM.")
+        vm = {"name": index["vm"]["name"], "uuid": index["vm"]["uuid"]}
+        job = Job("restore", vm, destination, restoreAs=vm_name, pool=pool)
+        job.total = index.get("size")
+        job.name = name
+        self.enqueue(job, lambda job: self.restore_job(job, index, key, passphrase, vm_name, pool, pool_info["path"]))
+        return {"notes": [], "backups": self.state()}
+
+    def restore_job(self, job, index, key, passphrase, vm_name, pool, pool_path):
+        job.phase = "Downloading and decrypting"
+        target = self.open_destination(job.destination)
+        work = self.work_dir(job)
+        written = []
+        try:
+            stream = target.get(index["name"])
+            try:
+                hashed = HmacReader(stream, key, job)
+                output, wait = self.decrypting(job, passphrase, index.get("compression"), hashed)
+                xml = self.read_archive(output, vm_name, pool_path, work, written)
+                wait()
+            finally:
+                stream.close()
+            if not hmac.compare_digest(hashed.mac.hexdigest(), index["hmac"]):
+                raise VmError("The backup's contents don't match its index: it was damaged or altered. Nothing was restored.")
+            if xml is None:
+                raise VmError("The backup has no VM definition in it.")
+            job.phase = "Defining the VM"
+            self.define(job, xml, vm_name, pool, pool_path, work, written)
+        except BaseException:
+            for path in written:
+                Path(path).unlink(missing_ok=True)
+            raise
+        finally:
+            target.close()
+            shutil.rmtree(work, ignore_errors=True)
+
+    def decrypting(self, job, passphrase, compression, source):
+        read_pass, write_pass = os.pipe()
+        os.write(write_pass, passphrase.encode() + b"\n")
+        os.close(write_pass)
+        errors = tempfile.TemporaryFile()
+        try:
+            openssl = self.popen([self.tools["openssl"], "enc", "-d", *CIPHER, "-pass", f"fd:{read_pass}"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, pass_fds=(read_pass,))
+        finally:
+            os.close(read_pass)
+        job.processes.append(openssl)
+        output = openssl.stdout
+        decompressor = None
+        if compression:
+            decompressor = self.popen([self.tools["zstd"], "-q", "-d", "-c"], stdin=openssl.stdout,
+                                      stdout=subprocess.PIPE, stderr=errors)
+            openssl.stdout.close()
+            job.processes.append(decompressor)
+            output = decompressor.stdout
+        failure = []
+
+        def feed():
+            try:
+                while True:
+                    data = source.read(destinations.CHUNK)
+                    if not data:
+                        break
+                    openssl.stdin.write(data)
+            except (OSError, VmError, DestinationError) as error:
+                failure.append(error)
+            finally:
+                try:
+                    openssl.stdin.close()
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=feed, daemon=True)
+        thread.start()
+
+        def wait():
+            # Read anything left, so the processes can finish.
+            while output.read(destinations.CHUNK):
+                pass
+            thread.join()
+            codes = [process.wait() for process in [openssl] + ([decompressor] if decompressor else [])]
+            if failure and not isinstance(failure[0], BrokenPipeError):
+                raise VmError(f"Couldn't download the backup: {failure[0]}")
+            if any(codes):
+                errors.seek(0)
+                raise VmError(f"Couldn't decrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
+            errors.close()
+
+        return output, wait
+
+    def read_archive(self, stream, vm_name, pool_path, work, written):
+        """Unpack the archive's known members: disks into the pool, everything else into the work directory."""
+        xml = None
+        with tarfile.open(fileobj=stream, mode="r|") as tar:
+            for member in tar:
+                name = member.name
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    raise VmError(f"The backup holds {name}, which isn't a plain file.")
+                parts = name.split("/")
+                disk = MEMBER_DISK.fullmatch(name)
+                if name in ("manifest.json", "domain.xml"):
+                    if member.size > 4 * 1024 * 1024:
+                        raise VmError(f"The backup's {name} is too large.")
+                    data = tar.extractfile(member).read()
+                    if name == "domain.xml":
+                        xml = data.decode()
+                    continue
+                if disk:
+                    destination = Path(pool_path) / f"{vm_name}-{disk.group(1)}.qcow2"
+                elif parts[0] in ("nvram", "tpm") and len(parts) >= 2 and all(MEMBER_SAFE.fullmatch(part) and part not in (".", "..")
+                                                                             for part in parts[1:]):
+                    destination = work / name
+                    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                else:
+                    raise VmError(f"The backup holds {name}, which KVM Edge doesn't restore.")
+                fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                written.append(str(destination))
+                with os.fdopen(fd, "wb") as output:
+                    shutil.copyfileobj(tar.extractfile(member), output, destinations.CHUNK)
+        return xml
+
+    def define(self, job, xml, vm_name, pool, pool_path, work, written):
+        preserve_namespaces(xml)
+        root = ET.fromstring(xml)
+        original_uuid = (root.findtext("uuid") or "").strip()
+        keep = bool(original_uuid) and self.machines.virsh("dominfo", original_uuid).returncode != 0
+        new_uuid = original_uuid if keep else str(uuids.uuid4())
+        (root.find("name") if root.find("name") is not None else ET.SubElement(root, "name")).text = vm_name
+        (root.find("uuid") if root.find("uuid") is not None else ET.SubElement(root, "uuid")).text = new_uuid
+        restored = {Path(path).name[len(vm_name) + 1:-len(".qcow2")]: path for path in written
+                    if path.startswith(str(pool_path)) and path.endswith(".qcow2")}
+        devices = root.find("devices")
+        for disk in list(devices.findall("disk")) if devices is not None else []:
+            target = disk.find("target")
+            name = target.get("dev") if target is not None else None
+            if disk.get("device", "disk") == "disk":
+                if name not in restored:
+                    devices.remove(disk)
+                    job.notes.append(f"Disk {name} wasn't in the backup, so the restored VM doesn't have it.")
+                    continue
+                disk.set("type", "file")
+                for child in disk.findall("source") + disk.findall("backingStore"):
+                    disk.remove(child)
+                driver = disk.find("driver")
+                if driver is None:
+                    driver = ET.Element("driver", name="qemu")
+                    disk.insert(0, driver)
+                driver.set("type", "qcow2")
+                disk.insert(1, ET.Element("source", file=restored[name]))
+            else:
+                source = disk.find("source")
+                path = source.get("file") if source is not None else None
+                if path and not os.path.exists(path):
+                    disk.remove(source)
+                    job.notes.append(f"Its {name} drive was empty, because {path} isn't on this host.")
+        if not keep:
+            for mac in root.findall("devices/interface/mac"):
+                mac.set("address", "52:54:00:" + ":".join(f"{byte:02x}" for byte in secrets.token_bytes(3)))
+            job.notes.append(f"{job.vm['name']} still exists here, so the copy has a new UUID and new MAC addresses.")
+        nvram = root.find("os/nvram")
+        saved_nvram = next((path for path in (work / "nvram").glob("*")), None) if (work / "nvram").is_dir() else None
+        if nvram is not None and saved_nvram:
+            path = Path(NVRAM_DIR) / f"{vm_name}_VARS.fd"
+            Path(NVRAM_DIR).mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            written.append(str(path))
+            with os.fdopen(fd, "wb") as output, open(saved_nvram, "rb") as source:
+                shutil.copyfileobj(source, output)
+            nvram.text = str(path)
+        elif nvram is not None:
+            nvram.text = None  # libvirt makes fresh variables from the template.
+        if (work / "tpm").is_dir():
+            state = Path(SWTPM_DIR) / new_uuid
+            if state.exists():
+                job.notes.append("Its TPM state wasn't restored, because this host already has TPM state for that UUID.")
+            else:
+                shutil.copytree(work / "tpm", state)
+                written.append(str(state))
+        for network in {source.get("network") for source in root.findall("devices/interface/source") if source.get("network")}:
+            if self.machines.virsh("net-info", network).returncode != 0:
+                job.notes.append(f"Network {network} isn't on this host. Use Move on the VM's page to connect it elsewhere.")
+        definition = work / "domain.xml"
+        definition.write_text(ET.tostring(root, encoding="unicode"))
+        result = self.machines.virsh("define", str(definition))
+        if result.returncode != 0:
+            raise VmError(f"libvirt refused the restored definition: {libvirt_message(result)}")
+        written.clear()  # Defined: the files now belong to the VM.
+        self.machines.virsh("pool-refresh", pool)
+        job.vm = {"name": vm_name, "uuid": new_uuid}
+        self.log(f"Restored {job.name} as VM {vm_name} ({new_uuid})")
+
+
+class _bytes_io:
+    def __init__(self, data):
+        self.data, self.offset = data, 0
+
+    def read(self, size=-1):
+        if size < 0:
+            size = len(self.data) - self.offset
+        chunk = self.data[self.offset:self.offset + size]
+        self.offset += len(chunk)
+        return chunk

@@ -124,12 +124,12 @@ class PoolAndVolumeTests(unittest.TestCase):
     def test_system_directories_cant_be_pools(self):
         for path, message in [("/", "too broad"), ("/etc", "system or KVM Edge"), ("/usr/share/x", "system or KVM Edge"),
                               ("/var/lib/kvm-edge", "system or KVM Edge"), ("/home", "too broad"),
-                              ("/home/aaron", "home directory"), ("/srv", "too broad"), ("/var/log/vms", "Under /var"),
+                              ("/home/aaron/vms", "home directories"), ("/srv", "too broad"), ("/var/log/vms", "Under /var"),
                               ("/var/lib/libvirt/qemu", "Under /var"), ("/var/lib/libvirt", "too broad"),
                               ("/var/tmp/vms", "system or KVM Edge"), ("/root/vms", "system or KVM Edge")]:
             with self.subTest(path=path), self.assertRaisesRegex(VmError, message):
                 volumes.pool_dir(path)
-        for path in ("/srv/vms", "/home/aaron/vms", "/var/lib/libvirt/images2", "/mnt/disk/vms", "/data/vms"):
+        for path in ("/srv/vms", "/var/lib/libvirt/images2", "/mnt/disk/vms", "/data/vms"):
             self.assertEqual(volumes.pool_dir(path), path)
 
     def test_links_into_system_directories_are_followed(self):

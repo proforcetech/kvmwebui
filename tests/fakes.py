@@ -1,6 +1,7 @@
 """An in-memory host that behaves like the parts of libvirt, nftables, and Caddy KVM Edge uses."""
 
 import os
+import shutil
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -394,6 +395,9 @@ class FakeLibvirt:
                 uuid = str(__import__("uuid").uuid4())
                 ET.SubElement(root, "uuid").text = uuid
                 xml = ET.tostring(root, encoding="unicode")
+            if uuid not in self.domains:
+                if any(d["name"] == root.findtext("name") for d in self.domains.values()):
+                    return Result(1, stderr="error: domain already exists")
                 self.domains[uuid] = {"name": root.findtext("name"), "state": "shut off", "persistent": True,
                                       "autostart": False, "xml": xml, "live": xml, "stats": {}}
             self.domains[uuid]["xml"] = xml
@@ -413,6 +417,26 @@ class FakeLibvirt:
                              f"Autostart:      {'enable' if domain['autostart'] else 'disable'}\n")
         if name == "dumpxml":
             return Result(0, domain["xml"] if "--inactive" in flags or domain["state"] == "shut off" else domain["live"])
+        if name == "domfsfreeze":
+            self.frozen = getattr(self, "frozen", []) + [uuid]
+            return Result(0) if domain.get("agent") else Result(1, stderr="error: Guest agent is not responding")
+        if name == "domfsthaw":
+            return Result(0)
+        if name == "backup-begin":
+            # Copies each disk marked backup='yes' to its target, as QEMU's backup job would.
+            if domain["state"] not in ("running", "paused"):
+                return Result(1, stderr="error: Requested operation is not valid: domain is not running")
+            sources = {disk.find("target").get("dev"): disk.find("source").get("file")
+                       for disk in ET.fromstring(domain["live"]).findall("devices/disk") if disk.find("source") is not None}
+            for disk in ET.parse(plain[1]).getroot().findall("disks/disk"):
+                if disk.get("backup") == "yes":
+                    shutil.copyfile(sources[disk.get("name")], disk.find("target").get("file"))
+            return Result(0, "Backup started")
+        if name == "domjobinfo":
+            return Result(0, "Job type:         Completed\nOperation:        Backup\n" if "--completed" in flags
+                          else "Job type:         None\n")
+        if name == "domjobabort":
+            return Result(0)
         transitions = {"start": "running", "shutdown": "shut off", "destroy": "shut off", "suspend": "paused",
                        "resume": "running", "dompmwakeup": "running", "reboot": None, "reset": None}
         if name in transitions:

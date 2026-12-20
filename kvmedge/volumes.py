@@ -80,8 +80,10 @@ def pool_dir(text, what="the directory"):
                           f"Use a directory inside it, such as {path.rstrip('/')}/vms.")
         if any(under(path, tree) for tree in SYSTEM_TREES):
             raise VmError(f"{path} holds files the system or KVM Edge needs, so it can't be a pool.")
-        if path.count("/") == 2 and under(path, "/home"):
-            raise VmError(f"{path} is a home directory. Use a directory inside it, such as {path}/vms.")
+        if under(path, "/home"):
+            # The agent runs with systemd's ProtectHome, so it can't see inside them.
+            raise VmError(f"KVM Edge's agent can't use home directories. Use a directory such as /srv/vms; "
+                          "a second disk can be mounted there.")
         if under(path, "/var") and not (under(path, "/var/lib/libvirt") and path.split("/")[4:5] != []
                                          and path.split("/")[4] not in LIBVIRT_INTERNAL):
             raise VmError(f"Under /var, pools go in /var/lib/libvirt, such as /var/lib/libvirt/{path.rsplit('/', 1)[-1]}.")
