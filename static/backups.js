@@ -59,9 +59,9 @@ function jobState(job) {
     return `<span class="badge neutral">Running</span> ${esc(job.phase)}${amount ? ` · ${esc(amount)}` : ""}`;
   }
   if (job.state === "queued") return '<span class="badge neutral">Waiting</span>';
-  if (job.state === "done") return `<span class="badge ok">Done</span>${job.size ? ` ${esc(formatBytes(job.size))}` : ""}`;
+  if (job.state === "done") return `<span class="badge good">Done</span>${job.size ? ` ${esc(formatBytes(job.size))}` : ""}`;
   if (job.state === "cancelled") return '<span class="badge warning">Cancelled</span>';
-  return `<span class="badge error">Failed</span> <small>${esc(job.error || "")}</small>`;
+  return `<span class="badge bad">Failed</span> <small>${esc(job.error || "")}</small>`;
 }
 
 export function runningBackups() {
@@ -168,12 +168,14 @@ export function backupsPage(destinationId) {
   const ready = state.passphraseSet && state.destinations.length;
   return `${heading("Backups", intro, ready ? button("Back up now", "backup-run", {}, "primary") : "")}
     ${toolsNotice(state.tools)}
-    ${passphrasePanel(state)}
-    ${jobsPanel(state)}
-    ${destinationsPanel(state)}
-    ${schedulesPanel(state)}
-    ${historyPanel(state)}
-    ${settingsPanel(state)}`;
+    <div class="page-panels">
+      ${passphrasePanel(state)}
+      ${jobsPanel(state)}
+      ${destinationsPanel(state)}
+      ${schedulesPanel(state)}
+      ${historyPanel(state)}
+      ${settingsPanel(state)}
+    </div>`;
 }
 
 function destinationPage(state, id) {

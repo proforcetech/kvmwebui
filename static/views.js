@@ -9,6 +9,7 @@ export const pages = {
   guests: "Virtual machines",
   storage: "Storage",
   backups: "Backups",
+  containers: "Containers",
   forwards: "Port forwarding",
   routes: "Domain routes",
   dns: "DNS",

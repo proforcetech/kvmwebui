@@ -33,6 +33,7 @@ from .newvm import Creator
 from .volumes import Storage
 from .backups import Backups
 from .destinations import DestinationError
+from .docker import Docker, DockerError
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .renderers import DEFAULT_UI_PORT
 
@@ -93,6 +94,14 @@ COMMANDS = {
     "backup-info": ("destination", "name"),
     "backup-delete": ("destination", "name"),
     "backup-restore": ("destination", "name", "vmName", "pool", "passphrase"),
+    # Docker, through its socket, which only the agent may open.
+    "docker-state": (),
+    "docker-stats": (),
+    "docker-container": ("id", "action"),
+    "docker-logs": ("id", "tail"),
+    "docker-pull": ("reference",),
+    "docker-image-remove": ("image",),
+    "docker-prune": ("what",),
 }
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
@@ -162,7 +171,7 @@ class AgentState:
 
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
-                 ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None):
+                 ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None):
         self.applier = applier
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
@@ -171,6 +180,7 @@ class Agent:
         self.consoles = Consoles(self.machines)
         self.snapshots = Snapshots(self.machines)
         self.backups = backups or Backups(self.machines, self.storage, Path(agent_state).parent, start_threads=False)
+        self.docker = docker or Docker()
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -205,7 +215,7 @@ class Agent:
             if "revision" in arguments and (type(arguments["revision"]) is not int or arguments["revision"] < 1):
                 raise AgentError("Revision must be a positive integer.")
             return {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
-        except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError) as error:
+        except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError) as error:
             return {"ok": False, "error": str(error), **self.status()}
         except ET.ParseError as error:
             return {"ok": False, "error": f"libvirt returned XML KVM Edge can't read: {error}", **self.status()}
@@ -333,6 +343,29 @@ class Agent:
 
     def storage_cancel(self, job):
         return self.storage.cancel(job)
+
+    # ---------- Docker
+
+    def docker_state(self):
+        return {"docker": self.docker.state()}
+
+    def docker_stats(self):
+        return self.docker.stats()
+
+    def docker_container(self, id, action):
+        return self.docker.act(id, action)
+
+    def docker_logs(self, id, tail):
+        return self.docker.logs(id, tail)
+
+    def docker_pull(self, reference):
+        return self.docker.pull(reference)
+
+    def docker_image_remove(self, image):
+        return self.docker.remove_image(image)
+
+    def docker_prune(self, what):
+        return self.docker.prune(what)
 
     # ---------- backups
 
