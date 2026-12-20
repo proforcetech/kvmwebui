@@ -8,6 +8,7 @@ and once one does, every request needs a signed-in session.
 """
 
 import argparse
+import os
 from copy import deepcopy
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
@@ -25,7 +26,8 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, discovery, dns, health, qr, storage, vms
+from kvmedge import agent as agent_protocol, discovery, dns, health, qr, storage, vms, websocket
+from kvmedge.tickets import Busy, Tickets
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
@@ -43,6 +45,10 @@ CONTENT_TYPES = {
     ".css": "text/css; charset=utf-8",
 }
 STATIC_FILE = re.compile(r"/([a-z0-9-]+\.(?:js|css))")
+# noVNC, vendored: only the modules shipped in static/vendor/novnc, by their exact paths.
+VENDOR = ROOT / "static" / "vendor" / "novnc"
+VENDOR_FILES = {f"/vendor/novnc/{path.relative_to(VENDOR).as_posix()}": path
+                for path in sorted(VENDOR.rglob("*.js"))} if VENDOR.is_dir() else {}
 RESTORE = re.compile(r"/api/revisions/([1-9][0-9]{0,8})/restore")
 VM_PATH = re.compile(r"/api/vms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([a-z-]+)")
 VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their defaults)
@@ -63,7 +69,10 @@ STORAGE_ACTIONS = {
     "/api/storage/volumes/delete": ("volume-delete", {"pool": None, "name": None}),
     "/api/storage/download": ("storage-download", {"pool": None, "url": None, "name": None, "sha256": None}),
     "/api/storage/jobs/cancel": ("storage-cancel", {"job": None}),
+    "/api/storage/cloud-image": ("storage-cloud-image", {"image": None}),
 }
+VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firmware": "bios", "disk": None,
+                           "install": None, "network": None, "mac": None, "autostart": False, "start": True})
 MAX_UPLOAD = 64 * 1024 ** 3
 UPLOAD_CHUNK = 1024 * 1024
 AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
@@ -107,6 +116,23 @@ class AgentClient:
         if not reply.get("ok"):
             raise AgentRefused(reply.get("error", "The agent refused the request."), reply)
         return reply
+
+    def open_console(self, uuid, kind):
+        """The agent's reply and the console's open file, which the caller closes."""
+        try:
+            reply, fd = agent_protocol.call(self.path, {"command": "vm-console", "uuid": uuid, "kind": kind},
+                                            timeout=30, with_fd=True)
+        except FileNotFoundError as error:
+            raise AgentUnavailable("The apply agent isn't installed or isn't running.") from error
+        except PermissionError as error:
+            raise AgentUnavailable("This UI isn't allowed to use the apply agent's socket.") from error
+        except (OSError, ValueError) as error:
+            raise AgentUnavailable(f"The apply agent didn't answer: {error}") from error
+        if not reply.get("ok") or fd is None:
+            if fd is not None:
+                os.close(fd)
+            raise AgentRefused(reply.get("error", "The agent didn't open the console."), reply)
+        return reply, fd
 
 
 def public_status(status):
@@ -309,6 +335,7 @@ def setup(server, state_dir, agent_socket):
     clear_uploads(server.uploads)
     server.accounts = Accounts(Path(state_dir) / "auth.json")
     server.sessions = Sessions()
+    server.tickets = Tickets()
     server.throttle = Throttle()
     server.remote_hosts = RemoteHosts(server)
     server.hash_password = caddy_hash_password
@@ -359,7 +386,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; style-src 'self'; script-src 'self'; "
+            # data: images are the console's cursors and JPEG screen updates.
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; "
             "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         )
         for cookie in getattr(self, "set_cookies", []):
@@ -395,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
                              "Create one through the SSH tunnel first."})
                 return False
             self.remote = True
-        if path in OPEN_PATHS or (method == "GET" and (path == "/" or STATIC_FILE.fullmatch(path))):
+        if path in OPEN_PATHS or (method == "GET" and (path == "/" or STATIC_FILE.fullmatch(path) or path in VENDOR_FILES)):
             return True
         if not self.server.accounts.exists() or self.session("full"):
             return True
@@ -462,6 +490,11 @@ class Handler(BaseHTTPRequestHandler):
             static = STATIC_FILE.fullmatch(path)
             if static and (ROOT / "static" / static.group(1)).is_file():
                 return self.static(static.group(1))
+            if path in VENDOR_FILES:
+                return self.respond(HTTPStatus.OK, VENDOR_FILES[path].read_bytes(), CONTENT_TYPES[".js"])
+            console = VM_PATH.fullmatch(path)
+            if console and console.group(2) == "console":
+                return self.console(console.group(1), query.get("ticket", [None])[0])
             if path == "/api/session":
                 return self.send_json(HTTPStatus.OK, self.session_state())
             if path == "/api/config":
@@ -619,9 +652,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         restore = RESTORE.fullmatch(path)
         vm = VM_PATH.fullmatch(path)
-        vm = vm if vm and vm.group(2) in VM_ACTIONS else None
+        vm = vm if vm and (vm.group(2) in VM_ACTIONS or vm.group(2) == "console") else None
         known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
-                 or path in ROUTER_ACTIONS or path == "/api/validate" or restore or vm)
+                 or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
         if path == "/api/storage/upload":
             return self.upload()
         if not known:
@@ -631,10 +664,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in AGENT_ACTIONS:
             return self.agent_action(path, payload)
+        if vm and vm.group(2) == "console":
+            return self.open_console(vm.group(1), payload)
         if vm:
             return self.vm_action(vm.group(1), vm.group(2), payload)
         if path in STORAGE_ACTIONS:
             return self.storage_action(*STORAGE_ACTIONS[path], payload)
+        if path == "/api/vms/create":
+            return self.vm_create(payload)
         if path in ROUTER_ACTIONS:
             try:
                 return self.send_json(HTTPStatus.OK, getattr(self.server.watcher, ROUTER_ACTIONS[path])())
@@ -711,6 +748,77 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(HTTPStatus.OK, {**{key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS},
                                        **self.server.vms.get(refresh=True)})
+
+    def vm_create(self, payload):
+        """A new VM, answered with the VM list and storage as they are afterwards."""
+        reply = self.call_agent(*VM_CREATE, payload)
+        discovery.forget()
+        if reply is None:
+            return
+        self.send_json(HTTPStatus.OK, {"vm": reply.get("vm"), "notes": reply.get("notes", []),
+                                       **self.server.vms.get(refresh=True),
+                                       "storage": {**self.server.storage.get(refresh=True),
+                                                   "jobs": storage_jobs(self.server.agent)}})
+
+    # ---------- consoles
+
+    def session_key(self):
+        """Who a console ticket belongs to: the signed-in session, or "" with no accounts."""
+        return Sessions.key(self.token()) if self.server.accounts.exists() else ""
+
+    def open_console(self, uuid, payload):
+        """Have the agent open a VM's console, and hand back a ticket for the WebSocket."""
+        if not isinstance(payload, dict) or set(payload) != {"kind"}:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object with: kind."})
+        try:
+            reply, fd = self.server.agent.open_console(uuid, payload["kind"])
+        except AgentUnavailable as error:
+            return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
+        except AgentRefused as error:
+            return self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+        try:
+            ticket = self.server.tickets.issue(fd, uuid, reply["console"]["kind"], self.session_key())
+        except Busy as error:
+            return self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(error)})
+        self.send_json(HTTPStatus.OK, {"ticket": ticket, "console": reply["console"]})
+
+    def console(self, uuid, ticket):
+        """Carry a console's bytes over a WebSocket until either side closes it."""
+        # Browsers always send Origin with a WebSocket; another site's page mustn't open one.
+        if self.headers.get_all("Origin") != [self.origin()]:
+            return self.send_json(HTTPStatus.FORBIDDEN, {"error": "Consoles open only from the UI's own pages."})
+        try:
+            accept = websocket.handshake(self.headers)
+        except ValueError as error:
+            return self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+        redeemed = self.server.tickets.redeem(ticket, uuid, self.session_key())
+        if redeemed is None:
+            return self.send_json(HTTPStatus.FORBIDDEN, {"error": "That console ticket isn't valid. Open the console again."})
+        fd, kind, live = redeemed
+        token = self.token()
+        accounts, sessions = self.server.accounts, self.server.sessions
+
+        def signed_in():
+            if accounts.exists() and not (sessions.get(token) or {}).get("stage") == "full":
+                return (4002, "You were signed out.")
+            return None
+
+        try:
+            self.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            if websocket.offered(self.headers, "binary"):
+                self.send_header("Sec-WebSocket-Protocol", "binary")
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            websocket.bridge(self.connection, fd, stopped=live.stopped, every=(15, signed_in))
+        except OSError:
+            pass  # The browser went away.
+        finally:
+            os.close(fd)
+            self.server.tickets.finish(live)
 
     def storage_action(self, command, defaults, payload):
         """A storage change, answered with storage as it is afterwards."""

@@ -483,7 +483,7 @@ export function overview() {
   const lan = networks.every(network => network.type === "bridged");
   return `
     ${heading("Network overview", "Addressing and inbound traffic for your KVM guests.",
-      button('<span aria-hidden="true">+</span> Add VM', "add-vm", {}, "primary"))}
+      `${button("Add existing VM", "add-vm")}<a class="button primary" href="#guests/new"><span aria-hidden="true">+</span> New VM</a>`)}
     <section class="hero" aria-labelledby="network-name">
       <div class="hero-content">
         ${heroNetworks(networks)}
@@ -597,7 +597,7 @@ function emptyNetworkText(network) {
 
 export function guestsPage() {
   const { guests, networks } = store.saved.config;
-  const add = button('<span aria-hidden="true">+</span> Add VM', "add-vm", {}, "primary");
+  const add = `${button("Add existing VM", "add-vm")}<a class="button primary" href="#guests/new"><span aria-hidden="true">+</span> New VM</a>`;
   if (networks.length === 1) {
     const cards = guests.map(vmCard).join("");
     return `${heading("Virtual machines", GUEST_DESCRIPTIONS[networks[0].type], guests.length ? add : "")}
@@ -611,7 +611,7 @@ export function guestsPage() {
       <div class="group-head">
         <div><h2 id="group-${esc(network.id)}">${esc(network.name)}</h2>
           <p>${esc(typeLabel(network))} · <code>${esc(network.subnet)}</code></p></div>
-        ${button('<span aria-hidden="true">+</span> Add VM', "add-vm", { network: network.id }, "small")}
+        ${button("Add existing VM", "add-vm", { network: network.id }, "small")}
       </div>
       ${members.length ? `<div class="vm-grid">${members.map(vmCard).join("")}</div>`
         : `<p class="group-empty">${emptyNetworkText(network)}</p>`}
@@ -859,7 +859,7 @@ function interfaceLists(host) {
 }
 
 // A set of radio cards. `only` limits it to some network types.
-function cardChoice({ scope, name, legend, options, value, only = "", extra = "" }) {
+export function cardChoice({ scope, name, legend, options, value, only = "", extra = "" }) {
   return `<fieldset class="type-choice wide${extra}" data-field="${name}"${only ? ` data-only="${only}"` : ""}>
     <legend>${legend}</legend>
     <div class="type-options">${Object.entries(options).map(([key, info]) => `<label class="type-option">

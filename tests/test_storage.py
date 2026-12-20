@@ -168,7 +168,7 @@ class BringingFilesInTests(unittest.TestCase):
         job = self.storage.download("isos", "https://example.org/debian.iso", "debian.iso", "0" * 64)["job"]
         done = wait(self.storage.list_jobs, job["id"])
         self.assertEqual(done["state"], "failed")
-        self.assertIn("not the one you gave", done["error"])
+        self.assertIn("SHA-256 checksum doesn't match", done["error"])
         self.assertEqual(list(self.pool.iterdir()), [])
 
     def test_addresses_and_names_are_checked(self):
@@ -232,6 +232,14 @@ class HardwareTests(unittest.TestCase):
             self.machines.disk_add(WEB, "default", "data.qcow2", None)
         with self.assertRaisesRegex(VmError, "is an ISO"):
             self.machines.disk_add(WEB, "isos", "debian.iso", None)
+
+    def test_a_volume_built_on_a_file_outside_the_pools_is_refused(self):
+        self.libvirt.add_volume("/images/evil.qcow2", backing="/etc/shadow")
+        with self.assertRaisesRegex(VmError, "isn't in a storage pool"):
+            self.machines.disk_add(WEB, "default", "evil.qcow2", None)
+        self.libvirt.add_volume("/images/base.qcow2")
+        self.libvirt.add_volume("/images/overlay.qcow2", backing="/images/base.qcow2")
+        self.machines.disk_add(WEB, "default", "overlay.qcow2", None)  # A chain within the pools is fine.
 
     def test_a_running_vm_that_cant_take_a_disk_gets_it_at_next_start(self):
         self.libvirt.domains[WEB]["state"] = "running"

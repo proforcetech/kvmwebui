@@ -22,6 +22,39 @@ STANDARD_POOLS = {
     "default": {"path": "/var/lib/libvirt/images", "purpose": "Disk images"},
     "isos": {"path": "/var/lib/libvirt/isos", "purpose": "Installer ISOs"},
 }
+# Cloud images KVM Edge can download for new VMs, checked against the checksum list
+# published beside each one. Only x86-64 for now; "latest" names stay the same
+# when the distribution publishes a new build.
+CLOUD_IMAGES = {
+    "debian-13": {"label": "Debian 13 (trixie)", "file": "debian-13-genericcloud-amd64.qcow2",
+                  "base": "https://cloud.debian.org/images/cloud/trixie/latest/", "sums": "SHA512SUMS",
+                  "algorithm": "sha512", "user": "debian", "size": 600 * 1024 ** 2},
+    "debian-12": {"label": "Debian 12 (bookworm)", "file": "debian-12-genericcloud-amd64.qcow2",
+                  "base": "https://cloud.debian.org/images/cloud/bookworm/latest/", "sums": "SHA512SUMS",
+                  "algorithm": "sha512", "user": "debian", "size": 450 * 1024 ** 2},
+    "ubuntu-24.04": {"label": "Ubuntu 24.04 LTS", "file": "noble-server-cloudimg-amd64.img",
+                     "base": "https://cloud-images.ubuntu.com/noble/current/", "sums": "SHA256SUMS",
+                     "algorithm": "sha256", "user": "ubuntu", "size": 600 * 1024 ** 2},
+    "ubuntu-22.04": {"label": "Ubuntu 22.04 LTS", "file": "jammy-server-cloudimg-amd64.img",
+                     "base": "https://cloud-images.ubuntu.com/jammy/current/", "sums": "SHA256SUMS",
+                     "algorithm": "sha256", "user": "ubuntu", "size": 650 * 1024 ** 2},
+}
+
+
+def is_seed(volume):
+    """A cloud-init seed disc KVM Edge made for one VM: private to it, so never offered as an ISO."""
+    return (volume["name"] or "").endswith("-cidata.iso")
+
+
+def catalog(pools):
+    """The cloud images, each with the pool and volume holding it once downloaded."""
+    found = {}
+    for pool in pools:
+        for volume in pool["volumes"]:
+            found.setdefault(volume["name"], {"pool": pool["name"], "name": volume["name"],
+                                              "capacity": volume["capacity"]})
+    return [{"id": key, "label": image["label"], "file": image["file"], "size": image["size"], "user": image["user"],
+             "volume": found.get(image["file"])} for key, image in CLOUD_IMAGES.items()]
 
 
 def lines(output):
@@ -91,7 +124,7 @@ def gather(vms, virsh=discovery.virsh):
     """Every pool with its volumes, or {"available": False} when libvirt can't be read."""
     listing = virsh("pool-list", "--all", "--name")
     if listing is None:
-        return {"available": False, "pools": [], "standard": STANDARD_POOLS}
+        return {"available": False, "pools": [], "standard": STANDARD_POOLS, "catalog": catalog([])}
     names = [name for name in lines(listing) if POOL_NAME.fullmatch(name)][:MAX_POOLS]
     active = set(lines(virsh("pool-list", "--name")))
     autostart = set(lines(virsh("pool-list", "--all", "--name", "--autostart")))
@@ -119,12 +152,13 @@ def gather(vms, virsh=discovery.virsh):
                 bases.setdefault(volume["backing"], []).append(f"{pool['name']}/{volume['name']}")
     for pool in pools:
         for volume in pool["volumes"]:
-            volume["iso"] = is_iso(volume)
+            volume["seed"] = is_seed(volume)
+            volume["iso"] = is_iso(volume) and not volume["seed"]
             volume["usedBy"] = used.get(volume["path"], []) + used.get(f"{pool['name']}/{volume['name']}", [])
             volume["baseOf"] = bases.get(volume["path"], [])
         pool["volumes"].sort(key=lambda volume: volume["name"].lower())
     pools.sort(key=lambda pool: pool["name"].lower())
-    return {"available": True, "pools": pools, "standard": STANDARD_POOLS}
+    return {"available": True, "pools": pools, "standard": STANDARD_POOLS, "catalog": catalog(pools)}
 
 
 class Reader:

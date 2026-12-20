@@ -301,7 +301,8 @@ export function vmPage(uuid) {
     .filter(Boolean).map(esc).join(" · ");
   return `${back}
     <div class="page-heading vm-heading"><div><h1>${esc(vm.name)} ${stateBadge(vm)}</h1><p>${subtitle}</p></div>
-      <div class="heading-actions power-actions">${powerButtons(vm)}</div></div>
+      <div class="heading-actions power-actions">${["running", "paused", "shutting-down"].includes(vm.state)
+        ? `<a class="button" href="#guests/${esc(vm.uuid)}/console">Console</a>` : ""}${powerButtons(vm)}</div></div>
     ${stalledNotice(vm)}
     <div class="vm-detail">
       ${usagePanel(vm)}

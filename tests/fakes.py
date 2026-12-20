@@ -313,7 +313,11 @@ class FakeLibvirt:
         if name == "vol-create-as":
             pool, volume, size = plain[:3]
             path = f"{self.pools[pool]['path']}/{volume}"
-            self.add_volume(path, pool, format=rest[rest.index("--format") + 1], capacity=int(size[:-1]) * 2 ** 30)
+            if path in self.volumes:
+                return Result(1, stderr="error: storage volume name already in use")
+            backing = rest[rest.index("--backing-vol") + 1] if "--backing-vol" in rest else None
+            self.add_volume(path, pool, format=rest[rest.index("--format") + 1], capacity=int(size[:-1]) * 2 ** 30,
+                            backing=backing)
             return Result(0)
         if name == "vol-resize":
             self.volumes[plain[0]]["capacity"] = int(plain[1][:-1]) * 2 ** 30
@@ -341,11 +345,20 @@ class FakeLibvirt:
                              + (f"<backingStore><path>{backing}</path></backingStore>" if backing else "") + "</volume>")
         if name == "vol-delete":
             path = plain[0] if len(plain) == 1 else self.volume(*plain)
+            if path and os.path.isfile(path):  # libvirt deletes the file itself.
+                os.unlink(path)
             return Result(0) if self.volumes.pop(path, None) else Result(1, stderr="error: failed to get vol")
         if name == "define":
             with open(plain[0]) as source:
                 xml = source.read()
-            uuid = ET.fromstring(xml).findtext("uuid")
+            root = ET.fromstring(xml)
+            uuid = root.findtext("uuid")
+            if uuid is None:  # A new VM: libvirt gives it a UUID.
+                uuid = str(__import__("uuid").uuid4())
+                ET.SubElement(root, "uuid").text = uuid
+                xml = ET.tostring(root, encoding="unicode")
+                self.domains[uuid] = {"name": root.findtext("name"), "state": "shut off", "persistent": True,
+                                      "autostart": False, "xml": xml, "live": xml, "stats": {}}
             self.domains[uuid]["xml"] = xml
             if self.domains[uuid]["state"] == "shut off":
                 self.domains[uuid]["live"] = xml
@@ -353,6 +366,8 @@ class FakeLibvirt:
         uuid, domain = self.find(plain[0]) if plain else (None, None)
         if domain is None:
             return Result(1, stderr="error: failed to get domain")
+        if name == "domuuid":
+            return Result(0, uuid + "\n")
         if name == "dominfo":
             return Result(0, f"Name:           {domain['name']}\nUUID:           {uuid}\nState:          {domain['state']}\n"
                              f"Persistent:     {'yes' if domain['persistent'] else 'no'}\n"
