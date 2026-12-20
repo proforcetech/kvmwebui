@@ -17,7 +17,11 @@ import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, rest
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import {
-  downloadBody, isoVolumes, poolBody, poolByName, runningJobs, showPoolKind, spareVolumes, storagePage, uploadBody, volumeBody,
+  backupsPage, destinationBody, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
+  scheduleBody, showDestinationKind, S3_PROVIDERS,
+} from "./backups.js";
+import {
+  directoryPools, downloadBody, isoVolumes, poolBody, poolByName, runningJobs, showPoolKind, spareVolumes, storagePage, uploadBody, volumeBody,
 } from "./storage.js";
 
 const $ = selector => document.querySelector(selector);
@@ -286,6 +290,280 @@ function reserveVm(uuid, mac) {
   if (!nic) return;
   const network = config.networks.find(item => item.name === nic.network || (nic.bridge && item.bridge === nic.bridge));
   vmDialog(null, network?.id || null, { name: vm.name, mac: nic.mac });
+}
+
+// ---------- backups
+
+let backupsTimer = null;
+let loadingBackups = false;
+let loadingList = false;
+let shownBackups = "";
+
+async function refreshBackups() {
+  if (loadingBackups) return;
+  loadingBackups = true;
+  clearTimeout(backupsTimer);
+  backupsTimer = null;
+  const before = runningBackups().length;
+  try {
+    store.backups = (await getJSON("/api/backups")).backups;
+  } catch (error) {
+    if (!store.backups && currentPage() === "backups") setNotice(error.message, true);
+  } finally {
+    loadingBackups = false;
+  }
+  // Something finished: what a destination holds may have changed.
+  if (before > runningBackups().length) store.backupList = null;
+  const shown = JSON.stringify(store.backups);
+  if (shown !== shownBackups && ["backups", "guests"].includes(currentPage()) && !dialog.open && safeToRender()) {
+    shownBackups = shown;
+    render();
+  }
+  scheduleBackups();
+}
+
+function scheduleBackups() {
+  clearTimeout(backupsTimer);
+  backupsTimer = currentPage() === "backups" && !document.hidden
+    ? setTimeout(() => { backupsTimer = null; refreshBackups(); }, runningBackups().length ? 2000 : 20_000) : null;
+}
+
+async function sendBackups(path, body) {
+  const answer = await sendJSON(`/api/backups/${path}`, "POST", body);
+  // Listing and deleting answer with a destination's backups (a list); everything else with the backup state.
+  if (answer.backups && !Array.isArray(answer.backups)) store.backups = answer.backups;
+  return answer;
+}
+
+async function listBackups(destination) {
+  loadingList = true;
+  store.backupList = { destination, backups: null };
+  try {
+    const answer = await sendBackups("list", { destination });
+    store.backupList = { destination, backups: answer.backups };
+  } catch (error) {
+    store.backupList = { destination, error: error.message };
+  } finally {
+    loadingList = false;
+  }
+  if (currentPage() === "backups" && pageArgument() === destination) render();
+}
+
+function backupDialog({ title, body, submitLabel = "Save", danger = false, send, done, after = null, context = {} }) {
+  openDialog({
+    title, body, submitLabel, danger, context,
+    submit: async () => {
+      try {
+        const answer = await send();
+        if (answer === null) return false;
+        setNotice([done(answer), ...(answer.notes || [])].join(" "));
+        render();
+        scheduleBackups();
+        if (after) setTimeout(() => after(answer));
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
+function passphraseDialog() {
+  const set = store.backups.passphraseSet;
+  backupDialog({
+    title: set ? "Change the backup passphrase" : "Set the backup passphrase", submitLabel: set ? "Change" : "Set passphrase",
+    body: passphraseBody(field, set),
+    send: () => {
+      if (value(dialogFields, "passphrase") !== value(dialogFields, "confirm")) {
+        failure(dialogError, { message: "The two passphrases are different." }, false);
+        return Promise.resolve(null);
+      }
+      return sendBackups("passphrase", { passphrase: dialogFields.querySelector('[name="passphrase"]').value,
+        current: set ? dialogFields.querySelector('[name="current"]').value : "" });
+    },
+    done: () => (set ? "Changed the passphrase." : "Set the passphrase. Now add a destination."),
+  });
+}
+
+function destinationDialog(id) {
+  const existing = id ? destinationById(id) : null;
+  backupDialog({
+    title: existing ? `Edit ${existing.name}` : "Add a backup destination", submitLabel: existing ? "Save" : "Add destination",
+    body: destinationBody(field, selectField, checkField, existing),
+    context: { destination: { hostKeys: existing?.hostKeys || null }, freeText: true },
+    send: () => {
+      const kind = value(dialogFields, "kind");
+      const entry = { id: existing?.id || null, kind, name: value(dialogFields, "name") };
+      if (kind === "local") entry.path = value(dialogFields, "path");
+      if (kind === "sftp" || kind === "ftp") {
+        Object.assign(entry, { host: value(dialogFields, "host"), port: number(dialogFields, "port"),
+          user: value(dialogFields, "user"), path: value(dialogFields, "remote") });
+      }
+      if (kind === "sftp") entry.hostKeys = active.context.destination.hostKeys;
+      if (kind === "ftp") {
+        Object.assign(entry, { password: dialogFields.querySelector('[name="password"]').value, tls: checked(dialogFields, "tls"),
+          verify: checked(dialogFields, "verify") });
+      }
+      if (kind === "s3") {
+        Object.assign(entry, { endpoint: value(dialogFields, "endpoint"), region: value(dialogFields, "region"),
+          bucket: value(dialogFields, "bucket"), prefix: value(dialogFields, "prefix"),
+          addressing: value(dialogFields, "addressing"), accessKey: value(dialogFields, "accessKey"),
+          secretKey: dialogFields.querySelector('[name="secretKey"]').value });
+      }
+      return sendBackups("destinations", { destination: entry });
+    },
+    done: () => (existing ? `Saved ${value(dialogFields, "name")}.` : `Added ${value(dialogFields, "name")}.`),
+    after: answer => {
+      const saved = destinationById(answer.id);
+      if (saved?.kind === "sftp" && !existing) publicKeyDialog(saved);
+    },
+  });
+  active.context.backupDestination = true;
+  showDestinationKind(dialogFields);
+}
+
+function publicKeyDialog(destination) {
+  openDialog({
+    title: `Let KVM Edge into ${destination.host}`, submitLabel: "Test it",
+    body: `<p class="wide">Add this key to <code>~/.ssh/authorized_keys</code> for <strong>${esc(destination.user)}</strong> on
+        ${esc(destination.host)}. It's KVM Edge's own key for this destination; its private half never leaves this host.</p>
+      <textarea class="wide public-key" readonly rows="3">${esc(destination.publicKey)}</textarea>
+      <p class="wide dialog-note">Storage boxes that only offer SFTP usually take keys in their control panel, or through
+        <code>ssh-copy-id</code>. Then test the destination.</p>`,
+    submit: async () => {
+      try {
+        const answer = await sendBackups("destinations/test", { id: destination.id });
+        setNotice(answer.notes.join(" "));
+        render();
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
+async function hostKeysCheck() {
+  const host = value(dialogFields, "host");
+  const port = number(dialogFields, "port") || 22;
+  const holder = dialogFields.querySelector("[data-host-key]");
+  holder.querySelector("button").disabled = true;
+  try {
+    const answer = await sendBackups("host-keys", { host, port });
+    holder.innerHTML = hostKeysBody(answer.keys);
+    holder.querySelector('[name="trust"]').addEventListener("change", event => {
+      active.context.destination.hostKeys = event.target.checked ? answer.keys.map(key => key.line) : null;
+    });
+    active.context.destination.hostKeys = null;
+  } catch (error) {
+    failure(dialogError, error, false);
+    holder.querySelector("button").disabled = false;
+  }
+}
+
+function scheduleDialog(id) {
+  const existing = id ? store.backups.schedules.find(item => item.id === id) : null;
+  const vms = (store.vms?.vms || []).filter(vm => vm.persistent);
+  backupDialog({
+    title: existing ? `Edit ${existing.name}` : "Add a backup schedule", submitLabel: existing ? "Save" : "Add schedule",
+    body: scheduleBody(field, selectField, checkField, existing, vms),
+    context: { schedule: true, freeText: true },
+    send: () => sendBackups("schedules", { schedule: {
+      id: existing?.id || null, name: value(dialogFields, "name"), destination: value(dialogFields, "destination"),
+      all: checked(dialogFields, "all"), vms: [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value),
+      frequency: value(dialogFields, "frequency"), weekday: Number(value(dialogFields, "weekday")),
+      time: value(dialogFields, "time"), keep: number(dialogFields, "keep"),
+    } }),
+    done: () => `Saved schedule ${value(dialogFields, "name")}.`,
+  });
+  showScheduleFields();
+}
+
+function showScheduleFields() {
+  dialogFields.querySelector("[data-vms]").hidden = checked(dialogFields, "all");
+  dialogFields.querySelector('[data-field="weekday"]').hidden = value(dialogFields, "frequency") !== "weekly";
+}
+
+async function runBackupDialog(uuid = null) {
+  if (!store.backups) await refreshBackups();
+  if (!store.vms) await refreshVms();
+  if (!store.backups?.passphraseSet || !store.backups.destinations.length) {
+    openDialog({ title: "Back up", body: `<p class="wide">Set a passphrase and add a destination on the
+      <a href="#backups">Backups page</a> first.</p>` });
+    return;
+  }
+  const vms = (store.vms?.vms || []).filter(vm => vm.persistent);
+  backupDialog({
+    title: uuid ? `Back up ${vmByUuid(uuid)?.name || "the VM"}` : "Back up now", submitLabel: "Back up",
+    body: runBody(selectField, vms, uuid ? [uuid] : []),
+    send: () => {
+      const uuids = [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value);
+      if (!uuids.length) {
+        failure(dialogError, { message: "Choose at least one VM." }, false);
+        return Promise.resolve(null);
+      }
+      return sendBackups("run", { uuids, destination: value(dialogFields, "destination") });
+    },
+    done: () => (currentPage() === "backups" ? "Backing up. Progress shows below."
+      : "Backing up. Follow it on the Backups page."),
+  });
+}
+
+async function backupRestoreDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    setNotice(error.message, true);
+    return;
+  }
+  await withStorage();
+  const pools = directoryPools();
+  const taken = new Set((store.vms?.vms || []).map(vm => vm.name));
+  const original = info.backup.vm.name;
+  const suggested = taken.has(original) ? `${original}-restored` : original;
+  if (!pools.length) {
+    openDialog({ title: "Restore", body: `<p class="wide">There's no running directory pool to restore the disks into.
+      Add one on the <a href="#storage">Storage page</a>.</p>` });
+    return;
+  }
+  backupDialog({
+    title: `Restore ${original}`, submitLabel: "Restore",
+    body: restoreBody(field, selectField, info, pools, suggested),
+    send: () => sendBackups("restore", { destination, name, vmName: value(dialogFields, "vmName"),
+      pool: value(dialogFields, "pool"), passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }),
+    done: () => `Restoring as ${value(dialogFields, "vmName")}. It appears under Virtual machines, shut off, when it's done.`,
+    after: () => {
+      keepNotice = true;
+      location.hash = "#backups";
+    },
+  });
+}
+
+function backupDeleteDialog(destination, name) {
+  backupDialog({
+    title: "Delete this backup?", danger: true, submitLabel: "Delete",
+    body: `<p class="wide"><code>${esc(name)}</code> is deleted from ${esc(destinationById(destination)?.name || "the destination")}.
+      It can't be undone.</p>`,
+    send: async () => {
+      const answer = await sendBackups("delete", { destination, name });
+      store.backupList = { destination, backups: answer.backups };
+      return answer;
+    },
+    done: () => "Deleted the backup.",
+  });
+}
+
+function workDirDialog() {
+  backupDialog({
+    title: "Work directory", submitLabel: "Save",
+    body: field({ scope: "bw", name: "workDir", label: "Directory", value: store.backups.workDir, wide: true, maxlength: 255,
+      optional: true, hint: "Disk copies wait here while they're sent, so it needs room for the largest VM's disks. Leave empty for the default." }),
+    send: () => sendBackups("settings", { workDir: value(dialogFields, "workDir") }),
+    done: () => "Saved the work directory.",
+  });
 }
 
 // ---------- storage
@@ -1372,6 +1650,7 @@ function render() {
     guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
       : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
+    backups: () => backupsPage(pageArgument()),
   };
   // A console stays connected while its page redraws, so only its heading is redrawn.
   const consoleVm = onConsole && vmByUuid(machine);
@@ -1392,6 +1671,14 @@ function render() {
   else if (storageShown && !storageTimer) scheduleStorage();
   renderedVms = vmShape();
   if (page === "guests" && machine && machine !== NEW_VM && !onConsole && !store.snapshots[machine]) loadSnapshots(machine);
+  if (page === "backups" || (page === "guests" && machine && machine !== NEW_VM)) {
+    if (!store.backups && !loadingBackups) refreshBackups();
+    else if (page === "backups" && !backupsTimer) scheduleBackups();
+  }
+  if (page === "backups" && !store.vms && !loadingVms) refreshVms();
+  if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
+    listBackups(pageArgument());
+  }
   if (page === "guests") {
     showUsage();
     if (!vmTimer && !loadingVms) refreshVms();
@@ -2747,6 +3034,29 @@ const actions = {
   "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
   "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
   "pool-add": () => poolDialog(),
+  "backup-passphrase": () => passphraseDialog(),
+  "backup-destination": ({ id }) => destinationDialog(id || null),
+  "backup-host-keys": () => hostKeysCheck(),
+  "backup-destination-test": ({ id }) => sendBackups("destinations/test", { id })
+    .then(answer => { setNotice(answer.notes.join(" ")); render(); })
+    .catch(error => setNotice(error.message, true)),
+  "backup-destination-remove": ({ id }) => backupDialog({
+    title: `Remove ${destinationById(id)?.name}?`, danger: true, submitLabel: "Remove",
+    body: '<p class="wide">KVM Edge stops using this destination and forgets its settings and key. Backups already there stay.</p>',
+    send: () => sendBackups("destinations/remove", { id }), done: () => "Removed the destination.",
+  }),
+  "backup-schedule": ({ id }) => (store.vms ? scheduleDialog(id || null) : refreshVms().then(() => scheduleDialog(id || null))),
+  "backup-schedule-remove": ({ id }) => sendBackups("schedules/remove", { id })
+    .then(answer => { setNotice(["Removed the schedule.", ...answer.notes].join(" ")); render(); })
+    .catch(error => setNotice(error.message, true)),
+  "backup-run": ({ uuid }) => runBackupDialog(uuid || null),
+  "backup-cancel": ({ job }) => sendBackups("cancel", { job })
+    .then(() => { setNotice("Cancelling."); render(); })
+    .catch(error => setNotice(error.message, true)),
+  "backup-list": ({ id }) => listBackups(id),
+  "backup-restore": ({ destination, name }) => backupRestoreDialog(destination, name),
+  "backup-delete": ({ destination, name }) => backupDeleteDialog(destination, name),
+  "backup-workdir": () => workDirDialog(),
   "pool-remove": ({ name }) => poolRemoveDialog(name),
   "pool-start": ({ name }) => sendStorage("/api/storage/pools/start", { name })
     .then(() => { setNotice(`Started pool ${name}.`); render(); })
@@ -2930,6 +3240,13 @@ function websiteOption(input) {
 
 dialogFields.addEventListener("change", event => {
   if (active?.context?.pool && event.target.name === "kind") showPoolKind(dialogFields);
+  if (active?.context?.backupDestination && event.target.name === "kind") showDestinationKind(dialogFields);
+  if (active?.context?.backupDestination && event.target.name === "provider") {
+    const provider = S3_PROVIDERS[event.target.value];
+    dialogFields.querySelector('[name="endpoint"]').value = provider.endpoint;
+    dialogFields.querySelector('[name="region"]').value = provider.region;
+  }
+  if (active?.context?.schedule && ["all", "frequency"].includes(event.target.name)) showScheduleFields();
   if (event.target.name === "source") {
     dialogFields.querySelector("[data-new]").hidden = event.target.value !== "new";
   }
@@ -3084,6 +3401,7 @@ window.addEventListener("hashchange", () => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && store.saved && currentPage() === "guests") refreshVms();
   if (!document.hidden && store.saved && currentPage() === "storage") refreshStorage();
+  if (!document.hidden && store.saved && currentPage() === "backups") refreshBackups();
   if (!document.hidden && store.saved && Date.now() - Date.parse(store.status?.checkedAt || 0) > STATUS_EVERY) {
     refreshStatus();
   }

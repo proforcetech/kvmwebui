@@ -77,6 +77,24 @@ STORAGE_ACTIONS = {
     "/api/storage/jobs/cancel": ("storage-cancel", {"job": None}),
     "/api/storage/cloud-image": ("storage-cloud-image", {"image": None}),
 }
+# Backups: the agent keeps their settings and secrets; the UI only passes requests on.
+BACKUP_ACTIONS = {
+    "/api/backups/passphrase": ("backup-passphrase", {"passphrase": None, "current": ""}),
+    "/api/backups/settings": ("backup-settings", {"workDir": ""}),
+    "/api/backups/destinations": ("backup-destination-save", {"destination": None}),
+    "/api/backups/destinations/remove": ("backup-destination-remove", {"id": None}),
+    "/api/backups/destinations/test": ("backup-destination-test", {"id": None}),
+    "/api/backups/host-keys": ("backup-host-keys", {"host": None, "port": 22}),
+    "/api/backups/schedules": ("backup-schedule-save", {"schedule": None}),
+    "/api/backups/schedules/remove": ("backup-schedule-remove", {"id": None}),
+    "/api/backups/run": ("backup-run", {"uuids": None, "destination": None}),
+    "/api/backups/cancel": ("backup-cancel", {"job": None}),
+    "/api/backups/list": ("backup-list", {"destination": None}),
+    "/api/backups/info": ("backup-info", {"destination": None, "name": None}),
+    "/api/backups/delete": ("backup-delete", {"destination": None, "name": None}),
+    "/api/backups/restore": ("backup-restore", {"destination": None, "name": None, "vmName": None, "pool": None,
+                                                "passphrase": ""}),
+}
 VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firmware": "bios", "disk": None,
                            "install": None, "network": None, "mac": None, "autostart": False, "start": True})
 MAX_UPLOAD = 64 * 1024 ** 3
@@ -560,6 +578,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.deploy_state(with_plan="plan" in query))
             if path == "/api/vms":
                 return self.send_json(HTTPStatus.OK, self.server.vms.get(refresh="refresh" in query))
+            if path == "/api/backups":
+                return self.backup_action("backup-state", {}, {})
             if path == "/api/storage":
                 return self.send_json(HTTPStatus.OK, {**self.server.storage.get(refresh="refresh" in query),
                                                       "jobs": storage_jobs(self.server.agent)})
@@ -703,7 +723,7 @@ class Handler(BaseHTTPRequestHandler):
         vm = VM_PATH.fullmatch(path)
         vm = vm if vm and (vm.group(2) in VM_ACTIONS or vm.group(2) == "console") else None
         known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
-                 or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
+                 or path in BACKUP_ACTIONS or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
         if path == "/api/storage/upload":
             return self.upload()
         if not known:
@@ -719,6 +739,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.vm_action(vm.group(1), vm.group(2), payload)
         if path in STORAGE_ACTIONS:
             return self.storage_action(*STORAGE_ACTIONS[path], payload)
+        if path in BACKUP_ACTIONS:
+            return self.backup_action(*BACKUP_ACTIONS[path], payload)
         if path == "/api/vms/create":
             return self.vm_create(payload)
         if path in ROUTER_ACTIONS:
@@ -789,6 +811,14 @@ class Handler(BaseHTTPRequestHandler):
         except AgentRefused as error:
             self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
         return None
+
+    def backup_action(self, command, defaults, payload):
+        reply = self.call_agent(command, defaults, payload)
+        if reply is None:
+            return
+        if command == "backup-restore":
+            discovery.forget()
+        self.send_json(HTTPStatus.OK, {key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS})
 
     def vm_action(self, uuid, action, payload):
         """A VM change, answered with the VM list as it is afterwards."""

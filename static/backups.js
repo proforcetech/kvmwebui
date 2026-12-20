@@ -1,0 +1,331 @@
+// Backups: the passphrase, destinations, schedules, and what's running, plus each destination's backups.
+// Every value from the agent or a destination passes through esc().
+
+import { esc, store } from "./api.js";
+import { button, heading } from "./views.js";
+import { formatBytes } from "./vms.js";
+
+export const DESTINATION_KINDS = {
+  local: "Directory on this host",
+  sftp: "SFTP server",
+  ftp: "FTP server",
+  s3: "S3-compatible storage",
+};
+
+// Endpoints and regions people commonly use, to fill in for them.
+export const S3_PROVIDERS = {
+  aws: { label: "Amazon S3", endpoint: "https://s3.us-east-1.amazonaws.com", region: "us-east-1" },
+  wasabi: { label: "Wasabi", endpoint: "https://s3.us-east-1.wasabisys.com", region: "us-east-1" },
+  linode: { label: "Akamai (Linode) Object Storage", endpoint: "https://us-east-1.linodeobjects.com", region: "us-east-1" },
+  b2: { label: "Backblaze B2", endpoint: "https://s3.us-west-004.backblazeb2.com", region: "us-west-004" },
+  r2: { label: "Cloudflare R2", endpoint: "https://ACCOUNT_ID.r2.cloudflarestorage.com", region: "auto" },
+  other: { label: "Other (MinIO, Ceph, …)", endpoint: "", region: "us-east-1" },
+};
+
+export const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+export function destinationById(id) {
+  return store.backups?.destinations.find(item => item.id === id);
+}
+
+export function where(destination) {
+  if (!destination) return "a removed destination";
+  const port = (standard) => (destination.port && destination.port !== standard ? `:${destination.port}` : "");
+  switch (destination.kind) {
+    case "local": return destination.path;
+    case "sftp": return `${destination.user}@${destination.host}${port(22)}:${destination.path || "~"}`;
+    case "ftp": return `${destination.tls ? "ftps" : "ftp"}://${destination.user}@${destination.host}${port(21)}/${destination.path}`;
+    default: return `${destination.bucket}/${destination.prefix || ""} at ${destination.endpoint.replace(/^https?:\/\//, "")}`;
+  }
+}
+
+function when(text) {
+  return text ? new Date(text).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "—";
+}
+
+export function scheduleWhen(schedule) {
+  const day = schedule.frequency === "weekly" ? `${WEEKDAYS[schedule.weekday]}s` : "Daily";
+  return `${day} at ${schedule.time}`;
+}
+
+function vmNames(uuids) {
+  const byUuid = new Map((store.vms?.vms || []).map(vm => [vm.uuid, vm.name]));
+  return uuids.map(uuid => byUuid.get(uuid) || `${uuid.slice(0, 8)} (removed)`);
+}
+
+function jobState(job) {
+  if (job.state === "running") {
+    const amount = job.done ? `${formatBytes(job.done)}${job.kind === "backup" ? " sent" : " received"}` : "";
+    return `<span class="badge neutral">Running</span> ${esc(job.phase)}${amount ? ` · ${esc(amount)}` : ""}`;
+  }
+  if (job.state === "queued") return '<span class="badge neutral">Waiting</span>';
+  if (job.state === "done") return `<span class="badge ok">Done</span>${job.size ? ` ${esc(formatBytes(job.size))}` : ""}`;
+  if (job.state === "cancelled") return '<span class="badge warning">Cancelled</span>';
+  return `<span class="badge error">Failed</span> <small>${esc(job.error || "")}</small>`;
+}
+
+export function runningBackups() {
+  return (store.backups?.jobs || []).filter(job => ["queued", "running"].includes(job.state));
+}
+
+function toolsNotice(tools) {
+  const lines = [];
+  if (!tools.openssl) lines.push("<strong>openssl</strong> isn't installed, and backups are encrypted with it: <code>sudo apt install openssl</code>.");
+  if (!tools.qemuImg) lines.push("<strong>qemu-img</strong> isn't installed, so shut-off VMs can't be backed up: <code>sudo apt install qemu-utils</code>.");
+  if (!tools.zstd) lines.push("<strong>zstd</strong> isn't installed, so backups aren't compressed: <code>sudo apt install zstd</code>.");
+  if (!tools.ssh) lines.push("<strong>ssh</strong> isn't installed, which SFTP destinations need: <code>sudo apt install openssh-client</code>.");
+  return lines.length ? `<div class="callout warning"><p>${lines.join("<br>")}</p></div>` : "";
+}
+
+function passphrasePanel(state) {
+  if (!state.passphraseSet) {
+    return `<div class="callout warning backup-passphrase"><p><strong>Set a passphrase to start.</strong> Every backup is
+      encrypted with it before it leaves this host, so backups are safe on any storage. Restoring needs it, on this host or
+      a new one. <strong>Keep a copy somewhere other than this host</strong>, such as a password manager: if it's lost, so
+      are the backups.</p>
+      <div class="heading-actions">${button("Set passphrase", "backup-passphrase", {}, "primary small")}</div></div>`;
+  }
+  return "";
+}
+
+function jobsPanel(state) {
+  const jobs = state.jobs.filter(job => ["queued", "running"].includes(job.state) || job.finished);
+  if (!jobs.length) return "";
+  const rows = jobs.slice(0, 8).map(job => `<tr>
+      <td><strong>${esc(job.kind === "restore" ? `Restore ${job.vm}` : job.vm)}</strong>${job.name ? `<br><small class="muted">${esc(job.name)}</small>` : ""}</td>
+      <td>${esc(job.destination)}</td>
+      <td>${jobState(job)}${job.notes?.length ? `<br><small class="muted">${esc(job.notes.join(" "))}</small>` : ""}</td>
+      <td class="row-actions">${["queued", "running"].includes(job.state)
+        ? `<button class="text-button remove" type="button" data-action="backup-cancel" data-job="${esc(job.id)}">Cancel</button>` : ""}</td>
+    </tr>`).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Now</h2>
+      <p>Backups and restores run one at a time, in the order they were asked for.</p></div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">VM</th><th scope="col">Destination</th><th scope="col">State</th>
+      <th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+}
+
+function destinationsPanel(state) {
+  const rows = state.destinations.map(item => `<tr>
+      <td><a href="#backups/${esc(item.id)}"><strong>${esc(item.name)}</strong></a></td>
+      <td>${esc(DESTINATION_KINDS[item.kind])}<br><small class="muted"><code>${esc(where(item))}</code></small></td>
+      <td class="row-actions"><a class="text-button" href="#backups/${esc(item.id)}">Backups</a>
+        <button class="text-button" type="button" data-action="backup-destination-test" data-id="${esc(item.id)}">Test</button>
+        <button class="text-button" type="button" data-action="backup-destination" data-id="${esc(item.id)}">Edit</button>
+        <button class="text-button remove" type="button" data-action="backup-destination-remove" data-id="${esc(item.id)}">Remove</button></td>
+    </tr>`).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Destinations</h2>
+      <p>Where backups go. Each backup is one encrypted file, with a small index beside it.</p></div>
+      <div class="heading-actions">${button("Add destination", "backup-destination", {}, "small")}</div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Name</th><th scope="col">Where</th>
+      <th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="3">No destinations yet. Add one: another disk, a NAS, an SFTP or FTP server, or S3-compatible storage.</td></tr>'}</tbody></table></div></section>`;
+}
+
+function schedulesPanel(state) {
+  const rows = state.schedules.map(item => `<tr>
+      <td><strong>${esc(item.name)}</strong><br><small class="muted">${item.all ? "All VMs" : esc(vmNames(item.vms).join(", "))}</small></td>
+      <td>${esc(scheduleWhen(item))}<br><small class="muted">Next ${esc(when(item.nextRun))}</small></td>
+      <td>${esc(destinationById(item.destination)?.name || "—")}</td>
+      <td>Last ${esc(item.keep)}</td>
+      <td class="row-actions"><button class="text-button" type="button" data-action="backup-schedule" data-id="${esc(item.id)}">Edit</button>
+        <button class="text-button remove" type="button" data-action="backup-schedule-remove" data-id="${esc(item.id)}">Remove</button></td>
+    </tr>`).join("");
+  const canAdd = state.passphraseSet && state.destinations.length;
+  return `<section class="panel"><div class="panel-head"><div><h2>Schedules</h2>
+      <p>Times are this host's. A backup the host was off for runs when it's back.</p></div>
+      <div class="heading-actions">${canAdd ? button("Add schedule", "backup-schedule", {}, "small") : ""}</div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Schedule</th><th scope="col">When</th><th scope="col">To</th>
+      <th scope="col">Keeps</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="5">${canAdd ? "No schedules yet." : "Set a passphrase and add a destination first."}</td></tr>`}</tbody></table></div></section>`;
+}
+
+function historyPanel(state) {
+  const rows = state.history.slice(0, 15).map(item => `<tr>
+      <td>${esc(when(item.finished || item.started))}</td>
+      <td>${esc(item.kind === "restore" ? `Restore ${item.vm}` : item.vm)}</td>
+      <td>${esc(item.destination)}</td>
+      <td>${jobState(item)}</td>
+    </tr>`).join("");
+  if (!rows) return "";
+  return `<section class="panel"><div class="panel-head"><div><h2>History</h2></div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">When</th><th scope="col">VM</th><th scope="col">Destination</th>
+      <th scope="col">Result</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+}
+
+function settingsPanel(state) {
+  return `<section class="panel"><div class="panel-head"><div><h2>Settings</h2>
+      <p>Disks are copied to the work directory first, then sent: it needs room for the largest VM's disks.
+        Work directory: <code>${esc(state.workDir)}</code>.</p></div>
+      <div class="heading-actions">${state.passphraseSet ? button("Change passphrase", "backup-passphrase", {}, "small") : ""}
+        ${button("Change work directory", "backup-workdir", {}, "small")}</div></div></section>`;
+}
+
+export function backupsPage(destinationId) {
+  const intro = "Full copies of your VMs, their disks and settings, encrypted on this host before they leave it.";
+  const state = store.backups;
+  if (!state) return `${heading("Backups", intro)}<p>Loading backups…</p>`;
+  if (destinationId) return destinationPage(state, destinationId);
+  const ready = state.passphraseSet && state.destinations.length;
+  return `${heading("Backups", intro, ready ? button("Back up now", "backup-run", {}, "primary") : "")}
+    ${toolsNotice(state.tools)}
+    ${passphrasePanel(state)}
+    ${jobsPanel(state)}
+    ${destinationsPanel(state)}
+    ${schedulesPanel(state)}
+    ${historyPanel(state)}
+    ${settingsPanel(state)}`;
+}
+
+function destinationPage(state, id) {
+  const back = '<a class="back-link" href="#backups"><span aria-hidden="true">←</span> Backups</a>';
+  const destination = destinationById(id);
+  if (!destination) return `${back}${heading("Destination not found", "It may have been removed.")}`;
+  const listing = store.backupList?.destination === id ? store.backupList : null;
+  const scheduleName = tag => state.schedules.find(item => item.id.startsWith(tag))?.name || "A removed schedule";
+  const rows = (listing?.backups || []).map(item => `<tr>
+      <td><strong>${esc(item.vm)}</strong></td>
+      <td>${esc(when(item.created))}</td>
+      <td>${item.schedule ? esc(scheduleName(item.schedule)) : "By hand"}</td>
+      <td>${item.complete ? "" : '<span class="badge warning">Unfinished</span>'}</td>
+      <td class="row-actions">${item.complete ? `<button class="text-button" type="button" data-action="backup-restore"
+        data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>` : ""}
+        <button class="text-button remove" type="button" data-action="backup-delete" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Delete</button></td>
+    </tr>`).join("");
+  const body = store.backupList?.error && store.backupList.destination === id
+    ? `<p class="muted-pad">${esc(store.backupList.error)}</p>`
+    : !listing ? '<p class="muted-pad">Reading the destination…</p>'
+      : `<div class="table-wrap"><table><thead><tr><th scope="col">VM</th><th scope="col">Made</th><th scope="col">By</th>
+          <th scope="col"><span class="sr-only">State</span></th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="5">No backups here yet.</td></tr>'}</tbody></table></div>`;
+  return `${back}${heading(esc(destination.name), `${esc(DESTINATION_KINDS[destination.kind])}: <code>${esc(where(destination))}</code>`,
+    button("Refresh", "backup-list", { id }, "small"))}
+    <section class="panel"><div class="panel-head"><div><h2>Backups here</h2>
+      <p>Restoring makes a new VM from a backup, shut off, with its disks in a storage pool you choose. Unfinished backups
+        stopped part-way and can't be restored.</p></div></div>${body}</section>`;
+}
+
+// ---------- dialogs' contents
+
+export function passphraseBody(field, set) {
+  return `${set ? field({ scope: "bp", name: "current", label: "Current passphrase", type: "password", wide: true,
+      autocomplete: "current-password" }) : ""}
+    ${field({ scope: "bp", name: "passphrase", label: set ? "New passphrase" : "Passphrase", type: "password", wide: true,
+      autocomplete: "new-password", maxlength: 1024, hint: "At least 12 characters. Several unrelated words are easy to remember and hard to guess." })}
+    ${field({ scope: "bp", name: "confirm", label: "Type it again", type: "password", wide: true, autocomplete: "new-password", maxlength: 1024 })}
+    <p class="wide dialog-note">This host keeps the passphrase, readable by root only, so scheduled backups can run.
+      ${set ? "Backups already made still need the old passphrase to restore." : ""}
+      <strong>Store a copy elsewhere:</strong> restoring on a new host needs it, and nobody can recover it.</p>`;
+}
+
+export function destinationBody(field, selectField, checkField, destination) {
+  const value = key => destination?.[key] ?? "";
+  const kind = destination?.kind || "local";
+  return `${selectField({ scope: "bd", name: "kind", label: "Kind", wide: true, value: kind,
+      options: Object.entries(DESTINATION_KINDS).filter(([key]) => !destination || key === kind) })}
+    ${field({ scope: "bd", name: "name", label: "Name", value: value("name"), wide: true, placeholder: "NAS, Offsite…", maxlength: 64 })}
+    <div class="wide field-group" data-kind="local">
+      ${field({ scope: "bd", name: "path", label: "Directory", value: destination?.kind === "local" ? value("path") : "",
+        placeholder: "/mnt/backups", wide: true, maxlength: 255,
+        hint: "Another disk, or a network share (NFS, SMB) mounted on this host, so backups survive this host's disk failing. Not a home directory." })}
+    </div>
+    <div class="wide field-group" data-kind="sftp ftp">
+      ${field({ scope: "bd", name: "host", label: "Server", value: value("host"), placeholder: "backup.example.com" })}
+      ${field({ scope: "bd", name: "port", label: "Port", type: "number", value: value("port"), optional: true,
+        placeholder: kind === "ftp" ? "21" : "22" })}
+      ${field({ scope: "bd", name: "user", label: "User", value: value("user"), maxlength: 128 })}
+      ${field({ scope: "bd", name: "remote", label: "Directory on the server", value: destination?.kind !== "local" ? value("path") : "",
+        optional: true, placeholder: "backups/kvm", hint: "Relative to the user's home, unless it starts with /. It must exist." })}
+    </div>
+    <div class="wide field-group" data-kind="sftp">
+      <div class="wide sftp-key" data-host-key>${destination?.hostKeys ? `<p class="dialog-note">Server key confirmed:
+        <code>${esc(destination.hostKeys[0].split(" ")[0])}</code>. Check again if the server was reinstalled.</p>` : ""}
+        ${button(destination?.hostKeys ? "Check the server's key again" : "Check the server's key", "backup-host-keys", {}, "small")}</div>
+      <p class="wide dialog-note">KVM Edge logs in with a key of its own, which it shows you once the destination is saved.
+        Add it to the user's <code>~/.ssh/authorized_keys</code> on the server.</p>
+    </div>
+    <div class="wide field-group" data-kind="ftp">
+      ${field({ scope: "bd", name: "password", label: "Password", type: "password", optional: Boolean(destination?.passwordSet),
+        placeholder: destination?.passwordSet ? "Unchanged" : "", autocomplete: "new-password", maxlength: 256 })}
+      ${checkField({ scope: "bd", name: "tls", label: "Use TLS (FTPS)", checked: destination ? destination.tls : true,
+        hint: "Without it, the password crosses the network readable. The backups are encrypted either way." })}
+      ${checkField({ scope: "bd", name: "verify", label: "Check the server's certificate", checked: destination ? destination.verify : true,
+        hint: "Turn off only for your own server with a self-signed certificate." })}
+    </div>
+    <div class="wide field-group" data-kind="s3">
+      ${destination ? "" : selectField({ scope: "bd", name: "provider", label: "Provider", wide: true, value: "aws",
+        options: Object.entries(S3_PROVIDERS).map(([key, item]) => [key, item.label]),
+        hint: "Fills in a typical endpoint and region: change them to your bucket's." })}
+      ${field({ scope: "bd", name: "endpoint", label: "Endpoint", value: value("endpoint") || S3_PROVIDERS.aws.endpoint, wide: true,
+        maxlength: 255, hint: "https://, or http:// for storage on your own network such as MinIO." })}
+      ${field({ scope: "bd", name: "region", label: "Region", value: value("region") || S3_PROVIDERS.aws.region, maxlength: 40 })}
+      ${field({ scope: "bd", name: "bucket", label: "Bucket", value: value("bucket"), maxlength: 63, placeholder: "my-kvm-backups" })}
+      ${field({ scope: "bd", name: "prefix", label: "Folder in the bucket", value: value("prefix"), optional: true, placeholder: "kvm-edge" })}
+      ${selectField({ scope: "bd", name: "addressing", label: "Addressing", value: value("addressing") || "auto",
+        options: [["auto", "Automatic"], ["path", "Path-style"], ["virtual", "Virtual-hosted"]],
+        hint: "Automatic uses virtual-hosted for Amazon, path-style for the rest." })}
+      ${field({ scope: "bd", name: "accessKey", label: "Access key ID", value: value("accessKey"), maxlength: 128 })}
+      ${field({ scope: "bd", name: "secretKey", label: "Secret access key", type: "password", optional: Boolean(destination?.secretKeySet),
+        placeholder: destination?.secretKeySet ? "Unchanged" : "", autocomplete: "new-password", maxlength: 256,
+        hint: "Use keys for this bucket only, allowed to list, read, write and delete objects." })}
+    </div>`;
+}
+
+export function showDestinationKind(root) {
+  const kind = root.querySelector('[name="kind"]').value;
+  for (const group of root.querySelectorAll("[data-kind]")) {
+    const shown = group.dataset.kind.split(" ").includes(kind);
+    group.hidden = !shown;
+  }
+}
+
+export function hostKeysBody(keys) {
+  return `<p class="wide">The server answered with ${keys.length > 1 ? "these keys" : "this key"}. Compare the fingerprint with
+      the one your provider shows, or with <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code> on the server.</p>
+    <ul class="wide key-list">${keys.map(key => `<li><code>${esc(key.type)}</code> <code>${esc(key.fingerprint)}</code></li>`).join("")}</ul>
+    <label class="wide check-inline"><input type="checkbox" name="trust"> <span>This is the server's key</span></label>`;
+}
+
+export function scheduleBody(field, selectField, checkField, schedule, vms) {
+  const chosen = new Set(schedule?.vms || []);
+  return `${field({ scope: "bs", name: "name", label: "Name", value: schedule?.name || "Nightly", wide: true, maxlength: 64 })}
+    ${selectField({ scope: "bs", name: "destination", label: "Back up to", wide: true, value: schedule?.destination,
+      options: store.backups.destinations.map(item => [item.id, item.name]) })}
+    ${checkField({ scope: "bs", name: "all", label: "All VMs, including ones added later", checked: schedule ? schedule.all : true })}
+    <fieldset class="wide vm-choices" data-vms><legend>VMs</legend>
+      ${vms.map(vm => `<label class="check-inline"><input type="checkbox" name="vm" value="${esc(vm.uuid)}"${chosen.has(vm.uuid) ? " checked" : ""}>
+        <span>${esc(vm.name)}</span></label>`).join("") || '<p class="muted">No VMs on this host.</p>'}</fieldset>
+    ${selectField({ scope: "bs", name: "frequency", label: "How often", value: schedule?.frequency || "daily",
+      options: [["daily", "Every day"], ["weekly", "Once a week"]] })}
+    ${selectField({ scope: "bs", name: "weekday", label: "On", value: String(schedule?.weekday ?? 6),
+      options: WEEKDAYS.map((day, index) => [String(index), day]) })}
+    ${field({ scope: "bs", name: "time", label: "At", type: "time", value: schedule?.time || "03:30",
+      hint: "This host's time." })}
+    ${field({ scope: "bs", name: "keep", label: "Keep the last", type: "number", value: schedule?.keep ?? 7, min: 1, max: 100,
+      hint: "Backups of each VM this schedule made. Older ones are deleted; ones made by hand are kept." })}`;
+}
+
+export function runBody(selectField, vms, chosen) {
+  return `${selectField({ scope: "br", name: "destination", label: "Back up to", wide: true,
+      value: store.backups.destinations[0]?.id, options: store.backups.destinations.map(item => [item.id, item.name]) })}
+    <fieldset class="wide vm-choices"><legend>VMs</legend>
+      ${vms.map(vm => `<label class="check-inline"><input type="checkbox" name="vm" value="${esc(vm.uuid)}"${chosen.includes(vm.uuid) ? " checked" : ""}>
+        <span>${esc(vm.name)}</span></label>`).join("")}</fieldset>
+    <p class="wide dialog-note">Running VMs keep running: libvirt copies their disks as they were when the backup starts,
+      with the guest's filesystems frozen for that moment when the QEMU guest agent answers. A shut-off VM can't be started
+      while its disks are copied.</p>`;
+}
+
+export function restoreBody(field, selectField, info, pools, name) {
+  const backup = info.backup;
+  const size = backup.disks.reduce((total, disk) => total + (disk.size || 0), 0);
+  return `<p class="wide">${esc(backup.vm.name)}, backed up ${esc(when(backup.created))} from ${esc(backup.host)}
+      (${esc(backup.consistency)}). Disks: ${backup.disks.map(disk => `<code>${esc(disk.target)}</code>`).join(", ")},
+      ${esc(formatBytes(size))} in all.</p>
+    ${field({ scope: "rs", name: "vmName", label: "Restore as", value: name, wide: true, maxlength: 64,
+      hint: "If the original VM still exists, the restored one gets a new UUID and new MAC addresses." })}
+    ${selectField({ scope: "rs", name: "pool", label: "Disks go into pool", wide: true, value: pools[0]?.name,
+      options: pools.map(pool => [pool.name, `${pool.name} · ${pool.path} · ${formatBytes(pool.available)} free`]) })}
+    ${info.passphraseMatches ? "" : field({ scope: "rs", name: "passphrase", label: "Passphrase it was made with", type: "password",
+      wide: true, autocomplete: "off", hint: "This backup was made with a different passphrase from the current one." })}`;
+}

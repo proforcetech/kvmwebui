@@ -228,9 +228,16 @@ Asked for on 2026-12-20, after Phase 5d: adopting VMs made before KVM Edge or wi
 
 Left out: LVM, iSCSI, and other pool kinds; checking NFS exports from the UI (`showmount`); renaming pools.
 
-### 8b: Backups (planned)
+### 8b: Backups (done)
 
-Full-VM backups: each VM's disks, taken consistently through a temporary external snapshot (or with the VM shut off), plus its definition, so it can be restored on another host. On demand and on a schedule (daily or weekly), keeping the last N per destination. Always encrypted on the host before leaving it (the host's `openssl`, with a passphrase the user keeps; a lost passphrase means lost backups). Destinations: SFTP and FTP(S), S3-compatible object storage (AWS S3, Wasabi, Linode, Backblaze B2, MinIO) signed with SigV4 from the standard library, and a local or mounted network directory. Restore creates the VM again from a chosen backup.
+- `kvmedge/backups.py`: settings in the agent's state (`backups.json`, root only), a worker that runs jobs one at a time, and a scheduler thread. Running VMs are copied with a push-mode `backup-begin` into a work directory, frozen with `domfsfreeze`/`domfsthaw` around the start when the guest agent answers; shut-off ones with `qemu-img convert`. The archive (tar: `manifest.json`, `domain.xml`, `disks/*.qcow2`, `nvram/`, `tpm/`) streams through `zstd` and `openssl enc` (AES-256-CBC, PBKDF2-SHA256 600,000 iterations, passphrase through a pipe) to the destination; an HMAC-SHA256 of the ciphertext under a separately derived key goes in the index, with a key check so a wrong passphrase is caught at once.
+- `kvmedge/destinations.py`: a directory, SFTP (a small SFTP v3 client over `ssh -s sftp`, pipelined, with the confirmed host key and a per-destination ed25519 key), FTP(S) through `ftplib`, and S3 (SigV4, multipart in parts sized to fit 10,000, path-style or virtual-hosted). All stream; uploads go to a part file and are renamed.
+- Retention by file name: a schedule deletes only its own oldest backups of each VM.
+- Restore unpacks only known members (no links, no paths outside the pool), checks the HMAC before defining, keeps the UUID and MACs only when the original is gone, and removes what it wrote on any failure.
+- UI: a Backups page, each destination's backups, and a panel on each VM's page.
+- Also: pools and backup directories in `/home` are refused, since the agent runs with `ProtectHome`.
+
+Left for later: incremental backups (libvirt checkpoints), restoring over an existing VM, email or webhook alerts when a scheduled backup fails, and bandwidth limits.
 
 ## Phase 9: Docker containers (planned)
 

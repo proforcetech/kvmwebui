@@ -1,0 +1,544 @@
+"""Backups: settings, schedules, making them, and restoring them, against a fake libvirt and real openssl."""
+
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from unittest import mock
+from xml.etree import ElementTree as ET
+
+from kvmedge import backups, destinations, volumes
+from kvmedge.backups import Backups, Job, most_recent, next_run, parse_backup_name
+from kvmedge.destinations import DestinationError, S3, Ftp
+from kvmedge.machines import Machines, VmError
+from kvmedge.volumes import Storage
+from tests.fakes import FakeLibvirt, domain_xml
+
+
+WEB = "11111111-2222-3333-4444-555555555555"
+PASSPHRASE = "correct horse battery staple"
+OPENSSL = shutil.which("openssl")
+ZSTD = shutil.which("zstd")
+
+
+@unittest.skipUnless(OPENSSL, "needs openssl")
+class BackupTests(unittest.TestCase):
+    def setUp(self):
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        self.root = Path(handle.name)
+        for name in ("images", "dest", "agent", "nvram", "swtpm"):
+            (self.root / name).mkdir()
+        # Temporary directories live in /tmp, which backups otherwise refuse.
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", tuple(t for t in volumes.SYSTEM_TREES if t != "/tmp"))
+            patch.start()
+            self.addCleanup(patch.stop)
+        for name, value in (("NVRAM_DIR", str(self.root / "nvram")), ("SWTPM_DIR", str(self.root / "swtpm")),
+                            ("POLL_SECONDS", 0), ("KDF_ITERATIONS", 1000)):
+            patch = mock.patch.object(backups, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(backups, "CIPHER", ["-aes-256-cbc", "-pbkdf2", "-iter", "1000", "-md", "sha256"])
+        patch.start()
+        self.addCleanup(patch.stop)
+        qemu_img = self.root / "qemu-img"
+        qemu_img.write_text(f"#!{sys.executable}\nimport shutil, sys\nshutil.copyfile(sys.argv[-2], sys.argv[-1])\n")
+        qemu_img.chmod(0o755)
+        self.libvirt = FakeLibvirt()
+        self.disk = self.root / "images" / "web.qcow2"
+        self.disk.write_bytes(os.urandom(300_000))
+        self.libvirt.add_volume(str(self.disk))
+        self.libvirt.pools["default"]["path"] = str(self.root / "images")
+        self.libvirt.add("web", WEB, disks=[("vda", str(self.disk), "disk", "qcow2"), ("sda", None, "cdrom", "raw")],
+                         interfaces=[("52:54:00:00:00:01", "kvm-edge")])
+        self.machines = Machines(self.libvirt.run, capacity=lambda: {"cpus": 8, "memoryMiB": 32768}, log=lambda _: None)
+        self.storage = Storage(self.libvirt.run, self.root / "uploads", log=lambda _: None)
+        self.tools = {"openssl": OPENSSL, "qemu-img": str(qemu_img), "zstd": None, "ssh": None,
+                      "ssh-keygen": shutil.which("ssh-keygen")}
+        self.backups = self.make()
+
+    def make(self):
+        return Backups(self.machines, self.storage, self.root / "agent", log=lambda _: None, tools=self.tools,
+                       start_threads=False)
+
+    def drain(self):
+        jobs = []
+        while self.backups.queue:
+            job = self.backups.queue.pop(0)
+            self.backups.execute(job)
+            jobs.append(job)
+        return jobs
+
+    def ready(self):
+        self.backups.set_passphrase(PASSPHRASE, "")
+        return self.backups.save_destination({"kind": "local", "name": "NAS", "path": str(self.root / "dest")})["id"]
+
+    # ---------- settings
+
+    def test_the_passphrase_is_long_and_changing_it_needs_the_old_one(self):
+        with self.assertRaisesRegex(VmError, "at least 12"):
+            self.backups.set_passphrase("short", "")
+        self.backups.set_passphrase(PASSPHRASE, "")
+        self.assertTrue(self.backups.state()["passphraseSet"])
+        with self.assertRaisesRegex(VmError, "current passphrase"):
+            self.backups.set_passphrase("another long passphrase", "wrong")
+        answer = self.backups.set_passphrase("another long passphrase", PASSPHRASE)
+        self.assertIn("old passphrase", answer["notes"][0])
+        self.assertNotIn(PASSPHRASE, json.dumps(self.backups.state()))
+        self.assertEqual(oct((self.root / "agent" / "backups.json").stat().st_mode & 0o777), "0o600")
+
+    def test_secrets_stay_in_the_agent(self):
+        saved = self.backups.save_destination({"kind": "ftp", "name": "Box", "host": "ftp.example.com", "user": "me",
+                                               "password": "hunter22", "path": "kvm"})
+        shown = saved["backups"]["destinations"][0]
+        self.assertTrue(shown["passwordSet"])
+        self.assertNotIn("hunter22", json.dumps(saved))
+        # Saving again without a password keeps the one stored.
+        self.backups.save_destination({"id": saved["id"], "kind": "ftp", "name": "Box 2", "host": "ftp.example.com",
+                                       "user": "me", "password": "", "path": "kvm"})
+        self.assertEqual(self.backups.data["destinations"][saved["id"]]["password"], "hunter22")
+        s3 = self.backups.save_destination({"kind": "s3", "name": "Wasabi", "endpoint": "s3.wasabisys.com",
+                                            "region": "us-east-1", "bucket": "my-backups", "accessKey": "AKIAEXAMPLE",
+                                            "secretKey": "s3cr3t-key-value"})
+        self.assertNotIn("s3cr3t", json.dumps(s3))
+        self.assertEqual(self.backups.data["destinations"][s3["id"]]["endpoint"], "https://s3.wasabisys.com")
+
+    def test_destinations_are_checked(self):
+        for entry, message in [({"kind": "local", "name": "x", "path": "/etc"}, "system or KVM Edge"),
+                               ({"kind": "local", "name": "x", "path": "/home/me/backups"}, "home directories"),
+                               ({"kind": "local", "name": "x", "path": str(self.root / "missing")}, "doesn't exist"),
+                               ({"kind": "local", "name": "", "path": str(self.root / "dest")}, "a name"),
+                               ({"kind": "s3", "name": "x", "endpoint": "http://s3.example.com", "bucket": "b-1",
+                                 "accessKey": "AKIAEXAMPLE", "secretKey": "longenough"}, "Use https://"),
+                               ({"kind": "s3", "name": "x", "endpoint": "https://s3.example.com", "bucket": "Bad_Bucket",
+                                 "accessKey": "AKIAEXAMPLE", "secretKey": "longenough"}, "bucket"),
+                               ({"kind": "sftp", "name": "x", "host": "backup.example.com", "user": "me"}, "server's key"),
+                               ({"kind": "ftp", "name": "x", "host": "-oProxy=evil", "user": "me", "password": "p"},
+                                "hostname or an IP"),
+                               ({"kind": "rsync", "name": "x"}, "Choose a directory")]:
+            with self.subTest(entry=entry), self.assertRaisesRegex(VmError, message):
+                self.backups.save_destination(entry)
+        # MinIO on the LAN may use plain http.
+        self.backups.save_destination({"kind": "s3", "name": "MinIO", "endpoint": "http://192.168.1.5:9000",
+                                       "bucket": "kvm", "accessKey": "minioadmin", "secretKey": "minioadmin"})
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+    def test_an_sftp_destination_gets_its_own_key_and_the_confirmed_host_key(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxP8Gq6l0K3T4ofaTPn6x9ZJ2c7dL2v9H0W5Hn7x1xY"
+        saved = self.backups.save_destination({"kind": "sftp", "name": "Box", "host": "u1.your-storagebox.de",
+                                               "port": 23, "user": "u1", "path": "kvm", "hostKeys": [key]})
+        shown = saved["backups"]["destinations"][0]
+        self.assertTrue(shown["publicKey"].startswith("ssh-ed25519 "))
+        keys = self.root / "agent" / "backup-keys"
+        self.assertEqual((keys / f"{saved['id']}.known").read_text(), f"[u1.your-storagebox.de]:23 {key}\n")
+        self.assertEqual(oct((keys / saved["id"]).stat().st_mode & 0o777), "0o600")
+        self.backups.remove_destination(saved["id"])
+        self.assertFalse((keys / saved["id"]).exists())
+
+    # ---------- schedules
+
+    def test_schedules_run_at_their_time_once(self):
+        destination = self.ready()
+        noon = datetime(2026, 12, 21, 12, 0).timestamp()  # A Monday.
+        self.backups.clock = lambda: noon
+        saved = self.backups.save_schedule({"name": "Nightly", "destination": destination, "all": True,
+                                            "frequency": "daily", "time": "03:30", "keep": 7})
+        self.assertEqual(self.backups.state()["schedules"][0]["nextRun"],
+                         backups.iso(datetime(2026, 12, 22, 3, 30).timestamp()))
+        self.backups.due()
+        self.assertEqual(self.backups.queue, [])  # 03:30 today was before the schedule existed.
+        self.backups.clock = lambda: datetime(2026, 12, 22, 3, 31).timestamp()
+        self.backups.due()
+        self.assertEqual([job.vm["name"] for job in self.backups.queue], ["web"])
+        self.assertEqual(self.backups.queue[0].extra["schedule"], saved["id"])
+        self.backups.due()
+        self.assertEqual(len(self.backups.queue), 1)  # Not queued twice.
+        # Off all night: the missed run happens once when the host is back.
+        self.backups.queue.clear()
+        self.backups.clock = lambda: datetime(2026, 12, 25, 9, 0).timestamp()
+        self.backups.due()
+        self.assertEqual(len(self.backups.queue), 1)
+
+    def test_weekly_times(self):
+        schedule = {"frequency": "weekly", "weekday": 6, "time": "02:00"}  # Sundays.
+        monday = datetime(2026, 12, 21, 12, 0).timestamp()
+        self.assertEqual(datetime.fromtimestamp(most_recent(schedule, monday)), datetime(2026, 12, 20, 2, 0))
+        self.assertEqual(datetime.fromtimestamp(next_run(schedule, monday)), datetime(2026, 12, 27, 2, 0))
+        sunday_early = datetime(2026, 12, 20, 1, 0).timestamp()
+        self.assertEqual(datetime.fromtimestamp(most_recent(schedule, sunday_early)), datetime(2026, 12, 13, 2, 0))
+
+    def test_schedules_are_checked(self):
+        destination = self.ready()
+        for entry, message in [({"frequency": "hourly"}, "daily or weekly"), ({"time": "25:00"}, "time of day"),
+                               ({"keep": 0}, "between 1 and"), ({"all": False, "vms": []}, "Choose the VMs"),
+                               ({"destination": "0" * 32}, "doesn't exist")]:
+            schedule = {"name": "x", "destination": destination, "all": True, "frequency": "daily", "time": "03:00",
+                        "keep": 3, **entry}
+            with self.subTest(entry=entry), self.assertRaisesRegex(VmError, message):
+                self.backups.save_schedule(schedule)
+        with self.assertRaisesRegex(VmError, "backs up to"):
+            self.backups.save_schedule({"name": "x", "destination": destination, "all": True, "frequency": "daily",
+                                        "time": "03:00", "keep": 3})
+            self.backups.remove_destination(destination)
+
+    # ---------- making and restoring
+
+    def backup(self, destination, uuid=WEB):
+        self.backups.run_now([uuid], destination)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error), ("done", None))
+        return job
+
+    def test_a_shut_off_vm_is_backed_up_encrypted_and_restored(self):
+        destination = self.ready()
+        job = self.backup(destination)
+        files = sorted(os.listdir(self.root / "dest"))
+        self.assertEqual(files, [job.name, job.name + ".json"])
+        self.assertEqual(parse_backup_name(job.name)["tag"], "manual")
+        data = (self.root / "dest" / job.name).read_bytes()
+        self.assertTrue(data.startswith(b"Salted__"))  # openssl's format: nothing readable.
+        self.assertNotIn(self.disk.read_bytes()[:64], data)
+        self.assertFalse(any((self.root / "agent" / "backup-work").iterdir()))  # The copies are gone.
+        listing = self.backups.list(destination)["backups"]
+        self.assertEqual([(item["vm"], item["complete"]) for item in listing], [("web", True)])
+        info = self.backups.info(destination, job.name)
+        self.assertTrue(info["passphraseMatches"])
+        self.assertEqual(info["backup"]["consistency"], "shut off")
+
+        self.backups.restore(destination, job.name, "web-copy", "default", "")
+        [restore] = self.drain()
+        self.assertEqual((restore.state, restore.error), ("done", None))
+        restored = self.root / "images" / "web-copy-vda.qcow2"
+        self.assertEqual(restored.read_bytes(), self.disk.read_bytes())
+        uuid, domain = next((u, d) for u, d in self.libvirt.domains.items() if d["name"] == "web-copy")
+        self.assertNotEqual(uuid, WEB)  # web still exists, so the copy is a new VM.
+        root = ET.fromstring(domain["xml"])
+        self.assertEqual(root.find("devices/disk/source").get("file"), str(restored))
+        self.assertNotEqual(root.find("devices/interface/mac").get("address"), "52:54:00:00:00:01")
+        self.assertIn("new UUID", " ".join(restore.notes))
+
+    def test_a_restore_after_losing_the_vm_keeps_its_identity(self):
+        destination = self.ready()
+        job = self.backup(destination)
+        del self.libvirt.domains[WEB]
+        self.backups.restore(destination, job.name, "web", "default", "")
+        [restore] = self.drain()
+        self.assertEqual(restore.state, "done", restore.error)
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        self.assertEqual(root.find("devices/interface/mac").get("address"), "52:54:00:00:00:01")
+
+    def test_a_running_vm_is_copied_by_libvirt_with_its_filesystems_frozen(self):
+        destination = self.ready()
+        self.libvirt.domains[WEB].update(state="running", agent=True)
+        job = self.backup(destination)
+        self.assertIn(["domfsthaw", WEB], self.libvirt.commands)
+        self.assertEqual(self.backups.info(destination, job.name)["backup"]["consistency"], "filesystems frozen")
+        backup_xml = next(words for words in self.libvirt.commands if words[0] == "backup-begin")
+        self.assertEqual(backup_xml[1], WEB)
+        self.libvirt.domains[WEB]["agent"] = False
+        job = self.backup(destination)
+        self.assertEqual(self.backups.info(destination, job.name)["backup"]["consistency"], "crash-consistent")
+
+    def test_a_restore_needs_the_passphrase_the_backup_was_made_with(self):
+        destination = self.ready()
+        job = self.backup(destination)
+        self.backups.set_passphrase("a brand new passphrase", PASSPHRASE)
+        self.assertFalse(self.backups.info(destination, job.name)["passphraseMatches"])
+        with self.assertRaisesRegex(VmError, "isn't the passphrase"):
+            self.backups.restore(destination, job.name, "web-copy", "default", "")
+        self.backups.restore(destination, job.name, "web-copy", "default", PASSPHRASE)
+        [restore] = self.drain()
+        self.assertEqual(restore.state, "done", restore.error)
+
+    def test_a_damaged_backup_restores_nothing(self):
+        destination = self.ready()
+        job = self.backup(destination)
+        path = self.root / "dest" / job.name
+        data = bytearray(path.read_bytes())
+        data[-40] ^= 1  # One bit in the last blocks: openssl may still decrypt it.
+        path.write_bytes(bytes(data))
+        self.backups.restore(destination, job.name, "web-copy", "default", "")
+        [restore] = self.drain()
+        self.assertEqual(restore.state, "failed")
+        self.assertRegex(restore.error, "damaged or altered|Couldn't decrypt")
+        self.assertFalse((self.root / "images" / "web-copy-vda.qcow2").exists())
+        self.assertFalse(any(d["name"] == "web-copy" for d in self.libvirt.domains.values()))
+
+    def test_an_archive_with_unexpected_files_is_refused(self):
+        destination = self.ready()
+        job = self.backup(destination)
+        index = json.loads((self.root / "dest" / (job.name + ".json")).read_text())
+        # A correctly encrypted and signed archive that tries to write outside the pool.
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            for name, data in (("domain.xml", b"<domain/>"), ("../../etc/cron.d/evil", b"x")):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        self.resign(destination, job.name, index, archive.getvalue())
+        self.backups.restore(destination, job.name, "web-copy", "default", "")
+        [restore] = self.drain()
+        self.assertEqual(restore.state, "failed")
+        self.assertIn("doesn't restore", restore.error)
+
+    def resign(self, destination, name, index, plaintext):
+        import subprocess
+        encrypted = subprocess.run([OPENSSL, "enc", "-e", *backups.CIPHER, "-salt", "-pass", f"pass:{PASSPHRASE}"],
+                                   input=plaintext, capture_output=True, check=True).stdout
+        (self.root / "dest" / name).write_bytes(encrypted)
+        key = backups.derive(PASSPHRASE, bytes.fromhex(index["salt"]))
+        import hashlib
+        import hmac
+        index["hmac"] = hmac.new(key, encrypted, hashlib.sha256).hexdigest()
+        index["compression"] = None
+        (self.root / "dest" / (name + ".json")).write_text(json.dumps(index))
+
+    def test_schedules_keep_their_last_backups_and_leave_manual_ones(self):
+        destination = self.ready()
+        manual = self.backup(destination)
+        clock = iter(datetime(2026, 12, 22, 3, minute).timestamp() for minute in range(0, 60))
+        self.backups.clock = lambda: next(clock)
+        schedule = self.backups.save_schedule({"name": "Nightly", "destination": destination, "all": False,
+                                               "vms": [WEB], "frequency": "daily", "time": "03:00", "keep": 2})["id"]
+        made = []
+        for _ in range(3):
+            job = Job("backup", self.machines.find(WEB), self.backups.destination(destination), schedule=schedule, keep=2)
+            self.backups.enqueue(job, lambda job: self.backups.backup(job))
+            made += self.drain()
+        names = sorted(name for name in os.listdir(self.root / "dest") if name.endswith(".kvmbackup"))
+        self.assertEqual(names, sorted([manual.name, made[1].name, made[2].name]))
+        self.assertIn("Deleted the older backup", " ".join(made[2].notes))
+        self.assertEqual(len(self.backups.state()["history"]), 4)
+
+    def test_backups_need_room_in_the_work_directory(self):
+        destination = self.ready()
+        with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=1000)):
+            self.backups.run_now([WEB], destination)
+            [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("larger disk", job.error)
+
+    @unittest.skipUnless(ZSTD, "needs zstd")
+    def test_compressed_with_zstd_when_the_host_has_it(self):
+        self.tools["zstd"] = ZSTD
+        self.disk.write_bytes(bytes(2_000_000))
+        destination = self.ready()
+        job = self.backup(destination)
+        self.assertLess((self.root / "dest" / job.name).stat().st_size, 100_000)
+        self.backups.restore(destination, job.name, "web-copy", "default", "")
+        [restore] = self.drain()
+        self.assertEqual(restore.state, "done", restore.error)
+        self.assertEqual((self.root / "images" / "web-copy-vda.qcow2").read_bytes(), bytes(2_000_000))
+
+
+class ApiTests(unittest.TestCase):
+    """The UI passes backup requests to the agent, and secrets never come back."""
+
+    def setUp(self):
+        import grp
+        import app
+        from kvmedge import storage as storage_reader, vms
+        from kvmedge.agent import Agent, AgentServer
+        from kvmedge.applier import Applier
+        from tests.fakes import FakeHost
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        root = Path(handle.name)
+        self.libvirt = FakeLibvirt()
+        machines = Machines(self.libvirt.run, log=lambda _: None)
+        self.agent = Agent(Applier(FakeHost(), "/nft", "/caddy"), root / "ui", root / "agent" / "agent.json", 60,
+                           machines=machines, storage=Storage(self.libvirt.run, root / "ui" / "uploads", log=lambda _: None))
+        self.agent.backups.log = lambda _: None
+        agent_server = AgentServer(root / "agent.sock", self.agent, grp.getgrgid(os.getgid()).gr_name)
+        threading.Thread(target=agent_server.serve_forever, daemon=True).start()
+        self.server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        app.setup(self.server, root / "ui", root / "agent.sock")
+        self.server.vms = vms.Reader(self.libvirt.read)
+        self.server.storage = storage_reader.Reader(self.server.vms, self.libvirt.read)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        quiet = mock.patch.object(app.Handler, "log_message")
+        quiet.start()
+        for close in (quiet.stop, self.agent.stop, agent_server.shutdown, agent_server.server_close,
+                      self.server.shutdown, self.server.server_close):
+            self.addCleanup(close)
+
+    def call(self, method, path, body=None):
+        from http.client import HTTPConnection
+        port = self.server.server_port
+        connection = HTTPConnection("127.0.0.1", port, timeout=10)
+        headers = {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}
+        connection.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
+        response = connection.getresponse()
+        answer = response.read().decode()
+        connection.close()
+        return response.status, answer
+
+    def test_settings_go_through_the_agent_without_their_secrets(self):
+        status, answer = self.call("GET", "/api/backups")
+        self.assertEqual(status, 200, answer)
+        self.assertFalse(json.loads(answer)["backups"]["passphraseSet"])
+        status, answer = self.call("POST", "/api/backups/passphrase", {"passphrase": PASSPHRASE})
+        self.assertEqual(status, 200, answer)
+        self.assertNotIn(PASSPHRASE, answer)
+        status, answer = self.call("POST", "/api/backups/destinations", {"destination": {
+            "kind": "s3", "name": "B2", "endpoint": "https://s3.us-west-004.backblazeb2.com", "region": "us-west-004",
+            "bucket": "kvm-backups", "accessKey": "004keyid", "secretKey": "K004-very-secret"}})
+        self.assertEqual(status, 200, answer)
+        self.assertNotIn("K004-very-secret", answer)
+        self.assertTrue(json.loads(answer)["backups"]["destinations"][0]["secretKeySet"])
+        status, answer = self.call("POST", "/api/backups/destinations", {"destination": {"kind": "local", "name": "x",
+                                                                                        "path": "/etc"}})
+        self.assertEqual(status, 409)
+        self.assertIn("system or KVM Edge", answer)
+        status, answer = self.call("POST", "/api/backups/run", {"uuids": [WEB], "destination": "0" * 32})
+        self.assertEqual(status, 409)
+        self.assertIn("doesn't exist", answer)
+        self.assertEqual(self.call("POST", "/api/backups/run", {"uuids": [WEB], "extra": 1})[0], 422)
+
+
+class FakeS3(BaseHTTPRequestHandler):
+    """Just enough of S3 for KVM Edge, checking each request's signature."""
+
+    objects, uploads = {}, {}
+
+    def log_message(self, *_):
+        pass
+
+    def check(self, body):
+        url = f"http://{self.headers['Host']}{self.path}"
+        signed = self.headers["Authorization"].split("SignedHeaders=")[1].split(",")[0].split(";")
+        headers = {key: value for key, value in self.headers.items()
+                   if key.lower() in signed and key.lower() not in ("host", "x-amz-date", "x-amz-content-sha256")}
+        when = datetime.strptime(self.headers["x-amz-date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=__import__("datetime").timezone.utc)
+        expected = destinations.signature_v4(self.command, url, headers, self.headers["x-amz-content-sha256"],
+                                             "AKIAEXAMPLE", "secret-key-123", "us-east-1", when)
+        if expected["Authorization"] != self.headers["Authorization"]:
+            self.reply(403, b"<Error><Code>SignatureDoesNotMatch</Code><Message>no</Message></Error>")
+            return False
+        import hashlib
+        if body and hashlib.sha256(body).hexdigest() != self.headers["x-amz-content-sha256"]:
+            self.reply(400, b"<Error><Code>BadDigest</Code><Message>digest</Message></Error>")
+            return False
+        return True
+
+    def reply(self, code, body=b"", headers=None):
+        self.send_response(code)
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def parts(self):
+        from urllib.parse import parse_qs, urlsplit
+        url = urlsplit(self.path)
+        return url.path.split("/", 2)[2] if url.path.count("/") >= 2 else "", parse_qs(url.query, keep_blank_values=True)
+
+    def do_PUT(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if not self.check(body):
+            return
+        key, query = self.parts()
+        if "partNumber" in query:
+            self.uploads[query["uploadId"][0]][int(query["partNumber"][0])] = body
+            self.reply(200, headers={"ETag": f'"etag-{query["partNumber"][0]}"'})
+        else:
+            self.objects[key] = body
+            self.reply(200)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if not self.check(body):
+            return
+        key, query = self.parts()
+        if "uploads" in query:
+            self.uploads["u1"] = {}
+            self.reply(200, b"<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>")
+        else:
+            parts = self.uploads.pop(query["uploadId"][0])
+            self.objects[key] = b"".join(parts[number] for number in sorted(parts))
+            self.reply(200, b"<CompleteMultipartUploadResult/>")
+
+    def do_GET(self):
+        if not self.check(b""):
+            return
+        key, query = self.parts()
+        if "list-type" in query:
+            prefix = query.get("prefix", [""])[0]
+            items = "".join(f"<Contents><Key>{name}</Key></Contents>" for name in sorted(self.objects) if name.startswith(prefix))
+            self.reply(200, f"<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>".encode())
+        elif key in self.objects:
+            self.reply(200, self.objects[key])
+        else:
+            self.reply(404, b"<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>")
+
+    def do_DELETE(self):
+        if not self.check(b""):
+            return
+        key, query = self.parts()
+        self.objects.pop(key, None)
+        self.reply(204)
+
+
+class S3Tests(unittest.TestCase):
+    def setUp(self):
+        FakeS3.objects, FakeS3.uploads = {}, {}
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeS3)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+        self.s3 = S3(f"http://127.0.0.1:{self.server.server_port}", "us-east-1", "bucket", "kvm-edge", "AKIAEXAMPLE",
+                     "secret-key-123")
+
+    def test_large_files_go_up_in_parts(self):
+        data = os.urandom(5 * 1024 * 1024 + 17)
+        with mock.patch.object(destinations, "MIN_PART", 1024 * 1024):
+            self.s3.put("web.kvmbackup", io.BytesIO(data))
+        self.assertEqual(FakeS3.objects["kvm-edge/web.kvmbackup"], data)
+        self.s3.put_bytes("web.kvmbackup.json", b"{}")
+        self.assertEqual(self.s3.list(), ["web.kvmbackup", "web.kvmbackup.json"])
+        stream = self.s3.get("web.kvmbackup")
+        self.assertEqual(destinations.read_full(stream, 10 * 1024 * 1024), data)
+        self.s3.delete("web.kvmbackup")
+        self.assertEqual(self.s3.list(), ["web.kvmbackup.json"])
+
+    def test_storage_errors_are_explained(self):
+        wrong = S3(f"http://127.0.0.1:{self.server.server_port}", "us-east-1", "bucket", "", "AKIAEXAMPLE", "wrong-key-123")
+        with self.assertRaisesRegex(DestinationError, "secret key is wrong"):
+            wrong.list()
+        with self.assertRaisesRegex(DestinationError, "missing"):
+            self.s3.get("nothing.kvmbackup")
+
+    def test_aws_uses_virtual_hosted_addresses(self):
+        aws = S3("https://s3.eu-central-1.amazonaws.com", "eu-central-1", "my-bucket", "", "AKIAEXAMPLE", "secret-key-123")
+        self.assertEqual(aws.url("a.kvmbackup"), "https://my-bucket.s3.eu-central-1.amazonaws.com/a.kvmbackup")
+        self.assertEqual(self.s3.url("kvm-edge/a"), f"http://127.0.0.1:{self.server.server_port}/bucket/kvm-edge/a")
+
+
+class FtpTests(unittest.TestCase):
+    def test_uploads_go_to_a_part_file_then_are_renamed(self):
+        files = {}
+        fake = mock.Mock()
+        fake.storbinary.side_effect = lambda command, stream, blocksize: files.__setitem__(
+            command.split(" ", 1)[1], destinations.read_full(stream, 10 ** 7))
+        fake.rename.side_effect = lambda old, new: files.__setitem__(new, files.pop(old))
+        fake.delete.side_effect = lambda name: files.pop(name) if name in files else (_ for _ in ()).throw(
+            __import__("ftplib").error_perm("550 no"))
+        fake.nlst.side_effect = lambda: sorted(files)
+        ftp = Ftp("ftp.example.com", None, "me", "pw", "kvm", factory=lambda: fake)
+        ftp.put("web.kvmbackup", io.BytesIO(b"data"))
+        self.assertEqual(files, {"web.kvmbackup": b"data"})
+        fake.cwd.assert_called_with("kvm")
+        self.assertEqual(ftp.list(), ["web.kvmbackup"])
+
+
+if __name__ == "__main__":
+    unittest.main()

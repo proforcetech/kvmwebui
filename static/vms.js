@@ -310,6 +310,7 @@ export function vmPage(uuid) {
       ${disksPanel(vm)}
       ${interfacesPanel(vm)}
       ${snapshotsPanel(vm)}
+      ${backupsPanel(vm)}
       ${vm.persistent ? `<section class="panel danger-zone"><div class="panel-head"><div><h2>Delete this VM</h2>
         <p>${vm.state === "shut-off" || vm.state === "crashed" ? "Removes it from libvirt. You choose which of its disks go too."
           : "Shut it down first."}</p></div>
@@ -352,6 +353,24 @@ function snapshotsPanel(vm) {
     ${listing ? `<div class="table-wrap"><table><thead><tr><th scope="col">Snapshot</th><th scope="col">Taken</th>
       <th scope="col">State</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>${rows || '<tr><td colspan="4">No snapshots yet.</td></tr>'}</tbody></table></div>` : ""}</section>`;
+}
+
+function backupsPanel(vm) {
+  const state = store.backups;
+  const mine = (state?.history || []).filter(item => item.kind === "backup" && item.vmUuid === vm.uuid);
+  const running = (state?.jobs || []).find(job => job.vmUuid === vm.uuid && ["queued", "running"].includes(job.state));
+  const last = mine.find(item => item.state === "done");
+  const failed = mine[0]?.state === "failed" ? mine[0] : null;
+  const scheduled = (state?.schedules || []).filter(item => item.all || item.vms.includes(vm.uuid));
+  const text = !state ? "Loading…"
+    : running ? `${running.state === "queued" ? "Waiting to back up" : esc(running.phase)} to ${esc(running.destination)}.`
+      : `${last ? `Last backed up ${esc(new Date(last.finished).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }))}
+          to ${esc(last.destination)}.` : "Not backed up by KVM Edge yet."}
+        ${scheduled.length ? `Scheduled: ${scheduled.map(item => esc(item.name)).join(", ")}.` : "No schedule includes it."}`;
+  return `<section class="panel"><div class="panel-head"><div><h2>Backups</h2><p>${text}</p>
+      ${failed ? `<p class="error-text">The last backup failed: ${esc(failed.error)}</p>` : ""}</div>
+      <div class="heading-actions">${vm.persistent && !running ? button("Back up now", "backup-run", { uuid: vm.uuid }, "small") : ""}
+        <a class="text-button" href="#backups">All backups</a></div></div></section>`;
 }
 
 // ---------- dialogs' contents
