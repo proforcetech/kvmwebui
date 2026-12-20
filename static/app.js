@@ -17,7 +17,7 @@ import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, rest
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import {
-  downloadBody, isoVolumes, runningJobs, spareVolumes, storagePage, uploadBody, volumeBody,
+  downloadBody, isoVolumes, poolBody, poolByName, runningJobs, showPoolKind, spareVolumes, storagePage, uploadBody, volumeBody,
 } from "./storage.js";
 
 const $ = selector => document.querySelector(selector);
@@ -355,7 +355,7 @@ function storageDialog({ title, body, submitLabel = "Save", danger = false, send
         scheduleStorage();
         return true;
       } catch (error) {
-        failure(dialogError, error);
+        failure(dialogError, error, false);
         return false;
       }
     },
@@ -434,6 +434,39 @@ function volumeDialog(pool) {
   });
 }
 
+function poolDialog() {
+  storageDialog({
+    title: "Add a storage pool", body: poolBody(field, selectField), submitLabel: "Add pool",
+    send: () => {
+      if (requiredMissing(dialogFields)) {
+        failure(dialogError, { message: "Fill in the fields above." });
+        return Promise.resolve(null);
+      }
+      const netfs = value(dialogFields, "kind") === "netfs";
+      return sendStorage("/api/storage/pools", {
+        name: value(dialogFields, "name"), kind: netfs ? "netfs" : "dir",
+        path: value(dialogFields, netfs ? "mount" : "path"),
+        host: netfs ? value(dialogFields, "host") : "", export: netfs ? value(dialogFields, "export") : "",
+      });
+    },
+    done: answer => [`Added storage pool ${answer.pool}.`, ...answer.notes].join(" "),
+  });
+  active.context.pool = true;
+  showPoolKind(dialogFields);
+}
+
+function poolRemoveDialog(name) {
+  const pool = poolByName(name);
+  storageDialog({
+    title: `Remove pool ${name}?`, danger: true, submitLabel: "Remove pool",
+    body: `<p class="wide">libvirt stops using <strong>${esc(name)}</strong>${pool?.type === "netfs" ? " and unmounts the share" : ""}.
+      Its files stay${pool?.sourceHost ? ` on <code>${esc(pool.sourceHost)}</code>` : pool?.path ? ` in <code>${esc(pool.path)}</code>` : ""},
+      and you can add it again later.</p>`,
+    send: () => sendStorage("/api/storage/pools/remove", { name }),
+    done: answer => [`Removed pool ${name}.`, ...answer.notes].join(" "),
+  });
+}
+
 function volumeDeleteDialog(pool, name) {
   storageDialog({
     title: `Delete ${name}?`, danger: true, submitLabel: "Delete",
@@ -470,7 +503,7 @@ function hardwareDialog({ uuid, title, body, submitLabel = "Save", danger = fals
         }
         return true;
       } catch (error) {
-        failure(dialogError, error);
+        failure(dialogError, error, false);
         return false;
       }
     },
@@ -842,6 +875,7 @@ function nicDialog(uuid, mac = null) {
     request: () => [mac ? "nic-move" : "nic-add", mac ? { mac, network: value(dialogFields, "network") } : { network: value(dialogFields, "network") }],
     done: answer => {
       answer.network = value(dialogFields, "network");
+      if (mac && !guest) answer.mac = mac;
       return mac ? `Moved ${mac} to ${answer.network}.` : `Added interface ${answer.mac} on ${answer.network}.`;
     },
   });
@@ -1155,8 +1189,9 @@ async function save(config, message = "Saved.") {
   applySaved(saved, message);
 }
 
-function failure(box, error) {
-  box.innerHTML = `<p>${esc(error.message)}</p>${error.status === 409
+// A 409 from a config save means someone else saved first; from the agent, it's just a refusal.
+function failure(box, error, reload = true) {
+  box.innerHTML = `<p>${esc(error.message)}</p>${reload && error.status === 409
     ? '<button class="button" type="button" data-action="reload">Reload latest</button>' : ""}`;
   box.hidden = false;
 }
@@ -1914,12 +1949,9 @@ function vmDialog(id, networkId = null, prefill = null) {
     ${field({ scope: "vm", name: "ip6", label: "IPv6 address", value: ip6, optional: true, maxlength: 39,
       placeholder: suggestedIp6(network, ip, guestId) || "2001:db8:1:2::10",
       hint: "Reserved by hostname: the VM gets it when it asks for an address with its name, as most do. Leave empty for any free one." })}
-    <p class="wide dialog-note" data-vm-note>${text.note}</p>`;
-  openDialog({
-    title: guest ? `Edit ${guest.name}` : "Add a VM",
-    body,
-    context: { candidates, vm: { guestId, editing: Boolean(guest), suggested: guest ? null : ip, suggested6: guest ? null : ip6 } },
-    build: () => {
+    <p class="wide dialog-note" data-vm-note>${text.note}</p>
+    <div class="wide" data-vm-move></div>`;
+  const build = () => {
       const networkId = value(dialogFields, "networkId") || network.id;
       const entry = {
         id: guestId,
@@ -1930,10 +1962,76 @@ function vmDialog(id, networkId = null, prefill = null) {
         ip6: networkById(networkId)?.subnet6 ? value(dialogFields, "ip6").trim().toLowerCase() : "",
       };
       return { config: withEntries("guests", [entry], [guestId]), section: "guests", ids: [guestId], box: dialogError, entry };
+  };
+  openDialog({
+    title: guest ? `Edit ${guest.name}` : prefill ? `Bring ${prefill.name} onto KVM Edge` : "Add a VM",
+    body,
+    context: { candidates, vm: { guestId, editing: Boolean(guest), suggested: guest ? null : ip, suggested6: guest ? null : ip6, move: true, networkId: network.id } },
+    build,
+    submit: async () => {
+      active.validator.cancel();
+      const draft = build();
+      const move = vmMove(draft.entry.mac, networkById(draft.entry.networkId));
+      const moving = move?.possible && dialogFields.querySelector('[name="move"]')?.checked;
+      const saved = guest ? `Saved ${draft.entry.name}.` : `Added ${draft.entry.name}. Next, expose a service on it.`;
+      if (!await submitDraft(dialogFields, draft, saved)) return false;
+      if (moving) await moveAfterSave(move, draft.entry, saved);
+      return true;
     },
-    message: draft => guest ? `Saved ${draft.entry.name}.` : `Added ${draft.entry.name}. Next, expose a service on it.`,
   });
   slot(dialogFields, "ip6").hidden = !network.subnet6;
+  showVmMove();
+}
+
+// The libvirt interface with this MAC address, and its VM: where it's connected, and whether
+// KVM Edge can move it to the network (the VM must be defined, and the network on the host).
+function vmMove(mac, network) {
+  mac = normalizeMac(mac || "");
+  if (!network || !mac) return null;
+  const vm = (store.vms?.vms || []).find(item => item.interfaces.some(nic => nic.mac === mac));
+  const domain = vm || (store.host?.libvirt?.domains || []).find(item => item.interfaces.some(nic => nic.mac === mac));
+  if (!domain) return null;
+  const nic = domain.interfaces.find(item => item.mac === mac);
+  if (nic.network === network.name || (nic.bridge && nic.bridge === network.bridge)) return null;
+  const onHost = (store.host?.libvirt?.networks || []).some(item => item.name === network.name);
+  return {
+    name: domain.name, uuid: vm?.uuid || null, mac, network: network.name,
+    from: nic.network ? `network ${nic.network}` : nic.bridge ? `bridge ${nic.bridge}` : "no network",
+    possible: onHost && (!vm || vm.persistent),
+    reason: !onHost ? `Network ${network.name} isn't on the host yet. Apply your changes, then use Move on ${domain.name}'s page.`
+      : vm && !vm.persistent ? `${domain.name} is a temporary VM, so KVM Edge can't change its definition. Attach it to ${network.name} where it was created.` : "",
+  };
+}
+
+// Offers to connect the VM's interface to the chosen network, when it's somewhere else.
+function showVmMove() {
+  const state = active?.context?.vm;
+  const holder = dialogFields.querySelector("[data-vm-move]");
+  if (!state || !holder) return;
+  const move = vmMove(value(dialogFields, "mac"), networkById(value(dialogFields, "networkId") || state.networkId));
+  if (!move) {
+    holder.innerHTML = "";
+    return;
+  }
+  holder.innerHTML = move.possible
+    ? checkField({ scope: "vm", name: "move", checked: state.move,
+      label: `Also connect ${esc(move.name)}'s interface to ${esc(move.network)} now`,
+      hint: `It's on ${esc(move.from)}. KVM Edge moves it after saving, keeping its MAC address; a running VM switches
+        at once if libvirt allows, or when it next starts. The guest then needs a new DHCP lease, or a reboot.` })
+    : `<p class="dialog-note">${esc(move.name)}'s interface is on ${esc(move.from)}. ${esc(move.reason)}</p>`;
+}
+
+async function moveAfterSave(move, entry, saved) {
+  try {
+    if (!move.uuid) await refreshVms(true);
+    const uuid = move.uuid || (store.vms?.vms || []).find(vm => vm.name === move.name)?.uuid;
+    if (!uuid) throw new Error(`Couldn't find ${move.name} in libvirt.`);
+    const answer = await sendVm(uuid, "nic-move", { mac: entry.mac, network: move.network });
+    render();
+    setNotice([saved, `Connected ${move.name} to ${move.network}.`, ...(answer.notes || [])].join(" "));
+  } catch (error) {
+    setNotice(`${saved} But moving ${move.name} to ${move.network} didn't work: ${error.message} Use Move on its page to try again.`, true);
+  }
 }
 
 // Choosing another network in the VM dialog: new wording, and a new suggested
@@ -1959,6 +2057,7 @@ function vmNetworkChanged(networkId) {
     state.suggested6 = suggestedIp6(network, input.value.trim(), state.guestId);
     input6.value = state.suggested6;
   }
+  showVmMove();
   active.validator?.schedule("ip");
 }
 
@@ -2647,6 +2746,11 @@ const actions = {
   "vm-nic-add": ({ uuid }) => nicDialog(uuid),
   "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
   "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
+  "pool-add": () => poolDialog(),
+  "pool-remove": ({ name }) => poolRemoveDialog(name),
+  "pool-start": ({ name }) => sendStorage("/api/storage/pools/start", { name })
+    .then(() => { setNotice(`Started pool ${name}.`); render(); })
+    .catch(error => setNotice(error.message, true)),
   "pool-create": ({ name }) => sendStorage("/api/storage/pools", { name })
     .then(() => { setNotice(`Created storage pool ${name}.`); render(); })
     .catch(error => setNotice(error.message, true)),
@@ -2825,6 +2929,7 @@ function websiteOption(input) {
 }
 
 dialogFields.addEventListener("change", event => {
+  if (active?.context?.pool && event.target.name === "kind") showPoolKind(dialogFields);
   if (event.target.name === "source") {
     dialogFields.querySelector("[data-new]").hidden = event.target.value !== "new";
   }
@@ -2847,10 +2952,13 @@ dialogFields.addEventListener("change", event => {
       select.value = network.id;
       vmNetworkChanged(network.id);
     }
+    showVmMove();
     active.validator.schedule("name");
     active.validator.schedule("mac");
     return;
   }
+  if (active?.context?.vm && input.name === "mac") showVmMove();
+  if (active?.context?.vm && input.name === "move") active.context.vm.move = input.checked;
   active?.validator?.schedule(input.name);
 });
 

@@ -9,9 +9,19 @@ export function poolByName(name) {
   return store.storage?.pools.find(pool => pool.name === name);
 }
 
-// Pools files can be brought into: running directory pools.
+const FILE_POOLS = ["dir", "netfs"];
+
+// Pools files can be brought into: running directory pools, and NFS shares mounted as directories.
 export function directoryPools() {
-  return (store.storage?.pools || []).filter(pool => pool.active && pool.type === "dir");
+  return (store.storage?.pools || []).filter(pool => pool.active && FILE_POOLS.includes(pool.type));
+}
+
+function poolKind(pool) {
+  if (pool.type === "netfs") {
+    return `NFS share${pool.sourceHost ? ` <code>${esc(pool.sourceHost)}:${esc(pool.sourcePath || "/")}</code>` : ""}${pool.path
+      ? ` mounted at <code>${esc(pool.path)}</code>` : ""}`;
+  }
+  return `${pool.type === "dir" ? "Directory" : `${esc(pool.type)} pool`}${pool.path ? ` <code>${esc(pool.path)}</code>` : ""}`;
 }
 
 export function isoVolumes() {
@@ -66,13 +76,16 @@ function volumeRow(pool, volume) {
 }
 
 function poolPanel(pool) {
-  const directory = pool.active && pool.type === "dir";
-  const actions = pool.active ? `${directory ? `${button("Download", "storage-download", { pool: pool.name }, "small")}
+  const directory = pool.active && FILE_POOLS.includes(pool.type);
+  const used = pool.volumes.some(volume => volume.usedBy.length);
+  const actions = `${pool.active ? `${directory ? `${button("Download", "storage-download", { pool: pool.name }, "small")}
       ${button("Upload", "storage-upload", { pool: pool.name }, "small")}` : ""}
-      ${button("New volume", "volume-new", { pool: pool.name }, "small")}` : "";
+      ${button("New volume", "volume-new", { pool: pool.name }, "small")}`
+    : button("Start", "pool-start", { name: pool.name }, "small primary")}
+    ${used ? "" : `<button class="text-button remove" type="button" data-action="pool-remove" data-name="${esc(pool.name)}">Remove</button>`}`;
   return `<section class="panel pool">
     <div class="panel-head"><div><h2>${esc(pool.name)} ${pool.active ? "" : '<span class="badge warning">Stopped</span>'}</h2>
-      <p>${esc(pool.type)} pool${pool.path ? ` at <code>${esc(pool.path)}</code>` : ""}${pool.autostart ? "" : " · doesn't start with the host"}</p></div>
+      <p>${poolKind(pool)}${pool.autostart ? "" : " · doesn't start with the host"}</p></div>
       <div class="heading-actions">${actions}</div></div>
     ${pool.capacity ? `<div class="pool-space">${meter(pool.allocation, pool.capacity)}
       <small>${esc(formatBytes(pool.available))} free of ${esc(formatBytes(pool.capacity))}</small></div>` : ""}
@@ -80,7 +93,7 @@ function poolPanel(pool) {
       <th scope="col">Format</th><th scope="col">Used by</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>${pool.volumes.map(volume => volumeRow(pool, volume)).join("")
         || '<tr><td colspan="5" class="muted">No volumes yet.</td></tr>'}</tbody></table></div>`
-      : `<p class="muted-pad">Start it with <code>virsh pool-start ${esc(pool.name)}</code> to see its volumes.</p>`}
+      : `<p class="muted-pad">Start it to see its volumes.${pool.type === "netfs" ? " Starting mounts the share, so the NFS server must be reachable." : ""}</p>`}
   </section>`;
 }
 
@@ -107,7 +120,7 @@ export function storagePage() {
       Check that libvirt is installed and running.</p></section>`;
   }
   const jobs = store.storage.jobs || [];
-  return `${heading("Storage", intro)}
+  return `${heading("Storage", intro, button("Add pool", "pool-add", {}, "primary"))}
     ${missingPools()}
     ${jobs.length ? `<section class="panel jobs"><div class="panel-head"><div><h2>Downloads and uploads</h2></div></div>
       <ul class="job-list">${jobs.slice(0, 8).map(jobRow).join("")}</ul></section>` : ""}
@@ -115,6 +128,31 @@ export function storagePage() {
 }
 
 // ---------- dialogs' contents
+
+export function poolBody(field, selectField) {
+  return `${selectField({ scope: "pool", name: "kind", label: "Where", wide: true, value: "dir",
+      options: [["dir", "A directory on this host"], ["netfs", "An NFS share"]],
+      hint: "A directory can be on any disk mounted on this host. libvirt mounts NFS shares itself, and again when the host starts." })}
+    ${field({ scope: "pool", name: "name", label: "Pool name", placeholder: "vms", maxlength: 64,
+      hint: "Letters, numbers, dots, hyphens, underscores." })}
+    ${field({ scope: "pool", name: "path", label: "Directory", placeholder: "/srv/vms", wide: true, maxlength: 255,
+      hint: "An existing directory, whose disk images and ISOs show up as volumes, or a new one in an existing directory. Not a system directory, and not inside another pool." })}
+    ${field({ scope: "pool", name: "host", label: "NFS server", placeholder: "nas.lan or 192.168.1.20" })}
+    ${field({ scope: "pool", name: "export", label: "Share", placeholder: "/export/vms",
+      hint: "Its path on the server. <code>showmount -e SERVER</code> lists them." })}
+    ${field({ scope: "pool", name: "mount", label: "Mount it at", optional: true, wide: true, maxlength: 255,
+      placeholder: "/var/lib/libvirt/pools/NAME", hint: "An empty or new directory. The server must let this host read and write, as root (no_root_squash) or as libvirt's qemu user." })}
+    <p class="wide dialog-note">KVM Edge never deletes a pool's files: removing a pool only stops libvirt using it.</p>`;
+}
+
+export function showPoolKind(root) {
+  const netfs = root.querySelector('[name="kind"]').value === "netfs";
+  for (const name of ["host", "export", "mount"]) root.querySelector(`[data-field="${name}"]`).hidden = !netfs;
+  root.querySelector('[data-field="path"]').hidden = netfs;
+  for (const name of ["path", "host", "export"]) {
+    root.querySelector(`[name="${name}"]`).toggleAttribute("data-required", !root.querySelector(`[data-field="${name}"]`).hidden);
+  }
+}
 
 export function downloadBody(pool, field, selectField) {
   return `${selectField({ scope: "dl", name: "pool", label: "Into pool", wide: true, value: pool,
