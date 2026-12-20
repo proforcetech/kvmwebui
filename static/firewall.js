@@ -4,6 +4,9 @@ import { esc, store } from "./api.js";
 import { button, heading } from "./views.js";
 
 const PROTOCOLS = { tcp: "TCP", udp: "UDP", both: "TCP and UDP" };
+const VM_PROTOCOLS = { any: "All traffic", ...PROTOCOLS };
+const DIRECTIONS = { out: "Outgoing, from the VM", in: "Incoming, from outside" };
+const FILTERED = ["nat", "routed"];  // The networks whose traffic passes through KVM Edge's firewall.
 
 export function hostFirewallOn(config = store.saved.config) {
   return Boolean(config.firewall?.hostInput);
@@ -89,7 +92,17 @@ function counter(key) {
   return `<span data-counter="${esc(key)}">${esc(packets(key))}</span>`;
 }
 
-export function firewallPage() {
+function tabs(which) {
+  return `<nav class="console-tabs firewall-tabs" aria-label="Firewall">
+    <a href="#firewall"${which === "vms" ? "" : ' aria-selected="true"'}>This host</a>
+    <a href="#firewall/vms"${which === "vms" ? ' aria-selected="true"' : ""}>VM traffic</a></nav>`;
+}
+
+export function firewallPage(which = "") {
+  return which === "vms" ? vmTrafficPage() : hostPage();
+}
+
+function hostPage() {
   const config = store.saved.config;
   const on = hostFirewallOn(config);
   const add = button('<span aria-hidden="true">+</span> Add rule', "fw-rule", {}, "primary");
@@ -141,7 +154,7 @@ export function firewallPage() {
       <tbody>${serviceRows || `<tr><td colspan="5">${store.host ? "Nothing listens on an outside address." : "Loading…"}</td></tr>`}</tbody>
     </table></div></section>`;
   return `${heading("Firewall", "Choose which of this host's ports accept new connections from other machines.", add)}
-    <div class="firewall-page">${state}${rules}${servicesPanel}</div>
+    ${tabs("")}<div class="firewall-page">${state}${rules}${servicesPanel}</div>
     <p class="page-foot muted">Firewall changes are saved as revisions. When you apply one, you confirm within a minute that you can still reach
       KVM Edge, or the host goes back to how it was. Port forwards and websites for VMs don't need rules here.</p>`;
 }
@@ -167,4 +180,160 @@ export function turnOnBody(config) {
         KVM Edge won't save a firewall that cuts them off.</p>` : ""}</div>
     ${sshAllowed(config) ? "" : `<label class="check-row wide"><input type="checkbox" name="addSsh" checked>
       <span>Add a rule allowing SSH (TCP ${esc(ports[0])}) from anywhere. You can narrow it to your addresses afterwards.</span></label>`}`;
+}
+
+// ---------- VM traffic
+
+const networkById = (config, id) => config.networks.find(network => network.id === id);
+const guestById = (config, id) => config.guests.find(guest => guest.id === id);
+
+export function trafficText(protocol, ports) {
+  return protocol === "any" ? "All traffic" : `${PROTOCOLS[protocol] || protocol} ${ports}`;
+}
+
+// Why a VM traffic rule does nothing in this configuration, or "" when it's in effect (kvmedge/firewall.py).
+export function idleReason(rule, config = store.saved.config) {
+  if ("guestId" in rule) {
+    const guest = guestById(config, rule.guestId);
+    const network = guest && networkById(config, guest.networkId);
+    if (!network || !FILTERED.includes(network.type)) return "Only VMs on NAT and routed networks pass through KVM Edge's firewall.";
+    if (rule.direction === "in") {
+      if (network.type !== "routed") return "VMs on a NAT network are reached through port forwards instead.";
+      if (network.inbound === "open") return `Network ${network.name} lets every incoming connection in.`;
+    } else if (!config.firewall.restrictOutbound.includes(guest.id)) {
+      return `${guest.name} can connect anywhere: its outgoing traffic isn't restricted.`;
+    }
+    return "";
+  }
+  const both = [rule.fromNetworkId, rule.toNetworkId].map(id => networkById(config, id));
+  return both.every(network => network && FILTERED.includes(network.type)) ? ""
+    : "Only NAT and routed networks pass through KVM Edge's firewall.";
+}
+
+export function restricted(guestId, config = store.saved.config) {
+  return config.firewall.restrictOutbound.includes(guestId);
+}
+
+function incomingText(config, guest, network) {
+  const count = config.vmRules.filter(rule => rule.guestId === guest.id && rule.direction === "in").length;
+  if (network.type !== "routed") return "Port forwards and websites";
+  if (network.inbound === "open") return "Open to everyone";
+  return count ? `Port forwards, websites, and ${count} rule${count > 1 ? "s" : ""}` : "Port forwards and websites";
+}
+
+function outgoingBadge(config, guest) {
+  if (!restricted(guest.id, config)) return '<span class="badge neutral">Anywhere</span>';
+  const count = config.vmRules.filter(rule => rule.guestId === guest.id && rule.direction === "out").length;
+  return count ? `<span class="badge warning">Only ${count} rule${count > 1 ? "s" : ""}</span>`
+    : '<span class="badge bad">Blocked</span>';
+}
+
+function vmTrafficPage() {
+  const config = store.saved.config;
+  const filtered = config.networks.filter(network => FILTERED.includes(network.type));
+  const members = config.guests.filter(guest => filtered.some(network => network.id === guest.networkId));
+  const add = members.length ? button('<span aria-hidden="true">+</span> Add rule', "fw-vm-rule", {}, "primary") : "";
+  const intro = "Choose what VMs on NAT and routed networks can connect to, and what can connect to them.";
+  const several = config.networks.length > 1;
+  const others = config.guests.length - members.length;
+  const elsewhere = others ? `<p class="page-foot muted">${others === 1 ? "One VM is" : `${others} VMs are`} on isolated or
+    bridged networks, whose traffic doesn't pass through KVM Edge's firewall: isolated networks reach nothing outside,
+    and bridged VMs are on the LAN like any other machine.</p>` : "";
+  if (!members.length) {
+    return `${heading("Firewall", intro)}${tabs("vms")}<section class="panel"><div class="empty">
+      <span class="empty-icon" aria-hidden="true">▣</span><strong>No VMs on NAT or routed networks</strong>
+      <p>Rules for VM traffic apply to VMs on NAT and routed networks, whose traffic passes through this host.</p></div></section>${elsewhere}`;
+  }
+  const vmRows = members.map(guest => {
+    const network = networkById(config, guest.networkId);
+    const limited = restricted(guest.id, config);
+    return `<tr><td><strong>${esc(guest.name)}</strong> <span class="muted">${esc(guest.ip)}</span></td>
+      ${several ? `<td data-label="Network">${esc(network.name)}</td>` : ""}
+      <td data-label="Incoming">${esc(incomingText(config, guest, network))}</td>
+      <td data-label="Outgoing">${outgoingBadge(config, guest)}</td>
+      <td class="row-actions">
+        <button class="text-button" type="button" data-action="fw-restrict" data-id="${esc(guest.id)}" data-on="${limited ? "false" : "true"}">${limited ? "Allow all outgoing" : "Restrict outgoing"}</button>
+        <button class="text-button" type="button" data-action="fw-vm-rule" data-guest="${esc(guest.id)}">Add rule</button></td></tr>`;
+  }).join("");
+  const vms = `<section class="panel"><div class="panel-head"><div><h2>Virtual machines</h2>
+      <p>Each VM can connect anywhere unless you restrict it; then it opens only the connections its outgoing rules allow.
+        Replies, port forwards, websites, and DHCP and DNS from this host keep working either way.</p></div></div>
+    <div class="table-wrap"><table class="fw-vms fw-stack"><thead><tr><th scope="col">VM</th>${several ? '<th scope="col">Network</th>' : ""}
+      <th scope="col">Incoming</th><th scope="col">Outgoing</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${vmRows}</tbody></table></div></section>`;
+  const ruleRows = config.vmRules.map(rule => {
+    const guest = guestById(config, rule.guestId);
+    const idle = idleReason(rule, config);
+    const places = rule.addresses.length ? rule.addresses.map(entry => `<code>${esc(entry)}</code>`).join(" ") : "Anywhere";
+    return `<tr${idle ? ' class="idle"' : ""}><td>${rule.name ? `<strong>${esc(rule.name)}</strong>` : '<span class="muted">Unnamed</span>'}
+        ${idle ? `<p class="inline-warning">Not in effect. ${esc(idle)}</p>` : ""}</td>
+      <td data-label="VM">${esc(guest?.name || "")}</td>
+      <td data-label="Direction">${rule.direction === "in" ? "Incoming" : "Outgoing"}</td>
+      <td data-label="Traffic">${esc(trafficText(rule.protocol, rule.ports))}</td>
+      <td data-label="Addresses"><span class="muted">${rule.direction === "in" ? "from" : "to"}</span> ${places}</td>
+      <td class="numeric" data-label="Packets">${idle ? "—" : counter(rule.id)}</td>
+      <td class="row-actions"><button class="text-button" type="button" data-action="fw-vm-rule" data-id="${esc(rule.id)}">Edit</button>
+        <button class="text-button remove" type="button" data-action="fw-vm-rule-remove" data-id="${esc(rule.id)}">Remove</button></td></tr>`;
+  }).join("");
+  const rules = `<section class="panel"><div class="panel-head"><div><h2>Rules for VMs</h2>
+      <p>Outgoing rules say what a restricted VM may connect to. Incoming rules let outside machines connect to a VM on a
+        routed network that's closed to incoming connections.</p></div></div>
+    <div class="table-wrap"><table class="vm-rules fw-stack"><thead><tr><th scope="col">Rule</th><th scope="col">VM</th><th scope="col">Direction</th>
+      <th scope="col">Traffic</th><th scope="col">Addresses</th><th scope="col" class="numeric">Packets</th>
+      <th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${ruleRows || '<tr><td colspan="7">No rules for VMs yet.</td></tr>'}</tbody></table></div></section>`;
+  let between = "";
+  if (filtered.length > 1 || config.networkRules.length) {
+    const rows = config.networkRules.map(rule => {
+      const idle = idleReason(rule, config);
+      const name = id => esc(networkById(config, id)?.name || "");
+      return `<tr${idle ? ' class="idle"' : ""}><td>${rule.name ? `<strong>${esc(rule.name)}</strong>` : '<span class="muted">Unnamed</span>'}
+          ${idle ? `<p class="inline-warning">Not in effect. ${esc(idle)}</p>` : ""}</td>
+        <td data-label="Networks">${name(rule.fromNetworkId)} <span aria-label="to">→</span> ${name(rule.toNetworkId)}</td>
+        <td data-label="Traffic">${esc(trafficText(rule.protocol, rule.ports))}</td>
+        <td class="numeric" data-label="Packets">${idle ? "—" : counter(rule.id)}</td>
+        <td class="row-actions"><button class="text-button" type="button" data-action="fw-net-rule" data-id="${esc(rule.id)}">Edit</button>
+          <button class="text-button remove" type="button" data-action="fw-net-rule-remove" data-id="${esc(rule.id)}">Remove</button></td></tr>`;
+    }).join("");
+    between = `<section class="panel"><div class="panel-head"><div><h2>Between networks</h2>
+        <p>VMs on different networks can't connect to each other unless a rule here allows it, from one network to the other.
+          Replies always get back.</p></div>
+        <div class="heading-actions">${button("Add rule", "fw-net-rule", {}, "small")}</div></div>
+      <div class="table-wrap"><table class="net-rules fw-stack"><thead><tr><th scope="col">Rule</th><th scope="col">Networks</th>
+        <th scope="col">Traffic</th><th scope="col" class="numeric">Packets</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="5">No rules: VMs on different networks can\'t connect to each other.</td></tr>'}</tbody></table></div></section>`;
+  }
+  const forwards = config.forwards.filter(rule => rule.from.length).length;
+  const note = `<p class="page-foot muted">Port forwards reach their VM from anywhere unless you limit them${forwards
+    ? `; ${forwards} ${forwards === 1 ? "is" : "are"} limited to listed addresses` : ""}. Limit one in its settings on the
+    <a href="#forwards">Port forwarding</a> page. Changes here are saved as revisions; apply them on the Deployments page.</p>`;
+  return `${heading("Firewall", intro, add)}${tabs("vms")}<div class="firewall-page">${vms}${rules}${between}</div>${note}${elsewhere}`;
+}
+
+export function vmRuleBody(rule, config, field, selectField) {
+  const members = config.guests.filter(guest => FILTERED.includes(networkById(config, guest.networkId)?.type));
+  return `${field({ scope: "fwvm", name: "name", label: "Name", value: rule.name, optional: true, wide: true, maxlength: 64,
+      placeholder: "Package updates" })}
+    ${selectField({ scope: "fwvm", name: "guestId", label: "VM", value: rule.guestId,
+      options: members.map(guest => [guest.id, guest.name]) })}
+    ${selectField({ scope: "fwvm", name: "direction", label: "Direction", value: rule.direction, options: Object.entries(DIRECTIONS) })}
+    ${selectField({ scope: "fwvm", name: "protocol", label: "Traffic", value: rule.protocol, options: Object.entries(VM_PROTOCOLS) })}
+    ${field({ scope: "fwvm", name: "ports", label: "Port or range", value: rule.ports, placeholder: "443 or 60000-61000",
+      maxlength: 11, optional: true, hint: "Leave empty for all traffic." })}
+    ${field({ scope: "fwvm", name: "addresses", label: "Addresses", value: rule.addresses.join(", "), optional: true, wide: true,
+      maxlength: 800, placeholder: "203.0.113.7, 198.51.100.0/24",
+      hint: "IPv4 addresses or subnets: where an outgoing connection may go, or where an incoming one may come from. Leave empty for anywhere." })}
+    <p class="wide dialog-note">An outgoing rule restricts its VM: once it has one, the VM opens only the connections its outgoing
+      rules allow. Incoming rules work for VMs on routed networks that are closed to incoming connections.</p>`;
+}
+
+export function networkRuleBody(rule, config, field, selectField) {
+  const options = config.networks.filter(network => FILTERED.includes(network.type)).map(network => [network.id, network.name]);
+  return `${field({ scope: "fwnet", name: "name", label: "Name", value: rule.name, optional: true, wide: true, maxlength: 64,
+      placeholder: "Web servers to database" })}
+    ${selectField({ scope: "fwnet", name: "fromNetworkId", label: "From VMs on", value: rule.fromNetworkId, options })}
+    ${selectField({ scope: "fwnet", name: "toNetworkId", label: "To VMs on", value: rule.toNetworkId, options })}
+    ${selectField({ scope: "fwnet", name: "protocol", label: "Traffic", value: rule.protocol, options: Object.entries(VM_PROTOCOLS) })}
+    ${field({ scope: "fwnet", name: "ports", label: "Port or range", value: rule.ports, placeholder: "5432", maxlength: 11,
+      optional: true, hint: "Leave empty for all traffic." })}`;
 }

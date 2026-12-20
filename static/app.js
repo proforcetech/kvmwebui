@@ -13,7 +13,8 @@ import {
 } from "./views.js";
 import { deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
-import { firewallPage, hostFirewallOn, packets, portRange, ruleBody, sshAllowed, sshPorts, turnOnBody } from "./firewall.js";
+import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
+  trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import {
   downloadBody, isoVolumes, runningJobs, spareVolumes, storagePage, uploadBody, volumeBody,
@@ -87,6 +88,7 @@ let activeConsole = null;  // the console being shown, kept across redraws of it
 let firewallTimer = null;
 let loadingFirewall = false;
 const FIREWALL_EVERY = 5000;
+const COUNTED = ["firewall", "forwards"];  // Pages that show rules' packet counters.
 const loadingSnapshots = new Set();
 
 async function refreshVms(force = false) {
@@ -258,9 +260,7 @@ async function vmDeleteDialog(uuid) {
       if (forget) {
         const ids = new Set(guests.map(guest => guest.id));
         const next = structuredClone(store.saved.config);
-        next.guests = next.guests.filter(guest => !ids.has(guest.id));
-        next.forwards = next.forwards.filter(rule => !ids.has(rule.guestId));
-        next.routes = next.routes.filter(route => !ids.has(route.guestId));
+        dropGuests(next, ids);
         try {
           await save(next, `${message} Its KVM Edge address was removed too.`);
         } catch (error) {
@@ -541,14 +541,14 @@ async function refreshFirewall() {
   } finally {
     loadingFirewall = false;
   }
-  if (currentPage() === "firewall") {
+  if (COUNTED.includes(currentPage())) {
     if (first && safeToRender() && !dialog.open) render();
     for (const element of view.querySelectorAll("[data-counter]")) {
       const shown = packets(element.dataset.counter);
       if (element.textContent !== shown) element.textContent = shown;
     }
   }
-  firewallTimer = currentPage() === "firewall" && !document.hidden ? setTimeout(refreshFirewall, FIREWALL_EVERY) : null;
+  firewallTimer = COUNTED.includes(currentPage()) && !document.hidden ? setTimeout(refreshFirewall, FIREWALL_EVERY) : null;
 }
 
 function firewallToggle(on) {
@@ -609,6 +609,99 @@ function firewallRuleRemove(id) {
       ${rule.protocol === "both" ? "TCP and UDP" : esc(rule.protocol.toUpperCase())} ${esc(rule.ports)} from
       ${rule.from.length ? esc(rule.from.join(", ")) : "anywhere"}${hostFirewallOn(config) ? " are dropped" : ""}.
       ${ssh && hostFirewallOn(config) && !sshAllowed(config) ? "<strong>This is the rule that lets SSH in.</strong> KVM Edge won't save it if that cuts off an SSH session." : ""}</p>`,
+    submitLabel: "Remove", config, message: "Removed the firewall rule.",
+  });
+}
+
+function firewallRestrict(id, on) {
+  const config = structuredClone(store.saved.config);
+  const guest = config.guests.find(item => item.id === id);
+  if (!guest) return;
+  const rules = config.vmRules.filter(rule => rule.guestId === id && rule.direction === "out");
+  if (on === "true") {
+    config.firewall.restrictOutbound.push(id);
+    confirmDialog({
+      title: `Restrict ${guest.name}'s outgoing traffic?`,
+      body: `<div class="wide"><p>Once you apply it, <strong>${esc(guest.name)}</strong> can only open the outgoing connections
+        ${rules.length ? `its ${rules.length} outgoing rule${rules.length > 1 ? "s" : ""} allow${rules.length > 1 ? "" : "s"}`
+          : "its outgoing rules allow. It has none yet, so it can't connect to anything outside its network"}:
+        no updates, no time servers, nothing else unless a rule allows it.</p>
+        <p>Replies still go out, so its port forwards and websites keep working, and it still gets DHCP and DNS from this host.</p></div>`,
+      submitLabel: "Restrict", config, message: `Restricted ${guest.name}'s outgoing traffic.`,
+    });
+    return;
+  }
+  config.firewall.restrictOutbound = config.firewall.restrictOutbound.filter(item => item !== id);
+  confirmDialog({
+    title: `Let ${guest.name} connect anywhere?`,
+    body: `<p class="wide">Once you apply it, ${esc(guest.name)} can open connections to anywhere again.
+      ${rules.length ? "Its outgoing rules stay, ready for when you restrict it again." : ""}</p>`,
+    submitLabel: "Allow all outgoing", config, message: `${guest.name} can connect anywhere.`,
+  });
+}
+
+const addressList = name => value(dialogFields, name).split(/[\s,]+/).filter(Boolean);
+
+function firewallVmRuleDialog({ id = null, guest = null }) {
+  const config = store.saved.config;
+  const existing = id ? config.vmRules.find(rule => rule.id === id) : null;
+  if (id && !existing) return;
+  const ruleId = id || newId();
+  const start = existing || { name: "", guestId: guest || "", direction: "out", protocol: "tcp", ports: "", addresses: [] };
+  const build = () => {
+    const rule = {
+      id: ruleId, name: value(dialogFields, "name").trim(), guestId: value(dialogFields, "guestId"),
+      direction: value(dialogFields, "direction"), protocol: value(dialogFields, "protocol"),
+      ports: value(dialogFields, "ports").trim(), addresses: addressList("addresses"),
+    };
+    const next = withEntries("vmRules", [rule], [ruleId]);
+    // A VM's first outgoing rule restricts it: the rule only means something then.
+    if (rule.direction === "out" && !existing && !restricted(rule.guestId, next)) next.firewall.restrictOutbound.push(rule.guestId);
+    return { config: next, section: "vmRules", ids: [ruleId], box: dialogError, rule };
+  };
+  openDialog({
+    title: existing ? "Edit VM rule" : "Add a rule for a VM", submitLabel: existing ? "Save rule" : "Add rule",
+    body: vmRuleBody(start, config, field, selectField), build, context: { freeText: true },
+    message: draft => `${existing ? "Saved" : "Added"} the rule for ${guestById(draft.rule.guestId)?.name || "the VM"}.`,
+  });
+}
+
+function firewallNetworkRuleDialog({ id = null }) {
+  const config = store.saved.config;
+  const existing = id ? config.networkRules.find(rule => rule.id === id) : null;
+  if (id && !existing) return;
+  const ruleId = id || newId();
+  const filtered = config.networks.filter(network => ["nat", "routed"].includes(network.type));
+  const start = existing || { name: "", fromNetworkId: filtered[0]?.id || "", toNetworkId: filtered[1]?.id || "",
+    protocol: "tcp", ports: "" };
+  const build = () => {
+    const rule = {
+      id: ruleId, name: value(dialogFields, "name").trim(), fromNetworkId: value(dialogFields, "fromNetworkId"),
+      toNetworkId: value(dialogFields, "toNetworkId"), protocol: value(dialogFields, "protocol"),
+      ports: value(dialogFields, "ports").trim(),
+    };
+    return { config: withEntries("networkRules", [rule], [ruleId]), section: "networkRules", ids: [ruleId], box: dialogError, rule };
+  };
+  openDialog({
+    title: existing ? "Edit rule between networks" : "Allow traffic between networks", submitLabel: existing ? "Save rule" : "Add rule",
+    body: networkRuleBody(start, config, field, selectField), build, context: { freeText: true },
+    message: () => `${existing ? "Saved" : "Added"} the rule between networks.`,
+  });
+}
+
+function firewallRemove(section, id) {
+  const config = structuredClone(store.saved.config);
+  const rule = config[section].find(item => item.id === id);
+  if (!rule) return;
+  config[section] = config[section].filter(item => item.id !== id);
+  const what = trafficText(rule.protocol, rule.ports).replace(/^All traffic$/, "all traffic");
+  const text = section === "vmRules"
+    ? (rule.direction === "in" ? `${what} from ${rule.addresses.join(", ") || "anywhere"} to ${guestById(rule.guestId)?.name || "the VM"}`
+      : `${guestById(rule.guestId)?.name || "the VM"}'s ${what} to ${rule.addresses.join(", ") || "anywhere"}`)
+    : `${what} from network ${networkById(rule.fromNetworkId)?.name || ""} to network ${networkById(rule.toNetworkId)?.name || ""}`;
+  confirmDialog({
+    title: `Remove the rule${rule.name ? ` ${rule.name}` : ""}?`,
+    body: `<p class="wide">Once you apply it, the firewall no longer allows ${esc(text)}.</p>`,
     submitLabel: "Remove", config, message: "Removed the firewall rule.",
   });
 }
@@ -1228,7 +1321,8 @@ function render() {
   $("#breadcrumb").textContent = setup ? "Get started"
     : editing ? `${pages[page]} / ${network ? network.name : "New network"}`
       : machine === NEW_VM ? `${pages[page]} / New VM`
-        : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : ""}` : pages[page];
+        : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : ""}`
+          : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -1241,7 +1335,7 @@ function render() {
     overview: setup ? setupPage : overview,
     guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
       : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
-    access: accessPage, deploy: deployPage, storage: storagePage, firewall: firewallPage,
+    access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
   };
   // A console stays connected while its page redraws, so only its heading is redrawn.
   const consoleVm = onConsole && vmByUuid(machine);
@@ -1274,7 +1368,7 @@ function render() {
     syncRouterFields(form);
     pageValidator.run();
   }
-  if (page === "firewall" && !firewallTimer && !loadingFirewall) refreshFirewall();
+  if (COUNTED.includes(page) && !firewallTimer && !loadingFirewall) refreshFirewall();
   if (page === "deploy" && store.revisions === null && !loadingRevisions) loadRevisions();
   if (page === "deploy" && agentReady() && store.saved.revision && !store.deploy.plan && !store.deploy.planError
       && !store.deploy.pending && !loadingPlan) {
@@ -1847,9 +1941,8 @@ function removeNetworkDialog(id) {
   ];
   const next = structuredClone(config);
   next.networks = next.networks.filter(item => item.id !== id);
-  next.guests = next.guests.filter(guest => guest.networkId !== id);
-  next.forwards = next.forwards.filter(rule => !ids.has(rule.guestId));
-  next.routes = next.routes.filter(route => !ids.has(route.guestId));
+  dropGuests(next, ids);
+  next.networkRules = next.networkRules.filter(rule => rule.fromNetworkId !== id && rule.toNetworkId !== id);
   next.dnsRecords = next.dnsRecords.filter(record => record.networkId !== id);
   confirmDialog({
     title: `Remove network ${network.name}?`,
@@ -1862,6 +1955,15 @@ function removeNetworkDialog(id) {
   });
 }
 
+// Removes VMs' reservations and everything that refers to them.
+function dropGuests(config, ids) {
+  config.guests = config.guests.filter(guest => !ids.has(guest.id));
+  config.forwards = config.forwards.filter(rule => !ids.has(rule.guestId));
+  config.routes = config.routes.filter(route => !ids.has(route.guestId));
+  config.vmRules = config.vmRules.filter(rule => !ids.has(rule.guestId));
+  config.firewall.restrictOutbound = config.firewall.restrictOutbound.filter(id => !ids.has(id));
+}
+
 function removeVmDialog(id) {
   const { config } = store.saved;
   const guest = guestById(id);
@@ -1871,10 +1973,10 @@ function removeVmDialog(id) {
     ...routes.map(route => `Website <strong>${esc(route.domain)}</strong>`),
     ...forwards.map(rule => `${esc(rule.protocol.toUpperCase())} port <strong>${esc(rule.externalPort)}</strong>`),
   ];
+  const vmRules = config.vmRules.filter(rule => rule.guestId === id);
+  if (vmRules.length) linked.push(`${vmRules.length} firewall rule${vmRules.length > 1 ? "s" : ""}`);
   const next = structuredClone(config);
-  next.guests = next.guests.filter(item => item.id !== id);
-  next.forwards = next.forwards.filter(rule => rule.guestId !== id);
-  next.routes = next.routes.filter(route => route.guestId !== id);
+  dropGuests(next, new Set([id]));
   confirmDialog({
     title: `Remove ${guest.name}?`,
     body: `<div class="wide"><p>This removes the address reservation for <strong>${esc(guest.name)}</strong>
@@ -2038,13 +2140,17 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
       ${field({ scope: "svc", name: "externalPort", label: "Outside port", type: "number", value: external,
         hint: `People connect to ${outsideText(network)} on this port.${preset.externalPort && external !== preset.externalPort
           ? ` ${preset.externalPort} is taken, so the next free port is suggested.` : ""}${byHand("this port")}` })}
-      ${field({ scope: "svc", name: "targetPort", label: "Port on the VM", type: "number", value: entry?.targetPort ?? preset.guestPort ?? "" })}`,
+      ${field({ scope: "svc", name: "targetPort", label: "Port on the VM", type: "number", value: entry?.targetPort ?? preset.guestPort ?? "" })}
+      ${field({ scope: "svc", name: "from", label: "Allow only from", value: (entry?.from || []).join(", "), optional: true, wide: true,
+        maxlength: 800, placeholder: "203.0.113.7, 198.51.100.0/24",
+        hint: "IPv4 addresses or subnets. Leave empty to let anyone connect. VMs and this host can always use the forward." })}`,
     build: () => {
       const choice = service === "custom" ? value(dialogFields, "protocol") : preset.protocol;
       const protocols = choice === "both" ? ["tcp", "udp"] : [choice];
       const rules = protocols.map((protocol, index) => ({
         id: ids[index], guestId: value(dialogFields, "guestId"), protocol,
         externalPort: number(dialogFields, "externalPort"), targetPort: number(dialogFields, "targetPort"),
+        from: value(dialogFields, "from").split(/[\s,]+/).filter(Boolean),
       }));
       return { config: withEntries("forwards", rules, ids), section: "forwards", ids, box: dialogError, rules };
     },
@@ -2487,6 +2593,11 @@ const actions = {
   "fw-toggle": ({ on }) => firewallToggle(on),
   "fw-rule": ({ id, protocol, port }) => firewallRuleDialog({ id, protocol, port }),
   "fw-rule-remove": ({ id }) => firewallRuleRemove(id),
+  "fw-restrict": ({ id, on }) => firewallRestrict(id, on),
+  "fw-vm-rule": ({ id, guest }) => firewallVmRuleDialog({ id, guest }),
+  "fw-vm-rule-remove": ({ id }) => firewallRemove("vmRules", id),
+  "fw-net-rule": ({ id }) => firewallNetworkRuleDialog({ id }),
+  "fw-net-rule-remove": ({ id }) => firewallRemove("networkRules", id),
   "snapshot-create": ({ uuid }) => snapshotCreateDialog(uuid),
   "snapshot-revert": ({ uuid, name }) => snapshotRevertDialog(uuid, name),
   "snapshot-delete": ({ uuid, name }) => snapshotDeleteDialog(uuid, name),

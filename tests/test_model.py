@@ -18,10 +18,10 @@ def example_config():
     }]
     data["forwards"] = [{
         "id": "1" * 32, "guestId": GUEST_ID, "protocol": "tcp",
-        "externalPort": 2222, "targetPort": 22,
+        "externalPort": 2222, "targetPort": 22, "from": [],
     }, {
         "id": "2" * 32, "guestId": GUEST_ID, "protocol": "udp",
-        "externalPort": 2222, "targetPort": 53,
+        "externalPort": 2222, "targetPort": 53, "from": [],
     }]
     data["routes"] = [{
         "id": "3" * 32, "guestId": GUEST_ID, "domain": "app.example.com", "targetPort": 8080,

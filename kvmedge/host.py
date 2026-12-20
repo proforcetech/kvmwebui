@@ -260,9 +260,9 @@ class Host:
             if self.nft_table_exists([table]):
                 self.run("nft", "delete", "table", *table)
 
-    def nft_counters(self):
-        """The host firewall's rules as JSON, for their counters, or None when it isn't loaded."""
-        result = self.run("nft", "-j", "list", "table", *NFT_TABLES[1], check=False)
+    def nft_listing(self, table):
+        """One of KVM Edge's tables as JSON, for its rules' counters, or None when it isn't loaded."""
+        result = self.run("nft", "-j", "list", "table", *table, check=False)
         return result.stdout if result.returncode == 0 else None
 
     def forward_drop_chains(self):

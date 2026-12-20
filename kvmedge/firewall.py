@@ -19,6 +19,7 @@ from .model import port_range
 
 
 HOST_TABLE = ("inet", "kvmwebui_host")
+VM_TABLE = ("ip", "kvmwebui")
 COMMENT = "kvm-edge:"
 # libvirt names its own NAT networks' bridges virbr0, virbr1, ... Their VMs get DHCP and DNS from the host.
 LIBVIRT_BRIDGES = "virbr*"
@@ -44,6 +45,38 @@ def l4(protocol, ports):
     if protocol == "both":
         return f"meta l4proto {{ tcp, udp }} th dport {ports}"
     return f"{protocol} dport {ports}"
+
+
+def traffic(protocol, ports):
+    """A VM or network rule's match, with a trailing space, or nothing for any protocol."""
+    return "" if protocol == "any" else l4(protocol, ports) + " "
+
+
+def addresses(field, entries):
+    return f"ip {field} {nft_set(str(ipaddress.ip_network(entry)) for entry in entries)} " if entries else ""
+
+
+def in_effect(rule, data):
+    """Why a VM traffic rule does nothing in this configuration, or None when it's in effect."""
+    networks = {network["id"]: network for network in data["networks"]}
+    if "guestId" in rule:
+        guest = next((item for item in data["guests"] if item["id"] == rule["guestId"]), None)
+        network = networks.get(guest["networkId"]) if guest else None
+        if network is None or network["type"] not in ("nat", "routed"):
+            return "Only VMs on NAT and routed networks pass through KVM Edge's firewall."
+        if rule["direction"] == "in":
+            if network["type"] != "routed":
+                return "VMs on a NAT network are reached through port forwards instead."
+            if network["inbound"] == "open":
+                return f"Network {network['name']} lets every incoming connection in."
+        elif guest["id"] not in data["firewall"]["restrictOutbound"]:
+            return f"{guest['name']} can connect anywhere: its outgoing traffic isn't restricted."
+        return None
+    for key in ("fromNetworkId", "toNetworkId"):
+        network = networks.get(rule[key])
+        if network is None or network["type"] not in ("nat", "routed"):
+            return "Only NAT and routed networks pass through KVM Edge's firewall."
+    return None
 
 
 def sourced(sources, match, comment):

@@ -185,15 +185,30 @@ When the ingress address is a private one (`10.x`, `172.16–31.x`, `192.168.x`,
 - **Routed networks** behind a home router need a static route on the router, and many home routers only give their own LAN internet access, so VMs on a routed subnet may have none. A NAT network avoids this.
 - **Devices on your LAN** reach your websites and port forwards at the public address only if the router supports NAT loopback (hairpin NAT). VMs and the host always can, through KVM Edge's own hairpin rules.
 
-## Host firewall
+## Firewall
 
-The **Firewall** page chooses which of this host's ports other machines can open connections to. It's off until you turn it on; then new connections to the host are dropped unless a rule allows them. Each rule allows TCP, UDP, or both, on a port or a range such as `60000-61000`, from anywhere or only from the addresses and subnets you list (IPv4 or IPv6).
+The **Firewall** page has two tabs: **This host**, for the host's own ports, and **VM traffic**, for what VMs can connect to and what can connect to them. Every rule shows how many packets it has matched since the rules were loaded, refreshed every few seconds.
+
+### This host
+
+The **This host** tab chooses which of this host's ports other machines can open connections to. It's off until you turn it on; then new connections to the host are dropped unless a rule allows them. Each rule allows TCP, UDP, or both, on a port or a range such as `60000-61000`, from anywhere or only from the addresses and subnets you list (IPv4 or IPv6).
 
 Some things are always allowed, and the page lists them: replies to connections the host makes, loopback, ICMP (ping, and the messages IPv6 needs to work), the host's own DHCP replies, DHCP and DNS from VMs on KVM Edge's and libvirt's own NAT, routed, and isolated networks, TCP 80 and 443 and UDP 443 while there are websites or remote access by hostname, and remote access's own port when it's reached by address. Port forwards and websites for VMs don't need rules here.
 
 **You can't lock yourself out by saving.** KVM Edge is reached through an SSH tunnel, so turning the firewall on offers to add a rule for SSH (the port in `/etc/ssh/sshd_config`, usually 22). A save, or a restored revision, that would block SSH from an address with an SSH session open right now is refused, and so is one that allows SSH from nowhere when no session is open. Applying works like any other change: you confirm within a minute that you can still reach KVM Edge, or the host goes back to how it was.
 
 The page also lists the services listening on the host's outside addresses, with what the firewall does with each (a blocked one has an **Allow** button), and every rule's packet count, refreshed every few seconds, so you can see which rules match traffic and how much is dropped. The rules live in their own nftables table, `inet kvmwebui_host`, so other firewalls (ufw, firewalld, Docker) keep working alongside it: a packet any of them drops stays dropped. Check it with `sudo nft list table inet kvmwebui_host`.
+
+### VM traffic
+
+VMs on NAT and routed networks reach the internet and your LAN through this host, so KVM Edge's firewall can decide what they connect to. (VMs on isolated networks reach nothing outside, and bridged VMs are on the LAN like any other machine, so their traffic doesn't pass through it.)
+
+- **Restrict a VM's outgoing traffic.** By default a VM can connect anywhere. Choose **Restrict outgoing**, and it can only open the connections its outgoing rules allow, such as TCP 443 for package updates, or anything to `192.168.1.0/24`. With no rules it can't connect to anything outside its network. Replies still go out, so its port forwards and websites keep working, and it still gets DHCP and DNS from this host. Adding a VM's first outgoing rule restricts it.
+- **Let outside machines in, a VM at a time.** A routed network that's closed to incoming connections only lets in replies and port forwards. An incoming rule lets outside machines connect to one VM on it directly, on some ports and from some addresses, or for all traffic.
+- **Between networks.** VMs on two of KVM Edge's networks can't connect to each other, except through port forwards. A rule allows new connections from VMs on one network to VMs on another, for all traffic or some ports; replies always get back. Allow the other direction with a second rule.
+- **Limit who can use a port forward.** In a port forward's settings, **Allow only from** lists the addresses and subnets that may connect. From anywhere else the port isn't forwarded. VMs and the host itself can always use it. The Port forwarding page shows how many connections each forward has had.
+
+A rule that can't do anything in the current configuration, such as an outgoing rule for a VM that isn't restricted, or an incoming rule for a VM on a NAT network, is kept and marked **Not in effect** with the reason. VM traffic rules work for IPv4, like KVM Edge's networks. They live in the `ip kvmwebui` table: see them with `sudo nft list table ip kvmwebui`.
 
 ## DNS
 

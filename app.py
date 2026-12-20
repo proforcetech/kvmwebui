@@ -351,10 +351,11 @@ def firewall_lockout(payload, sessions=None):
 def firewall_state(agent):
     """What the Firewall page shows beside the configuration: SSH, and each rule's counter."""
     ports, peers = ssh_sessions()
-    state = {"sshPorts": ports, "sshClients": peers, "loaded": False, "counters": {}, "countersError": None}
+    state = {"sshPorts": ports, "sshClients": peers, "loaded": False, "vmLoaded": False, "counters": {},
+             "countersError": None}
     try:
         reply = agent.call("firewall-counters")
-        state.update(loaded=reply["loaded"], counters=reply["counters"])
+        state.update(loaded=reply["loaded"], vmLoaded=reply.get("vmLoaded", False), counters=reply["counters"])
     except (AgentUnavailable, AgentRefused) as error:
         state["countersError"] = str(error)
     return state

@@ -3,7 +3,7 @@
 import ipaddress
 from xml.etree import ElementTree as ET
 
-from .firewall import host_table
+from .firewall import COMMENT, addresses, host_table, in_effect, traffic
 from .model import internal_dns, network_uuid, validate, www_alias
 
 
@@ -97,8 +97,10 @@ def network_table(data):
         if bridge is None:
             continue  # Validation keeps forwards to NAT and routed networks.
         protocol, external, target, ip = rule["protocol"], rule["externalPort"], rule["targetPort"], guest["ip"]
+        # Only the listed sources get through; from anywhere else the port isn't forwarded.
         incoming.append(
-            f'    iifname "{wan}" ip daddr {ingress} {protocol} dport {external} counter dnat to {ip}:{target}\n'
+            f'    iifname "{wan}" {addresses("saddr", rule["from"])}ip daddr {ingress} {protocol} dport {external} '
+            f'counter dnat to {ip}:{target} comment "{COMMENT}{rule["id"]}"\n'
         )
         hairpin.append(
             f'    iifname {all_bridges} ip daddr {own} {protocol} dport {external} counter dnat to {ip}:{target}\n'
@@ -127,14 +129,32 @@ def network_table(data):
               + "  }\n") if local else ""
 
     forward, masquerade = [], []
-    if len(networks) > 1:
+    rules_in = [rule for rule in data["vmRules"] if rule["direction"] == "in" and not in_effect(rule, data)]
+    rules_out = [rule for rule in data["vmRules"] if rule["direction"] == "out" and not in_effect(rule, data)]
+    between = [rule for rule in data["networkRules"] if not in_effect(rule, data)]
+    restricted = set(data["firewall"]["restrictOutbound"])
+    if between:
+        # Replies to connections a rule below let through from one network to another.
+        forward.append(f"    iifname {all_bridges} oifname {all_bridges} ct state {{ established, related }} counter accept\n")
+    elif len(networks) > 1:
         # Replies to connections made through a port forward from another network.
         forward.append(f"    iifname {all_bridges} oifname {all_bridges} ct status dnat ct state {{ established, related }} "
                        "counter accept\n")
     for network in networks:
         bridge, subnet = network["bridge"], network["subnet"]
+        forward.append(f'    iifname "{bridge}" ip saddr != {subnet} counter drop\n')
+        for guest in data["guests"]:
+            if guest["networkId"] != network["id"] or guest["id"] not in restricted:
+                continue
+            # This VM opens only the connections its rules allow; replies to others still go out.
+            for rule in rules_out:
+                if rule["guestId"] == guest["id"]:
+                    forward.append(f'    iifname "{bridge}" oifname "{wan}" ip saddr {guest["ip"]} '
+                                   f'{addresses("daddr", rule["addresses"])}{traffic(rule["protocol"], rule["ports"])}'
+                                   f'ct state new counter accept comment "{COMMENT}{rule["id"]}"\n')
+            forward.append(f'    iifname "{bridge}" oifname "{wan}" ip saddr {guest["ip"]} ct state new '
+                           f'counter drop comment "{COMMENT}out-{guest["id"]}"\n')
         forward += [
-            f'    iifname "{bridge}" ip saddr != {subnet} counter drop\n',
             f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} ct state {{ new, established, related }} counter accept\n',
             f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} ct state {{ established, related }} counter accept\n',
         ]
@@ -143,6 +163,12 @@ def network_table(data):
             # hosts reach them directly once the upstream router sends the subnet here.
             if network["inbound"] == "open":
                 forward.append(f'    iifname "{wan}" oifname "{bridge}" ip daddr {subnet} counter accept\n')
+            guests_here = {guest["id"]: guest["ip"] for guest in data["guests"] if guest["networkId"] == network["id"]}
+            for rule in rules_in:
+                if rule["guestId"] in guests_here:
+                    forward.append(f'    iifname "{wan}" oifname "{bridge}" {addresses("saddr", rule["addresses"])}'
+                                   f'ip daddr {guests_here[rule["guestId"]]} {traffic(rule["protocol"], rule["ports"])}'
+                                   f'counter accept comment "{COMMENT}{rule["id"]}"\n')
         else:
             masquerade.append(f'    iifname "{bridge}" oifname "{wan}" ip saddr {subnet} counter masquerade\n')
         if data["forwards"]:
@@ -151,6 +177,12 @@ def network_table(data):
             # in as the sender.
             masquerade.append(f'    iifname "{bridge}" oifname "{bridge}" ct status dnat counter masquerade\n')
     forward += allowed
+    by_id = {network["id"]: network for network in networks}
+    for rule in between:
+        source, target = by_id[rule["fromNetworkId"]], by_id[rule["toNetworkId"]]
+        forward.append(f'    iifname "{source["bridge"]}" oifname "{target["bridge"]}" ip saddr {source["subnet"]} '
+                       f'ip daddr {target["subnet"]} {traffic(rule["protocol"], rule["ports"])}ct state new '
+                       f'counter accept comment "{COMMENT}{rule["id"]}"\n')
     for network in networks:
         # Between VMs on the bridge. Usually switched without reaching this chain,
         # but with br_netfilter loaded (Docker loads it) it passes through here too.

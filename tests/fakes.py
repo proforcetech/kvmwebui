@@ -151,8 +151,9 @@ class FakeHost:
     def nft_table_exists(self, tables=None):
         return self.table
 
-    def nft_counters(self):
-        return getattr(self, "counters_json", None) if self.table else None
+    def nft_listing(self, table):
+        listings = getattr(self, "listings", {})
+        return listings.get(table[1]) if self.table else None
 
     def nft_delete_table(self):
         self._call("nft_delete_table")

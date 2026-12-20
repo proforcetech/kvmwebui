@@ -186,7 +186,7 @@ Cockpit-style management of the host's VMs, decided 2026-12-19. Every change goe
   - Deleting a VM is refused while it has external snapshots, which would otherwise leave their files behind.
   - The UI: a Snapshots panel on each VM's page (`GET /api/vms/<uuid>/snapshots`, read with `virsh -r`), with dialogs to take, revert to, and delete snapshots.
 
-## Phase 7: Firewall rules
+## Phase 7: Firewall rules (done)
 
 KVM Edge's nftables table used to filter only traffic in and out of its own bridges. Phase 7, decided 2026-12-19, adds rules for the host and for VMs. Firewall changes are confirmed or rolled back like every apply, and every rule shows its packet counter, so it's clear which rules match traffic.
 
@@ -197,6 +197,12 @@ KVM Edge's nftables table used to filter only traffic in and out of its own brid
 - **Lockout protection.** The UI refuses to save, or restore, a configuration whose host firewall would block SSH (the ports in `sshd_config`) from an address with an SSH session open now (`ss`), or that allows SSH from nowhere when no session is open.
 - The UI: a Firewall page with the on/off switch (turning it on offers an SSH rule), what's always allowed, the rules with packet counters refreshed every 5 seconds, and the services listening on the host, each with what the firewall does with it and an **Allow** button.
 
-### 7b: VM traffic (planned)
+### 7b: VM traffic (done)
 
-- Sources allowed for each port forward, inbound rules per VM on routed networks, blocking or limiting a VM's outbound traffic, and allowed traffic between two of KVM Edge's networks.
+- **Port forward sources.** Each port forward has an optional list of IPv4 sources (`from`); only they get the DNAT. VMs and the host itself always can.
+- **Restricted outgoing traffic.** VMs listed in `firewall.restrictOutbound` open only the new connections their outgoing rules allow, then a counted drop; replies, DHCP and DNS are unaffected.
+- **Incoming rules** let outside machines reach one VM on a routed network that's closed to incoming connections.
+- **Between networks.** `networkRules` allow new connections from one NAT or routed network to another; replies are allowed while any such rule exists.
+- The `vmRules` section holds incoming and outgoing rules: a VM, TCP, UDP, both, or all traffic, a port or range, and IPv4 addresses. A rule that can't take effect (an outgoing rule for an unrestricted VM, an incoming rule on a NAT network or an open routed one, a network rule involving an isolated or bridged network) is kept, left out of the table, and marked with the reason, so changing a network never fails because of a rule.
+- Every rule, and every port forward, carries a `kvm-edge:<id>` comment; the agent's `firewall-counters` reads both tables.
+- The UI: a **VM traffic** tab on the Firewall page, with each VM's incoming and outgoing state, its rules, and rules between networks. Port forwards gain **Allow only from** and a connection count. Removing a VM or a network removes its rules.

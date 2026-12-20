@@ -39,7 +39,7 @@ class SettingsTests(unittest.TestCase):
         old = example_config()
         del old["firewall"], old["hostRules"]
         upgraded = upgrade(old)
-        self.assertEqual((upgraded["firewall"], upgraded["hostRules"]), ({"hostInput": False}, []))
+        self.assertEqual((upgraded["firewall"], upgraded["hostRules"]), ({"hostInput": False, "restrictOutbound": []}, []))
         validate(upgraded)
 
     def test_good_rules(self):
@@ -179,12 +179,15 @@ class AgentTests(unittest.TestCase):
             host = FakeHost()
             agent = Agent(Applier(host, "/nft", "/caddy"), Path(folder) / "ui", Path(folder) / "agent.json", 60)
             host.table = False
-            self.assertEqual(agent.firewall_counters(), {"loaded": False, "counters": {}})
+            self.assertEqual(agent.firewall_counters(), {"loaded": False, "vmLoaded": False, "counters": {}})
             host.table = True
-            host.counters_json = json.dumps({"nftables": [
-                {"rule": {"comment": "kvm-edge:dropped", "expr": [{"counter": {"packets": 9, "bytes": 540}}]}}]})
-            self.assertEqual(agent.firewall_counters(),
-                             {"loaded": True, "counters": {"dropped": {"packets": 9, "bytes": 540}}})
+            host.listings = {"kvmwebui_host": json.dumps({"nftables": [
+                {"rule": {"comment": "kvm-edge:dropped", "expr": [{"counter": {"packets": 9, "bytes": 540}}]}}]})}
+            self.assertEqual(agent.firewall_counters(), {"loaded": True, "vmLoaded": False,
+                                                         "counters": {"dropped": {"packets": 9, "bytes": 540}}})
+            host.listings["kvmwebui"] = json.dumps({"nftables": [
+                {"rule": {"comment": f"kvm-edge:{'a' * 32}", "expr": [{"counter": {"packets": 4, "bytes": 240}}]}}]})
+            self.assertEqual(agent.firewall_counters()["counters"][f"{'a' * 32}"], {"packets": 4, "bytes": 240})
 
     def test_restoring_an_old_revision_is_checked_too(self):
         old = config(rule("a", sources=["10.0.0.0/8"]))
@@ -263,7 +266,7 @@ class LockoutTests(unittest.TestCase):
             connection.request("GET", "/api/firewall", headers={"Host": f"127.0.0.1:{port}"})
             state = json.loads(connection.getresponse().read())
             connection.close()
-        self.assertEqual(state, {"sshPorts": [22], "sshClients": ["198.51.100.7"], "loaded": False, "counters": {},
+        self.assertEqual(state, {"sshPorts": [22], "sshClients": ["198.51.100.7"], "loaded": False, "vmLoaded": False, "counters": {},
                                  "countersError": "no agent"})
 
 

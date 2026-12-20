@@ -255,6 +255,7 @@ export function problemLabel(problem, config = store.saved.config) {
   if (problem.section === "forwards") return `${record.protocol.toUpperCase()} ${record.externalPort}`;
   if (problem.section === "dnsRecords") return `DNS ${record.name}`;
   if (problem.section === "hostRules") return `Firewall rule ${record.name || record.ports}`;
+  if (problem.section === "vmRules" || problem.section === "networkRules") return `Firewall rule ${record.name || ""}`.trim();
   return record.domain;
 }
 
@@ -642,11 +643,13 @@ export function forwardsPage() {
   const add = button('<span aria-hidden="true">+</span> Add port forward', "expose", { mode: "ports" }, "primary");
   const rows = forwards.map(rule => `<tr>
     <td><span class="pill">${esc(rule.protocol.toUpperCase())}</span></td>
-    <td><code>${esc(rule.externalPort)}</code></td>
+    <td><code>${esc(rule.externalPort)}</code>${rule.from.length
+      ? `<small class="forward-from">only from ${rule.from.map(entry => `<code>${esc(entry)}</code>`).join(" ")}</small>` : ""}</td>
     <td>${guestName(rule.guestId)}${several() ? ` <span class="muted">on ${esc(networkOf(guestById(rule.guestId))?.name || "")}</span>` : ""}</td>
     <td><code>${esc(rule.targetPort)}</code>${serviceName(rule) ? ` <span class="service-name">${esc(serviceName(rule))}</span>` : ""}
       ${inlineWarnings("forwards", rule.id)}${liveNote(live("forwards", rule.id))}</td>
-    <td>${liveBadge(live("forwards", rule.id)) || '<span class="muted">—</span>'}</td>
+    <td>${liveBadge(live("forwards", rule.id)) || '<span class="muted">—</span>'}${store.firewall?.counters?.[rule.id]
+      ? `<small class="forward-packets muted"><span data-counter="${esc(rule.id)}">${esc(store.firewall.counters[rule.id].packets.toLocaleString())}</span> connections</small>` : ""}</td>
     ${rowActions("forwards", rule.id)}
   </tr>`).join("");
   const routed = usable.filter(network => network.type === "routed").map(network => {

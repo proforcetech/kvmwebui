@@ -207,9 +207,12 @@ class Agent:
         }
 
     def firewall_counters(self):
-        """Packets each host firewall rule has matched since it was loaded."""
-        listing = self.applier.host.nft_counters()
-        return {"loaded": listing is not None, "counters": firewall.counters(listing)}
+        """Packets each of KVM Edge's firewall rules has matched since it was loaded: the host
+        firewall's, port forwards', and VM traffic rules'. Rule ids are distinct across tables."""
+        host = self.applier.host.nft_listing(firewall.HOST_TABLE)
+        vms = self.applier.host.nft_listing(firewall.VM_TABLE)
+        return {"loaded": host is not None, "vmLoaded": vms is not None,
+                "counters": {**firewall.counters(vms), **firewall.counters(host)}}
 
     def certificates(self, names):
         """Why Caddy has no certificate for some hostnames, from its log. Only the
