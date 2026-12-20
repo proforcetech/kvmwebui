@@ -150,7 +150,7 @@ Deliberately left out: DNS-01 challenges (they need a Caddy build with a DNS plu
 
 IPv6, starting with a prefix the provider routes to the host: public addresses for VMs, with the firewall deciding what may connect in.
 
-## Phase 6: Virtual machines (6a to 6d done)
+## Phase 6: Virtual machines (done)
 
 Cockpit-style management of the host's VMs, decided 2026-12-19. Every change goes through the root agent, as new commands with checked arguments, and the UI process stays unprivileged, reading libvirt through its read-only socket. VM actions take effect directly rather than through revisions: libvirt already keeps VM definitions, and starting or stopping a VM isn't configuration. Networking (address reservations, port forwards, websites) keeps the save, apply, and confirm-or-roll-back flow, and VMs link to it by their interfaces' MAC addresses.
 
@@ -180,7 +180,11 @@ Cockpit-style management of the host's VMs, decided 2026-12-19. Every change goe
   - `kvmedge/tickets.py`: the UI's POST gets the open file and a single-use ticket (30 seconds, bound to the session and VM, at most 8 consoles), so problems arrive as ordinary JSON errors; the WebSocket presents the ticket. A new text console on the same VM takes over from the old one.
   - `kvmedge/websocket.py`: an RFC 6455 server side written in-house (handshake, masked frames, ping, close) and a bridge with backpressure. The WebSocket checks Origin, and the console closes when the session ends.
   - The UI: `#guests/<uuid>/console` (graphical, with Ctrl+Alt+Del, typing text as key presses, fit to window, full screen) and `#guests/<uuid>/console/text`, a terminal emulator written in-house (`static/terminal.js`: VT100/xterm sequences, colours, the alternate screen, scrollback) that the page keeps connected across its redraws.
-- **6e: Snapshots.** Take, list, revert to, and delete snapshots for each VM, with the VM's state and memory when it runs.
+- **6e: Snapshots (done).**
+  - `kvmedge/snapshots.py`: the agent's `vm-snapshot-create`, `vm-snapshot-revert`, and `vm-snapshot-delete`. Names are 1–64 letters, numbers, dots, hyphens, and underscores; descriptions up to 500 characters without control characters. Arguments were checked with `virsh snapshot-create-as --print-xml` against libvirt 12's `domainsnapshot.rng`.
+  - Internal snapshots for BIOS VMs whose writable disks are all qcow2; external ones (explicit `--diskspec` per disk, CD-ROMs and read-only or shared disks left out, `--memspec` into a root-only folder outside the pools for running VMs, `--disk-only` for shut-off ones) for UEFI VMs or raw disks, only on libvirt 9.9 or newer, which can revert them. Pools are refreshed afterwards so the new overlay files show on the Storage page.
+  - Deleting a VM is refused while it has external snapshots, which would otherwise leave their files behind.
+  - The UI: a Snapshots panel on each VM's page (`GET /api/vms/<uuid>/snapshots`, read with `virsh -r`), with dialogs to take, revert to, and delete snapshots.
 
 ## Phase 7: Firewall rules (planned)
 

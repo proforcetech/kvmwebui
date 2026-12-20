@@ -1,6 +1,7 @@
 """An in-memory host that behaves like the parts of libvirt, nftables, and Caddy KVM Edge uses."""
 
 import os
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from kvmedge.host import HostError
@@ -218,6 +219,7 @@ class FakeLibvirt:
         self.commands = []
         self.refuse = {}    # virsh subcommand -> error message
         self.no_live = set()  # subcommands a running VM can't take with --live
+        self.version = "11.3.0"
 
     def add(self, name, uuid, state="shut off", persistent=True, autostart=False, stats=None, **xml):
         definition = domain_xml(name, uuid, **xml)
@@ -348,6 +350,10 @@ class FakeLibvirt:
             if path and os.path.isfile(path):  # libvirt deletes the file itself.
                 os.unlink(path)
             return Result(0) if self.volumes.pop(path, None) else Result(1, stderr="error: failed to get vol")
+        if name == "version":
+            return Result(0, f"Compiled against library: libvirt {self.version}\nUsing library: libvirt {self.version}\n"
+                             f"Using API: QEMU {self.version}\nRunning hypervisor: QEMU 9.2.0\n"
+                             f"Running against daemon: {self.version}\n")
         if name == "define":
             with open(plain[0]) as source:
                 xml = source.read()
@@ -368,6 +374,8 @@ class FakeLibvirt:
             return Result(1, stderr="error: failed to get domain")
         if name == "domuuid":
             return Result(0, uuid + "\n")
+        if name.startswith("snapshot-"):
+            return self.snapshot(name, rest, uuid, domain)
         if name == "dominfo":
             return Result(0, f"Name:           {domain['name']}\nUUID:           {uuid}\nState:          {domain['state']}\n"
                              f"Persistent:     {'yes' if domain['persistent'] else 'no'}\n"
@@ -444,6 +452,100 @@ class FakeLibvirt:
         if name == "blockresize":
             return Result(0)
         if name == "undefine":
+            if domain.get("snapshots") and "--snapshots-metadata" not in flags:
+                return Result(1, stderr="error: Requested operation is not valid: cannot delete inactive domain with snapshots")
             del self.domains[uuid]
             return Result(0)
         raise AssertionError(f"Unexpected virsh command: {words}")
+
+    def snapshot(self, name, rest, uuid, domain):
+        """Snapshots as libvirt keeps them: metadata, the VM's state and definition, and for
+        external ones a new overlay volume on top of each disk."""
+        snapshots = domain.setdefault("snapshots", {})
+        options, repeated = {}, []
+        words = list(rest[1:])
+        while words:
+            word = words.pop(0)
+            if word in ("--name", "--description", "--memspec") and words:
+                options[word] = words.pop(0)
+            elif word == "--diskspec" and words:
+                repeated.append(words.pop(0))
+            elif word.startswith("--"):
+                options[word] = True
+            else:
+                options.setdefault("plain", []).append(word)
+        target = (options.get("plain") or [None])[0]
+        if name == "snapshot-list":
+            return Result(0, "\n".join(snapshots))
+        if name == "snapshot-current":
+            current = domain.get("current")
+            return Result(0, current + "\n") if current else Result(1, stderr="error: domain has no current snapshot")
+        if name != "snapshot-create-as" and target not in snapshots:
+            return Result(1, stderr=f"error: Domain snapshot not found: no domain snapshot with matching name '{target}'")
+        if name == "snapshot-dumpxml":
+            item = snapshots[target]
+            memory = (f"<memory snapshot='external' file='{item['memspec']}'/>" if item["memspec"]
+                      else f"<memory snapshot='{'internal' if item['state'] != 'shutoff' and not item['external'] else 'no'}'/>")
+            disks = "".join(f"<disk name='{spec.split(',')[0]}' snapshot='{spec.split('snapshot=')[1]}'/>" for spec in item["specs"])
+            return Result(0, f"<domainsnapshot><name>{target}</name>"
+                             + (f"<description>{item['description']}</description>" if item["description"] else "")
+                             + f"<state>{item['state']}</state>"
+                             + (f"<parent><name>{item['parent']}</name></parent>" if item["parent"] else "")
+                             + f"<creationTime>{item['created']}</creationTime>{memory}<disks>{disks}</disks>"
+                             + f"{domain['xml']}</domainsnapshot>")
+        if name == "snapshot-create-as":
+            snapshot_name = options["--name"]
+            if snapshot_name in snapshots:
+                return Result(1, stderr=f"error: operation failed: snapshot '{snapshot_name}' already exists")
+            external = any("snapshot=external" in spec for spec in repeated)
+            if external and domain["state"] != "shut off" and "--memspec" not in options and "--disk-only" not in options:
+                return Result(1, stderr="error: external snapshot of a running VM needs memory or --disk-only")
+            if not external:
+                for disk in ET.fromstring(domain["live"]).findall("devices/disk"):
+                    if disk.get("device") == "disk" and disk.find("driver").get("type") != "qcow2":
+                        return Result(1, stderr="error: internal snapshot requires qcow2 disks")
+            state = {"running": "running", "paused": "paused"}.get(domain["state"], "shutoff")
+            if "--disk-only" in options:
+                state = "disk-snapshot"
+            memspec = options.get("--memspec", "").split(",")[0].removeprefix("file=") or None
+            if memspec:
+                Path(memspec).write_bytes(b"memory")
+            snapshots[snapshot_name] = {
+                "description": options.get("--description", ""), "state": state, "parent": domain.get("current"),
+                "created": 1_766_000_000 + len(snapshots) * 3600, "external": external, "memspec": memspec,
+                "specs": repeated, "domainState": domain["state"], "xml": domain["xml"], "live": domain["live"]}
+            if external:
+                for spec in repeated:
+                    if "snapshot=external" not in spec:
+                        continue
+                    target_dev = spec.split(",")[0]
+                    for key in ("xml", "live"):
+                        root = ET.fromstring(domain[key])
+                        for disk in root.findall("devices/disk"):
+                            if disk.find("target").get("dev") == target_dev:
+                                source = disk.find("source")
+                                old = source.get("file")
+                                new = old.rsplit(".", 1)[0] + "." + snapshot_name
+                                source.set("file", new)
+                                disk.find("driver").set("type", "qcow2")
+                                if new not in self.volumes:
+                                    pool = self.volumes.get(old, {}).get("pool", "default")
+                                    self.add_volume(new, pool=pool, backing=old)
+                        domain[key] = ET.tostring(root, encoding="unicode")
+            domain["current"] = snapshot_name
+            return Result(0, f"Domain snapshot {snapshot_name} created")
+        item = snapshots[target]
+        if name == "snapshot-revert":
+            domain["state"] = item["domainState"]
+            domain["xml"], domain["live"] = item["xml"], item["live"]
+            domain["current"] = target
+            return Result(0)
+        if name == "snapshot-delete":
+            for other in snapshots.values():
+                if other["parent"] == target:
+                    other["parent"] = item["parent"]
+            del snapshots[target]
+            if domain.get("current") == target:
+                domain["current"] = item["parent"]
+            return Result(0, f"Domain snapshot {target} deleted")
+        raise AssertionError(f"Unexpected snapshot command: {name} {rest}")

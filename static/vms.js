@@ -309,11 +309,49 @@ export function vmPage(uuid) {
       ${settingsPanel(vm)}
       ${disksPanel(vm)}
       ${interfacesPanel(vm)}
+      ${snapshotsPanel(vm)}
       ${vm.persistent ? `<section class="panel danger-zone"><div class="panel-head"><div><h2>Delete this VM</h2>
         <p>${vm.state === "shut-off" || vm.state === "crashed" ? "Removes it from libvirt. You choose which of its disks go too."
           : "Shut it down first."}</p></div>
         ${vm.state === "shut-off" || vm.state === "crashed" ? button("Delete VM", "vm-delete", { uuid: vm.uuid }, "danger small") : ""}</div></section>` : ""}
     </div>`;
+}
+
+// ---------- snapshots
+
+export function formatTime(seconds) {
+  return seconds ? new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+}
+
+function snapshotState(item) {
+  if (item.state === "running" || item.state === "paused") {
+    return item.memory ? `${item.state === "paused" ? "Paused" : "Running"}, with memory` : "Running, disks only";
+  }
+  return item.state === "disk-only" ? "Disks only" : "Shut off";
+}
+
+function snapshotsPanel(vm) {
+  const listing = store.snapshots[vm.uuid];
+  const how = !listing ? "Loading…"
+    : listing.method === "internal" ? "Kept inside the VM's qcow2 disks. A snapshot of a running VM includes its memory."
+      : listing.method === "external" ? "Kept in new files next to the VM's disks, because it uses UEFI or raw disks. A snapshot of a running VM includes its memory."
+        : esc(listing.reason);
+  const rows = (listing?.snapshots || []).slice().reverse().map(item => `<tr>
+      <td><strong>${esc(item.name)}</strong>${item.name === listing.current ? ' <span class="badge neutral">Current</span>' : ""}
+        ${item.description ? `<br><small class="muted snapshot-description">${esc(item.description)}</small>` : ""}</td>
+      <td>${esc(formatTime(item.created))}</td>
+      <td>${esc(snapshotState(item))}${item.external ? ' <small class="muted">separate files</small>' : ""}</td>
+      <td class="row-actions"><button class="text-button" type="button" data-action="snapshot-revert" data-uuid="${esc(vm.uuid)}"
+        data-name="${esc(item.name)}">Revert</button>
+        <button class="text-button remove" type="button" data-action="snapshot-delete" data-uuid="${esc(vm.uuid)}"
+        data-name="${esc(item.name)}">Delete</button></td>
+    </tr>`).join("");
+  const canTake = listing?.method && vm.persistent && ["running", "paused", "shut-off", "crashed"].includes(vm.state);
+  return `<section class="panel snapshots"><div class="panel-head"><div><h2>Snapshots</h2><p>${how}</p></div>
+      <div class="heading-actions">${canTake ? button("Take snapshot", "snapshot-create", { uuid: vm.uuid }, "small") : ""}</div></div>
+    ${listing ? `<div class="table-wrap"><table><thead><tr><th scope="col">Snapshot</th><th scope="col">Taken</th>
+      <th scope="col">State</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="4">No snapshots yet.</td></tr>'}</tbody></table></div>` : ""}</section>`;
 }
 
 // ---------- dialogs' contents
