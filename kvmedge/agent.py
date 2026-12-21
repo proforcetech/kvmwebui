@@ -83,6 +83,8 @@ COMMANDS = {
     "backup-state": (),
     "backup-passphrase": ("passphrase", "current"),
     "backup-settings": ("workDir",),
+    "backup-alerts": ("alerts",),
+    "backup-alerts-test": (),
     "backup-destination-save": ("destination",),
     "backup-destination-remove": ("id",),
     "backup-destination-test": ("id",),
@@ -408,6 +410,12 @@ class Agent:
 
     def backup_settings(self, workDir):
         return self.backups.set_work_dir(workDir)
+
+    def backup_alerts(self, alerts):
+        return self.backups.save_alerts(alerts)
+
+    def backup_alerts_test(self):
+        return self.backups.test_alerts()
 
     def backup_destination_save(self, destination):
         return self.backups.save_destination(destination)

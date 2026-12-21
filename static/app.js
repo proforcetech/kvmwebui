@@ -21,7 +21,7 @@ import {
   openOutputs,
 } from "./containers.js";
 import {
-  backupsPage, destinationBody, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
+  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
   scheduleBody, showDestinationKind, S3_PROVIDERS,
 } from "./backups.js";
 import {
@@ -748,6 +748,29 @@ function backupDeleteDialog(destination, name) {
       return answer;
     },
     done: () => "Deleted the backup.",
+  });
+}
+
+function alertsDialog() {
+  const current = store.backups.alerts;
+  backupDialog({
+    title: "Backup alerts", submitLabel: "Save",
+    body: alertsBody(field, selectField, checkField, current),
+    context: { alerts: true, freeText: true },
+    send: () => {
+      const port = value(dialogFields, "port");
+      return sendBackups("alerts", { alerts: {
+        webhook: checked(dialogFields, "webhookOn") ? { format: value(dialogFields, "format"), url: value(dialogFields, "url") } : null,
+        email: checked(dialogFields, "emailOn") ? {
+          host: value(dialogFields, "host"), security: value(dialogFields, "security"), port: port ? Number(port) : null,
+          user: value(dialogFields, "user"), password: dialogFields.querySelector('[name="password"]').value,
+          sender: value(dialogFields, "sender"), to: value(dialogFields, "to"),
+        } : null,
+        manual: checked(dialogFields, "manual"), successes: checked(dialogFields, "successes"),
+      } });
+    },
+    done: answer => (answer.backups.alerts.webhook || answer.backups.alerts.email
+      ? "Saved the alerts. Send a test to check them." : "Alerts are off."),
   });
 }
 
@@ -3286,6 +3309,10 @@ const actions = {
   "backup-restore": ({ destination, name }) => backupRestoreDialog(destination, name),
   "backup-delete": ({ destination, name }) => backupDeleteDialog(destination, name),
   "backup-workdir": () => workDirDialog(),
+  "backup-alerts": () => alertsDialog(),
+  "backup-alerts-test": () => sendBackups("alerts/test", {})
+    .then(answer => { setNotice(answer.message); render(); })
+    .catch(error => { setNotice(error.message, true); refreshBackups(); }),
   "pool-remove": ({ name }) => poolRemoveDialog(name),
   "pool-start": ({ name }) => sendStorage("/api/storage/pools/start", { name })
     .then(() => { setNotice(`Started pool ${name}.`); render(); })
@@ -3493,6 +3520,7 @@ dialogFields.addEventListener("change", event => {
     dialogFields.querySelector('[name="region"]').value = provider.region;
   }
   if (active?.context?.schedule && ["all", "frequency"].includes(event.target.name)) showScheduleFields();
+  if (active?.context?.alerts && ["webhookOn", "emailOn"].includes(event.target.name)) showAlertFields(dialogFields);
   if (event.target.name === "source") {
     dialogFields.querySelector("[data-new]").hidden = event.target.value !== "new";
   }

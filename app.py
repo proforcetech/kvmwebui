@@ -82,6 +82,8 @@ STORAGE_ACTIONS = {
 BACKUP_ACTIONS = {
     "/api/backups/passphrase": ("backup-passphrase", {"passphrase": None, "current": ""}),
     "/api/backups/settings": ("backup-settings", {"workDir": ""}),
+    "/api/backups/alerts": ("backup-alerts", {"alerts": None}),
+    "/api/backups/alerts/test": ("backup-alerts-test", {}),
     "/api/backups/destinations": ("backup-destination-save", {"destination": None}),
     "/api/backups/destinations/remove": ("backup-destination-remove", {"id": None}),
     "/api/backups/destinations/test": ("backup-destination-test", {"id": None}),
