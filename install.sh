@@ -1,31 +1,42 @@
 #!/bin/bash
-# Install or upgrade KVM Edge on a Debian KVM host. Run as root from the checkout:
+# Install or update KVM Edge on an Ubuntu LTS host (Debian 12 and 13 work too).
+# Run as root from a release or checkout, or let it download the newest release:
 #
-#   sudo ./install.sh [--port 8080] [--no-caddy] [--no-packages]
+#   sudo ./install.sh [--port 8080] [--no-kvm] [--no-docker] [--no-caddy] [--no-packages]
+#   sudo ./install.sh --check        show what it finds and would install, change nothing
 #   sudo ./install.sh --uninstall
 #
-# Safe to rerun: it upgrades the installed copy and leaves your configuration alone.
+# Anything missing is installed: KVM (QEMU and libvirt), Docker with Compose, and Caddy.
+# What's already here, from any source, is left as it is. Rerunning it updates KVM Edge
+# with the same choices (so does "sudo kvm-edge update"); --with-kvm, --with-docker and
+# --with-caddy undo an earlier --no-... Your configuration is kept, and the previous
+# version comes back if the new one doesn't start.
 
 set -euo pipefail
 
 PREFIX=/opt/kvm-edge
 STATE=/var/lib/kvm-edge
+AGENT_STATE=/var/lib/kvm-edge-agent
 CONF=/etc/kvm-edge
+CHOICES=$CONF/install.conf
+BACKUPS=/var/backups/kvm-edge
+COMMAND=/usr/local/sbin/kvm-edge
 SERVICE_USER=kvm-edge
 UNITS=(kvm-edge-agent.service kvm-edge-ui.service kvm-edge-firewall.service)
 CADDYFILE=/etc/caddy/Caddyfile
 IMPORT_LINE="import $CONF/caddy/*.caddy"
 CADDY_DROPIN=/etc/systemd/system/caddy.service.d/kvm-edge.conf
 CADDY_ADMIN_SOCKET=/run/caddy/admin.sock
-SOURCE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPOSITORY=proforcetech/kvmwebui
+SOURCE=$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)
+export DEBIAN_FRONTEND=noninteractive
 
-port=8080
-with_caddy=yes
-with_packages=yes
+original_arguments=("$@")
+flag_port='' flag_kvm='' flag_docker='' flag_caddy='' flag_packages=''
 action=install
 
 usage() {
-    sed -n '2,7s/^# \{0,1\}//p' "$0"
+    sed -n '2,13s/^# \{0,1\}//p' "$SOURCE/install.sh" 2>/dev/null || true
     exit "${1:-0}"
 }
 
@@ -35,33 +46,72 @@ die() { printf '\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --port) port=${2:?--port needs a number}; shift 2 ;;
-        --no-caddy) with_caddy=no; shift ;;
-        --no-packages) with_packages=no; shift ;;
+        --port) flag_port=${2:?--port needs a number}; shift 2 ;;
+        --no-kvm) flag_kvm=no; shift ;;
+        --with-kvm) flag_kvm=yes; shift ;;
+        --no-docker) flag_docker=no; shift ;;
+        --with-docker) flag_docker=yes; shift ;;
+        --no-caddy) flag_caddy=no; shift ;;
+        --with-caddy) flag_caddy=yes; shift ;;
+        --no-packages) flag_packages=no; shift ;;
+        --check) action=check; shift ;;
         --uninstall) action=uninstall; shift ;;
         -h|--help) usage ;;
         *) warn "Unknown option: $1"; usage 1 ;;
     esac
 done
 
-[ "$(id -u)" -eq 0 ] || die "Run this as root, for example: sudo $0"
+# ---------- choices: flags, then what was saved last time, then the defaults
+
+saved_kvm='' saved_docker='' saved_caddy='' saved_packages='' saved_port='' update_repository=$REPOSITORY
+load_choices() {
+    local key value
+    if [ -r "$CHOICES" ]; then
+        while IFS='=' read -r key value; do
+            case "$key=$value" in
+                WITH_KVM=yes|WITH_KVM=no) saved_kvm=$value ;;
+                WITH_DOCKER=yes|WITH_DOCKER=no) saved_docker=$value ;;
+                WITH_CADDY=yes|WITH_CADDY=no) saved_caddy=$value ;;
+                WITH_PACKAGES=yes|WITH_PACKAGES=no) saved_packages=$value ;;
+                UPDATE_REPO=*) if [[ $value =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then update_repository=$value; fi ;;
+            esac
+        done < "$CHOICES"
+    fi
+    if [ -r /etc/default/kvm-edge ]; then
+        saved_port=$(sed -n 's/^KVM_EDGE_PORT=\([0-9]\{1,5\}\)$/\1/p' /etc/default/kvm-edge | head -n 1)
+    fi
+}
+load_choices
+port=${flag_port:-${saved_port:-8080}}
+with_kvm=${flag_kvm:-${saved_kvm:-yes}}
+with_docker=${flag_docker:-${saved_docker:-yes}}
+with_caddy=${flag_caddy:-${saved_caddy:-yes}}
+with_packages=${flag_packages:-${saved_packages:-yes}}
+
 case "$port" in ''|*[!0-9]*) die "--port must be a number." ;; esac
 [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "--port must be between 1 and 65535."
+if [ "$action" != check ]; then
+    [ "$(id -u)" -eq 0 ] || die "Run this as root, for example: sudo $0"
+fi
+
+# ---------- removing
 
 uninstall() {
     say "Stopping and removing KVM Edge services"
     systemctl disable --now "${UNITS[@]}" 2>/dev/null || true
     for unit in "${UNITS[@]}"; do rm -f "/etc/systemd/system/$unit"; done
     systemctl daemon-reload
-    rm -rf "$PREFIX"
+    rm -rf "$PREFIX" "$PREFIX.previous" "$PREFIX.failed" /var/lib/kvm-edge-update
+    if [ -L "$COMMAND" ]; then rm -f "$COMMAND"; fi
     cat <<EOF
 
-KVM Edge's services and program files are removed. These were kept:
+KVM Edge's services, program files and the kvm-edge command are removed. These were kept:
   $STATE              saved configuration and revision history
-  /var/lib/kvm-edge-agent   record of what was applied, backup settings (the passphrase,
+  $AGENT_STATE   record of what was applied, backup settings (the passphrase,
                             destinations' passwords and keys), and Docker stacks'
                             compose files and data in stacks/ (root only)
-  $CONF               firewall rules and Caddy websites
+  $CONF               firewall rules, Caddy websites, and the installer's choices
+  $BACKUPS     copies of the above made before each update
   /etc/sysctl.d/90-kvm-edge.conf (and 91-kvm-edge-ipv6.conf, if VMs had IPv6)
 The libvirt network, the loaded nftables tables (ip kvmwebui, ip6 kvmwebui6,
 inet kvmwebui_host), and the
@@ -69,49 +119,145 @@ inet kvmwebui_host), and the
 Remove them by hand if you no longer want them. Caddy's admin API stays on
 its private socket ($CADDY_DROPIN and the "admin" line in
 $CADDYFILE), which is safer whether or not you use KVM Edge.
+KVM, Docker and Caddy stay installed: remove them with apt if you no longer want them.
 EOF
 }
 
-install_packages() {
-    command -v apt-get >/dev/null || die "apt-get not found. Install the packages yourself and rerun with --no-packages."
-    say "Installing packages"
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-        python3 iproute2 nftables libvirt-daemon-system libvirt-clients
-    # For backups: encryption, copying shut-off VMs' disks, compression, and SFTP destinations.
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssl qemu-utils zstd openssh-client \
-        || warn "Couldn't install openssl, qemu-utils, zstd and openssh-client, which backups use."
-    if [ "$with_caddy" = yes ]; then
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq caddy \
-            || warn "Couldn't install Caddy. Port forwarding works without it; install it before adding websites."
-    fi
-}
+# ---------- getting a release when not run from one
 
-check_python() {
+in_release() { [ -f "$SOURCE/app.py" ] && [ -d "$SOURCE/kvmedge" ] && [ -f "$SOURCE/install.sh" ]; }
+
+need_python() {
+    if ! command -v python3 >/dev/null; then
+        { [ "$with_packages" = yes ] && command -v apt-get >/dev/null; } || die "KVM Edge needs python3. Install it, then rerun."
+        say "Installing python3"
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 >/dev/null
+    fi
     python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null \
         || die "KVM Edge needs Python 3.10 or newer."
 }
 
+bootstrap() {
+    { command -v curl >/dev/null && command -v tar >/dev/null; } || die "Downloading KVM Edge needs curl and tar."
+    say "Finding the newest KVM Edge release"
+    local tag directory
+    tag=$(curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$update_repository/releases/latest" \
+          | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])') \
+        || die "Couldn't find a release of $update_repository on GitHub. If GitHub is limiting requests from this address, try again in an hour."
+    [[ $tag =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || die "The newest release's tag, $tag, isn't a version."
+    directory=$(mktemp -d /tmp/kvm-edge-install.XXXXXX)
+    say "Downloading KVM Edge $tag"
+    curl -fsSL "https://github.com/$update_repository/archive/refs/tags/$tag.tar.gz" \
+        | tar -xz -C "$directory" --strip-components=1 --no-same-owner --no-same-permissions \
+        || die "Couldn't download KVM Edge $tag."
+    { [ -f "$directory/install.sh" ] && [ -f "$directory/app.py" ]; } || die "$tag doesn't look like a KVM Edge release."
+    exec bash "$directory/install.sh" "${original_arguments[@]}"
+}
+
+# ---------- packages
+
+plan_packages() {
+    # Prints what's on the host and what will be added; writes the packages to install to $1.
+    python3 -I "$SOURCE/kvmedge/hostsetup.py" plan --port "$port" --kvm "$with_kvm" --docker "$with_docker" \
+        --caddy "$with_caddy" --packages "$with_packages" --out "$1"
+}
+
+install_packages() {
+    local plan=$1 required=() optional=() kind name
+    while read -r kind name; do
+        case "$kind" in required) required+=("$name") ;; optional) optional+=("$name") ;; esac
+    done < "$plan"
+    if [ ${#required[@]} -gt 0 ]; then
+        say "Installing ${required[*]}"
+        apt-get install -y -qq --no-install-recommends "${required[@]}" >/dev/null \
+            || die "Couldn't install ${required[*]}. Fix the problem apt reported above, then rerun."
+    fi
+    if [ ${#optional[@]} -gt 0 ]; then
+        say "Installing ${optional[*]}"
+        if ! apt-get install -y -qq --no-install-recommends "${optional[@]}" >/dev/null; then
+            for name in "${optional[@]}"; do
+                apt-get install -y -qq --no-install-recommends "$name" >/dev/null || warn "Couldn't install $name."
+            done
+        fi
+    fi
+}
+
+prepare_kvm() {
+    if [ "$with_kvm" = yes ] && [ ! -e /dev/kvm ]; then
+        if grep -qw vmx /proc/cpuinfo; then modprobe kvm_intel 2>/dev/null || true
+        elif grep -qw svm /proc/cpuinfo; then modprobe kvm_amd 2>/dev/null || true; fi
+        [ -e /dev/kvm ] || warn "/dev/kvm isn't there, so VMs can't start. Check that virtualization is turned on in the firmware."
+    fi
+    if ! systemctl is-active --quiet libvirtd.service && ! systemctl is-active --quiet virtqemud.service virtqemud.socket; then
+        if systemctl cat libvirtd.service >/dev/null 2>&1; then
+            systemctl enable --now libvirtd.service 2>/dev/null || true
+        fi
+    fi
+    virsh -c qemu:///system version >/dev/null 2>&1 || warn "libvirt isn't answering. Check it with: systemctl status libvirtd"
+}
+
+# ---------- KVM Edge itself
+
+git_here() { git -c safe.directory="$SOURCE" -C "$SOURCE" "$@"; }
+
+source_version() {
+    local version
+    version=$(tr -d '[:space:]' < "$SOURCE/VERSION" 2>/dev/null || true)
+    version=${version:-0.0.0}
+    # From a checkout that isn't exactly the release, say which commit.
+    if command -v git >/dev/null && git_here rev-parse --git-dir >/dev/null 2>&1; then
+        local commit tagged dirty=''
+        commit=$(git_here rev-parse --short HEAD 2>/dev/null || echo unknown)
+        tagged=$(git_here tag --points-at HEAD 2>/dev/null | grep -Fx "v$version" || true)
+        git_here diff --quiet HEAD 2>/dev/null || dirty=.dirty
+        if [ -z "$tagged" ] || [ -n "$dirty" ]; then version="$version+git.$commit$dirty"; fi
+    fi
+    printf '%s\n' "$version"
+}
+
+backup_state() {
+    # Before an update: KVM Edge's configuration and records, small files only (not stacks' data).
+    local file path paths=()
+    install -d -m 0700 "$BACKUPS"
+    file="$BACKUPS/kvm-edge-${previous_version//[^0-9A-Za-z.+-]/_}-$(date +%Y%m%d%H%M%S).tar.gz"
+    for path in "${STATE#/}" "${CONF#/}"; do
+        if [ -e "/$path" ]; then paths+=("$path"); fi
+    done
+    if [ -d "$AGENT_STATE" ]; then
+        while IFS= read -r path; do paths+=("$path"); done < <(cd / && find "${AGENT_STATE#/}" -maxdepth 1 -type f)
+    fi
+    [ ${#paths[@]} -gt 0 ] || return 0
+    (umask 077 && tar -C / -czf "$file" "${paths[@]}") || die "Couldn't back up KVM Edge's state to $file."
+    state_backup=$file
+    # Keep the five newest.
+    find "$BACKUPS" -maxdepth 1 -name 'kvm-edge-*.tar.gz' -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- \
+        | xargs -r rm -f
+}
+
 install_files() {
-    say "Installing KVM Edge to $PREFIX"
+    say "Installing KVM Edge $version to $PREFIX"
     getent group "$SERVICE_USER" >/dev/null || groupadd --system "$SERVICE_USER"
     getent passwd "$SERVICE_USER" >/dev/null || useradd --system --gid "$SERVICE_USER" \
         --home-dir "$STATE" --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
 
     local staging
     staging=$(mktemp -d "$PREFIX.new.XXXXXX")
-    cp -r "$SOURCE/app.py" "$SOURCE/agent.py" "$SOURCE/kvmedge" "$SOURCE/static" "$SOURCE/README.md" "$staging/"
+    cp -r "$SOURCE/app.py" "$SOURCE/agent.py" "$SOURCE/kvm-edge.py" "$SOURCE/kvmedge" "$SOURCE/static" \
+        "$SOURCE/deploy" "$SOURCE/README.md" "$staging/"
+    printf '%s\n' "$version" > "$staging/VERSION"
     find "$staging" -name '__pycache__' -prune -exec rm -rf {} +
     chown -R root:root "$staging"
     chmod -R u=rwX,go=rX "$staging"
-    rm -rf "$PREFIX.old"
-    if [ -d "$PREFIX" ]; then mv "$PREFIX" "$PREFIX.old"; fi
+    chmod 0755 "$staging/kvm-edge.py"
+    # The running version stays as $PREFIX.previous until the new one is up.
+    rm -rf "$PREFIX.previous" "$PREFIX.failed"
+    if [ -d "$PREFIX" ]; then mv "$PREFIX" "$PREFIX.previous"; fi
     mv "$staging" "$PREFIX"
-    rm -rf "$PREFIX.old"
+    ln -sfn "$PREFIX/kvm-edge.py" "$COMMAND"
 
     install -d -m 0755 "$CONF" "$CONF/caddy"
     install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$STATE"
-    install -d -m 0700 /var/lib/kvm-edge-agent
+    install -d -m 0700 "$AGENT_STATE"
 
     if [ -f "$SOURCE/state/config.json" ] && [ ! -e "$STATE/config.json" ]; then
         say "Copying your existing configuration from $SOURCE/state"
@@ -119,10 +265,20 @@ install_files() {
         rm -f "$STATE/config.lock"
         chown -R "$SERVICE_USER:$SERVICE_USER" "$STATE"
     fi
+    printf 'KVM_EDGE_PORT=%s\n' "$port" > /etc/default/kvm-edge
+}
 
-    if [ ! -e /etc/default/kvm-edge ] || [ "$port" != 8080 ]; then
-        printf 'KVM_EDGE_PORT=%s\n' "$port" > /etc/default/kvm-edge
-    fi
+save_choices() {
+    install -d -m 0755 "$CONF"
+    cat > "$CHOICES" <<EOF
+# The choices KVM Edge's installer made, reused when it runs again and by "kvm-edge update".
+# Change them by running install.sh again with --no-... or --with-... options.
+WITH_KVM=$with_kvm
+WITH_DOCKER=$with_docker
+WITH_CADDY=$with_caddy
+WITH_PACKAGES=$with_packages
+UPDATE_REPO=$update_repository
+EOF
 }
 
 enable_forwarding() {
@@ -134,7 +290,6 @@ enable_forwarding() {
 
 connect_caddy() {
     if ! command -v caddy >/dev/null || [ ! -f "$CADDYFILE" ]; then
-        if [ "$with_caddy" = yes ]; then warn "Caddy isn't installed, so websites can't be served yet."; fi
         return 0
     fi
     if grep -Eq "^[[:space:]]*import[[:space:]]+$CONF/caddy/\\*\\.caddy([[:space:]]|$)" "$CADDYFILE"; then
@@ -210,21 +365,67 @@ secure_caddy() {
 install_units() {
     say "Installing and starting services"
     for unit in "${UNITS[@]}"; do
-        install -m 0644 "$SOURCE/deploy/systemd/$unit" "/etc/systemd/system/$unit"
+        install -m 0644 "$PREFIX/deploy/systemd/$unit" "/etc/systemd/system/$unit"
     done
     systemctl daemon-reload
     systemctl enable --quiet kvm-edge-firewall.service kvm-edge-agent.service kvm-edge-ui.service
     # Start the firewall unit now too, not only at the next boot, so a host firewall
     # reload restores KVM Edge's rules from the start.
-    systemctl restart kvm-edge-firewall.service kvm-edge-agent.service kvm-edge-ui.service
+    systemctl restart kvm-edge-firewall.service kvm-edge-agent.service kvm-edge-ui.service || true
+}
+
+healthy() {
+    # Up to 30 seconds for both services to run and the UI to answer.
+    local _
+    for _ in $(seq 30); do
+        if systemctl is-active --quiet kvm-edge-agent.service && systemctl is-active --quiet kvm-edge-ui.service \
+            && python3 -I -c '
+import sys, urllib.error, urllib.request
+try:
+    urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/", timeout=3)
+except urllib.error.HTTPError:
+    pass  # Any answer means it is up.
+except OSError:
+    sys.exit(1)' "$port" 2>/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+roll_back() {
+    warn "KVM Edge $version didn't start. Putting back $previous_version."
+    journalctl -u kvm-edge-agent.service -u kvm-edge-ui.service -n 20 --no-pager >&2 2>/dev/null || true
+    systemctl stop "${UNITS[@]}" 2>/dev/null || true
+    rm -rf "$PREFIX.failed"
+    mv "$PREFIX" "$PREFIX.failed"
+    mv "$PREFIX.previous" "$PREFIX"
+    if [ -n "$state_backup" ]; then tar -C / -xzf "$state_backup"; fi
+    if [ -d "$PREFIX/deploy/systemd" ]; then
+        for unit in "${UNITS[@]}"; do install -m 0644 "$PREFIX/deploy/systemd/$unit" "/etc/systemd/system/$unit"; done
+        systemctl daemon-reload
+    fi
+    systemctl restart kvm-edge-firewall.service kvm-edge-agent.service kvm-edge-ui.service || true
+    if healthy; then
+        die "The update failed and $previous_version is running again. The failed version is in $PREFIX.failed."
+    fi
+    die "The update failed, and $previous_version didn't start either. Check: journalctl -u kvm-edge-agent -u kvm-edge-ui"
 }
 
 finish() {
     local host
     host=$(hostname -f 2>/dev/null || hostname)
+    if [ "$previous_version" = "$version" ]; then
+        printf '\nKVM Edge %s is installed again, with the choices in %s.\n' "$version" "$CHOICES"
+        return
+    elif [ -n "$previous_version" ]; then
+        printf '\nKVM Edge is updated from %s to %s.\n' "$previous_version" "$version"
+        return
+    fi
     cat <<EOF
 
-KVM Edge is running on 127.0.0.1:$port of this host.
+KVM Edge $version is running on 127.0.0.1:$port of this host.
 
 Open it from your workstation through an SSH tunnel:
 
@@ -234,20 +435,61 @@ then browse to http://127.0.0.1:$port. Changes are applied from the
 Deployments page; each one must be confirmed or it rolls back.
 
 Check the services with: systemctl status kvm-edge-agent kvm-edge-ui
+Update later with:       sudo kvm-edge update
 EOF
 }
+
+# ---------- what runs
 
 if [ "$action" = uninstall ]; then
     uninstall
     exit 0
 fi
 
-[ -f "$SOURCE/app.py" ] && [ -d "$SOURCE/kvmedge" ] || die "Run install.sh from a KVM Edge checkout."
-if [ "$with_packages" = yes ]; then install_packages; fi
-check_python
+if [ "$action" = check ]; then
+    in_release || die "Run --check from a KVM Edge release or checkout."
+    command -v python3 >/dev/null || die "Checking needs python3."
+    status=0
+    plan_packages /dev/null || status=$?
+    exit "$status"
+fi
+
+need_python
+in_release || bootstrap
+version=$(source_version)
+previous_version=''
+state_backup=''
+if [ -f "$PREFIX/VERSION" ]; then
+    previous_version=$(tr -d '[:space:]' < "$PREFIX/VERSION")
+elif [ -d "$PREFIX" ]; then
+    previous_version=unknown
+fi
+
+if [ "$with_packages" = yes ]; then
+    say "Updating the package lists"
+    apt-get update -qq || warn "apt-get update failed, so the package lists may be old."
+fi
+plan_file=$(mktemp)
+trap 'rm -f "$plan_file"' EXIT
+plan_packages "$plan_file" || die "Fix the problems above, then run the installer again."
+if [ "$with_packages" = yes ]; then install_packages "$plan_file"; fi
+{ command -v virsh >/dev/null && command -v nft >/dev/null; } \
+    || die "KVM Edge needs libvirt (virsh) and nftables (nft). Install them, then rerun."
+prepare_kvm
+
+if [ -n "$previous_version" ]; then
+    say "Backing up KVM Edge's configuration before updating from $previous_version"
+    backup_state
+fi
 install_files
 enable_forwarding
 connect_caddy
 secure_caddy
 install_units
+if ! healthy; then
+    if [ -d "$PREFIX.previous" ]; then roll_back; fi
+    die "KVM Edge didn't start. Check: journalctl -u kvm-edge-agent -u kvm-edge-ui"
+fi
+rm -rf "$PREFIX.previous" "$PREFIX.failed"
+save_choices
 finish
