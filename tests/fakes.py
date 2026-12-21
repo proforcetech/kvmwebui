@@ -1,7 +1,9 @@
 """An in-memory host that behaves like the parts of libvirt, nftables, and Caddy KVM Edge uses."""
 
+import json
 import os
 import shutil
+import sys
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -193,6 +195,39 @@ class FakeHost:
     def enable_ip6_forward(self, wan):
         self._call("enable_ip6_forward", wan)
         self.forwarding6 = True
+
+
+BLOCK = 4096
+INCREMENT = b"FAKE-INCREMENT\n"
+
+
+def increment(before, after, path):
+    """A disk's changes as a fake incremental backup holds them: its size, and each changed block."""
+    blocks = {offset: after[offset:offset + BLOCK].hex() for offset in range(0, len(after), BLOCK)
+              if after[offset:offset + BLOCK] != before[offset:offset + BLOCK]}
+    with open(path, "wb") as output:
+        output.write(INCREMENT + json.dumps({"size": len(after), "blocks": blocks}).encode())
+
+
+# qemu-img for backup tests: convert copies; rebase -u notes an increment's base, and commit writes it into it.
+FAKE_QEMU_IMG = f"""#!{sys.executable}
+import json, shutil, sys
+arguments = sys.argv[1:]
+if arguments[0] == "rebase":
+    open(arguments[-1] + ".base", "w").write(arguments[arguments.index("-b") + 1])
+elif arguments[0] == "commit":
+    path = arguments[-1]
+    base = open(path + ".base").read()
+    data = open(path, "rb").read()
+    assert data.startswith({INCREMENT!r}), "not an increment"
+    changes = json.loads(data[{len(INCREMENT)}:])
+    disk = bytearray(open(base, "rb").read()[:changes["size"]].ljust(changes["size"], b"\\0"))
+    for offset, block in changes["blocks"].items():
+        disk[int(offset):int(offset) + len(block) // 2] = bytes.fromhex(block)
+    open(base, "wb").write(disk)
+else:
+    shutil.copyfile(arguments[-2], arguments[-1])
+"""
 
 
 def domain_xml(name, uuid, vcpus=2, memory_mib=2048, disks=(), interfaces=(), extra=""):
@@ -423,15 +458,41 @@ class FakeLibvirt:
         if name == "domfsthaw":
             return Result(0)
         if name == "backup-begin":
-            # Copies each disk marked backup='yes' to its target, as QEMU's backup job would.
+            # Copies each disk marked backup='yes' to its target, as QEMU's backup job would: all of it, or with
+            # <incremental>, only the blocks changed since that checkpoint (in the format increment() writes).
+            # With a checkpoint definition, it sets that checkpoint too.
             if domain["state"] not in ("running", "paused"):
                 return Result(1, stderr="error: Requested operation is not valid: domain is not running")
+            checkpoints = domain.setdefault("checkpoints", {})
             sources = {disk.find("target").get("dev"): disk.find("source").get("file")
                        for disk in ET.fromstring(domain["live"]).findall("devices/disk") if disk.find("source") is not None}
-            for disk in ET.parse(plain[1]).getroot().findall("disks/disk"):
+            backup = ET.parse(plain[1]).getroot()
+            since = backup.findtext("incremental")
+            if since is not None and since not in checkpoints:
+                return Result(1, stderr=f"error: Domain checkpoint not found: no domain checkpoint with matching name '{since}'")
+            new = ET.parse(plain[2]).getroot() if len(plain) > 2 else None
+            if new is not None and new.findtext("name") in checkpoints:
+                return Result(1, stderr="error: operation failed: domain checkpoint already exists")
+            for disk in backup.findall("disks/disk"):
                 if disk.get("backup") == "yes":
-                    shutil.copyfile(sources[disk.get("name")], disk.find("target").get("file"))
+                    source, target = sources[disk.get("name")], disk.find("target").get("file")
+                    if since is None:
+                        shutil.copyfile(source, target)
+                    else:
+                        increment(checkpoints[since][disk.get("name")], open(source, "rb").read(), target)
+            if new is not None:
+                checkpoints[new.findtext("name")] = {
+                    disk.get("name"): open(sources[disk.get("name")], "rb").read()
+                    for disk in new.findall("disks/disk") if disk.get("checkpoint") == "bitmap"}
+            self.backups_begun = getattr(self, "backups_begun", []) + [(since, new.findtext("name") if new is not None else None)]
             return Result(0, "Backup started")
+        if name == "checkpoint-list":
+            return Result(0, "".join(f"{item}\n" for item in domain.get("checkpoints", {})))
+        if name == "checkpoint-delete":
+            if plain[1] not in domain.get("checkpoints", {}):
+                return Result(1, stderr=f"error: Domain checkpoint not found: no domain checkpoint with matching name '{plain[1]}'")
+            del domain["checkpoints"][plain[1]]
+            return Result(0, f"Domain checkpoint {plain[1]} deleted")
         if name == "domjobinfo":
             return Result(0, "Job type:         Completed\nOperation:        Backup\n" if "--completed" in flags
                           else "Job type:         None\n")

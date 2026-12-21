@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sys
 import tarfile
 import tempfile
 import threading
@@ -20,7 +19,7 @@ from kvmedge.backups import Backups, Job, most_recent, next_run, parse_backup_na
 from kvmedge.destinations import DestinationError, S3, Ftp
 from kvmedge.machines import Machines, VmError
 from kvmedge.volumes import Storage
-from tests.fakes import FakeLibvirt, domain_xml
+from tests.fakes import FAKE_QEMU_IMG, FakeLibvirt, domain_xml
 
 
 WEB = "11111111-2222-3333-4444-555555555555"
@@ -51,7 +50,7 @@ class BackupTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         qemu_img = self.root / "qemu-img"
-        qemu_img.write_text(f"#!{sys.executable}\nimport shutil, sys\nshutil.copyfile(sys.argv[-2], sys.argv[-1])\n")
+        qemu_img.write_text(FAKE_QEMU_IMG)
         qemu_img.chmod(0o755)
         self.libvirt = FakeLibvirt()
         self.disk = self.root / "images" / "web.qcow2"
@@ -374,6 +373,141 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(names, sorted([manual.name, made[1].name, made[2].name]))
         self.assertIn("Deleted the older backup", " ".join(made[2].notes))
         self.assertEqual(len(self.backups.state()["history"]), 4)
+
+    # ---------- incremental backups
+
+    def nightly(self, destination, full_every=3, keep=10):
+        clock = iter(datetime(2026, 12, 22, 3, 0).timestamp() + minute * 60 for minute in range(1000))
+        self.backups.clock = lambda: next(clock)
+        self.libvirt.domains[WEB].update(state="running", agent=True)
+        return self.backups.save_schedule({"name": "Nightly", "destination": destination, "all": False, "vms": [WEB],
+                                           "frequency": "daily", "time": "03:00", "keep": keep,
+                                           "fullEvery": full_every})["id"]
+
+    def scheduled(self, destination, schedule, change=None):
+        if change is not None:  # Something the VM writes before the backup.
+            with open(self.disk, "r+b") as disk:
+                disk.seek(change)
+                disk.write(os.urandom(100))
+        found = self.backups.data["schedules"][schedule]
+        job = Job("backup", self.machines.find(WEB), self.backups.destination(destination), schedule=schedule,
+                  keep=found["keep"], fullEvery=found["fullEvery"])
+        self.backups.enqueue(job, lambda job: self.backups.backup(job))
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error), ("done", None))
+        return job
+
+    def index(self, job):
+        return json.loads((self.root / "dest" / (job.name + ".json")).read_text())
+
+    def test_a_schedule_can_back_up_only_what_changed(self):
+        destination = self.ready()
+        schedule = self.nightly(destination, full_every=3)
+        first = self.scheduled(destination, schedule)
+        second = self.scheduled(destination, schedule, change=10_000)
+        expected = self.disk.read_bytes()
+        third = self.scheduled(destination, schedule, change=250_000)
+        fourth = self.scheduled(destination, schedule, change=4096)
+        self.assertEqual([parse_backup_name(job.name)["incremental"] for job in (first, second, third, fourth)],
+                         [False, True, True, False])  # Every third backup is a full one again.
+        self.assertEqual((self.index(second)["base"], self.index(third)["base"], self.index(fourth)["base"]),
+                         (first.name, second.name, None))
+        self.assertLess(self.index(second)["size"], self.index(first)["size"] / 10)  # Only the changed blocks.
+        # libvirt was asked for the changes since each checkpoint, and only the newest checkpoint stays.
+        self.assertEqual([since for since, _ in self.libvirt.backups_begun],
+                         [None, self.index(first)["checkpoint"], self.index(second)["checkpoint"], None])
+        self.assertEqual(list(self.libvirt.domains[WEB]["checkpoints"]), [self.index(fourth)["checkpoint"]])
+        info = self.backups.info(destination, second.name)
+        self.assertEqual([item["name"] for item in info["chain"]], [first.name])
+        self.assertIsNone(info["chainProblem"])
+        listed = {item["name"]: item["incremental"] for item in self.backups.list(destination)["backups"]}
+        self.assertEqual(listed[second.name], True)
+        # Restoring one puts its full backup and every change since back together.
+        self.backups.restore(destination, second.name, "web-then", "default", "")
+        [restore] = self.drain()
+        self.assertEqual((restore.state, restore.error), ("done", None))
+        self.assertEqual((self.root / "images" / "web-then-vda.qcow2").read_bytes(), expected)
+        self.assertIn("2 backups were downloaded", " ".join(restore.notes))
+        self.assertEqual(sorted(os.listdir(self.root / "images")), ["web-then-vda.qcow2", "web.qcow2"])
+
+    def test_restoring_the_newest_of_a_long_chain_applies_every_change_in_order(self):
+        destination = self.ready()
+        schedule = self.nightly(destination, full_every=10)
+        self.scheduled(destination, schedule)
+        for offset in (0, 4000, 4096, 299_950, 0):  # Overlapping and repeated changes, and the last block.
+            job = self.scheduled(destination, schedule, change=offset)
+        with open(self.disk, "ab") as disk:  # And the disk grew.
+            disk.write(os.urandom(50_000))
+        job = self.scheduled(destination, schedule, change=320_000)
+        expected = self.disk.read_bytes()
+        self.libvirt.domains[WEB]["state"] = "shut off"
+        self.backups.restore(destination, job.name, "", "default", "", True)
+        [restore] = self.drain()
+        self.assertEqual((restore.state, restore.error), ("done", None))
+        self.assertEqual(self.disk.read_bytes(), expected)
+        # The disks no longer hold what the checkpoints marked: the next backup starts over.
+        self.assertEqual(self.libvirt.domains[WEB]["checkpoints"], {})
+        self.assertEqual(self.backups.data["chains"], {})
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.assertFalse(parse_backup_name(self.scheduled(destination, schedule).name)["incremental"])
+
+    def test_pruning_keeps_the_backups_newer_ones_build_on(self):
+        destination = self.ready()
+        schedule = self.nightly(destination, full_every=3, keep=1)
+        made = [self.scheduled(destination, schedule, change=offset) for offset in (0, 10_000, 20_000)]
+        present = lambda: sorted(n for n in os.listdir(self.root / "dest") if n.endswith(".kvmbackup"))  # noqa: E731
+        self.assertEqual(present(), sorted(job.name for job in made))  # The newest needs both before it.
+        fourth = self.scheduled(destination, schedule, change=30_000)  # A full one: the others can go.
+        self.assertEqual(present(), [fourth.name])
+
+    def test_a_backup_newer_ones_build_on_cant_be_deleted_first(self):
+        destination = self.ready()
+        schedule = self.nightly(destination)
+        first = self.scheduled(destination, schedule)
+        second = self.scheduled(destination, schedule, change=0)
+        with self.assertRaisesRegex(VmError, "holds only the changes since this backup"):
+            self.backups.delete(destination, first.name)
+        self.backups.delete(destination, second.name)
+        self.backups.delete(destination, first.name)
+
+    def test_a_chain_starts_over_when_what_it_builds_on_is_gone(self):
+        destination = self.ready()
+        schedule = self.nightly(destination, full_every=30)
+        self.scheduled(destination, schedule)
+        self.assertTrue(parse_backup_name(self.scheduled(destination, schedule, change=0).name)["incremental"])
+        self.libvirt.domains[WEB]["checkpoints"].clear()
+        job = self.scheduled(destination, schedule, change=0)
+        self.assertFalse(parse_backup_name(job.name)["incremental"])
+        self.assertIn("record of what changed is gone", " ".join(job.notes))
+        self.backups.set_passphrase("another long passphrase", PASSPHRASE)
+        job = self.scheduled(destination, schedule, change=0)
+        self.assertIn("passphrase changed", " ".join(job.notes))
+        self.assertFalse(parse_backup_name(job.name)["incremental"])
+        os.unlink(self.root / "dest" / job.name)
+        job = self.scheduled(destination, schedule, change=0)
+        self.assertIn("is gone", " ".join(job.notes))
+        self.libvirt.domains[WEB]["state"] = "shut off"
+        job = self.scheduled(destination, schedule, change=0)
+        self.assertIn("It's shut off", " ".join(job.notes))
+        self.assertFalse(parse_backup_name(job.name)["incremental"])
+
+    def test_a_restore_stops_where_the_chain_is_broken(self):
+        destination = self.ready()
+        schedule = self.nightly(destination)
+        first = self.scheduled(destination, schedule)
+        second = self.scheduled(destination, schedule, change=0)
+        os.unlink(self.root / "dest" / (first.name + ".json"))
+        self.assertIn("missing or can't be read", self.backups.info(destination, second.name)["chainProblem"])
+        with self.assertRaisesRegex(VmError, "missing or can't be read"):
+            self.backups.restore(destination, second.name, "web-then", "default", "")
+
+    def test_removing_a_schedule_removes_its_checkpoints(self):
+        destination = self.ready()
+        schedule = self.nightly(destination)
+        self.scheduled(destination, schedule)
+        self.assertEqual(len(self.libvirt.domains[WEB]["checkpoints"]), 1)
+        self.backups.remove_schedule(schedule)
+        self.assertEqual((self.libvirt.domains[WEB]["checkpoints"], self.backups.data["chains"]), ({}, {}))
 
     def test_a_destination_can_have_a_speed_limit(self):
         destination = self.ready()

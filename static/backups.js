@@ -127,7 +127,7 @@ function schedulesPanel(state) {
       <td><strong>${esc(item.name)}</strong><br><small class="muted">${item.all ? "All VMs" : esc(vmNames(item.vms).join(", "))}</small></td>
       <td>${esc(scheduleWhen(item))}<br><small class="muted">Next ${esc(when(item.nextRun))}</small></td>
       <td>${esc(destinationById(item.destination)?.name || "—")}</td>
-      <td>Last ${esc(item.keep)}</td>
+      <td>Last ${esc(item.keep)}${(item.fullEvery || 1) > 1 ? `<br><small class="muted">Full every ${esc(item.fullEvery)}</small>` : ""}</td>
       <td class="row-actions"><button class="text-button" type="button" data-action="backup-schedule" data-id="${esc(item.id)}">Edit</button>
         <button class="text-button remove" type="button" data-action="backup-schedule-remove" data-id="${esc(item.id)}">Remove</button></td>
     </tr>`).join("");
@@ -255,7 +255,8 @@ function destinationPage(state, id) {
   const rows = (listing?.backups || []).map(item => `<tr>
       <td><strong>${esc(item.vm)}</strong></td>
       <td>${esc(when(item.created))}</td>
-      <td>${item.schedule ? esc(scheduleName(item.schedule)) : "By hand"}</td>
+      <td>${item.schedule ? esc(scheduleName(item.schedule)) : "By hand"}${item.incremental
+        ? '<br><small class="muted">Changes only</small>' : ""}</td>
       <td>${item.complete ? "" : '<span class="badge warning">Unfinished</span>'}</td>
       <td class="row-actions">${item.complete ? `<button class="text-button" type="button" data-action="backup-restore"
         data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>` : ""}
@@ -375,7 +376,9 @@ export function scheduleBody(field, selectField, checkField, schedule, vms) {
     ${field({ scope: "bs", name: "time", label: "At", type: "time", value: schedule?.time || "03:30",
       hint: "This host's time." })}
     ${field({ scope: "bs", name: "keep", label: "Keep the last", type: "number", value: schedule?.keep ?? 7, min: 1, max: 100,
-      hint: "Backups of each VM this schedule made. Older ones are deleted; ones made by hand are kept." })}`;
+      hint: "Backups of each VM this schedule made. Older ones are deleted, unless a newer one holds only the changes since them; ones made by hand are kept." })}
+    ${field({ scope: "bs", name: "fullEvery", label: "A full backup every", type: "number", value: schedule?.fullEvery ?? 1, min: 1, max: 60,
+      after: '<span class="input-suffix">backups</span>', hint: "1 makes each backup a full one. With more, the backups between hold only what changed since the one before: faster and smaller, but restoring one needs every backup back to the full one. Only for running VMs with qcow2 disks; others get full backups." })}`;
 }
 
 export function runBody(selectField, vms, chosen) {
@@ -410,6 +413,10 @@ export function restoreBody(field, selectField, info, pools, name, existing = nu
       hint: existing ? "The copy gets a new UUID and new MAC addresses, so both can run." : "It keeps the original's UUID and MAC addresses." })}</div>
     ${selectField({ scope: "rs", name: "pool", label: existing ? "New disks go into pool" : "Disks go into pool", wide: true, value: pools[0]?.name,
       options: pools.map(pool => [pool.name, `${pool.name} · ${pool.path} · ${formatBytes(pool.available)} free`]) })}
+    ${info.chainProblem ? `<div class="wide callout bad">${esc(info.chainProblem)}</div>`
+      : info.chain?.length ? `<p class="wide dialog-note">It holds only the changes since the backup before it. Restoring it downloads
+      ${esc(info.chain.length + 1)} backups, ${esc(formatBytes(info.chain.reduce((total, item) => total + (item.size || 0), 0) + (backup.size || 0)))}
+      in all, starting with the full one from ${esc(when(info.chain[0].created))}.</p>` : ""}
     ${info.passphraseMatches ? "" : field({ scope: "rs", name: "passphrase", label: "Passphrase it was made with", type: "password",
       wide: true, autocomplete: "off", hint: "This backup was made with a different passphrase from the current one." })}`;
 }
