@@ -1,4 +1,5 @@
 // A VM's console in the browser: its screen through noVNC, or its serial port as text.
+// A container's shell uses the same text console, with its own endpoint.
 //
 // Opening one is two steps: a POST has the agent open the console and returns a
 // single-use ticket (so problems come back as plain messages), then a WebSocket
@@ -82,12 +83,16 @@ const reasons = {
 };
 
 export class ConsoleSession {
-  constructor(panel, vm, mode) {
+  // target is a VM, or { key, name, endpoint, shell: true } for a container's shell.
+  constructor(panel, target, mode) {
     this.panel = panel;
-    this.uuid = vm.uuid;
-    this.name = vm.name;
-    this.kind = mode === TEXT ? "serial" : "graphics";
-    this.key = consoleKey(vm.uuid, mode);
+    this.uuid = target.uuid;
+    this.name = target.name;
+    this.shell = Boolean(target.shell);
+    this.kind = this.shell ? "shell" : mode === TEXT ? "serial" : "graphics";
+    this.key = target.key || consoleKey(target.uuid, mode);
+    this.endpoint = target.endpoint || `/api/vms/${target.uuid}/console`;
+    this.sentSize = "";
     this.screen = panel.querySelector("[data-console-screen]");
     this.stopped = false;
     this.clicked = event => this.click(event);
@@ -133,14 +138,17 @@ export class ConsoleSession {
     this.panel.querySelector('[data-console-do="reconnect"]').hidden = true;
     let answer;
     try {
-      answer = await sendJSON(`/api/vms/${this.uuid}/console`, "POST", { kind: this.kind });
+      answer = await sendJSON(this.endpoint, "POST", this.shell
+        ? { cols: this.terminal?.cols || 80, rows: this.terminal?.rows || 24 } : { kind: this.kind });
     } catch (error) {
       this.ended(error.message);
       return;
     }
     if (this.stopped) return;
+    this.exec = answer.shell?.exec;
+    this.sentSize = this.terminal ? `${this.terminal.cols}x${this.terminal.rows}` : "80x24";
     const scheme = location.protocol === "https:" ? "wss" : "ws";
-    const url = `${scheme}://${location.host}/api/vms/${this.uuid}/console?ticket=${encodeURIComponent(answer.ticket)}`;
+    const url = `${scheme}://${location.host}${this.endpoint}?ticket=${encodeURIComponent(answer.ticket)}`;
     if (this.kind === "graphics") await this.graphics(url);
     else this.text(url);
   }
@@ -203,8 +211,8 @@ export class ConsoleSession {
     socket.addEventListener("close", event => {
       if (this.socket !== socket) return;
       this.socket = null;
-      this.ended(reasons[event.code] || (event.code === 1000
-        ? `The console closed. ${this.name} may have shut down.` : "The connection to the console was lost."));
+      this.ended(reasons[event.code] || (event.code !== 1000 ? "The connection to the console was lost."
+        : this.shell ? "The shell ended." : `The console closed. ${this.name} may have shut down.`));
     });
   }
 
@@ -229,7 +237,15 @@ export class ConsoleSession {
     const size = this.panel.querySelector("[data-console-size]");
     if (size) {
       size.textContent = `${cols}×${rows}`;
-      size.title = `To have programs use the whole console, run: stty rows ${rows} cols ${cols}`;
+      size.title = this.shell ? "" : `To have programs use the whole console, run: stty rows ${rows} cols ${cols}`;
+    }
+    // A shell is told its size, as a terminal window tells its programs.
+    if (this.shell && this.exec && this.sentSize !== `${cols}x${rows}`) {
+      clearTimeout(this.sizeTimer);
+      this.sizeTimer = setTimeout(() => {
+        this.sentSize = `${cols}x${rows}`;
+        sendJSON("/api/docker/shell-resize", "POST", { exec: this.exec, cols, rows }).catch(() => {});
+      }, 200);
     }
   }
 
@@ -308,6 +324,7 @@ export class ConsoleSession {
 
   stop() {
     this.stopped = true;
+    clearTimeout(this.sizeTimer);
     this.close();
     this.terminal?.destroy();
     this.panel.removeEventListener("click", this.clicked);

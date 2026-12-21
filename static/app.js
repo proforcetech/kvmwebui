@@ -9,14 +9,17 @@ import {
   accessPage, behindRouter, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable,
   forwardsPage, guestsPage, heading, networkById, networkEditPage, networkOf, networkPage, outsideText, overview, pages,
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
-  totpSetupBody, upstreamVia,
+  totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import { deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
-import { containerById, containersPage, logsBody, pullsRunning } from "./containers.js";
+import {
+  containerById, containersPage, logsBody, pullsRunning, shellHeading, shellKey, shellTarget, stackBody,
+  openOutputs,
+} from "./containers.js";
 import {
   backupsPage, destinationBody, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
   scheduleBody, showDestinationKind, S3_PROVIDERS,
@@ -315,7 +318,7 @@ async function refreshDocker() {
   showDocker();
   if (currentPage() === "containers" && !document.hidden) {
     dockerTimer = setTimeout(refreshDocker, pullsRunning() ? 1500 : 10_000);
-    if (store.docker?.available && !statsTimer) refreshStats();
+    if (store.docker?.available && !statsTimer && !pageArgument()) refreshStats();
   }
 }
 
@@ -329,7 +332,7 @@ async function refreshStats() {
   } catch {
     // Keep the last reading.
   }
-  statsTimer = currentPage() === "containers" && !document.hidden ? setTimeout(refreshStats, 5000) : null;
+  statsTimer = currentPage() === "containers" && !pageArgument() && !document.hidden ? setTimeout(refreshStats, 5000) : null;
 }
 
 function showDocker() {
@@ -429,6 +432,58 @@ function pullDialog() {
       .then(answer => ({ ...answer, message: `Pulling ${answer.job.reference}. Its progress shows under Images.` })),
   });
   active.context.freeText = true;
+}
+
+async function stackDialog(name = null) {
+  let stack = null;
+  if (name) {
+    try {
+      stack = (await sendDocker("stack", { name })).stack;
+    } catch (error) {
+      setNotice(error.message, true);
+      return;
+    }
+  }
+  dockerDialog({
+    title: name ? `Edit ${name}` : "New stack", submitLabel: name ? "Save" : "Create",
+    body: stackBody(stack, !name),
+    send: async () => {
+      const stackName = name || dialogFields.querySelector('[name="name"]').value.trim();
+      const start = checked(dialogFields, "start");
+      const saved = await sendDocker("stack-save", {
+        name: stackName, compose: dialogFields.querySelector('[name="compose"]').value,
+        env: dialogFields.querySelector('[name="env"]').value, create: !name,
+      });
+      if (!start) return saved;
+      try {
+        await sendDocker("stack-action", { name: stackName, action: "up" });
+      } catch (error) {
+        return { ...saved, message: `${saved.message} It didn't start: ${error.message}` };
+      }
+      return { ...saved, message: `${saved.message} Starting it: its progress shows under Stacks.` };
+    },
+  });
+  active.context.freeText = true;
+  dialog.classList.add("wide-dialog");
+  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
+}
+
+// Which stack jobs' output is shown, so a redraw keeps it open. Toggle events don't bubble.
+view.addEventListener("toggle", event => {
+  const job = event.target.closest?.("[data-job-output]")?.dataset.jobOutput;
+  if (!job) return;
+  if (event.target.open) openOutputs.add(job);
+  else openOutputs.delete(job);
+}, true);
+
+function stackRemoveDialog(name) {
+  dockerDialog({
+    title: `Remove ${name}?`, submitLabel: "Remove", danger: true,
+    body: `<p class="wide">Its containers and networks are removed, then its compose file, its .env, and anything kept in
+        its directory, such as <code>./data</code> folders.</p>
+      <label class="check-inline wide"><input type="checkbox" name="volumes"> Also delete its named volumes, and the data in them</label>`,
+    send: () => sendDocker("stack-remove", { name, volumes: checked(dialogFields, "volumes") }),
+  });
 }
 
 // ---------- backups
@@ -1771,11 +1826,15 @@ function render() {
   // #guests/<uuid> is a VM's page, and #guests/<uuid>/console[/text] its console.
   const [machine, sub, mode] = page === "guests" ? pageArgument().split("/") : [];
   const onConsole = Boolean(machine) && machine !== NEW_VM && sub === CONSOLE;
+  // #containers/<id>/shell is a shell in a container.
+  const [containerId, containerSub] = page === "containers" ? pageArgument().split("/") : [];
+  const onShell = Boolean(containerId) && containerSub === "shell";
   $("#breadcrumb").textContent = setup ? "Get started"
     : editing ? `${pages[page]} / ${network ? network.name : "New network"}`
       : machine === NEW_VM ? `${pages[page]} / New VM`
         : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : ""}`
-          : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
+          : onShell ? `${pages[page]} / ${containerById(containerId)?.name || "Container"} / Shell`
+            : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -1790,20 +1849,23 @@ function render() {
       : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
     backups: () => backupsPage(pageArgument()),
-    containers: containersPage,
+    containers: () => containersPage(pageArgument()),
   };
   // A console stays connected while its page redraws, so only its heading is redrawn.
   const consoleVm = onConsole && vmByUuid(machine);
-  const keep = activeConsole?.key === (onConsole && consoleKey(machine, mode)) && consoleLive(consoleVm)
-    && activeConsole.element.isConnected;
+  const shellContainer = onShell && containerById(containerId);
+  const wanted = onConsole ? consoleKey(machine, mode) : onShell ? shellKey(containerId) : null;
+  const live = onConsole ? consoleLive(consoleVm) : onShell && shellContainer?.state === "running";
+  const keep = Boolean(wanted) && activeConsole?.key === wanted && live && activeConsole.element.isConnected;
   if (activeConsole && !keep) {
     activeConsole.stop();
     activeConsole = null;
   }
-  if (keep) view.querySelector(".console-heading").outerHTML = consoleHeading(consoleVm, mode);
-  else view.innerHTML = renderers[page]();
+  if (keep) {
+    view.querySelector(".console-heading").outerHTML = onShell ? shellHeading(shellContainer) : consoleHeading(consoleVm, mode);
+  } else view.innerHTML = renderers[page]();
   const panel = !keep && view.querySelector("[data-console]");
-  if (panel) activeConsole = new ConsoleSession(panel, consoleVm, mode);
+  if (panel) activeConsole = new ConsoleSession(panel, onShell ? shellTarget(shellContainer) : consoleVm, mode);
   // Bar widths come from script: the page's security policy refuses inline styles.
   for (const element of view.querySelectorAll("[data-width]")) element.style.width = `${element.dataset.width}%`;
   const storageShown = page === "storage" || machine === NEW_VM;
@@ -2567,9 +2629,10 @@ function removeRuleDialog(kind, id) {
   });
 }
 
-function canExpose() {
+// Websites can also send to a service on this host, so they don't need a VM.
+function canExpose(service = "") {
   const { config } = store.saved;
-  if (!config.guests.length) {
+  if (!config.guests.length && service !== "web") {
     setNotice("Add a VM first, then expose its services.");
     vmDialog();
     return false;
@@ -2611,8 +2674,8 @@ function exposeDialog(context = {}) {
   });
 }
 
-function exposeForm({ guestId = "", service, editKind = null, editId = null, back = null }) {
-  if (!editKind && !canExpose()) return;
+function exposeForm({ guestId = "", service, editKind = null, editId = null, back = null, port = null }) {
+  if (!editKind && !canExpose(service)) return;
   const { config } = store.saved;
   const { network } = config;
   const entry = editKind ? config[editKind].find(item => item.id === editId) : null;
@@ -2634,6 +2697,14 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
     scope: "svc", name: "guestId", label: "Virtual machine", wide: true, value: chosenGuest,
     options: [["", "Choose a VM"], ...choices.map(guest => [guest.id, label(guest)])],
   });
+  // A website can send to this host's loopback instead, where containers publish ports privately.
+  const webTarget = entry?.guestId || guestId || (config.guests.length === 1 ? config.guests[0].id : "");
+  const targetSelect = selectField({
+    scope: "svc", name: "guestId", label: "Sends visitors to", wide: true, value: webTarget,
+    options: [["", "Choose a VM or this host"], ...config.guests.map(guest => [guest.id, label(guest)]),
+      [HOST_TARGET, "This host · 127.0.0.1 (containers and other local services)"]],
+    hint: "For a container, publish its port on 127.0.0.1, such as <code>-p 127.0.0.1:3000:3000</code>, so it's reached only through the website.",
+  });
 
   if (service === "web") {
     const routeId = editId || newId();
@@ -2642,16 +2713,16 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
     openDialog({
       title: entry ? `Edit ${entry.domain}` : "Add a website",
       back,
-      body: `${vmSelect}
+      body: `${targetSelect}
         ${field({ scope: "svc", name: "domain", label: "Hostname", value: entry?.domain, wide: true,
           placeholder: "app.example.com", hint: "You can paste a full URL; only the hostname is kept." })}
-        ${field({ scope: "svc", name: "targetPort", label: "VM web server port", type: "number", value: entry?.targetPort ?? 80,
-          hint: "The port the VM's web server listens on. Caddy adds HTTPS in front of it." })}
+        ${field({ scope: "svc", name: "targetPort", label: "Web server port", type: "number", value: entry?.targetPort ?? port ?? 80,
+          hint: "The port the web server listens on, on the VM or on 127.0.0.1. Caddy adds HTTPS in front of it." })}
         <details class="wide website-options"${options ? " open" : ""}>
-          <summary>Options <small>HTTPS to the VM, www redirect, password</small><span>Show</span></summary>
+          <summary>Options <small>HTTPS to the web server, www redirect, password</small><span>Show</span></summary>
           <div class="form-grid">
-            ${checkField({ scope: "svc", name: "upstreamHttps", label: "The VM serves HTTPS", checked: entry?.upstreamHttps,
-              hint: "For web servers that only offer HTTPS, such as Proxmox or Cockpit. Caddy accepts the VM's own certificate, even a self-signed one." })}
+            ${checkField({ scope: "svc", name: "upstreamHttps", label: "The web server serves HTTPS", checked: entry?.upstreamHttps,
+              hint: "For web servers that only offer HTTPS, such as Proxmox or Cockpit. Caddy accepts their own certificate, even a self-signed one." })}
             ${checkField({ scope: "svc", name: "redirectWww", label: `Also redirect <span data-alias>${esc(wwwAlias(entry?.domain || "") || "the www name")}</span> here`,
               checked: entry?.redirectWww, hint: "Visitors to the other name are sent to this one. It needs its own DNS record too." })}
             ${checkField({ scope: "svc", name: "basicAuth", label: "Require a password", checked: Boolean(auth),
@@ -3234,6 +3305,23 @@ const actions = {
   "storage-upload": ({ pool }) => uploadDialog(pool),
   "storage-cancel": ({ job }) => sendStorage("/api/storage/jobs/cancel", { job })
     .then(() => render()).catch(error => setNotice(error.message, true)),
+  "docker-stack-new": () => stackDialog(),
+  "docker-stack-edit": ({ name }) => stackDialog(name),
+  "docker-stack-remove": ({ name }) => stackRemoveDialog(name),
+  "docker-stack-action": ({ name, do: action }) => {
+    if (action === "stop") {
+      dockerDialog({
+        title: `Stop ${name}?`, submitLabel: "Stop",
+        body: `<p class="wide">Its containers stop, and stay until it's started again.</p>`,
+        send: () => sendDocker("stack-action", { name, action }),
+      });
+      return;
+    }
+    sendDocker("stack-action", { name, action })
+      .then(answer => { setNotice(answer.message); render(); refreshDocker(); })
+      .catch(error => setNotice(error.message, true));
+  },
+  "docker-website": ({ port }) => exposeForm({ guestId: HOST_TARGET, service: "web", port: Number(port) }),
   expose: ({ guest, service, mode }) => {
     if (service) exposeForm({ guestId: guest, service });
     else exposeDialog({ guestId: guest, mode });

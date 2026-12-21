@@ -34,6 +34,7 @@ from .volumes import Storage
 from .backups import Backups
 from .destinations import DestinationError
 from .docker import Docker, DockerError
+from .stacks import Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .renderers import DEFAULT_UI_PORT
 
@@ -102,6 +103,12 @@ COMMANDS = {
     "docker-pull": ("reference",),
     "docker-image-remove": ("image",),
     "docker-prune": ("what",),
+    "docker-shell": ("id", "cols", "rows"),
+    "docker-shell-resize": ("exec", "cols", "rows"),
+    "docker-stack-get": ("name",),
+    "docker-stack-save": ("name", "compose", "env", "create"),
+    "docker-stack-action": ("name", "action"),
+    "docker-stack-remove": ("name", "volumes"),
 }
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
@@ -171,7 +178,7 @@ class AgentState:
 
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
-                 ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None):
+                 ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None):
         self.applier = applier
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
@@ -181,6 +188,7 @@ class Agent:
         self.snapshots = Snapshots(self.machines)
         self.backups = backups or Backups(self.machines, self.storage, Path(agent_state).parent, start_threads=False)
         self.docker = docker or Docker()
+        self.stacks = stacks or Stacks(Path(agent_state).parent / "stacks")
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -347,7 +355,10 @@ class Agent:
     # ---------- Docker
 
     def docker_state(self):
-        return {"docker": self.docker.state()}
+        state = self.docker.state()
+        if state["available"]:
+            state.update(self.stacks.state(state["containers"]))
+        return {"docker": state}
 
     def docker_stats(self):
         return self.docker.stats()
@@ -366,6 +377,26 @@ class Agent:
 
     def docker_prune(self, what):
         return self.docker.prune(what)
+
+    def docker_shell(self, id, cols, rows):
+        info, fd = self.docker.shell(id, cols, rows)
+        return {"shell": info, FD: fd}
+
+    def docker_shell_resize(self, exec, cols, rows):
+        return self.docker.resize(exec, cols, rows)
+
+    def docker_stack_get(self, name):
+        return {"stack": self.stacks.get(name)}
+
+    def docker_stack_save(self, name, compose, env, create):
+        projects = {item["project"] for item in self.docker.state()["containers"] if item.get("project")} if create else ()
+        return self.stacks.save(name, compose, env, create, projects)
+
+    def docker_stack_action(self, name, action):
+        return self.stacks.act(name, action)
+
+    def docker_stack_remove(self, name, volumes):
+        return self.stacks.remove(name, volumes)
 
     # ---------- backups
 

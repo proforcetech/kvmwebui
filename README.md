@@ -197,11 +197,15 @@ Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` and its `.json` in
 
 ### Containers
 
-When Docker is installed (Debian's `docker.io`, or Docker's own `docker-ce`), the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, and read their logs. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
+When Docker is installed (Debian's `docker.io`, or Docker's own `docker-ce`), the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, read their logs, or open a **Shell** in a running one: bash when the image has it, sh otherwise, in a terminal that resizes with the window. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
 
-KVM Edge's agent talks to Docker through its socket, which only root can use; the UI asks the agent for one of a fixed set of things, the same way it changes VMs. Creating containers is left to `docker run` and `docker compose` for now.
+**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Removing a stack deletes that directory, and its named volumes if you ask. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2: `sudo apt install docker-compose-v2` (Debian 13, Ubuntu), or `docker-compose-plugin` with Docker's packages.
 
-**Published ports skip the host firewall.** Docker forwards a published port with rules of its own, before the host firewall sees the traffic, so a port published on every address (`-p 8080:80`) is open to anyone who can reach the host, even with **Firewall** turned on. The page warns about these. To keep a port private, publish it on 127.0.0.1 (`-p 127.0.0.1:8080:80`) and reach it through an SSH tunnel.
+**Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
+
+KVM Edge's agent talks to Docker through its socket, which only root can use; the UI asks the agent for one of a fixed set of things, the same way it changes VMs. Anything that can run containers, including a compose file, can do what root can, such as mount the host's files: KVM Edge's sign-in guards this as it guards the VMs. The agent can't read `/root`, so Docker's client settings, such as registry logins for private images, are in `/var/lib/kvm-edge-agent/docker-config` (`sudo DOCKER_CONFIG=/var/lib/kvm-edge-agent/docker-config docker login REGISTRY`).
+
+**Published ports skip the host firewall.** Docker forwards a published port with rules of its own, before the host firewall sees the traffic, so a port published on every address (`-p 8080:80`) is open to anyone who can reach the host, even with **Firewall** turned on. The page warns about these. To keep a port private, publish it on 127.0.0.1 (`-p 127.0.0.1:8080:80`) and give it a website, or reach it through an SSH tunnel.
 
 ### How VM changes are made
 
