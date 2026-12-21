@@ -719,6 +719,8 @@ async function backupRestoreDialog(destination, name) {
   const taken = new Set((store.vms?.vms || []).map(vm => vm.name));
   const original = info.backup.vm.name;
   const suggested = taken.has(original) ? `${original}-restored` : original;
+  const existing = (store.vms?.vms || []).find(vm => vm.uuid === info.backup.vm.uuid) || null;
+  const replacing = () => dialogFields.querySelector('[name="how"]:checked')?.value === "replace";
   if (!pools.length) {
     openDialog({ title: "Restore", body: `<p class="wide">There's no running directory pool to restore the disks into.
       Add one on the <a href="#storage">Storage page</a>.</p>` });
@@ -726,10 +728,13 @@ async function backupRestoreDialog(destination, name) {
   }
   backupDialog({
     title: `Restore ${original}`, submitLabel: "Restore",
-    body: restoreBody(field, selectField, info, pools, suggested),
-    send: () => sendBackups("restore", { destination, name, vmName: value(dialogFields, "vmName"),
-      pool: value(dialogFields, "pool"), passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }),
-    done: () => `Restoring as ${value(dialogFields, "vmName")}. It appears under Virtual machines, shut off, when it's done.`,
+    body: restoreBody(field, selectField, info, pools, suggested, existing),
+    context: { restore: true },
+    send: () => sendBackups("restore", { destination, name, vmName: replacing() ? "" : value(dialogFields, "vmName"),
+      pool: value(dialogFields, "pool"), passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "",
+      replace: replacing() }),
+    done: () => (replacing() ? `Replacing ${existing.name} with the backup. Its progress shows under Now.`
+      : `Restoring as ${value(dialogFields, "vmName")}. It appears under Virtual machines, shut off, when it's done.`),
     after: () => {
       keepNotice = true;
       location.hash = "#backups";
@@ -3521,6 +3526,11 @@ dialogFields.addEventListener("change", event => {
   }
   if (active?.context?.schedule && ["all", "frequency"].includes(event.target.name)) showScheduleFields();
   if (active?.context?.alerts && ["webhookOn", "emailOn"].includes(event.target.name)) showAlertFields(dialogFields);
+  if (active?.context?.restore && event.target.name === "how") {
+    for (const part of dialogFields.querySelectorAll("[data-restore]")) part.hidden = part.dataset.restore !== event.target.value;
+    $("#dialog-submit").textContent = event.target.value === "replace" ? "Replace" : "Restore";
+    $("#dialog-submit").classList.toggle("danger", event.target.value === "replace");
+  }
   if (event.target.name === "source") {
     dialogFields.querySelector("[data-new]").hidden = event.target.value !== "new";
   }

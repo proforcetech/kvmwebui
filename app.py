@@ -95,8 +95,8 @@ BACKUP_ACTIONS = {
     "/api/backups/list": ("backup-list", {"destination": None}),
     "/api/backups/info": ("backup-info", {"destination": None, "name": None}),
     "/api/backups/delete": ("backup-delete", {"destination": None, "name": None}),
-    "/api/backups/restore": ("backup-restore", {"destination": None, "name": None, "vmName": None, "pool": None,
-                                                "passphrase": ""}),
+    "/api/backups/restore": ("backup-restore", {"destination": None, "name": None, "vmName": "", "pool": None,
+                                                "passphrase": "", "replace": False}),
 }
 DOCKER_ACTIONS = {
     "/api/docker/container": ("docker-container", {"id": None, "action": None}),

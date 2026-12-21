@@ -389,15 +389,26 @@ export function runBody(selectField, vms, chosen) {
       while its disks are copied.</p>`;
 }
 
-export function restoreBody(field, selectField, info, pools, name) {
+// existing is the VM the backup was made from, when it's still on this host.
+export function restoreBody(field, selectField, info, pools, name, existing = null) {
   const backup = info.backup;
   const size = backup.disks.reduce((total, disk) => total + (disk.size || 0), 0);
+  const running = existing && !["shut-off", "crashed"].includes(existing.state);
   return `<p class="wide">${esc(backup.vm.name)}, backed up ${esc(when(backup.created))} from ${esc(backup.host)}
       (${esc(backup.consistency)}). Disks: ${backup.disks.map(disk => `<code>${esc(disk.target)}</code>`).join(", ")},
       ${esc(formatBytes(size))} in all.</p>
-    ${field({ scope: "rs", name: "vmName", label: "Restore as", value: name, wide: true, maxlength: 64,
-      hint: "If the original VM still exists, the restored one gets a new UUID and new MAC addresses." })}
-    ${selectField({ scope: "rs", name: "pool", label: "Disks go into pool", wide: true, value: pools[0]?.name,
+    ${existing ? `<fieldset class="wide choice-list"><legend>${esc(existing.name)} is still on this host</legend>
+      <label class="check-inline"><input type="radio" name="how" value="new" checked> Restore a copy beside it, as a new VM</label>
+      <label class="check-inline"><input type="radio" name="how" value="replace"> Replace ${esc(existing.name)} with the backup</label>
+    </fieldset>
+    <div class="wide callout warning" data-restore="replace" hidden>
+      <p><strong>${esc(existing.name)}'s disks and settings are replaced by the backup's, and what changed since
+        ${esc(when(backup.created))} is lost.</strong> They're only touched once the whole backup has been downloaded and checked.</p>
+      ${running ? `<p><strong>Shut ${esc(existing.name)} off first.</strong> It's ${esc(existing.state.replace("-", " "))} now.</p>` : ""}
+      <p>A VM with snapshots can't be replaced: delete them first.</p></div>` : ""}
+    <div class="wide" data-restore="new">${field({ scope: "rs", name: "vmName", label: "Restore as", value: name, wide: true, maxlength: 64,
+      hint: existing ? "The copy gets a new UUID and new MAC addresses, so both can run." : "It keeps the original's UUID and MAC addresses." })}</div>
+    ${selectField({ scope: "rs", name: "pool", label: existing ? "New disks go into pool" : "Disks go into pool", wide: true, value: pools[0]?.name,
       options: pools.map(pool => [pool.name, `${pool.name} · ${pool.path} · ${formatBytes(pool.available)} free`]) })}
     ${info.passphraseMatches ? "" : field({ scope: "rs", name: "passphrase", label: "Passphrase it was made with", type: "password",
       wide: true, autocomplete: "off", hint: "This backup was made with a different passphrase from the current one." })}`;

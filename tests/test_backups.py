@@ -236,6 +236,62 @@ class BackupTests(unittest.TestCase):
         root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
         self.assertEqual(root.find("devices/interface/mac").get("address"), "52:54:00:00:00:01")
 
+    def test_a_restore_can_replace_the_vm_it_was_made_from(self):
+        destination = self.ready()
+        before = self.disk.read_bytes()
+        job = self.backup(destination)
+        self.disk.write_bytes(b"broken by an upgrade" * 1000)
+        os.chmod(self.disk, 0o640)
+        listing = set(os.listdir(self.root / "images"))
+        self.backups.restore(destination, job.name, "", "default", "", True)
+        [restore] = self.drain()
+        self.assertEqual((restore.state, restore.error), ("done", None))
+        self.assertEqual(self.disk.read_bytes(), before)  # The same file, with the backup's contents.
+        self.assertEqual(oct(self.disk.stat().st_mode & 0o777), "0o640")  # And its own mode.
+        self.assertEqual(set(os.listdir(self.root / "images")), listing)  # No copies or leftovers.
+        self.assertEqual([d["name"] for d in self.libvirt.domains.values()], ["web"])  # No second VM.
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        self.assertEqual(root.find("devices/disk/source").get("file"), str(self.disk))
+        self.assertEqual(root.find("devices/interface/mac").get("address"), "52:54:00:00:00:01")
+        self.assertIn("Replaced web's disks", " ".join(restore.notes))
+
+    def test_replacing_needs_a_shut_off_vm_with_plain_disks_nothing_depends_on(self):
+        destination = self.ready()
+        job = self.backup(destination)
+        restore = lambda: self.backups.restore(destination, job.name, "", "default", "", True)  # noqa: E731
+        self.libvirt.domains[WEB]["state"] = "running"
+        with self.assertRaisesRegex(VmError, "Shut web off first"):
+            restore()
+        self.libvirt.domains[WEB]["state"] = "shut off"
+        self.libvirt.domains[WEB]["snapshots"] = {"before-upgrade": {}}
+        with self.assertRaisesRegex(VmError, "has snapshots"):
+            restore()
+        self.libvirt.domains[WEB]["snapshots"] = {}
+        self.libvirt.add_volume(str(self.root / "images" / "clone.qcow2"), backing=str(self.disk))
+        with self.assertRaisesRegex(VmError, "base image of default/clone.qcow2"):
+            restore()
+        del self.libvirt.volumes[str(self.root / "images" / "clone.qcow2")]
+        del self.libvirt.domains[WEB]
+        with self.assertRaisesRegex(VmError, "isn't on this host any more"):
+            restore()
+
+    def test_a_damaged_backup_leaves_the_vm_it_would_replace_alone(self):
+        destination = self.ready()
+        job = self.backup(destination)
+        path = self.root / "dest" / job.name
+        data = bytearray(path.read_bytes())
+        data[len(data) // 2] ^= 1
+        path.write_bytes(bytes(data))
+        current = self.disk.read_bytes()
+        definition = self.libvirt.domains[WEB]["xml"]
+        listing = set(os.listdir(self.root / "images"))
+        self.backups.restore(destination, job.name, "", "default", "", True)
+        [restore] = self.drain()
+        self.assertEqual(restore.state, "failed")
+        self.assertEqual(self.disk.read_bytes(), current)
+        self.assertEqual(self.libvirt.domains[WEB]["xml"], definition)
+        self.assertEqual(set(os.listdir(self.root / "images")), listing)
+
     def test_a_running_vm_is_copied_by_libvirt_with_its_filesystems_frozen(self):
         destination = self.ready()
         self.libvirt.domains[WEB].update(state="running", agent=True)

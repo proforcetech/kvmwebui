@@ -36,6 +36,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -1075,14 +1076,18 @@ class Backups:
 
     # ---------- restoring
 
-    def restore(self, destination_id, name, vm_name, pool, passphrase):
+    def restore(self, destination_id, name, vm_name, pool, passphrase, replace=False):
+        """Restore a backup as a new VM, or with replace, over the VM it was made from."""
         destination = self.destination(destination_id)
         if not self.tools.get("openssl"):
             raise VmError("This host has no openssl, which backups are decrypted with. Install it (apt install openssl).")
-        if not isinstance(vm_name, str) or not VM_NAME.fullmatch(vm_name):
-            raise VmError("Name the VM with letters, numbers, dots, hyphens, underscores, or plus signs.")
-        if self.machines.virsh("dominfo", vm_name).returncode == 0:
-            raise VmError(f"There's already a VM called {vm_name}. Choose another name.")
+        if type(replace) is not bool:
+            raise VmError("Say whether to replace the existing VM.")
+        if not replace:
+            if not isinstance(vm_name, str) or not VM_NAME.fullmatch(vm_name):
+                raise VmError("Name the VM with letters, numbers, dots, hyphens, underscores, or plus signs.")
+            if self.machines.virsh("dominfo", vm_name).returncode == 0:
+                raise VmError(f"There's already a VM called {vm_name}. Choose another name.")
         pool_info = self.storage.pool(pool, directory=True)
         target = self.open_destination(destination)
         try:
@@ -1097,18 +1102,70 @@ class Backups:
             raise VmError("That isn't the passphrase this backup was made with.")
         if index.get("compression") not in (None, "zstd") or (index.get("compression") and not self.tools.get("zstd")):
             raise VmError("This backup is compressed with zstd, which this host doesn't have. Install it (apt install zstd).")
-        for disk in index["disks"]:
-            path = Path(pool_info["path"]) / f"{vm_name}-{disk['target']}.qcow2"
-            if not DISK_TARGET.fullmatch(disk["target"]) or path.exists():
-                raise VmError(f"{path} already exists. Choose another name for the VM.")
+        if replace:
+            vm_name, placements, kept = self.replacing(index, pool_info["path"])
+        else:
+            placements, kept = {}, []
+            for disk in index["disks"]:
+                path = Path(pool_info["path"]) / f"{vm_name}-{disk['target']}.qcow2"
+                if not DISK_TARGET.fullmatch(disk["target"]) or path.exists():
+                    raise VmError(f"{path} already exists. Choose another name for the VM.")
+                placements[disk["target"]] = (path, path)
         vm = {"name": index["vm"]["name"], "uuid": index["vm"]["uuid"]}
-        job = Job("restore", vm, destination, restoreAs=vm_name, pool=pool)
+        job = Job("restore", vm, destination, restoreAs=vm_name, pool=pool, replace=replace)
         job.total = index.get("size")
         job.name = name
-        self.enqueue(job, lambda job: self.restore_job(job, index, key, passphrase, vm_name, pool, pool_info["path"]))
+        job.notes += kept
+        self.enqueue(job, lambda job: self.restore_job(job, index, key, passphrase, vm_name, pool, placements, replace))
         return {"notes": [], "backups": self.state()}
 
-    def restore_job(self, job, index, key, passphrase, vm_name, pool, pool_path):
+    def replacing(self, index, pool_path):
+        """(name, placements, notes) for restoring over the VM a backup was made from. Each disk the VM has
+        is written beside the file it replaces, under a temporary name, so it can take the file's place
+        in one rename once the whole backup has been checked; others go into the pool."""
+        uuid = index["vm"]["uuid"]
+        try:
+            vm = self.machines.find(uuid)
+        except VmError:
+            raise VmError(f"{index['vm']['name']} isn't on this host any more. Restore the backup as a new VM.") from None
+        if vm["state"] not in INACTIVE:
+            raise VmError(f"Shut {vm['name']} off first: its disks can only be replaced while it isn't running.")
+        snapshots = [line for line in self.machines.virsh("snapshot-list", uuid, "--name").stdout.splitlines() if line.strip()]
+        if snapshots:
+            raise VmError(f"{vm['name']} has snapshots, which replacing its disks would break. Delete them first, "
+                          "or restore the backup as a new VM.")
+        if any(job.state in ("queued", "running") and job.vm.get("uuid") == uuid for job in self.jobs):
+            raise VmError(f"A backup or restore of {vm['name']} is waiting or running. Let it finish first.")
+        current, _ = self.disks(uuid, self.machines.must("Couldn't read the VM", "dumpxml", "--inactive", uuid))
+        current = {disk["target"]: disk["path"] for disk in current}
+        placements, notes = {}, []
+        token = secrets.token_hex(4)
+        for disk in index["disks"]:
+            target = disk["target"]
+            if not DISK_TARGET.fullmatch(target):
+                raise VmError("The backup's index lists a disk KVM Edge doesn't restore.")
+            path = current.get(target)
+            if path is None:
+                final = Path(pool_path) / f"{vm['name']}-{target}.qcow2"
+                if final.exists():
+                    raise VmError(f"{final} already exists, and {vm['name']} doesn't use it. Move it, or restore as a new VM.")
+                placements[target] = (final, final)
+                continue
+            final = Path(path)
+            if not final.is_file() or final.is_symlink():
+                raise VmError(f"{vm['name']}'s disk {target} at {path} isn't a plain file, so KVM Edge won't replace it. "
+                              "Restore the backup as a new VM.")
+            bases = self.storage.bases(path)
+            if bases:
+                raise VmError(f"{path} is the base image of {', '.join(bases)}, which replacing it would break. "
+                              "Restore the backup as a new VM.")
+            placements[target] = (final.parent / f".{final.name}.restore-{token}", final)
+        for target, path in sorted(current.items()):
+            if target not in placements:
+                notes.append(f"Disk {target} wasn't in the backup, so it's no longer attached; {path} is kept.")
+        return vm["name"], placements, notes
+
+    def restore_job(self, job, index, key, passphrase, vm_name, pool, placements, replace=False):
         job.phase = "Downloading and decrypting"
         target = self.open_destination(job.destination)
         work = self.work_dir(job)
@@ -1118,7 +1175,7 @@ class Backups:
             try:
                 hashed = HmacReader(limited(stream, job.destination), key, job)
                 output, wait = self.decrypting(job, passphrase, index.get("compression"), hashed)
-                xml = self.read_archive(output, vm_name, pool_path, work, written)
+                xml = self.read_archive(output, placements, work, written)
                 wait()
             finally:
                 stream.close()
@@ -1126,8 +1183,11 @@ class Backups:
                 raise VmError("The backup's contents don't match its index: it was damaged or altered. Nothing was restored.")
             if xml is None:
                 raise VmError("The backup has no VM definition in it.")
+            if replace:
+                job.phase = "Replacing the disks"
+                self.swap(placements, written)
             job.phase = "Defining the VM"
-            self.define(job, xml, vm_name, pool, pool_path, work, written)
+            self.define(job, xml, vm_name, pool, placements, work, written, replace)
         except BaseException:
             for path in written:
                 Path(path).unlink(missing_ok=True)
@@ -1190,8 +1250,20 @@ class Backups:
 
         return output, wait
 
-    def read_archive(self, stream, vm_name, pool_path, work, written):
-        """Unpack the archive's known members: disks into the pool, everything else into the work directory."""
+    def swap(self, placements, written):
+        """Put each restored disk in the place of the one it replaces, with that file's owner and mode.
+        Past this point the VM's old disks are gone."""
+        for temporary, final in placements.values():
+            if temporary == final:
+                continue
+            old = os.stat(final)
+            os.chown(temporary, old.st_uid, old.st_gid)
+            os.chmod(temporary, stat.S_IMODE(old.st_mode))
+            os.replace(temporary, final)
+            written.remove(str(temporary))
+
+    def read_archive(self, stream, placements, work, written):
+        """Unpack the archive's known members: disks where placements say, everything else into the work directory."""
         xml = None
         with tarfile.open(fileobj=stream, mode="r|") as tar:
             for member in tar:
@@ -1210,7 +1282,9 @@ class Backups:
                         xml = data.decode()
                     continue
                 if disk:
-                    destination = Path(pool_path) / f"{vm_name}-{disk.group(1)}.qcow2"
+                    if disk.group(1) not in placements:
+                        raise VmError(f"The backup holds disk {disk.group(1)}, which its index doesn't list.")
+                    destination = placements[disk.group(1)][0]
                 elif parts[0] in ("nvram", "tpm") and len(parts) >= 2 and all(MEMBER_SAFE.fullmatch(part) and part not in (".", "..")
                                                                              for part in parts[1:]):
                     destination = work / name
@@ -1223,16 +1297,19 @@ class Backups:
                     shutil.copyfileobj(tar.extractfile(member), output, destinations.CHUNK)
         return xml
 
-    def define(self, job, xml, vm_name, pool, pool_path, work, written):
+    def define(self, job, xml, vm_name, pool, placements, work, written, replace=False):
         preserve_namespaces(xml)
         root = ET.fromstring(xml)
         original_uuid = (root.findtext("uuid") or "").strip()
-        keep = bool(original_uuid) and self.machines.virsh("dominfo", original_uuid).returncode != 0
+        current_nvram = None
+        if replace:
+            current = ET.fromstring(self.machines.must("Couldn't read the VM", "dumpxml", "--inactive", original_uuid))
+            current_nvram = current.findtext("os/nvram")
+        keep = replace or (bool(original_uuid) and self.machines.virsh("dominfo", original_uuid).returncode != 0)
         new_uuid = original_uuid if keep else str(uuids.uuid4())
         (root.find("name") if root.find("name") is not None else ET.SubElement(root, "name")).text = vm_name
         (root.find("uuid") if root.find("uuid") is not None else ET.SubElement(root, "uuid")).text = new_uuid
-        restored = {Path(path).name[len(vm_name) + 1:-len(".qcow2")]: path for path in written
-                    if path.startswith(str(pool_path)) and path.endswith(".qcow2")}
+        restored = {target: str(final) for target, (_temporary, final) in placements.items()}
         devices = root.find("devices")
         for disk in list(devices.findall("disk")) if devices is not None else []:
             target = disk.find("target")
@@ -1257,25 +1334,38 @@ class Backups:
                 if path and not os.path.exists(path):
                     disk.remove(source)
                     job.notes.append(f"Its {name} drive was empty, because {path} isn't on this host.")
-        if not keep:
+        if replace:
+            job.notes.append(f"Replaced {vm_name}'s disks and settings with the backup's.")
+        elif not keep:
             for mac in root.findall("devices/interface/mac"):
                 mac.set("address", "52:54:00:" + ":".join(f"{byte:02x}" for byte in secrets.token_bytes(3)))
             job.notes.append(f"{job.vm['name']} still exists here, so the copy has a new UUID and new MAC addresses.")
         nvram = root.find("os/nvram")
         saved_nvram = next((path for path in (work / "nvram").glob("*")), None) if (work / "nvram").is_dir() else None
         if nvram is not None and saved_nvram:
-            path = Path(NVRAM_DIR) / f"{vm_name}_VARS.fd"
-            Path(NVRAM_DIR).mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            written.append(str(path))
+            path = Path(current_nvram or Path(NVRAM_DIR) / f"{vm_name}_VARS.fd")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Over the VM's own variables when replacing it, through a rename; never over another's.
+            temporary = path.with_name(f".{path.name}.restore") if replace else path
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            written.append(str(temporary))
             with os.fdopen(fd, "wb") as output, open(saved_nvram, "rb") as source:
                 shutil.copyfileobj(source, output)
+            if replace:
+                os.replace(temporary, path)
+                written.remove(str(temporary))
             nvram.text = str(path)
         elif nvram is not None:
             nvram.text = None  # libvirt makes fresh variables from the template.
         if (work / "tpm").is_dir():
             state = Path(SWTPM_DIR) / new_uuid
-            if state.exists():
+            if replace and state.exists():
+                aside = state.with_name(f"{state.name}.before-restore")
+                shutil.rmtree(aside, ignore_errors=True)
+                state.rename(aside)
+                shutil.copytree(work / "tpm", state)
+                shutil.rmtree(aside, ignore_errors=True)
+            elif state.exists():
                 job.notes.append("Its TPM state wasn't restored, because this host already has TPM state for that UUID.")
             else:
                 shutil.copytree(work / "tpm", state)
@@ -1291,7 +1381,7 @@ class Backups:
         written.clear()  # Defined: the files now belong to the VM.
         self.machines.virsh("pool-refresh", pool)
         job.vm = {"name": vm_name, "uuid": new_uuid}
-        self.log(f"Restored {job.name} as VM {vm_name} ({new_uuid})")
+        self.log(f"Restored {job.name} {'over' if replace else 'as'} VM {vm_name} ({new_uuid})")
 
 
 class _bytes_io:
