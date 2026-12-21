@@ -1,28 +1,86 @@
 # KVM Edge
 
-KVM Edge is a web UI for KVM guest networking on a Debian host, and for the VMs themselves: starting and stopping them, changing their CPUs and memory, and watching what they use. It sets up a NAT, isolated, routed, or bridged network for your VMs, gives guests fixed addresses, forwards TCP and UDP ports to them, and serves many HTTPS websites from one public IP address. It checks your settings against what's actually on the host, shows exactly what will change, and applies it, with a confirmation step that rolls back automatically if a change locks you out. Afterwards it keeps checking that your VMs, port forwards, and websites answer, and tells you if someone changed the host behind its back. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
+KVM Edge is a web UI for KVM guest networking on an Ubuntu LTS server, and for the VMs themselves: starting and stopping them, changing their CPUs and memory, and watching what they use. It sets up a NAT, isolated, routed, or bridged network for your VMs, gives guests fixed addresses, forwards TCP and UDP ports to them, and serves many HTTPS websites from one public IP address. It checks your settings against what's actually on the host, shows exactly what will change, and applies it, with a confirmation step that rolls back automatically if a change locks you out. Afterwards it keeps checking that your VMs, port forwards, and websites answer, and tells you if someone changed the host behind its back. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
 
 ## Install
 
-On the Debian KVM host, from a checkout of this repository:
+KVM Edge is made for **Ubuntu LTS** servers: 22.04, 24.04 and 26.04. Debian 12 and 13 work too. On the server, download the newest release from the repository's Releases page, unpack it, and run the installer from it:
 
 ```sh
+tar -xzf kvmwebui-1.0.0.tar.gz && cd kvmwebui-1.0.0
+sudo ./install.sh --check    # what it finds and would install; changes nothing
 sudo ./install.sh
 ```
 
-The installer is safe to rerun, which is also how you upgrade. It:
+Or let the installer fetch the newest release itself: `curl -fsSL https://raw.githubusercontent.com/proforcetech/kvmwebui/main/install.sh | sudo bash`. A checkout of the repository works the same way, and installs whatever is checked out.
 
-- installs the packages: `libvirt-daemon-system`, `libvirt-clients`, `nftables`, `iproute2`, and `caddy` (skip Caddy with `--no-caddy` if you only need port forwarding);
-- copies KVM Edge to `/opt/kvm-edge` and creates a `kvm-edge` system user;
+The host can be a fresh server or one that already runs VMs or containers. The installer:
+
+- **installs what's missing**:
+  - KVM: `qemu-system-x86`, `qemu-utils`, `ovmf`, `libvirt-daemon-system`, `libvirt-clients` and `dnsmasq-base`, plus `swtpm` for Windows 11's TPM;
+  - Docker: Ubuntu's own `docker.io` and `docker-compose-v2`;
+  - Caddy, for websites;
+  - `nftables`, `iproute2`, and the tools backups use (`openssl`, `zstd`, `openssh-client`).
+
+  It only installs packages that aren't there, and never upgrades or replaces ones that are. apt keeps them updated as usual.
+- **leaves what's already there**:
+  - an existing libvirt with its VMs and networks;
+  - Docker from any source: Docker's own `docker-ce`, the snap, or Podman's `docker` command, which is never installed over. Only a missing Compose v2 is added, from the same place the engine came from (`docker-compose-v2` with `docker.io`, `docker-compose-plugin` with `docker-ce`);
+  - an existing Caddy, with its sites.
+- **tells you what may get in the way**:
+  - a CPU or VM without hardware virtualization;
+  - VirtualBox or VMware loaded, whose VMs can't run alongside KVM's;
+  - LXD's or Incus's bridges, and every bridge's subnet, which KVM Edge's networks must avoid;
+  - ufw or firewalld dropping forwarded traffic;
+  - another web server on ports 80 and 443. Caddy isn't installed then; port forwarding works without it.
+- **stops before changing anything** if the UI's port is taken, or a package it needs isn't in the host's package sources. Ubuntu keeps some in its universe component: `sudo add-apt-repository universe`.
+- **remembers your choices** in `/etc/kvm-edge/install.conf` for the next run and for updates.
+  - Skip parts with `--no-kvm` (just libvirt, for networks and containers), `--no-docker`, `--no-caddy`, or `--no-packages` (install nothing).
+  - `--with-kvm`, `--with-docker` and `--with-caddy` undo them later.
+  - `--port` chooses the UI's port.
+- copies KVM Edge to `/opt/kvm-edge`, creates a `kvm-edge` system user, and adds the `kvm-edge` command;
 - turns on IPv4 forwarding in `/etc/sysctl.d/90-kvm-edge.conf`;
 - adds one line, `import /etc/kvm-edge/caddy/*.caddy`, to `/etc/caddy/Caddyfile` (after backing it up), so KVM Edge's websites sit alongside any sites you already have;
-- moves Caddy's admin API off TCP. By default it listens on `localhost:2019` with no password, so any program on the host could rewrite what Caddy serves, including the sites in front of KVM Edge. The installer adds `admin unix//run/caddy/admin.sock` to the Caddyfile's global options (after backing it up, and only if Caddy accepts the result), plus a systemd drop-in, `/etc/systemd/system/caddy.service.d/kvm-edge.conf`, that keeps `/run/caddy` private to the `caddy` user. Caddy restarts once for this, so its sites pause for a moment. If your Caddyfile already sets `admin`, it's left alone. `systemctl reload caddy` keeps working, and the Overview warns while the admin API still answers on port 2019;
+- moves Caddy's admin API off TCP:
+  - By default it listens on `localhost:2019` with no password, so any program on the host could rewrite what Caddy serves, including the sites in front of KVM Edge.
+  - The installer adds `admin unix//run/caddy/admin.sock` to the Caddyfile's global options, after backing it up, and only if Caddy accepts the result.
+  - It also adds a systemd drop-in, `/etc/systemd/system/caddy.service.d/kvm-edge.conf`, that keeps `/run/caddy` private to the `caddy` user.
+  - Caddy restarts once for this, so its sites pause for a moment.
+  - If your Caddyfile already sets `admin`, it's left alone.
+  - `systemctl reload caddy` keeps working, and the Overview warns while the admin API still answers on port 2019.
 - installs and starts three systemd services:
   - **kvm-edge-ui**: the web UI, run as the unprivileged `kvm-edge` user on `127.0.0.1:8080`;
   - **kvm-edge-agent**: a small root service that applies changes; only the UI's group can reach its socket at `/run/kvm-edge/agent.sock`;
   - **kvm-edge-firewall**: reloads KVM Edge's firewall rules at boot (including its rules in Docker's firewall), after the host firewall and Docker, and before VMs start.
 
-If you used KVM Edge from a checkout before, the installer copies your `state/` directory, so your configuration and history carry over. Use `--port` to choose another UI port. `sudo ./install.sh --uninstall` removes the services and program files, keeps your configuration, and lists what it left in place.
+If you used KVM Edge from a checkout before, the installer copies your `state/` directory, so your configuration and history carry over. `sudo ./install.sh --uninstall` removes the services, program files and command, keeps your configuration, and lists what it left in place. KVM, Docker and Caddy stay installed.
+
+### Updating
+
+```sh
+sudo kvm-edge update            # install the newest release
+sudo kvm-edge update --check    # only say whether there's one
+sudo kvm-edge update --version v1.2.0
+kvm-edge version
+```
+
+An update downloads the release from GitHub and runs its installer with the choices saved at install time. Running a newer release's `install.sh` yourself does the same, and so does `git pull && sudo ./install.sh` in a checkout.
+
+Each update:
+
+- backs up KVM Edge's configuration and records to `/var/backups/kvm-edge/` (the five newest are kept);
+- installs anything new the release needs;
+- restarts the services, then waits up to 30 seconds for them and the UI to answer.
+
+If they don't, the previous version and its configuration are put back, and the failed one is kept in `/opt/kvm-edge.failed` for a look.
+
+The restart interrupts anything the agent is doing, so update when nothing is in progress:
+
+- a backup, restore or stack job that's running fails, and a scheduled backup runs again next time;
+- an apply waiting for confirmation rolls back;
+- consoles and shells disconnect.
+
+KVM, Docker and Caddy themselves are updated by apt, as usual.
 
 ## Open the UI
 
@@ -85,7 +143,7 @@ Problems show beside each VM, port forward, and website, and on the Overview und
 
 ## What KVM Edge reads from the host
 
-To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, storage pools and their volumes, through libvirt's read-only socket, which Debian opens to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
+To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, storage pools and their volumes, through libvirt's read-only socket, which Ubuntu and Debian open to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
 
 ## Set up your network and VMs
 
@@ -101,7 +159,7 @@ To fill in settings and spot mistakes, the UI runs read-only commands as the use
 4. **Watch for warnings.** Problems are flagged beside the field as you type. They include duplicate addresses, a port the host itself already listens on (such as forwarding 22 away from the host's SSH), an ingress address that isn't on the chosen interface, a subnet that overlaps an existing network, and a VM whose interface is attached to a different network. The Overview collects everything that needs attention.
 5. **Apply.** Open **Deployments**. It lists what changed since the last apply and exactly what will happen on the host, then applies it when you choose **Apply**. See [How applying works](#how-applying-works). Every save is a numbered revision with a summary of what changed, and **Restore** saves an earlier configuration as a new revision.
 
-With an upstream router, forward TCP 80 and 443 to the Debian host for Caddy, plus any ports you forward to VMs. Removing a VM also removes its port forwards and websites, after you confirm.
+With an upstream router, forward TCP 80 and 443 to the KVM Edge host for Caddy, plus any ports you forward to VMs. Removing a VM also removes its port forwards and websites, after you confirm.
 
 Caddy terminates TLS and forwards plain HTTP to the guest, unless the website connects over HTTPS. Ports 80 and 443 (TCP and UDP) are reserved for Caddy while any website exists. The current design uses one IPv4 ingress interface and address, which guest egress also uses.
 
@@ -189,17 +247,21 @@ The **Backups** page makes full copies of VMs: their disks and their definition,
   - **FTP**, with TLS (FTPS) unless you turn it off.
   - **S3-compatible storage**: Amazon S3, Wasabi, Akamai (Linode), Backblaze B2, Cloudflare R2, MinIO, and others. Use keys for the bucket only, allowed to list, read, write, and delete objects. Large backups upload in parts.
 
+  Give a destination a **speed limit** in Mbit/s to leave room on the connection for everything else: backups to it and restores from it go no faster, on average. About half the connection's upload speed is a good start.
+
   **Test** writes, lists, reads, and deletes a small file. Passwords and secret keys stay on the host; the UI is only told they're set.
+- **Alerts.** Under **Alerts**, have a failed scheduled backup send a message to a webhook (Slack or Mattermost, Discord, ntfy, or plain JSON for your own tools), an email through your mail server (STARTTLS or TLS; with Gmail or Microsoft 365, an app password), or both. Failures of backups made by hand, and a message for every scheduled backup that finishes, are there to turn on too. Alerts are retried a few times; the panel shows how the last one went, and **Send a test** checks the settings. A webhook's URL often contains its secret, so, like passwords, it stays on the host.
 - **Room to work.** Disks are copied to a work directory (`/var/lib/kvm-edge-agent/backup-work` unless you choose another), then compressed, encrypted, and sent as they're read, so it needs room for the VM's disks once. KVM Edge checks before starting.
-- **Restore** from a destination's list of backups. It creates a VM, shut off, with its disks in the storage pool you choose. If the original VM still exists, the copy gets a new UUID and new MAC addresses; otherwise it comes back as it was. A network it used that isn't on this host is left in its definition: use **Move** to connect it elsewhere.
+- **Incremental backups**: a schedule can make a full backup only every so many runs, with the ones between holding just what changed since the one before, which is much faster and smaller for a large disk that changes little. libvirt tracks the changes with a checkpoint on the VM (it needs a running VM, qcow2 disks, and libvirt 7.2 or newer; others get full backups). Restoring one downloads it and each backup it builds on, back to the full one, and puts them together with qemu-img. Older backups that newer ones need are kept past the schedule's count until they aren't, and can't be deleted first.
+- **Restore** from a destination's list of backups. It creates a VM, shut off, with its disks in the storage pool you choose. If the original VM still exists, the copy gets a new UUID and new MAC addresses; otherwise it comes back as it was. Or **replace** the original with its backup, as after an upgrade gone wrong: shut it off first, and delete any snapshots. Each restored disk is written beside the one it replaces and takes its place, with the same path, owner, and mode, only after the whole backup has been downloaded and checked, so a damaged or interrupted restore leaves the VM as it was. A network it used that isn't on this host is left in its definition: use **Move** to connect it elsewhere.
 
 Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` and its `.json` index. Deleting a destination or a schedule keeps its backups. Restoring by hand, without KVM Edge: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in FILE | zstd -d | tar x` (leave out `zstd -d` if the index says no compression).
 
 ### Containers
 
-When Docker is installed (Debian's `docker.io`, or Docker's own `docker-ce`), the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, read their logs, or open a **Shell** in a running one: bash when the image has it, sh otherwise, in a terminal that resizes with the window. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
+When Docker is installed (Ubuntu's or Debian's `docker.io`, or Docker's own `docker-ce`), as the installer does if it's missing, the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, read their logs, or open a **Shell** in a running one: bash when the image has it, sh otherwise, in a terminal that resizes with the window. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
 
-**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Removing a stack deletes that directory, and its named volumes if you ask. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2: `sudo apt install docker-compose-v2` (Debian 13, Ubuntu), or `docker-compose-plugin` with Docker's packages.
+**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Removing a stack deletes that directory, and its named volumes if you ask. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
 
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
 
@@ -318,7 +380,37 @@ A bridged network needs a bridge on the host that contains its wired LAN interfa
 
 Wi-Fi interfaces can't join a bridge. Many hosting providers drop traffic from MAC addresses they don't know, so check whether yours needs a virtual MAC for each VM.
 
-On a Debian server that uses `/etc/network/interfaces` (ifupdown), with `eno1` as the wired interface:
+On an Ubuntu server, netplan configures the network. With `eno1` as the wired interface, find its file and MAC address:
+
+```sh
+ls /etc/netplan/        # often 50-cloud-init.yaml or 00-installer-config.yaml
+ip link show eno1       # the MAC address after link/ether
+sudo cp -a /etc/netplan /etc/netplan.before-bridge
+```
+
+Change that file so `eno1` joins a bridge and the bridge takes its address:
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    eno1:
+      dhcp4: false
+  bridges:
+    br0:
+      interfaces: [eno1]
+      macaddress: "aa:bb:cc:dd:ee:ff"   # eno1's, so a DHCP reservation for the host keeps working
+      dhcp4: true
+      parameters:
+        stp: false
+        forward-delay: 0
+```
+
+For a static address, give `br0` the `addresses`, `routes` and `nameservers` that `eno1` had, instead of `dhcp4: true`. If the file is `50-cloud-init.yaml`, also stop cloud-init from writing it again at the next boot: `echo 'network: {config: disabled}' | sudo tee /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg`.
+
+Then apply it with `sudo netplan try`. It undoes the change after two minutes unless you press Enter, so a mistake that cuts off SSH fixes itself. Reconnect in a second session to check before pressing Enter.
+
+On a Debian server that uses `/etc/network/interfaces` (ifupdown):
 
 ```sh
 sudo apt install bridge-utils
@@ -398,7 +490,7 @@ If you applied bundles by hand before, the agent takes over in place:
 
 Without the agent, download the bundle from **Deployments** and apply it yourself. Use a dedicated libvirt network created from this app's XML, an available bridge and subnet, and a dedicated Caddy configuration if you enable domain routing. For a NAT or routed network, the XML uses libvirt's `open` forwarding mode so the app's nftables table can own forwarding for that bridge; a routed network's table forwards without masquerading. Isolated and bridged networks need no table; their `kvmwebui.nft` only removes it. A libvirt network in `nat` mode installs its own forwarding rules and needs a different firewall integration. Keep a management session available while changing host networking.
 
-Install the host packages on Debian. Caddy is optional for port forwarding alone.
+Install the host packages on Ubuntu or Debian. Caddy is optional for port forwarding alone.
 
 ```sh
 sudo apt update

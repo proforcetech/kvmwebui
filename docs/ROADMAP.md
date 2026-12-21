@@ -237,7 +237,29 @@ Left out: LVM, iSCSI, and other pool kinds; checking NFS exports from the UI (`s
 - UI: a Backups page, each destination's backups, and a panel on each VM's page.
 - Also: pools and backup directories in `/home` are refused, since the agent runs with `ProtectHome`.
 
-Left for later: incremental backups (libvirt checkpoints), restoring over an existing VM, email or webhook alerts when a scheduled backup fails, and bandwidth limits.
+Left for later, then done in 8c to 8f: speed limits, alerts when a backup fails, restoring over an existing VM, and incremental backups.
+
+### 8c: Speed limits (done)
+
+- Each destination can have a limit in Mbit/s (`limitMbps`). The stream an upload reads from is held to it on average, in small reads so the pace is even, which works the same for every kind of destination; restores reading from the destination are held to it too.
+
+### 8d: Alerts (done)
+
+- `kvmedge/alerts.py`: webhooks (JSON, Slack/Mattermost, Discord, ntfy) through `urllib`, https unless the host is private, and email through `smtplib` with STARTTLS or TLS (plain SMTP only to private hosts), with addresses checked so nothing can be added to the headers. Each channel is tried three times, 5 and 30 seconds apart.
+- Failed scheduled backups always alert; failures of backups made by hand and finished scheduled backups only if asked. Alerts go out from their own thread, so the next backup isn't held up, and the result of the last one is kept for the page. The webhook URL and SMTP password stay in the agent's state.
+
+### 8e: Restoring over a VM (done)
+
+- `restore(..., replace=True)` puts a backup back over the VM it was made from, keeping its UUID, name, and MACs. It refuses a VM that's running, has snapshots, or has a backup or restore waiting, and disks that aren't plain files or that another volume uses as its base image.
+- Each disk the VM has is unpacked beside the file it replaces under a temporary name, on the same filesystem; once the HMAC matches, each takes the old file's place with one rename and its owner and mode. UEFI variables replace the VM's own through a rename, and TPM state is swapped. Disks the backup has that the VM no longer does go into the chosen pool; disks the VM has that the backup doesn't are detached and kept.
+
+### 8f: Incremental backups (done)
+
+- A schedule's `fullEvery` (1 to 60, 1 by default) makes a full backup every so many runs. Each backup in between is libvirt's push-mode `backup-begin` with `<incremental>` naming the checkpoint the one before set, and a new checkpoint (a persistent bitmap in each qcow2 disk), so QEMU copies only the clusters written since. Only the newest checkpoint for each schedule and VM is kept.
+- Its name ends `<schedule>i`, and its index names its `base`. The next backup is a full one when it's time, or when the VM is shut off, has a disk that isn't qcow2, its disks changed, the checkpoint or the base backup is gone, the destination changed, or the passphrase changed.
+- Restoring walks the bases back to the full backup, downloads and checks each in order, and applies each one's disks with `qemu-img rebase -u` onto the disk so far, then `qemu-img commit`. A disk that grew in between is handled. The restore dialog says how many backups it needs.
+- Pruning keeps every backup a kept one builds on; deleting a backup a newer one builds on is refused. Removing a schedule deletes its checkpoints, and replacing a VM from a backup (8e) drops its checkpoints, since the disks no longer hold them.
+- Tested against a fake libvirt writing real sparse qcow2 increments, restored with real qemu-img to identical guest data; not yet against a live QEMU.
 
 ## Phase 9: Docker containers
 
@@ -256,3 +278,39 @@ Built into KVM Edge rather than integrating Portainer or Dockge, or forking one:
 - Websites can target `host`, meaning 127.0.0.1, which the Caddyfile, health checks, and change descriptions understand; ports 80 and 443 are refused there. The Containers page offers a website beside each published TCP port.
 
 Left for later: building images from a Dockerfile, private registry logins from the UI, container networks and volumes as their own lists, and creating single containers without a compose file.
+
+## Phase 10: Installing on Ubuntu LTS, and updates (done)
+
+Ubuntu LTS (22.04, 24.04, 26.04) is the target. The installer works on a fresh server and on one that already runs VMs or containers. Decided: anything missing is installed by default without asking, with `--no-...` options to leave parts out. Docker comes from Ubuntu's archive, never Docker's repository. Updates come from tagged GitHub releases through an installed command.
+
+- `kvmedge/hostsetup.py`, standalone so it runs from the release before anything is installed, looks at the host:
+  - the system and CPU virtualization;
+  - installed packages and snaps;
+  - libvirt's VMs and networks, and Docker with Compose v2;
+  - VirtualBox and VMware, LXD and Incus, Podman;
+  - bridges and their subnets, ports 80, 443 and the UI's;
+  - ufw's forward policy and firewalld.
+
+  It plans only missing packages, after checking apt can install each (`apt-cache policy`). `install.sh --check` prints that report and changes nothing.
+- Docker of any other kind (docker-ce, snap, podman-docker, or a bare binary) is never installed over. Compose v2 is added from the engine's own source. Caddy isn't installed when another program holds port 80 or 443, or when the package sources lack it (Ubuntu 22.04).
+- Choices go in `/etc/kvm-edge/install.conf`; flags override them, and `--with-...` turns parts back on.
+- Rerunning the installer is an update:
+  - it backs up the UI's state, `/etc/kvm-edge` and the agent's top-level records to `/var/backups/kvm-edge/` (five kept);
+  - it keeps the running version as `/opt/kvm-edge.previous`;
+  - after restarting, it waits for both services and an HTTP answer from the UI;
+  - if they don't come, it puts the previous files, units and state back.
+- `kvm-edge` (`/usr/local/sbin`, `kvmedge/updater.py`) offers `version` and `update [--check] [--version vX.Y.Z] [--force]`.
+  - It reads the latest release from GitHub's API, and downloads the tag's tarball into `/var/lib/kvm-edge-update` (0700, 200 MiB at most).
+  - It unpacks only plain files and directories inside that directory (links are skipped), then runs that release's `install.sh`.
+  - `UPDATE_REPO` in `install.conf` points it at a fork.
+- `VERSION` holds the release number; a checkout off the tag installs as `X.Y.Z+git.<commit>`. [RELEASING.md](RELEASING.md) has the release steps.
+- The README now leads with Ubuntu, and its bridged-network guide starts with netplan (`netplan try` undoes a change that cuts off SSH).
+- Tested in Ubuntu 24.04 and 22.04 minimal cloud-image VMs:
+  - a fresh install, all the way to the services running and the UI answering;
+  - a rerun as an update, with the state backed up;
+  - a broken update rolled back to the previous version by itself;
+  - a host with nginx on port 80 and ufw on, installed `--no-docker`, then turned back on with `--with-docker`.
+
+  On 22.04, Caddy was skipped with a warning and Compose came from `docker-compose-v2`. Not yet tested on Ubuntu 26.04 (only `--check`), or with Docker's own `docker-ce`, the Docker snap, or LXD already installed.
+
+Left for later: refusing an update while the agent has a backup, restore or stack job running, showing the version and available updates in the UI, an optional timer that checks for releases, and signed releases.

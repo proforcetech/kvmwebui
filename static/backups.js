@@ -107,7 +107,8 @@ function jobsPanel(state) {
 function destinationsPanel(state) {
   const rows = state.destinations.map(item => `<tr>
       <td><a href="#backups/${esc(item.id)}"><strong>${esc(item.name)}</strong></a></td>
-      <td>${esc(DESTINATION_KINDS[item.kind])}<br><small class="muted"><code>${esc(where(item))}</code></small></td>
+      <td>${esc(DESTINATION_KINDS[item.kind])}<br><small class="muted"><code>${esc(where(item))}</code>${item.limitMbps
+        ? ` · up to ${esc(item.limitMbps)} Mbit/s` : ""}</small></td>
       <td class="row-actions"><a class="text-button" href="#backups/${esc(item.id)}">Backups</a>
         <button class="text-button" type="button" data-action="backup-destination-test" data-id="${esc(item.id)}">Test</button>
         <button class="text-button" type="button" data-action="backup-destination" data-id="${esc(item.id)}">Edit</button>
@@ -126,7 +127,7 @@ function schedulesPanel(state) {
       <td><strong>${esc(item.name)}</strong><br><small class="muted">${item.all ? "All VMs" : esc(vmNames(item.vms).join(", "))}</small></td>
       <td>${esc(scheduleWhen(item))}<br><small class="muted">Next ${esc(when(item.nextRun))}</small></td>
       <td>${esc(destinationById(item.destination)?.name || "—")}</td>
-      <td>Last ${esc(item.keep)}</td>
+      <td>Last ${esc(item.keep)}${(item.fullEvery || 1) > 1 ? `<br><small class="muted">Full every ${esc(item.fullEvery)}</small>` : ""}</td>
       <td class="row-actions"><button class="text-button" type="button" data-action="backup-schedule" data-id="${esc(item.id)}">Edit</button>
         <button class="text-button remove" type="button" data-action="backup-schedule-remove" data-id="${esc(item.id)}">Remove</button></td>
     </tr>`).join("");
@@ -152,6 +153,72 @@ function historyPanel(state) {
       <th scope="col">Result</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
+export const ALERT_FORMATS = { json: "JSON", slack: "Slack or Mattermost", discord: "Discord", ntfy: "ntfy" };
+
+// "a", "a and b", "a, b and c".
+function listed(items) {
+  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+function lastAlert(last) {
+  const problems = Object.entries(last.results).filter(([, error]) => error);
+  const outcome = problems.length
+    ? problems.map(([channel, error]) => `${channel === "webhook" ? "the webhook" : "the email"} failed: ${esc(error)}`).join(" ")
+    : "sent.";
+  return `<p class="${problems.length ? "error-text" : "muted"}">Last alert, about ${esc(last.vm)}, ${esc(when(last.at))}: ${outcome}</p>`;
+}
+
+function alertsPanel(state) {
+  const { webhook, email, manual, successes, last } = state.alerts;
+  const channels = [webhook && `a ${ALERT_FORMATS[webhook.format]} webhook at ${webhook.host}`,
+    email && `email to ${email.to.join(", ")}`].filter(Boolean);
+  const which = ["failed scheduled backups", manual && "failed backups made by hand",
+    successes && "every scheduled backup that finishes"].filter(Boolean);
+  const lastLine = last ? lastAlert(last) : "";
+  return `<section class="panel"><div class="panel-head"><div><h2>Alerts</h2>
+      <p>${channels.length ? `Alerts go to ${esc(channels.join(" and "))}, for ${esc(listed(which))}.`
+        : "Get a message when a scheduled backup fails: by webhook (Slack, Discord, ntfy, or your own), by email, or both."}</p>
+      ${lastLine}</div>
+      <div class="heading-actions">${channels.length ? button("Send a test", "backup-alerts-test", {}, "small") : ""}
+        ${button(channels.length ? "Change alerts" : "Set up alerts", "backup-alerts", {}, "small")}</div></div></section>`;
+}
+
+export function alertsBody(field, selectField, checkField, alerts) {
+  const webhook = alerts.webhook, email = alerts.email;
+  return `${checkField({ scope: "ba", name: "webhookOn", label: "Send to a webhook", checked: Boolean(webhook) })}
+    <div class="wide field-group" data-alert="webhook"${webhook ? "" : " hidden"}>
+      ${selectField({ scope: "ba", name: "format", label: "Format", value: webhook?.format || "slack",
+        options: Object.entries(ALERT_FORMATS) })}
+      ${field({ scope: "ba", name: "url", label: "Webhook URL", wide: true, maxlength: 1024, optional: Boolean(webhook),
+        placeholder: webhook ? `Unchanged (${webhook.host})` : "https://hooks.slack.com/services/…",
+        hint: "Slack, Mattermost and Discord give one when you add an incoming webhook to a channel; for ntfy, it's the topic's URL, such as https://ntfy.sh/your-topic. Kept on this host: the page only shows its server." })}
+    </div>
+    ${checkField({ scope: "ba", name: "emailOn", label: "Send an email", checked: Boolean(email) })}
+    <div class="wide field-group" data-alert="email"${email ? "" : " hidden"}>
+      ${field({ scope: "ba", name: "host", label: "Mail server", value: email?.host || "", placeholder: "smtp.example.com" })}
+      ${selectField({ scope: "ba", name: "security", label: "Encryption", value: email?.security || "starttls",
+        options: [["starttls", "STARTTLS (port 587)"], ["tls", "TLS (port 465)"], ["none", "None (your own network only)"]] })}
+      ${field({ scope: "ba", name: "port", label: "Port", type: "number", value: email?.port || "", optional: true, placeholder: "Usual for the encryption" })}
+      ${field({ scope: "ba", name: "user", label: "User", value: email?.user || "", optional: true, maxlength: 128, autocomplete: "off" })}
+      ${field({ scope: "ba", name: "password", label: "Password", type: "password", optional: true, maxlength: 256,
+        placeholder: email?.passwordSet ? "Unchanged" : "", autocomplete: "new-password",
+        hint: "With Gmail or Microsoft 365, an app password." })}
+      ${field({ scope: "ba", name: "sender", label: "From", value: email?.sender || "", placeholder: "kvm-edge@example.com", maxlength: 254 })}
+      ${field({ scope: "ba", name: "to", label: "To", value: (email?.to || []).join(", "), wide: true, maxlength: 1300,
+        placeholder: "you@example.com", hint: "Up to 5 addresses, separated by commas." })}
+    </div>
+    <p class="wide dialog-note">Failed scheduled backups always send an alert.</p>
+    ${checkField({ scope: "ba", name: "manual", label: "Also when a backup made by hand fails", checked: alerts.manual })}
+    ${checkField({ scope: "ba", name: "successes", label: "Also when a scheduled backup finishes",
+      checked: alerts.successes, hint: "A daily message that all is well, so you notice if they stop." })}`;
+}
+
+export function showAlertFields(root) {
+  for (const group of root.querySelectorAll("[data-alert]")) {
+    group.hidden = !root.querySelector(`[name="${group.dataset.alert}On"]`).checked;
+  }
+}
+
 function settingsPanel(state) {
   return `<section class="panel"><div class="panel-head"><div><h2>Settings</h2>
       <p>Disks are copied to the work directory first, then sent: it needs room for the largest VM's disks.
@@ -173,6 +240,7 @@ export function backupsPage(destinationId) {
       ${jobsPanel(state)}
       ${destinationsPanel(state)}
       ${schedulesPanel(state)}
+      ${alertsPanel(state)}
       ${historyPanel(state)}
       ${settingsPanel(state)}
     </div>`;
@@ -187,7 +255,8 @@ function destinationPage(state, id) {
   const rows = (listing?.backups || []).map(item => `<tr>
       <td><strong>${esc(item.vm)}</strong></td>
       <td>${esc(when(item.created))}</td>
-      <td>${item.schedule ? esc(scheduleName(item.schedule)) : "By hand"}</td>
+      <td>${item.schedule ? esc(scheduleName(item.schedule)) : "By hand"}${item.incremental
+        ? '<br><small class="muted">Changes only</small>' : ""}</td>
       <td>${item.complete ? "" : '<span class="badge warning">Unfinished</span>'}</td>
       <td class="row-actions">${item.complete ? `<button class="text-button" type="button" data-action="backup-restore"
         data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>` : ""}
@@ -270,7 +339,10 @@ export function destinationBody(field, selectField, checkField, destination) {
       ${field({ scope: "bd", name: "secretKey", label: "Secret access key", type: "password", optional: Boolean(destination?.secretKeySet),
         placeholder: destination?.secretKeySet ? "Unchanged" : "", autocomplete: "new-password", maxlength: 256,
         hint: "Use keys for this bucket only, allowed to list, read, write and delete objects." })}
-    </div>`;
+    </div>
+    ${field({ scope: "bd", name: "limitMbps", label: "Speed limit", type: "number", value: value("limitMbps"), optional: true,
+      min: 0.1, max: 100000, step: 0.1, placeholder: "No limit", after: '<span class="input-suffix">Mbit/s</span>',
+      hint: "Backups to and restores from here go no faster, on average, so they leave room for other traffic. Your connection's upload speed is a guide: use about half of it to keep the rest usable." })}`;
 }
 
 export function showDestinationKind(root) {
@@ -304,7 +376,9 @@ export function scheduleBody(field, selectField, checkField, schedule, vms) {
     ${field({ scope: "bs", name: "time", label: "At", type: "time", value: schedule?.time || "03:30",
       hint: "This host's time." })}
     ${field({ scope: "bs", name: "keep", label: "Keep the last", type: "number", value: schedule?.keep ?? 7, min: 1, max: 100,
-      hint: "Backups of each VM this schedule made. Older ones are deleted; ones made by hand are kept." })}`;
+      hint: "Backups of each VM this schedule made. Older ones are deleted, unless a newer one holds only the changes since them; ones made by hand are kept." })}
+    ${field({ scope: "bs", name: "fullEvery", label: "A full backup every", type: "number", value: schedule?.fullEvery ?? 1, min: 1, max: 60,
+      after: '<span class="input-suffix">backups</span>', hint: "1 makes each backup a full one. With more, the backups between hold only what changed since the one before: faster and smaller, but restoring one needs every backup back to the full one. Only for running VMs with qcow2 disks; others get full backups." })}`;
 }
 
 export function runBody(selectField, vms, chosen) {
@@ -318,16 +392,31 @@ export function runBody(selectField, vms, chosen) {
       while its disks are copied.</p>`;
 }
 
-export function restoreBody(field, selectField, info, pools, name) {
+// existing is the VM the backup was made from, when it's still on this host.
+export function restoreBody(field, selectField, info, pools, name, existing = null) {
   const backup = info.backup;
   const size = backup.disks.reduce((total, disk) => total + (disk.size || 0), 0);
+  const running = existing && !["shut-off", "crashed"].includes(existing.state);
   return `<p class="wide">${esc(backup.vm.name)}, backed up ${esc(when(backup.created))} from ${esc(backup.host)}
       (${esc(backup.consistency)}). Disks: ${backup.disks.map(disk => `<code>${esc(disk.target)}</code>`).join(", ")},
       ${esc(formatBytes(size))} in all.</p>
-    ${field({ scope: "rs", name: "vmName", label: "Restore as", value: name, wide: true, maxlength: 64,
-      hint: "If the original VM still exists, the restored one gets a new UUID and new MAC addresses." })}
-    ${selectField({ scope: "rs", name: "pool", label: "Disks go into pool", wide: true, value: pools[0]?.name,
+    ${existing ? `<fieldset class="wide choice-list"><legend>${esc(existing.name)} is still on this host</legend>
+      <label class="check-inline"><input type="radio" name="how" value="new" checked> Restore a copy beside it, as a new VM</label>
+      <label class="check-inline"><input type="radio" name="how" value="replace"> Replace ${esc(existing.name)} with the backup</label>
+    </fieldset>
+    <div class="wide callout warning" data-restore="replace" hidden>
+      <p><strong>${esc(existing.name)}'s disks and settings are replaced by the backup's, and what changed since
+        ${esc(when(backup.created))} is lost.</strong> They're only touched once the whole backup has been downloaded and checked.</p>
+      ${running ? `<p><strong>Shut ${esc(existing.name)} off first.</strong> It's ${esc(existing.state.replace("-", " "))} now.</p>` : ""}
+      <p>A VM with snapshots can't be replaced: delete them first.</p></div>` : ""}
+    <div class="wide" data-restore="new">${field({ scope: "rs", name: "vmName", label: "Restore as", value: name, wide: true, maxlength: 64,
+      hint: existing ? "The copy gets a new UUID and new MAC addresses, so both can run." : "It keeps the original's UUID and MAC addresses." })}</div>
+    ${selectField({ scope: "rs", name: "pool", label: existing ? "New disks go into pool" : "Disks go into pool", wide: true, value: pools[0]?.name,
       options: pools.map(pool => [pool.name, `${pool.name} · ${pool.path} · ${formatBytes(pool.available)} free`]) })}
+    ${info.chainProblem ? `<div class="wide callout bad">${esc(info.chainProblem)}</div>`
+      : info.chain?.length ? `<p class="wide dialog-note">It holds only the changes since the backup before it. Restoring it downloads
+      ${esc(info.chain.length + 1)} backups, ${esc(formatBytes(info.chain.reduce((total, item) => total + (item.size || 0), 0) + (backup.size || 0)))}
+      in all, starting with the full one from ${esc(when(info.chain[0].created))}.</p>` : ""}
     ${info.passphraseMatches ? "" : field({ scope: "rs", name: "passphrase", label: "Passphrase it was made with", type: "password",
       wide: true, autocomplete: "off", hint: "This backup was made with a different passphrase from the current one." })}`;
 }

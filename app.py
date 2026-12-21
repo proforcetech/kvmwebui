@@ -82,6 +82,8 @@ STORAGE_ACTIONS = {
 BACKUP_ACTIONS = {
     "/api/backups/passphrase": ("backup-passphrase", {"passphrase": None, "current": ""}),
     "/api/backups/settings": ("backup-settings", {"workDir": ""}),
+    "/api/backups/alerts": ("backup-alerts", {"alerts": None}),
+    "/api/backups/alerts/test": ("backup-alerts-test", {}),
     "/api/backups/destinations": ("backup-destination-save", {"destination": None}),
     "/api/backups/destinations/remove": ("backup-destination-remove", {"id": None}),
     "/api/backups/destinations/test": ("backup-destination-test", {"id": None}),
@@ -93,8 +95,8 @@ BACKUP_ACTIONS = {
     "/api/backups/list": ("backup-list", {"destination": None}),
     "/api/backups/info": ("backup-info", {"destination": None, "name": None}),
     "/api/backups/delete": ("backup-delete", {"destination": None, "name": None}),
-    "/api/backups/restore": ("backup-restore", {"destination": None, "name": None, "vmName": None, "pool": None,
-                                                "passphrase": ""}),
+    "/api/backups/restore": ("backup-restore", {"destination": None, "name": None, "vmName": "", "pool": None,
+                                                "passphrase": "", "replace": False}),
 }
 DOCKER_ACTIONS = {
     "/api/docker/container": ("docker-container", {"id": None, "action": None}),

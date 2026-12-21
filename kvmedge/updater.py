@@ -1,0 +1,218 @@
+"""`kvm-edge`: the installed command for KVM Edge's version and updates.
+
+    kvm-edge version
+    kvm-edge update [--check] [--version vX.Y.Z] [--force]
+
+An update downloads a tagged release from GitHub (the newest, unless --version
+names one), unpacks it into /var/lib/kvm-edge-update, and runs its install.sh. The
+installer reuses the choices saved at install time, backs up KVM Edge's state,
+and puts the previous version back if the services don't come up.
+
+Standalone, with no imports from the rest of KVM Edge, so it keeps working
+whatever else an update changes.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.request
+
+
+REPOSITORY = "proforcetech/kvmwebui"
+API = "https://api.github.com"
+PREFIX = Path("/opt/kvm-edge")
+SETTINGS = Path("/etc/kvm-edge/install.conf")
+WORK = Path("/var/lib/kvm-edge-update")
+MAX_DOWNLOAD = 200 * 1024 * 1024
+VERSION = re.compile(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?")
+REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+class UpdateError(Exception):
+    pass
+
+
+def version_key(text):
+    """A sortable key for a version such as v1.2.3 or 1.2.3-rc.1, or None. Build data after + is ignored."""
+    match = VERSION.fullmatch((text or "").strip())
+    if not match:
+        return None
+    major, minor, patch, pre, _build = match.groups()
+    # A release sorts after its pre-releases.
+    return (int(major), int(minor), int(patch), 0 if pre else 1, pre or "")
+
+
+def read_settings(path):
+    found = {}
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip() and not key.strip().startswith("#"):
+            found[key.strip()] = value.strip()
+    return found
+
+
+class Updater:
+    def __init__(self, prefix=PREFIX, settings=SETTINGS, work=WORK, api=API, opener=None, run=subprocess.run,
+                 out=sys.stdout):
+        self.prefix, self.work, self.api, self.out = Path(prefix), Path(work), api.rstrip("/"), out
+        self.opener = opener or urllib.request.build_opener()
+        self.run = run
+        repository = read_settings(settings).get("UPDATE_REPO", REPOSITORY)
+        if not REPOSITORY_NAME.fullmatch(repository):
+            raise UpdateError(f"UPDATE_REPO in {settings} isn't a GitHub repository's owner/name.")
+        self.repository = repository
+
+    def say(self, text):
+        print(text, file=self.out, flush=True)
+
+    def installed(self):
+        try:
+            return (self.prefix / "VERSION").read_text().strip() or "unknown"
+        except OSError:
+            return "unknown"
+
+    def fetch(self, url, accept="application/vnd.github+json"):
+        request = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "kvm-edge-updater"})
+        try:
+            return self.opener.open(request, timeout=30)
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                raise UpdateError(f"GitHub has no such release of {self.repository}." if "/tags/" in url
+                                  else f"{self.repository} has no published releases yet.") from None
+            if error.code in (403, 429) and error.headers.get("X-RateLimit-Remaining") == "0":
+                reset = error.headers.get("X-RateLimit-Reset", "")
+                when = time.strftime("%H:%M", time.localtime(int(reset))) if reset.isdigit() else "an hour"
+                raise UpdateError("GitHub limits how often an address may ask without signing in, and this one has "
+                                  f"reached the limit. Try again after {when}.") from None
+            raise UpdateError(f"GitHub answered {error.code} {error.reason}.") from None
+        except (urllib.error.URLError, OSError) as error:
+            raise UpdateError(f"Couldn't reach GitHub: {getattr(error, 'reason', error)}") from None
+
+    def release(self, tag=None):
+        """{"tag", "tarball"} of the newest release, or of the one tagged tag."""
+        if tag is not None and version_key(tag) is None:
+            raise UpdateError(f"{tag} isn't a version such as v1.2.3.")
+        path = f"releases/tags/{tag}" if tag else "releases/latest"
+        with self.fetch(f"{self.api}/repos/{self.repository}/{path}") as response:
+            try:
+                data = json.loads(response.read(1024 * 1024))
+            except ValueError:
+                raise UpdateError("GitHub's answer wasn't JSON.") from None
+        name = data.get("tag_name") if isinstance(data, dict) else None
+        if not isinstance(name, str) or version_key(name) is None:
+            raise UpdateError(f"The release's tag, {name!r}, isn't a version such as v1.2.3.")
+        if data.get("draft"):
+            raise UpdateError(f"{name} is a draft.")
+        return {"tag": name, "tarball": f"{self.api}/repos/{self.repository}/tarball/{name}"}
+
+    def download(self, release):
+        """Download and unpack a release; returns the directory holding its install.sh."""
+        self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.work, 0o700)
+        archive = self.work / "download.tar.gz"
+        size = 0
+        with self.fetch(release["tarball"], accept="application/octet-stream") as response, open(archive, "wb") as output:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_DOWNLOAD:
+                    raise UpdateError("The release is larger than any KVM Edge release should be.")
+                output.write(chunk)
+        destination = self.work / re.sub(r"[^0-9A-Za-z.+-]", "_", release["tag"])
+        shutil.rmtree(destination, ignore_errors=True)
+        try:
+            self.unpack(archive, destination)
+        finally:
+            archive.unlink(missing_ok=True)
+        if not (destination / "install.sh").is_file() or not (destination / "app.py").is_file():
+            raise UpdateError(f"{release['tag']} doesn't look like a KVM Edge release: it has no install.sh.")
+        return destination
+
+    @staticmethod
+    def unpack(archive, destination):
+        """Unpack GitHub's tarball without its top directory. Only plain files and directories, all inside."""
+        destination.mkdir(mode=0o700)
+        root = destination.resolve()
+        try:
+            with tarfile.open(archive, "r:gz") as tar:
+                for member in tar:
+                    parts = member.name.split("/")[1:]
+                    if not parts or not parts[0] or member.name.startswith("/"):
+                        continue
+                    if any(part in ("..", "") for part in parts) or not (member.isfile() or member.isdir()):
+                        if member.issym() or member.islnk():
+                            continue  # Links have no place in a release; skipping them can't do harm.
+                        raise UpdateError(f"The release holds {member.name}, which isn't allowed.")
+                    target = root.joinpath(*parts)
+                    if root not in target.resolve().parents:
+                        raise UpdateError(f"The release holds {member.name}, which isn't allowed.")
+                    if member.isdir():
+                        target.mkdir(mode=0o755, parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    with tar.extractfile(member) as source, open(target, "wb") as output:
+                        shutil.copyfileobj(source, output)
+                    os.chmod(target, 0o755 if member.mode & 0o111 else 0o644)
+        except (tarfile.TarError, EOFError, OSError) as error:
+            raise UpdateError(f"Couldn't unpack the release: {error}") from None
+
+    def update(self, tag=None, check=False, force=False):
+        current = self.installed()
+        release = self.release(tag)
+        newer = version_key(release["tag"]) > (version_key(current) or (-1,))
+        if check:
+            self.say(f"Installed: {current}. Newest release: {release['tag']}."
+                     + (" Update with: sudo kvm-edge update" if newer else " Up to date."))
+            return 0
+        if not newer and not force and not tag:
+            self.say(f"KVM Edge {current} is up to date.")
+            return 0
+        if os.geteuid() != 0:
+            raise UpdateError("Run updates as root: sudo kvm-edge update")
+        self.say(f"Downloading KVM Edge {release['tag']} (installed: {current})")
+        source = self.download(release)
+        self.say(f"Running {release['tag']}'s installer")
+        code = self.run(["bash", str(source / "install.sh")], cwd=str(source)).returncode
+        if code == 0:
+            for old in self.work.iterdir():  # Keep only what was just installed.
+                if old != source:
+                    shutil.rmtree(old, ignore_errors=True)
+        return code
+
+
+def main(arguments=None, updater=None):
+    parser = argparse.ArgumentParser(prog="kvm-edge", description="KVM Edge's version and updates.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version", help="Show the installed version.")
+    update = commands.add_parser("update", help="Install the newest release.")
+    update.add_argument("--check", action="store_true", help="Only say whether there's a newer release.")
+    update.add_argument("--version", dest="tag", help="Install this release, such as v1.2.0, even if it's older.")
+    update.add_argument("--force", action="store_true", help="Reinstall the newest release even if it's installed.")
+    options = parser.parse_args(arguments)
+    try:
+        updater = updater or Updater()
+        if options.command == "version":
+            updater.say(updater.installed())
+            return 0
+        return updater.update(options.tag, check=options.check, force=options.force)
+    except UpdateError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

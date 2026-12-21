@@ -21,7 +21,7 @@ import {
   openOutputs,
 } from "./containers.js";
 import {
-  backupsPage, destinationBody, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
+  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
   scheduleBody, showDestinationKind, S3_PROVIDERS,
 } from "./backups.js";
 import {
@@ -588,7 +588,8 @@ function destinationDialog(id) {
     context: { destination: { hostKeys: existing?.hostKeys || null }, freeText: true },
     send: () => {
       const kind = value(dialogFields, "kind");
-      const entry = { id: existing?.id || null, kind, name: value(dialogFields, "name") };
+      const limit = value(dialogFields, "limitMbps");
+      const entry = { id: existing?.id || null, kind, name: value(dialogFields, "name"), limitMbps: limit ? Number(limit) : null };
       if (kind === "local") entry.path = value(dialogFields, "path");
       if (kind === "sftp" || kind === "ftp") {
         Object.assign(entry, { host: value(dialogFields, "host"), port: number(dialogFields, "port"),
@@ -668,7 +669,7 @@ function scheduleDialog(id) {
       id: existing?.id || null, name: value(dialogFields, "name"), destination: value(dialogFields, "destination"),
       all: checked(dialogFields, "all"), vms: [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value),
       frequency: value(dialogFields, "frequency"), weekday: Number(value(dialogFields, "weekday")),
-      time: value(dialogFields, "time"), keep: number(dialogFields, "keep"),
+      time: value(dialogFields, "time"), keep: number(dialogFields, "keep"), fullEvery: number(dialogFields, "fullEvery"),
     } }),
     done: () => `Saved schedule ${value(dialogFields, "name")}.`,
   });
@@ -718,6 +719,8 @@ async function backupRestoreDialog(destination, name) {
   const taken = new Set((store.vms?.vms || []).map(vm => vm.name));
   const original = info.backup.vm.name;
   const suggested = taken.has(original) ? `${original}-restored` : original;
+  const existing = (store.vms?.vms || []).find(vm => vm.uuid === info.backup.vm.uuid) || null;
+  const replacing = () => dialogFields.querySelector('[name="how"]:checked')?.value === "replace";
   if (!pools.length) {
     openDialog({ title: "Restore", body: `<p class="wide">There's no running directory pool to restore the disks into.
       Add one on the <a href="#storage">Storage page</a>.</p>` });
@@ -725,10 +728,13 @@ async function backupRestoreDialog(destination, name) {
   }
   backupDialog({
     title: `Restore ${original}`, submitLabel: "Restore",
-    body: restoreBody(field, selectField, info, pools, suggested),
-    send: () => sendBackups("restore", { destination, name, vmName: value(dialogFields, "vmName"),
-      pool: value(dialogFields, "pool"), passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }),
-    done: () => `Restoring as ${value(dialogFields, "vmName")}. It appears under Virtual machines, shut off, when it's done.`,
+    body: restoreBody(field, selectField, info, pools, suggested, existing),
+    context: { restore: true },
+    send: () => sendBackups("restore", { destination, name, vmName: replacing() ? "" : value(dialogFields, "vmName"),
+      pool: value(dialogFields, "pool"), passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "",
+      replace: replacing() }),
+    done: () => (replacing() ? `Replacing ${existing.name} with the backup. Its progress shows under Now.`
+      : `Restoring as ${value(dialogFields, "vmName")}. It appears under Virtual machines, shut off, when it's done.`),
     after: () => {
       keepNotice = true;
       location.hash = "#backups";
@@ -747,6 +753,29 @@ function backupDeleteDialog(destination, name) {
       return answer;
     },
     done: () => "Deleted the backup.",
+  });
+}
+
+function alertsDialog() {
+  const current = store.backups.alerts;
+  backupDialog({
+    title: "Backup alerts", submitLabel: "Save",
+    body: alertsBody(field, selectField, checkField, current),
+    context: { alerts: true, freeText: true },
+    send: () => {
+      const port = value(dialogFields, "port");
+      return sendBackups("alerts", { alerts: {
+        webhook: checked(dialogFields, "webhookOn") ? { format: value(dialogFields, "format"), url: value(dialogFields, "url") } : null,
+        email: checked(dialogFields, "emailOn") ? {
+          host: value(dialogFields, "host"), security: value(dialogFields, "security"), port: port ? Number(port) : null,
+          user: value(dialogFields, "user"), password: dialogFields.querySelector('[name="password"]').value,
+          sender: value(dialogFields, "sender"), to: value(dialogFields, "to"),
+        } : null,
+        manual: checked(dialogFields, "manual"), successes: checked(dialogFields, "successes"),
+      } });
+    },
+    done: answer => (answer.backups.alerts.webhook || answer.backups.alerts.email
+      ? "Saved the alerts. Send a test to check them." : "Alerts are off."),
   });
 }
 
@@ -3285,6 +3314,10 @@ const actions = {
   "backup-restore": ({ destination, name }) => backupRestoreDialog(destination, name),
   "backup-delete": ({ destination, name }) => backupDeleteDialog(destination, name),
   "backup-workdir": () => workDirDialog(),
+  "backup-alerts": () => alertsDialog(),
+  "backup-alerts-test": () => sendBackups("alerts/test", {})
+    .then(answer => { setNotice(answer.message); render(); })
+    .catch(error => { setNotice(error.message, true); refreshBackups(); }),
   "pool-remove": ({ name }) => poolRemoveDialog(name),
   "pool-start": ({ name }) => sendStorage("/api/storage/pools/start", { name })
     .then(() => { setNotice(`Started pool ${name}.`); render(); })
@@ -3492,6 +3525,12 @@ dialogFields.addEventListener("change", event => {
     dialogFields.querySelector('[name="region"]').value = provider.region;
   }
   if (active?.context?.schedule && ["all", "frequency"].includes(event.target.name)) showScheduleFields();
+  if (active?.context?.alerts && ["webhookOn", "emailOn"].includes(event.target.name)) showAlertFields(dialogFields);
+  if (active?.context?.restore && event.target.name === "how") {
+    for (const part of dialogFields.querySelectorAll("[data-restore]")) part.hidden = part.dataset.restore !== event.target.value;
+    $("#dialog-submit").textContent = event.target.value === "replace" ? "Replace" : "Restore";
+    $("#dialog-submit").classList.toggle("danger", event.target.value === "replace");
+  }
   if (event.target.name === "source") {
     dialogFields.querySelector("[data-new]").hidden = event.target.value !== "new";
   }

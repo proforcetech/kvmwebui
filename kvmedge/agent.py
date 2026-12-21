@@ -83,6 +83,8 @@ COMMANDS = {
     "backup-state": (),
     "backup-passphrase": ("passphrase", "current"),
     "backup-settings": ("workDir",),
+    "backup-alerts": ("alerts",),
+    "backup-alerts-test": (),
     "backup-destination-save": ("destination",),
     "backup-destination-remove": ("id",),
     "backup-destination-test": ("id",),
@@ -94,7 +96,7 @@ COMMANDS = {
     "backup-list": ("destination",),
     "backup-info": ("destination", "name"),
     "backup-delete": ("destination", "name"),
-    "backup-restore": ("destination", "name", "vmName", "pool", "passphrase"),
+    "backup-restore": ("destination", "name", "vmName", "pool", "passphrase", "replace"),
     # Docker, through its socket, which only the agent may open.
     "docker-state": (),
     "docker-stats": (),
@@ -409,6 +411,12 @@ class Agent:
     def backup_settings(self, workDir):
         return self.backups.set_work_dir(workDir)
 
+    def backup_alerts(self, alerts):
+        return self.backups.save_alerts(alerts)
+
+    def backup_alerts_test(self):
+        return self.backups.test_alerts()
+
     def backup_destination_save(self, destination):
         return self.backups.save_destination(destination)
 
@@ -442,8 +450,8 @@ class Agent:
     def backup_delete(self, destination, name):
         return self.backups.delete(destination, name)
 
-    def backup_restore(self, destination, name, vmName, pool, passphrase):
-        return self.backups.restore(destination, name, vmName, pool, passphrase)
+    def backup_restore(self, destination, name, vmName, pool, passphrase, replace):
+        return self.backups.restore(destination, name, vmName, pool, passphrase, replace)
 
     def plan(self):
         with self.lock:

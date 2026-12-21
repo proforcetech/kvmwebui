@@ -26,6 +26,7 @@ their passwords and keys, and schedules. The UI is told which secrets are set,
 never what they are.
 """
 
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -35,15 +36,18 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid as uuids
 from xml.etree import ElementTree as ET
 
-from . import destinations
+from . import alerts, destinations
+from .alerts import Alerts
 from .destinations import DestinationError
 from .machines import DISK_TARGET, INACTIVE, UUID, VM_NAME, VmError, libvirt_message, preserve_namespaces
 from .vms import parse_domain
@@ -58,12 +62,15 @@ CIPHER = ["-aes-256-cbc", "-pbkdf2", "-iter", str(KDF_ITERATIONS), "-md", "sha25
 ID = re.compile(r"[0-9a-f]{32}")
 TIME = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 STAMP = re.compile(r"[0-9]{8}T[0-9]{6}Z")
-TAG = re.compile(r"manual|[0-9a-f]{8}")
+# What made a backup: by hand, or a schedule's ID; "i" after it marks one with only the changes since the one before.
+TAG = re.compile(r"manual|[0-9a-f]{8}i?")
 DESTINATION_KINDS = ("local", "sftp", "ftp", "s3")
 SECRETS = {"ftp": "password", "s3": "secretKey"}
 MAX_DESTINATIONS = 16
 MAX_SCHEDULES = 32
 MAX_KEEP = 100
+MAX_FULL_EVERY = 60   # A schedule's incremental backups between full ones, at most.
+MAX_CHAIN = 200       # Backups read back to find the full one a restore starts from.
 MAX_HISTORY = 100
 MIN_PASSPHRASE = 12
 NVRAM_DIR = "/var/lib/libvirt/qemu/nvram"
@@ -72,6 +79,7 @@ MEMBER_DISK = re.compile(r"disks/([a-z]{2,3}[a-z0-9]{1,4})\.qcow2")
 MEMBER_SAFE = re.compile(r"[A-Za-z0-9_.+-]{1,128}")
 UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4}
 POLL_SECONDS = 2
+MAX_LIMIT_MBPS = 100_000
 
 
 def stamp(when):
@@ -95,7 +103,8 @@ def parse_backup_name(name):
     if len(parts) != 4 or not VM_NAME.fullmatch(parts[0]) or not re.fullmatch(r"[0-9a-f]{8}", parts[1]) \
             or not STAMP.fullmatch(parts[2]) or not TAG.fullmatch(parts[3]):
         return None
-    return {"vm": parts[0], "uuid8": parts[1], "stamp": parts[2], "tag": parts[3]}
+    return {"vm": parts[0], "uuid8": parts[1], "stamp": parts[2], "tag": parts[3], "schedule8": parts[3][:8],
+            "incremental": parts[3].endswith("i") and parts[3] != "manual"}
 
 
 def derive(passphrase, salt):
@@ -168,6 +177,44 @@ class HmacReader:
         return data
 
 
+class Throttle:
+    """A stream read no faster than rate bytes a second, on average: a destination's speed limit.
+
+    Uploads read from it as fast as they send, so they're held back too; reads are kept small so
+    the pace stays even rather than arriving in bursts."""
+
+    def __init__(self, stream, rate, clock=time.monotonic, sleep=time.sleep):
+        self.stream, self.rate = stream, rate
+        self.clock, self.sleep = clock, sleep
+        self.started, self.count = None, 0
+        self.step = max(16 * 1024, min(destinations.CHUNK, int(rate / 8)))
+
+    def read(self, size=destinations.CHUNK):
+        if self.started is None:
+            self.started = self.clock()
+        data = self.stream.read(self.step if size is None or size < 0 else min(size, self.step))
+        self.count += len(data)
+        ahead = self.count / self.rate - (self.clock() - self.started)
+        if ahead > 0:
+            self.sleep(ahead)
+        return data
+
+
+def limited(stream, destination):
+    """The stream, held to the destination's speed limit if it has one."""
+    limit = destination.get("limitMbps")
+    return Throttle(stream, limit * 125_000) if limit else stream
+
+
+def check_limit(value):
+    """A speed limit in Mbit/s, or None for none."""
+    if value in (None, "", 0):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.1 <= value <= MAX_LIMIT_MBPS:
+        raise VmError(f"Set a speed limit from 0.1 to {MAX_LIMIT_MBPS:,} Mbit/s, or leave it empty for none.")
+    return round(float(value), 1)
+
+
 class Job:
     def __init__(self, kind, vm, destination, **extra):
         self.id = secrets.token_hex(8)
@@ -184,13 +231,15 @@ class Job:
                 "destination": self.destination["name"], "destinationId": self.destination["id"],
                 "state": self.state, "phase": self.phase, "error": self.error, "notes": self.notes,
                 "done": self.done, "total": self.total, "name": self.name, "schedule": self.extra.get("schedule"),
+                "incremental": bool(self.extra.get("incremental")),
                 "started": iso(self.started), "finished": iso(self.finished) if self.finished else None}
 
 
 class Backups:
     def __init__(self, machines, storage, state_dir, log=print, clock=time.time, tools=None, popen=subprocess.Popen,
-                 run=subprocess.run, start_threads=True):
+                 run=subprocess.run, start_threads=True, alerts=None):
         self.machines, self.storage = machines, storage
+        self.alerts = alerts or Alerts()
         self.state_dir = Path(state_dir)
         self.path = self.state_dir / "backups.json"
         self.keys = self.state_dir / "backup-keys"
@@ -218,7 +267,11 @@ class Backups:
 
     def load(self):
         data = {"passphrase": None, "workDir": str(self.state_dir / "backup-work"), "destinations": {}, "schedules": {},
-                "lastRuns": {}, "history": []}
+                "lastRuns": {}, "history": [], "lastAlert": None,
+                # "schedule:vm" -> the checkpoint and backup a schedule's next incremental backup of the VM builds on.
+                "chains": {},
+                # Where alerts go, and which: failed scheduled backups always; by hand, and successes, if asked.
+                "alerts": {"webhook": None, "email": None, "manual": False, "successes": False}}
         if self.path.exists():
             data.update(json.loads(self.path.read_text()))
         return data
@@ -258,7 +311,84 @@ class Backups:
                 "schedules": sorted(schedules, key=lambda item: item["name"].lower()),
                 "jobs": [job.describe() for job in self.jobs[-20:]][::-1],
                 "history": self.data["history"][-MAX_HISTORY:][::-1],
+                "alerts": self.public_alerts(),
             }
+
+    def public_alerts(self):
+        settings = self.data["alerts"]
+        webhook, email = settings["webhook"], settings["email"]
+        return {
+            "webhook": webhook and {"format": webhook["format"], "host": urllib.parse.urlsplit(webhook["url"]).hostname},
+            "email": email and {**{key: value for key, value in email.items() if key != "password"},
+                                "passwordSet": bool(email["password"])},
+            "manual": settings["manual"], "successes": settings["successes"], "last": self.data["lastAlert"],
+        }
+
+    # ---------- alerts
+
+    def save_alerts(self, entry):
+        if not isinstance(entry, dict):
+            raise VmError("Send the alert settings.")
+        with self.lock:
+            existing = self.data["alerts"]
+            clean = {"manual": entry.get("manual") is True, "successes": entry.get("successes") is True}
+            try:
+                webhook = entry.get("webhook")
+                if webhook:
+                    if not isinstance(webhook, dict) or webhook.get("format") not in alerts.FORMATS:
+                        raise alerts.AlertError("Choose the webhook's format.")
+                    # An empty URL keeps the one saved, which the UI never sees.
+                    url = webhook.get("url") or (existing["webhook"] or {}).get("url")
+                    clean["webhook"] = {"format": webhook["format"], "url": alerts.check_webhook(url)}
+                else:
+                    clean["webhook"] = None
+                email = entry.get("email")
+                clean["email"] = alerts.check_email(email, existing["email"]) if email else None
+            except alerts.AlertError as error:
+                raise VmError(str(error)) from error
+            self.data["alerts"] = clean
+            self.save()
+        self.log("Backup alerts saved")
+        return {"notes": [], "backups": self.state()}
+
+    def test_alerts(self):
+        with self.lock:
+            settings = deepcopy(self.data["alerts"])
+        if not settings["webhook"] and not settings["email"]:
+            raise VmError("Set up a webhook or email first.")
+        results = self.alerts.send(settings, {"kind": "test", "host": os.uname().nodename}, retries=())
+        failed = [f"{'Webhook' if channel == 'webhook' else 'Email'}: {error}" for channel, error in results.items() if error]
+        if failed:
+            raise VmError(" ".join(failed))
+        sent = " and ".join("the webhook" if channel == "webhook" else "the email" for channel in results)
+        return {"notes": [], "message": f"Sent a test alert to {sent}.", "backups": self.state()}
+
+    def notify(self, job):
+        """Send an alert about a finished backup, if the settings ask for one, without holding up the next job."""
+        settings = deepcopy(self.data["alerts"])
+        scheduled = bool(job.extra.get("schedule"))
+        wanted = (job.state == "failed" and (scheduled or settings["manual"])) or \
+                 (job.state == "done" and scheduled and settings["successes"])
+        if not wanted or not (settings["webhook"] or settings["email"]):
+            return None
+        schedule = self.data["schedules"].get(job.extra.get("schedule") or "")
+        event = {"kind": "failed" if job.state == "failed" else "done", "host": os.uname().nodename, "vm": job.vm["name"],
+                 "destination": job.destination["name"], "schedule": schedule["name"] if schedule else None,
+                 "error": job.error, "time": iso(job.finished or self.clock()), "name": job.name, "size": job.done}
+
+        def send():
+            results = self.alerts.send(settings, event)
+            for channel, error in results.items():
+                if error:
+                    self.log(f"Backup alert by {channel} failed: {error}")
+            with self.lock:
+                self.data["lastAlert"] = {"at": iso(self.clock()), "kind": event["kind"], "vm": event["vm"],
+                                          "results": results}
+                self.save()
+
+        thread = threading.Thread(target=send, daemon=True)
+        thread.start()
+        return thread
 
     def set_passphrase(self, passphrase, current):
         if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE or len(passphrase) > 1024:
@@ -269,6 +399,8 @@ class Backups:
                 raise VmError("Enter the current passphrase to change it.")
             changed = bool(self.data["passphrase"])
             self.data["passphrase"] = passphrase
+            for chain in self.data["chains"].values():
+                chain["stale"] = "The backup passphrase changed, so this is a full backup."
             self.save()
         self.log("Backup passphrase " + ("changed" if changed else "set"))
         notes = ["Backups made before keep needing the old passphrase to restore."] if changed else []
@@ -291,7 +423,8 @@ class Backups:
         if entry.get("id") and (existing is None or existing["kind"] != kind):
             raise VmError("That destination doesn't exist any more. Reload the page.")
         clean = {"id": existing["id"] if existing else secrets.token_hex(16), "kind": kind,
-                 "name": check_text(entry.get("name"), "a name for the destination")}
+                 "name": check_text(entry.get("name"), "a name for the destination"),
+                 "limitMbps": check_limit(entry.get("limitMbps"))}
         try:
             if kind == "local":
                 clean["path"] = check_directory(entry.get("path"))
@@ -444,6 +577,7 @@ class Backups:
                      "weekday": entry.get("weekday") if entry.get("frequency") == "weekly" else 0,
                      "time": entry.get("time"),
                      "keep": entry.get("keep"),
+                     "fullEvery": entry.get("fullEvery", 1),
                      "created": existing["created"] if existing else iso(self.clock())}
             if not clean["all"]:
                 chosen = entry.get("vms")
@@ -459,6 +593,8 @@ class Backups:
                 raise VmError("Enter a time of day, such as 03:30.")
             if type(clean["keep"]) is not int or not 1 <= clean["keep"] <= MAX_KEEP:
                 raise VmError(f"Keep between 1 and {MAX_KEEP} backups of each VM.")
+            if type(clean["fullEvery"]) is not int or not 1 <= clean["fullEvery"] <= MAX_FULL_EVERY:
+                raise VmError(f"Make a full backup every 1 to {MAX_FULL_EVERY} backups.")
             if not self.data["passphrase"]:
                 raise VmError("Set the backup passphrase first: scheduled backups use it.")
             if existing is None:
@@ -475,7 +611,10 @@ class Backups:
                 raise VmError("That schedule doesn't exist any more. Reload the page.")
             schedule = self.data["schedules"].pop(schedule_id)
             self.data["lastRuns"].pop(schedule_id, None)
+            chains = {key: self.data["chains"].pop(key) for key in list(self.data["chains"]) if key.startswith(schedule_id + ":")}
             self.save()
+        for key, chain in chains.items():  # Stop the VMs tracking changes for it.
+            self.machines.virsh("checkpoint-delete", key.split(":", 1)[1], chain["checkpoint"])
         return {"notes": [f"Backups {schedule['name']} made are kept until you delete them."], "backups": self.state()}
 
     # ---------- running jobs
@@ -522,6 +661,8 @@ class Backups:
                 entry["size"] = job.done
                 self.data["history"] = (self.data["history"] + [entry])[-MAX_HISTORY:]
                 self.save()
+            if job.kind == "backup":
+                self.notify(job)
 
     def cancel(self, job_id):
         with self.lock:
@@ -581,7 +722,8 @@ class Backups:
                         vm = self.machines.find(vm_uuid)
                     except VmError:
                         continue
-                    self.enqueue(Job("backup", vm, destination, schedule=schedule["id"], keep=schedule["keep"]),
+                    self.enqueue(Job("backup", vm, destination, schedule=schedule["id"], keep=schedule["keep"],
+                                     fullEvery=schedule.get("fullEvery", 1)),
                                  lambda job: self.backup(job))
 
     def stop(self):
@@ -643,6 +785,7 @@ class Backups:
             job.notes.append(f"Disks {', '.join(skipped)} aren't files or devices on this host, so they're not in the backup.")
         need = sum(self.size_on_disk(disk["path"]) for disk in disks)
         job.total = need
+        plan = self.chain_plan(job, vm, disks, running)
         work = self.work_dir(job)
         try:
             free = shutil.disk_usage(work).free
@@ -651,25 +794,94 @@ class Backups:
                               f"{vm['name']}'s disks need about {need / 1024 ** 3:.1f} GiB. Choose a work directory on "
                               "a larger disk in the backup settings.")
             if running:
-                consistency = self.copy_running(job, vm, disks, work)
+                consistency = self.copy_running(job, vm, disks, work, plan)
             else:
                 consistency = "shut off"
                 self.copy_stopped(job, disks, work)
             if job.cancelled.is_set():
                 raise VmError("Cancelled.")
-            self.upload(job, vm, xml, disks, work, consistency, passphrase)
+            self.upload(job, vm, xml, disks, work, consistency, passphrase, plan)
+        except BaseException:
+            if plan and plan.get("started"):  # The checkpoint marks changes no backup holds: the next starts before it.
+                self.machines.virsh("checkpoint-delete", vm["uuid"], plan["checkpoint"])
+            raise
         finally:
             shutil.rmtree(work, ignore_errors=True)
+        if plan:
+            self.chain_advance(job, vm, plan)
         if job.extra.get("schedule"):
             self.prune(job)
 
-    def copy_running(self, job, vm, disks, work):
-        """libvirt's backup job, which copies every disk as it was when the job began."""
+    def chain_plan(self, job, vm, disks, running):
+        """For a schedule that makes incremental backups: the checkpoint this backup sets, so the next can copy
+        only what changed after it, and the checkpoint and backup this one builds on, if it can."""
+        schedule, every = job.extra.get("schedule"), job.extra.get("fullEvery") or 1
+        if not schedule or every <= 1:
+            return None
+        key = f"{schedule}:{vm['uuid']}"
+        if not running:
+            job.notes.append("It's shut off, so this is a full backup: only a running VM's changes are tracked.")
+            return None
+        if any(disk["format"] != "qcow2" for disk in disks):
+            job.notes.append("Not all its disks are qcow2, which keeps track of changes, so this is a full backup.")
+            return None
+        chain = self.data["chains"].get(key)
+        plan = {"key": key, "checkpoint": f"kvm-edge-{schedule[:8]}-{stamp(self.clock())}", "base": None,
+                "parent": None, "count": 1, "previous": chain["checkpoint"] if chain else None,
+                "disks": sorted(disk["target"] for disk in disks)}
+        if chain:
+            reason = self.chain_broken(job, vm, plan, chain, every)
+            if reason is None:
+                plan.update(base=chain["backup"], parent=chain["checkpoint"], count=chain["count"] + 1)
+                job.extra["incremental"] = True
+            elif reason:
+                job.notes.append(reason)
+        return plan
+
+    def chain_broken(self, job, vm, plan, chain, every):
+        """Why the next backup can't build on the chain: "" when it's time for a full one, None when it can."""
+        if chain.get("stale"):
+            return chain["stale"]
+        if chain["count"] >= every:
+            return ""
+        if chain["destination"] != job.destination["id"]:
+            return "The schedule's destination changed, so this is a full backup."
+        if chain["disks"] != plan["disks"]:
+            return f"{vm['name']}'s disks changed, so this is a full backup."
+        checkpoints = self.machines.virsh("checkpoint-list", vm["uuid"], "--name").stdout.split()
+        if chain["checkpoint"] not in checkpoints:
+            return f"{vm['name']}'s record of what changed is gone, so this is a full backup."
+        target = self.open_destination(job.destination)
+        try:
+            names = target.list()
+        except DestinationError as error:
+            raise VmError(f"Couldn't list {job.destination['name']}: {error}") from error
+        finally:
+            target.close()
+        if chain["backup"] not in names or chain["backup"] + INDEX not in names:
+            return f"{chain['backup']}, which this backup would build on, is gone, so this is a full backup."
+        return None
+
+    def chain_advance(self, job, vm, plan):
+        """After a backup: the next builds on it, and the checkpoint before it isn't needed."""
+        with self.lock:
+            self.data["chains"][plan["key"]] = {"checkpoint": plan["checkpoint"], "backup": job.name,
+                                                "count": plan["count"], "destination": job.destination["id"],
+                                                "disks": plan["disks"]}
+            self.save()
+        if plan["previous"] and plan["previous"] != plan["checkpoint"]:
+            result = self.machines.virsh("checkpoint-delete", vm["uuid"], plan["previous"])
+            if result.returncode != 0:
+                job.notes.append(f"Couldn't delete the older checkpoint {plan['previous']}: {libvirt_message(result)}")
+
+    def copy_running(self, job, vm, disks, work, plan=None):
+        """libvirt's backup job, which copies every disk as it was when the job began: all of it, or with a plan
+        that builds on a checkpoint, only what changed after it. With a plan, it sets a new checkpoint."""
         job.phase = "Copying disks"
         job.extra["live"] = True
         live = ET.fromstring(self.machines.must("Couldn't read the VM", "dumpxml", vm["uuid"]))
         included = {disk["target"] for disk in disks}
-        lines = []
+        lines, marks = [], []
         for disk in live.findall("devices/disk"):
             target = disk.find("target")
             name = target.get("dev") if target is not None else None
@@ -678,13 +890,21 @@ class Backups:
             if name in included:
                 lines.append(f"<disk name='{name}' backup='yes' type='file'><target file='{work}/{name}.qcow2'/>"
                              "<driver type='qcow2'/></disk>")
+                marks.append(f"<disk name='{name}' checkpoint='bitmap'/>")
             else:
                 lines.append(f"<disk name='{name}' backup='no'/>")
-        backup_xml = f"<domainbackup mode='push'><disks>{''.join(lines)}</disks></domainbackup>"
+                marks.append(f"<disk name='{name}' checkpoint='no'/>")
+        since = f"<incremental>{plan['parent']}</incremental>" if plan and plan["parent"] else ""
+        backup_xml = f"<domainbackup mode='push'>{since}<disks>{''.join(lines)}</disks></domainbackup>"
         (work / "backup.xml").write_text(backup_xml)
+        arguments = ["backup-begin", vm["uuid"], str(work / "backup.xml")]
+        if plan:
+            (work / "checkpoint.xml").write_text(f"<domaincheckpoint><name>{plan['checkpoint']}</name>"
+                                                 f"<disks>{''.join(marks)}</disks></domaincheckpoint>")
+            arguments.append(str(work / "checkpoint.xml"))
         frozen = self.machines.virsh("domfsfreeze", vm["uuid"]).returncode == 0
         try:
-            result = self.machines.virsh("backup-begin", vm["uuid"], str(work / "backup.xml"))
+            result = self.machines.virsh(*arguments)
         finally:
             if frozen:
                 self.machines.virsh("domfsthaw", vm["uuid"])
@@ -693,6 +913,8 @@ class Backups:
             if "unsupported" in message.lower() or "not supported" in message.lower():
                 message += " (backing up a running VM needs libvirt 7.2 or newer with QEMU 4.2 or newer: shut it down to back it up)"
             raise VmError(f"Couldn't start copying {vm['name']}'s disks: {message}")
+        if plan:
+            plan["started"] = True
         while True:
             if self.stopping.wait(POLL_SECONDS):
                 self.machines.virsh("domjobabort", vm["uuid"])
@@ -747,12 +969,13 @@ class Backups:
         return (Path(nvram) if nvram and os.path.isfile(nvram) else None,
                 tpm if root.find("devices/tpm/backend[@type='emulator']") is not None and tpm.is_dir() else None)
 
-    def upload(self, job, vm, xml, disks, work, consistency, passphrase):
+    def upload(self, job, vm, xml, disks, work, consistency, passphrase, plan=None):
         job.phase = "Encrypting and uploading"
         destination = job.destination
         target = self.open_destination(destination)
         now = self.clock()
-        tag = job.extra["schedule"][:8] if job.extra.get("schedule") else "manual"
+        base = plan["base"] if plan else None
+        tag = job.extra["schedule"][:8] + ("i" if base else "") if job.extra.get("schedule") else "manual"
         name = backup_name(vm["name"], vm["uuid"], now, tag)
         job.name = name
         nvram, tpm = self.extras(vm, xml)
@@ -760,13 +983,13 @@ class Backups:
                     "consistency": consistency, "host": os.uname().nodename,
                     "disks": [{"target": disk["target"], "size": os.path.getsize(work / f"{disk['target']}.qcow2")}
                               for disk in disks],
-                    "nvram": nvram.name if nvram else None, "tpm": bool(tpm)}
+                    "nvram": nvram.name if nvram else None, "tpm": bool(tpm), "base": base}
         salt = secrets.token_bytes(16)
         key = derive(passphrase, salt)
         compression = "zstd" if self.tools.get("zstd") else None
         reader, wait = self.encrypting(job, passphrase, compression,
                                        lambda archive: self.write_archive(archive, manifest, xml, disks, work, nvram, tpm))
-        hashed = HmacReader(reader, key, job)
+        hashed = HmacReader(limited(reader, destination), key, job)
         try:
             if isinstance(target, destinations.S3):
                 target.put(name, hashed, expected_size=job.total)
@@ -777,7 +1000,9 @@ class Backups:
                      "consistency": consistency, "size": hashed.count, "compression": compression,
                      "cipher": "aes-256-cbc/pbkdf2-sha256", "iterations": KDF_ITERATIONS, "salt": salt.hex(),
                      "hmac": hashed.mac.hexdigest(), "keyCheck": key_check(key), "disks": manifest["disks"],
-                     "schedule": job.extra.get("schedule"), "host": manifest["host"]}
+                     "schedule": job.extra.get("schedule"), "host": manifest["host"],
+                     # The backup this one holds the changes since, and the checkpoint it set on the VM.
+                     "base": base, "checkpoint": plan["checkpoint"] if plan else None}
             target.put_bytes(name + INDEX, json.dumps(index, indent=2).encode())
         except BaseException:
             for process in job.processes:
@@ -847,14 +1072,14 @@ class Backups:
         thread.start()
 
         def wait():
-            thread.join()
-            codes = [process.wait() for process in ([compressor] if compressor else []) + [openssl]]
-            if failure:
-                raise VmError(f"Couldn't write the archive: {failure[0]}")
-            if any(codes):
-                errors.seek(0)
-                raise VmError(f"Couldn't encrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
-            errors.close()
+            with errors:
+                thread.join()
+                codes = [process.wait() for process in ([compressor] if compressor else []) + [openssl]]
+                if failure:
+                    raise VmError(f"Couldn't write the archive: {failure[0]}")
+                if any(codes):
+                    errors.seek(0)
+                    raise VmError(f"Couldn't encrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
 
         return openssl.stdout, wait
 
@@ -867,8 +1092,21 @@ class Backups:
         try:
             names = target.list()
             mine = sorted(name for name in names if (parsed := parse_backup_name(name))
-                          and parsed["uuid8"] == job.vm["uuid"][:8] and parsed["tag"] == job.extra["schedule"][:8])
+                          and parsed["uuid8"] == job.vm["uuid"][:8] and parsed["schedule8"] == job.extra["schedule"][:8])
+            needed = set(mine[-keep:])
+            for name in mine[-keep:]:  # And every backup they build on, back to a full one.
+                while parse_backup_name(name)["incremental"]:
+                    try:
+                        name = self.index(target, name).get("base")
+                    except VmError:
+                        job.notes.append(f"Couldn't read {name}'s index, so no older backups were deleted.")
+                        return
+                    if not name or name in needed:
+                        break
+                    needed.add(name)
             for name in mine[:-keep]:
+                if name in needed:
+                    continue
                 target.delete(name)
                 if name + INDEX in names:
                     target.delete(name + INDEX)
@@ -896,7 +1134,8 @@ class Backups:
                 when = datetime.strptime(parsed["stamp"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
                 found.append({"name": name, "vm": parsed["vm"], "uuid8": parsed["uuid8"],
                               "created": when.isoformat().replace("+00:00", "Z"),
-                              "schedule": None if parsed["tag"] == "manual" else parsed["tag"],
+                              "schedule": None if parsed["tag"] == "manual" else parsed["schedule8"],
+                              "incremental": parsed["incremental"],
                               "complete": name + INDEX in names})
         found.sort(key=lambda item: item["created"], reverse=True)
         return {"backups": found, "destination": destination_id, "notes": []}
@@ -917,19 +1156,43 @@ class Backups:
             raise VmError(f"{name} isn't a backup this version of KVM Edge can read.")
         return index
 
+    def chain(self, target, index):
+        """The indexes a backup needs to be restored: the full backup it builds on first, then each one
+        holding the changes since the one before, ending with this one."""
+        chain = [index]
+        while chain[0].get("base"):
+            base = chain[0]["base"]
+            if len(chain) > MAX_CHAIN:
+                raise VmError(f"{index['name']} builds on more than {MAX_CHAIN} earlier backups, which is too many to restore.")
+            try:
+                earlier = self.index(target, base)
+            except VmError:
+                raise VmError(f"{base}, which this backup builds on, is missing or can't be read, "
+                              "so it can't be restored.") from None
+            if earlier["vm"]["uuid"] != index["vm"]["uuid"] or earlier["created"] >= chain[0]["created"]:
+                raise VmError(f"{base} isn't an earlier backup of {index['vm']['name']}, so this one can't be restored.")
+            chain.insert(0, earlier)
+        return chain
+
     def info(self, destination_id, name):
         destination = self.destination(destination_id)
         target = self.open_destination(destination)
+        chain, problem = [], None
         try:
             index = self.index(target, name)
+            try:
+                chain = self.chain(target, index)
+            except VmError as error:
+                problem = str(error)
         finally:
             target.close()
         passphrase = self.data["passphrase"]
         matches = bool(passphrase) and hmac.compare_digest(
             key_check(derive(passphrase, bytes.fromhex(index["salt"]))), index["keyCheck"])
         return {"backup": {key: index.get(key) for key in ("name", "vm", "created", "consistency", "size",
-                                                           "compression", "disks", "host", "schedule")},
-                "passphraseMatches": matches, "notes": []}
+                                                           "compression", "disks", "host", "schedule", "base")},
+                "chain": [{"name": item["name"], "created": item["created"], "size": item.get("size")} for item in chain[:-1]],
+                "chainProblem": problem, "passphraseMatches": matches, "notes": []}
 
     def delete(self, destination_id, name):
         destination = self.destination(destination_id)
@@ -938,6 +1201,14 @@ class Backups:
         target = self.open_destination(destination)
         try:
             names = target.list()
+            parsed = parse_backup_name(name)
+            for later in sorted(names, reverse=True):  # Newer changes-only backups of the same schedule may build on it.
+                other = parse_backup_name(later)
+                if other and other["incremental"] and other["uuid8"] == parsed["uuid8"] and \
+                        other["schedule8"] == parsed["schedule8"] and other["stamp"] > parsed["stamp"] and \
+                        later + INDEX in names and self.index(target, later).get("base") == name:
+                    raise VmError(f"{later} holds only the changes since this backup, so it can't be restored without it. "
+                                  "Delete the newer backups first, newest first.")
             for item in (name, name + INDEX):
                 if item in names:
                     target.delete(item)
@@ -950,18 +1221,23 @@ class Backups:
 
     # ---------- restoring
 
-    def restore(self, destination_id, name, vm_name, pool, passphrase):
+    def restore(self, destination_id, name, vm_name, pool, passphrase, replace=False):
+        """Restore a backup as a new VM, or with replace, over the VM it was made from."""
         destination = self.destination(destination_id)
         if not self.tools.get("openssl"):
             raise VmError("This host has no openssl, which backups are decrypted with. Install it (apt install openssl).")
-        if not isinstance(vm_name, str) or not VM_NAME.fullmatch(vm_name):
-            raise VmError("Name the VM with letters, numbers, dots, hyphens, underscores, or plus signs.")
-        if self.machines.virsh("dominfo", vm_name).returncode == 0:
-            raise VmError(f"There's already a VM called {vm_name}. Choose another name.")
+        if type(replace) is not bool:
+            raise VmError("Say whether to replace the existing VM.")
+        if not replace:
+            if not isinstance(vm_name, str) or not VM_NAME.fullmatch(vm_name):
+                raise VmError("Name the VM with letters, numbers, dots, hyphens, underscores, or plus signs.")
+            if self.machines.virsh("dominfo", vm_name).returncode == 0:
+                raise VmError(f"There's already a VM called {vm_name}. Choose another name.")
         pool_info = self.storage.pool(pool, directory=True)
         target = self.open_destination(destination)
         try:
             index = self.index(target, name)
+            chain = self.chain(target, index)
         finally:
             target.close()
         passphrase = passphrase or self.data["passphrase"]
@@ -970,39 +1246,106 @@ class Backups:
         key = derive(passphrase, bytes.fromhex(index["salt"]))
         if not hmac.compare_digest(key_check(key), index["keyCheck"]):
             raise VmError("That isn't the passphrase this backup was made with.")
-        if index.get("compression") not in (None, "zstd") or (index.get("compression") and not self.tools.get("zstd")):
-            raise VmError("This backup is compressed with zstd, which this host doesn't have. Install it (apt install zstd).")
-        for disk in index["disks"]:
-            path = Path(pool_info["path"]) / f"{vm_name}-{disk['target']}.qcow2"
-            if not DISK_TARGET.fullmatch(disk["target"]) or path.exists():
-                raise VmError(f"{path} already exists. Choose another name for the VM.")
+        for item in chain:
+            if item.get("compression") not in (None, "zstd") or (item.get("compression") and not self.tools.get("zstd")):
+                raise VmError("This backup is compressed with zstd, which this host doesn't have. Install it (apt install zstd).")
+            if sorted(disk["target"] for disk in item["disks"]) != sorted(disk["target"] for disk in index["disks"]):
+                raise VmError(f"{item['name']}, which this backup builds on, doesn't have the same disks, so it can't be restored.")
+        if len(chain) > 1 and not self.tools.get("qemu-img"):
+            raise VmError("This host has no qemu-img, which puts a backup's changes together. Install it (apt install qemu-utils).")
+        if replace:
+            vm_name, placements, kept = self.replacing(index, pool_info["path"])
+        else:
+            placements, kept = {}, []
+            for disk in index["disks"]:
+                path = Path(pool_info["path"]) / f"{vm_name}-{disk['target']}.qcow2"
+                if not DISK_TARGET.fullmatch(disk["target"]) or path.exists():
+                    raise VmError(f"{path} already exists. Choose another name for the VM.")
+                placements[disk["target"]] = (path, path)
         vm = {"name": index["vm"]["name"], "uuid": index["vm"]["uuid"]}
-        job = Job("restore", vm, destination, restoreAs=vm_name, pool=pool)
-        job.total = index.get("size")
+        job = Job("restore", vm, destination, restoreAs=vm_name, pool=pool, replace=replace)
+        job.total = sum(item.get("size") or 0 for item in chain)
         job.name = name
-        self.enqueue(job, lambda job: self.restore_job(job, index, key, passphrase, vm_name, pool, pool_info["path"]))
+        job.notes += kept
+        if len(chain) > 1:
+            job.notes.append(f"It holds the changes since an earlier backup, so {len(chain)} backups were downloaded, "
+                             f"starting with the full one, {chain[0]['name']}.")
+        keys = {index["name"]: key}
+        self.enqueue(job, lambda job: self.restore_job(job, chain, keys, passphrase, vm_name, pool, placements, replace))
         return {"notes": [], "backups": self.state()}
 
-    def restore_job(self, job, index, key, passphrase, vm_name, pool, pool_path):
-        job.phase = "Downloading and decrypting"
+    def replacing(self, index, pool_path):
+        """(name, placements, notes) for restoring over the VM a backup was made from. Each disk the VM has
+        is written beside the file it replaces, under a temporary name, so it can take the file's place
+        in one rename once the whole backup has been checked; others go into the pool."""
+        uuid = index["vm"]["uuid"]
+        try:
+            vm = self.machines.find(uuid)
+        except VmError:
+            raise VmError(f"{index['vm']['name']} isn't on this host any more. Restore the backup as a new VM.") from None
+        if vm["state"] not in INACTIVE:
+            raise VmError(f"Shut {vm['name']} off first: its disks can only be replaced while it isn't running.")
+        snapshots = [line for line in self.machines.virsh("snapshot-list", uuid, "--name").stdout.splitlines() if line.strip()]
+        if snapshots:
+            raise VmError(f"{vm['name']} has snapshots, which replacing its disks would break. Delete them first, "
+                          "or restore the backup as a new VM.")
+        if any(job.state in ("queued", "running") and job.vm.get("uuid") == uuid for job in self.jobs):
+            raise VmError(f"A backup or restore of {vm['name']} is waiting or running. Let it finish first.")
+        current, _ = self.disks(uuid, self.machines.must("Couldn't read the VM", "dumpxml", "--inactive", uuid))
+        current = {disk["target"]: disk["path"] for disk in current}
+        placements, notes = {}, []
+        token = secrets.token_hex(4)
+        for disk in index["disks"]:
+            target = disk["target"]
+            if not DISK_TARGET.fullmatch(target):
+                raise VmError("The backup's index lists a disk KVM Edge doesn't restore.")
+            path = current.get(target)
+            if path is None:
+                final = Path(pool_path) / f"{vm['name']}-{target}.qcow2"
+                if final.exists():
+                    raise VmError(f"{final} already exists, and {vm['name']} doesn't use it. Move it, or restore as a new VM.")
+                placements[target] = (final, final)
+                continue
+            final = Path(path)
+            if not final.is_file() or final.is_symlink():
+                raise VmError(f"{vm['name']}'s disk {target} at {path} isn't a plain file, so KVM Edge won't replace it. "
+                              "Restore the backup as a new VM.")
+            bases = self.storage.bases(path)
+            if bases:
+                raise VmError(f"{path} is the base image of {', '.join(bases)}, which replacing it would break. "
+                              "Restore the backup as a new VM.")
+            placements[target] = (final.parent / f".{final.name}.restore-{token}", final)
+        for target, path in sorted(current.items()):
+            if target not in placements:
+                notes.append(f"Disk {target} wasn't in the backup, so it's no longer attached; {path} is kept.")
+        return vm["name"], placements, notes
+
+    def restore_job(self, job, chain, keys, passphrase, vm_name, pool, placements, replace=False):
         target = self.open_destination(job.destination)
         work = self.work_dir(job)
         written = []
         try:
-            stream = target.get(index["name"])
-            try:
-                hashed = HmacReader(stream, key, job)
-                output, wait = self.decrypting(job, passphrase, index.get("compression"), hashed)
-                xml = self.read_archive(output, vm_name, pool_path, work, written)
-                wait()
-            finally:
-                stream.close()
-            if not hmac.compare_digest(hashed.mac.hexdigest(), index["hmac"]):
-                raise VmError("The backup's contents don't match its index: it was damaged or altered. Nothing was restored.")
+            for number, index in enumerate(chain):
+                key = keys.get(index["name"]) or derive(passphrase, bytes.fromhex(index["salt"]))
+                if not hmac.compare_digest(key_check(key), index["keyCheck"]):
+                    raise VmError(f"{index['name']}, which this backup builds on, was made with another passphrase. "
+                                  "Nothing was restored.")
+                part = work / str(number)
+                part.mkdir(mode=0o700)
+                # The full backup's disks go where they're restored to; each later one's changes beside them, until applied.
+                where = placements if number == 0 else {disk: (part / f"{disk}.qcow2",) * 2 for disk in placements}
+                job.phase = "Downloading and decrypting" + (f" ({number + 1} of {len(chain)})" if len(chain) > 1 else "")
+                xml = self.fetch(job, target, index, key, passphrase, where, part, written)
+                if number:
+                    job.phase = f"Applying the changes ({number} of {len(chain) - 1})"
+                    self.apply_changes(job, index, placements, where, written)
             if xml is None:
                 raise VmError("The backup has no VM definition in it.")
+            if replace:
+                job.phase = "Replacing the disks"
+                self.swap(placements, written)
             job.phase = "Defining the VM"
-            self.define(job, xml, vm_name, pool, pool_path, work, written)
+            self.define(job, xml, vm_name, pool, placements, part, written, replace)
         except BaseException:
             for path in written:
                 Path(path).unlink(missing_ok=True)
@@ -1010,6 +1353,42 @@ class Backups:
         finally:
             target.close()
             shutil.rmtree(work, ignore_errors=True)
+
+    def fetch(self, job, target, index, key, passphrase, placements, work, written):
+        """Download, decrypt and unpack one backup, checking it against its index; returns its VM definition."""
+        stream = target.get(index["name"])
+        try:
+            hashed = HmacReader(limited(stream, job.destination), key, job)
+            output, wait = self.decrypting(job, passphrase, index.get("compression"), hashed)
+            xml = self.read_archive(output, placements, work, written)
+            wait()
+        finally:
+            stream.close()
+        if not hmac.compare_digest(hashed.mac.hexdigest(), index["hmac"]):
+            raise VmError(f"{index['name']}'s contents don't match its index: it was damaged or altered. Nothing was restored.")
+        return xml
+
+    def apply_changes(self, job, index, placements, changes, written):
+        """Write each disk's changes into the disk restored so far: qemu-img reads the changes file on top of it,
+        then commits them down into it."""
+        for disk, (path, _) in changes.items():
+            if not path.exists():
+                raise VmError(f"{index['name']} doesn't hold disk {disk}. Nothing was restored.")
+            base = str(placements[disk][0])
+            self.qemu_img(job, f"apply the changes to disk {disk}", "rebase", "-u", "-f", "qcow2", "-b", base, "-F", "qcow2", str(path))
+            self.qemu_img(job, f"apply the changes to disk {disk}", "commit", "-q", "-f", "qcow2", str(path))
+            path.unlink()
+            written.remove(str(path))
+
+    def qemu_img(self, job, what, *arguments):
+        process = self.popen([self.tools["qemu-img"], *arguments], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        job.processes.append(process)
+        _, error = process.communicate()
+        job.processes.remove(process)
+        if job.cancelled.is_set():
+            raise VmError("Cancelled.")
+        if process.returncode != 0:
+            raise VmError(f"qemu-img couldn't {what}: {error.decode(errors='replace').strip() or 'it failed'}")
 
     def decrypting(self, job, passphrase, compression, source):
         read_pass, write_pass = os.pipe()
@@ -1051,22 +1430,44 @@ class Backups:
         thread.start()
 
         def wait():
-            # Read anything left, so the processes can finish.
-            while output.read(destinations.CHUNK):
-                pass
-            thread.join()
-            codes = [process.wait() for process in [openssl] + ([decompressor] if decompressor else [])]
-            if failure and not isinstance(failure[0], BrokenPipeError):
-                raise VmError(f"Couldn't download the backup: {failure[0]}")
-            if any(codes):
-                errors.seek(0)
-                raise VmError(f"Couldn't decrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
-            errors.close()
+            with errors:
+                # Read anything left, so the processes can finish.
+                while output.read(destinations.CHUNK):
+                    pass
+                thread.join()
+                codes = [process.wait() for process in [openssl] + ([decompressor] if decompressor else [])]
+                if failure and not isinstance(failure[0], BrokenPipeError):
+                    raise VmError(f"Couldn't download the backup: {failure[0]}")
+                if any(codes):
+                    errors.seek(0)
+                    raise VmError(f"Couldn't decrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
 
         return output, wait
 
-    def read_archive(self, stream, vm_name, pool_path, work, written):
-        """Unpack the archive's known members: disks into the pool, everything else into the work directory."""
+    def forget_checkpoints(self, uuid):
+        """After a VM's disks were replaced, the change records its checkpoints stood for are gone with them:
+        drop the checkpoints, and start each schedule's backups of it over with a full one."""
+        for name in self.machines.virsh("checkpoint-list", uuid, "--name").stdout.split():
+            self.machines.virsh("checkpoint-delete", uuid, name, "--metadata")
+        with self.lock:
+            for key in [key for key in self.data["chains"] if key.endswith(":" + uuid)]:
+                del self.data["chains"][key]
+            self.save()
+
+    def swap(self, placements, written):
+        """Put each restored disk in the place of the one it replaces, with that file's owner and mode.
+        Past this point the VM's old disks are gone."""
+        for temporary, final in placements.values():
+            if temporary == final:
+                continue
+            old = os.stat(final)
+            os.chown(temporary, old.st_uid, old.st_gid)
+            os.chmod(temporary, stat.S_IMODE(old.st_mode))
+            os.replace(temporary, final)
+            written.remove(str(temporary))
+
+    def read_archive(self, stream, placements, work, written):
+        """Unpack the archive's known members: disks where placements say, everything else into the work directory."""
         xml = None
         with tarfile.open(fileobj=stream, mode="r|") as tar:
             for member in tar:
@@ -1085,7 +1486,9 @@ class Backups:
                         xml = data.decode()
                     continue
                 if disk:
-                    destination = Path(pool_path) / f"{vm_name}-{disk.group(1)}.qcow2"
+                    if disk.group(1) not in placements:
+                        raise VmError(f"The backup holds disk {disk.group(1)}, which its index doesn't list.")
+                    destination = placements[disk.group(1)][0]
                 elif parts[0] in ("nvram", "tpm") and len(parts) >= 2 and all(MEMBER_SAFE.fullmatch(part) and part not in (".", "..")
                                                                              for part in parts[1:]):
                     destination = work / name
@@ -1098,16 +1501,19 @@ class Backups:
                     shutil.copyfileobj(tar.extractfile(member), output, destinations.CHUNK)
         return xml
 
-    def define(self, job, xml, vm_name, pool, pool_path, work, written):
+    def define(self, job, xml, vm_name, pool, placements, work, written, replace=False):
         preserve_namespaces(xml)
         root = ET.fromstring(xml)
         original_uuid = (root.findtext("uuid") or "").strip()
-        keep = bool(original_uuid) and self.machines.virsh("dominfo", original_uuid).returncode != 0
+        current_nvram = None
+        if replace:
+            current = ET.fromstring(self.machines.must("Couldn't read the VM", "dumpxml", "--inactive", original_uuid))
+            current_nvram = current.findtext("os/nvram")
+        keep = replace or (bool(original_uuid) and self.machines.virsh("dominfo", original_uuid).returncode != 0)
         new_uuid = original_uuid if keep else str(uuids.uuid4())
         (root.find("name") if root.find("name") is not None else ET.SubElement(root, "name")).text = vm_name
         (root.find("uuid") if root.find("uuid") is not None else ET.SubElement(root, "uuid")).text = new_uuid
-        restored = {Path(path).name[len(vm_name) + 1:-len(".qcow2")]: path for path in written
-                    if path.startswith(str(pool_path)) and path.endswith(".qcow2")}
+        restored = {target: str(final) for target, (_temporary, final) in placements.items()}
         devices = root.find("devices")
         for disk in list(devices.findall("disk")) if devices is not None else []:
             target = disk.find("target")
@@ -1132,25 +1538,38 @@ class Backups:
                 if path and not os.path.exists(path):
                     disk.remove(source)
                     job.notes.append(f"Its {name} drive was empty, because {path} isn't on this host.")
-        if not keep:
+        if replace:
+            job.notes.append(f"Replaced {vm_name}'s disks and settings with the backup's.")
+        elif not keep:
             for mac in root.findall("devices/interface/mac"):
                 mac.set("address", "52:54:00:" + ":".join(f"{byte:02x}" for byte in secrets.token_bytes(3)))
             job.notes.append(f"{job.vm['name']} still exists here, so the copy has a new UUID and new MAC addresses.")
         nvram = root.find("os/nvram")
         saved_nvram = next((path for path in (work / "nvram").glob("*")), None) if (work / "nvram").is_dir() else None
         if nvram is not None and saved_nvram:
-            path = Path(NVRAM_DIR) / f"{vm_name}_VARS.fd"
-            Path(NVRAM_DIR).mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            written.append(str(path))
+            path = Path(current_nvram or Path(NVRAM_DIR) / f"{vm_name}_VARS.fd")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Over the VM's own variables when replacing it, through a rename; never over another's.
+            temporary = path.with_name(f".{path.name}.restore") if replace else path
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            written.append(str(temporary))
             with os.fdopen(fd, "wb") as output, open(saved_nvram, "rb") as source:
                 shutil.copyfileobj(source, output)
+            if replace:
+                os.replace(temporary, path)
+                written.remove(str(temporary))
             nvram.text = str(path)
         elif nvram is not None:
             nvram.text = None  # libvirt makes fresh variables from the template.
         if (work / "tpm").is_dir():
             state = Path(SWTPM_DIR) / new_uuid
-            if state.exists():
+            if replace and state.exists():
+                aside = state.with_name(f"{state.name}.before-restore")
+                shutil.rmtree(aside, ignore_errors=True)
+                state.rename(aside)
+                shutil.copytree(work / "tpm", state)
+                shutil.rmtree(aside, ignore_errors=True)
+            elif state.exists():
                 job.notes.append("Its TPM state wasn't restored, because this host already has TPM state for that UUID.")
             else:
                 shutil.copytree(work / "tpm", state)
@@ -1164,9 +1583,11 @@ class Backups:
         if result.returncode != 0:
             raise VmError(f"libvirt refused the restored definition: {libvirt_message(result)}")
         written.clear()  # Defined: the files now belong to the VM.
+        if replace:
+            self.forget_checkpoints(new_uuid)
         self.machines.virsh("pool-refresh", pool)
         job.vm = {"name": vm_name, "uuid": new_uuid}
-        self.log(f"Restored {job.name} as VM {vm_name} ({new_uuid})")
+        self.log(f"Restored {job.name} {'over' if replace else 'as'} VM {vm_name} ({new_uuid})")
 
 
 class _bytes_io:
