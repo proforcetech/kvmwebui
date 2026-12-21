@@ -189,6 +189,8 @@ The **Backups** page makes full copies of VMs: their disks and their definition,
   - **FTP**, with TLS (FTPS) unless you turn it off.
   - **S3-compatible storage**: Amazon S3, Wasabi, Akamai (Linode), Backblaze B2, Cloudflare R2, MinIO, and others. Use keys for the bucket only, allowed to list, read, write, and delete objects. Large backups upload in parts.
 
+  Give a destination a **speed limit** in Mbit/s to leave room on the connection for everything else: backups to it and restores from it go no faster, on average. About half the connection's upload speed is a good start.
+
   **Test** writes, lists, reads, and deletes a small file. Passwords and secret keys stay on the host; the UI is only told they're set.
 - **Room to work.** Disks are copied to a work directory (`/var/lib/kvm-edge-agent/backup-work` unless you choose another), then compressed, encrypted, and sent as they're read, so it needs room for the VM's disks once. KVM Edge checks before starting.
 - **Restore** from a destination's list of backups. It creates a VM, shut off, with its disks in the storage pool you choose. If the original VM still exists, the copy gets a new UUID and new MAC addresses; otherwise it comes back as it was. A network it used that isn't on this host is left in its definition: use **Move** to connect it elsewhere.

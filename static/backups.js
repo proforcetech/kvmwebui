@@ -107,7 +107,8 @@ function jobsPanel(state) {
 function destinationsPanel(state) {
   const rows = state.destinations.map(item => `<tr>
       <td><a href="#backups/${esc(item.id)}"><strong>${esc(item.name)}</strong></a></td>
-      <td>${esc(DESTINATION_KINDS[item.kind])}<br><small class="muted"><code>${esc(where(item))}</code></small></td>
+      <td>${esc(DESTINATION_KINDS[item.kind])}<br><small class="muted"><code>${esc(where(item))}</code>${item.limitMbps
+        ? ` · up to ${esc(item.limitMbps)} Mbit/s` : ""}</small></td>
       <td class="row-actions"><a class="text-button" href="#backups/${esc(item.id)}">Backups</a>
         <button class="text-button" type="button" data-action="backup-destination-test" data-id="${esc(item.id)}">Test</button>
         <button class="text-button" type="button" data-action="backup-destination" data-id="${esc(item.id)}">Edit</button>
@@ -270,7 +271,10 @@ export function destinationBody(field, selectField, checkField, destination) {
       ${field({ scope: "bd", name: "secretKey", label: "Secret access key", type: "password", optional: Boolean(destination?.secretKeySet),
         placeholder: destination?.secretKeySet ? "Unchanged" : "", autocomplete: "new-password", maxlength: 256,
         hint: "Use keys for this bucket only, allowed to list, read, write and delete objects." })}
-    </div>`;
+    </div>
+    ${field({ scope: "bd", name: "limitMbps", label: "Speed limit", type: "number", value: value("limitMbps"), optional: true,
+      min: 0.1, max: 100000, step: 0.1, placeholder: "No limit", after: '<span class="input-suffix">Mbit/s</span>',
+      hint: "Backups to and restores from here go no faster, on average, so they leave room for other traffic. Your connection's upload speed is a guide: use about half of it to keep the rest usable." })}`;
 }
 
 export function showDestinationKind(root) {

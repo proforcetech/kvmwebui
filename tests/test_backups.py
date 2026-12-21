@@ -319,6 +319,29 @@ class BackupTests(unittest.TestCase):
         self.assertIn("Deleted the older backup", " ".join(made[2].notes))
         self.assertEqual(len(self.backups.state()["history"]), 4)
 
+    def test_a_destination_can_have_a_speed_limit(self):
+        destination = self.ready()
+        self.backups.save_destination({"id": destination, "kind": "local", "name": "NAS", "path": str(self.root / "dest"),
+                                       "limitMbps": 80})
+        self.assertEqual(self.backups.state()["destinations"][0]["limitMbps"], 80.0)
+        for limit in (-1, 0.01, 200_000, "fast", True):
+            with self.subTest(limit=limit), self.assertRaisesRegex(VmError, "speed limit"):
+                self.backups.save_destination({"kind": "local", "name": "x", "path": str(self.root / "dest"),
+                                               "limitMbps": limit})
+        # Backups and restores both pass through the limit.
+        throttled = []
+        real = backups.Throttle
+
+        def recording(stream, rate, **kwargs):
+            throttled.append(rate)
+            return real(stream, rate, **kwargs)
+        with mock.patch.object(backups, "Throttle", recording):
+            job = self.backup(destination)
+            self.backups.restore(destination, job.name, "web-copy", "default", "")
+            [restore] = self.drain()
+        self.assertEqual(restore.state, "done", restore.error)
+        self.assertEqual(throttled, [10_000_000, 10_000_000])  # 80 Mbit/s in bytes.
+
     def test_backups_need_room_in_the_work_directory(self):
         destination = self.ready()
         with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=1000)):
@@ -338,6 +361,34 @@ class BackupTests(unittest.TestCase):
         [restore] = self.drain()
         self.assertEqual(restore.state, "done", restore.error)
         self.assertEqual((self.root / "images" / "web-copy-vda.qcow2").read_bytes(), bytes(2_000_000))
+
+
+class ThrottleTests(unittest.TestCase):
+    def test_reads_are_held_to_the_rate_on_average(self):
+        now, slept = [0.0], []
+
+        def sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+        throttle = backups.Throttle(io.BytesIO(b"x" * 1_000_000), 100_000, clock=lambda: now[0], sleep=sleep)
+        total = 0
+        while chunk := throttle.read(destinations.CHUNK):
+            self.assertLessEqual(len(chunk), 16 * 1024)  # Small steps keep the pace even.
+            total += len(chunk)
+        self.assertEqual(total, 1_000_000)
+        self.assertAlmostEqual(now[0], 10.0, delta=0.2)  # A megabyte at 100 kB/s.
+
+    def test_time_spent_elsewhere_counts(self):
+        now = [0.0]
+
+        def read_slowly(size):
+            now[0] += 1.0  # The source itself is slower than the limit.
+            return b"x" * size
+        source = mock.Mock(read=read_slowly)
+        slept = []
+        throttle = backups.Throttle(source, 1_000_000, clock=lambda: now[0], sleep=slept.append)
+        throttle.read(100_000)
+        self.assertEqual(slept, [])
 
 
 class ApiTests(unittest.TestCase):

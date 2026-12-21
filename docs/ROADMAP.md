@@ -237,7 +237,11 @@ Left out: LVM, iSCSI, and other pool kinds; checking NFS exports from the UI (`s
 - UI: a Backups page, each destination's backups, and a panel on each VM's page.
 - Also: pools and backup directories in `/home` are refused, since the agent runs with `ProtectHome`.
 
-Left for later: incremental backups (libvirt checkpoints), restoring over an existing VM, email or webhook alerts when a scheduled backup fails, and bandwidth limits.
+Left for later, then done in 8c to 8f: speed limits, alerts when a backup fails, restoring over an existing VM, and incremental backups.
+
+### 8c: Speed limits (done)
+
+- Each destination can have a limit in Mbit/s (`limitMbps`). The stream an upload reads from is held to it on average, in small reads so the pace is even, which works the same for every kind of destination; restores reading from the destination are held to it too.
 
 ## Phase 9: Docker containers
 

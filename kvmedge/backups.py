@@ -72,6 +72,7 @@ MEMBER_DISK = re.compile(r"disks/([a-z]{2,3}[a-z0-9]{1,4})\.qcow2")
 MEMBER_SAFE = re.compile(r"[A-Za-z0-9_.+-]{1,128}")
 UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4}
 POLL_SECONDS = 2
+MAX_LIMIT_MBPS = 100_000
 
 
 def stamp(when):
@@ -166,6 +167,44 @@ class HmacReader:
         if self.job:
             self.job.done = self.count
         return data
+
+
+class Throttle:
+    """A stream read no faster than rate bytes a second, on average: a destination's speed limit.
+
+    Uploads read from it as fast as they send, so they're held back too; reads are kept small so
+    the pace stays even rather than arriving in bursts."""
+
+    def __init__(self, stream, rate, clock=time.monotonic, sleep=time.sleep):
+        self.stream, self.rate = stream, rate
+        self.clock, self.sleep = clock, sleep
+        self.started, self.count = None, 0
+        self.step = max(16 * 1024, min(destinations.CHUNK, int(rate / 8)))
+
+    def read(self, size=destinations.CHUNK):
+        if self.started is None:
+            self.started = self.clock()
+        data = self.stream.read(self.step if size is None or size < 0 else min(size, self.step))
+        self.count += len(data)
+        ahead = self.count / self.rate - (self.clock() - self.started)
+        if ahead > 0:
+            self.sleep(ahead)
+        return data
+
+
+def limited(stream, destination):
+    """The stream, held to the destination's speed limit if it has one."""
+    limit = destination.get("limitMbps")
+    return Throttle(stream, limit * 125_000) if limit else stream
+
+
+def check_limit(value):
+    """A speed limit in Mbit/s, or None for none."""
+    if value in (None, "", 0):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.1 <= value <= MAX_LIMIT_MBPS:
+        raise VmError(f"Set a speed limit from 0.1 to {MAX_LIMIT_MBPS:,} Mbit/s, or leave it empty for none.")
+    return round(float(value), 1)
 
 
 class Job:
@@ -291,7 +330,8 @@ class Backups:
         if entry.get("id") and (existing is None or existing["kind"] != kind):
             raise VmError("That destination doesn't exist any more. Reload the page.")
         clean = {"id": existing["id"] if existing else secrets.token_hex(16), "kind": kind,
-                 "name": check_text(entry.get("name"), "a name for the destination")}
+                 "name": check_text(entry.get("name"), "a name for the destination"),
+                 "limitMbps": check_limit(entry.get("limitMbps"))}
         try:
             if kind == "local":
                 clean["path"] = check_directory(entry.get("path"))
@@ -766,7 +806,7 @@ class Backups:
         compression = "zstd" if self.tools.get("zstd") else None
         reader, wait = self.encrypting(job, passphrase, compression,
                                        lambda archive: self.write_archive(archive, manifest, xml, disks, work, nvram, tpm))
-        hashed = HmacReader(reader, key, job)
+        hashed = HmacReader(limited(reader, destination), key, job)
         try:
             if isinstance(target, destinations.S3):
                 target.put(name, hashed, expected_size=job.total)
@@ -847,14 +887,14 @@ class Backups:
         thread.start()
 
         def wait():
-            thread.join()
-            codes = [process.wait() for process in ([compressor] if compressor else []) + [openssl]]
-            if failure:
-                raise VmError(f"Couldn't write the archive: {failure[0]}")
-            if any(codes):
-                errors.seek(0)
-                raise VmError(f"Couldn't encrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
-            errors.close()
+            with errors:
+                thread.join()
+                codes = [process.wait() for process in ([compressor] if compressor else []) + [openssl]]
+                if failure:
+                    raise VmError(f"Couldn't write the archive: {failure[0]}")
+                if any(codes):
+                    errors.seek(0)
+                    raise VmError(f"Couldn't encrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
 
         return openssl.stdout, wait
 
@@ -991,7 +1031,7 @@ class Backups:
         try:
             stream = target.get(index["name"])
             try:
-                hashed = HmacReader(stream, key, job)
+                hashed = HmacReader(limited(stream, job.destination), key, job)
                 output, wait = self.decrypting(job, passphrase, index.get("compression"), hashed)
                 xml = self.read_archive(output, vm_name, pool_path, work, written)
                 wait()
@@ -1051,17 +1091,17 @@ class Backups:
         thread.start()
 
         def wait():
-            # Read anything left, so the processes can finish.
-            while output.read(destinations.CHUNK):
-                pass
-            thread.join()
-            codes = [process.wait() for process in [openssl] + ([decompressor] if decompressor else [])]
-            if failure and not isinstance(failure[0], BrokenPipeError):
-                raise VmError(f"Couldn't download the backup: {failure[0]}")
-            if any(codes):
-                errors.seek(0)
-                raise VmError(f"Couldn't decrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
-            errors.close()
+            with errors:
+                # Read anything left, so the processes can finish.
+                while output.read(destinations.CHUNK):
+                    pass
+                thread.join()
+                codes = [process.wait() for process in [openssl] + ([decompressor] if decompressor else [])]
+                if failure and not isinstance(failure[0], BrokenPipeError):
+                    raise VmError(f"Couldn't download the backup: {failure[0]}")
+                if any(codes):
+                    errors.seek(0)
+                    raise VmError(f"Couldn't decrypt the backup: {errors.read(2000).decode(errors='replace').strip()}")
 
         return output, wait
 
