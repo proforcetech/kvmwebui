@@ -278,3 +278,39 @@ Built into KVM Edge rather than integrating Portainer or Dockge, or forking one:
 - Websites can target `host`, meaning 127.0.0.1, which the Caddyfile, health checks, and change descriptions understand; ports 80 and 443 are refused there. The Containers page offers a website beside each published TCP port.
 
 Left for later: building images from a Dockerfile, private registry logins from the UI, container networks and volumes as their own lists, and creating single containers without a compose file.
+
+## Phase 10: Installing on Ubuntu LTS, and updates (done)
+
+Ubuntu LTS (22.04, 24.04, 26.04) is the target. The installer works on a fresh server and on one that already runs VMs or containers. Decided: anything missing is installed by default without asking, with `--no-...` options to leave parts out. Docker comes from Ubuntu's archive, never Docker's repository. Updates come from tagged GitHub releases through an installed command.
+
+- `kvmedge/hostsetup.py`, standalone so it runs from the release before anything is installed, looks at the host:
+  - the system and CPU virtualization;
+  - installed packages and snaps;
+  - libvirt's VMs and networks, and Docker with Compose v2;
+  - VirtualBox and VMware, LXD and Incus, Podman;
+  - bridges and their subnets, ports 80, 443 and the UI's;
+  - ufw's forward policy and firewalld.
+
+  It plans only missing packages, after checking apt can install each (`apt-cache policy`). `install.sh --check` prints that report and changes nothing.
+- Docker of any other kind (docker-ce, snap, podman-docker, or a bare binary) is never installed over. Compose v2 is added from the engine's own source. Caddy isn't installed when another program holds port 80 or 443, or when the package sources lack it (Ubuntu 22.04).
+- Choices go in `/etc/kvm-edge/install.conf`; flags override them, and `--with-...` turns parts back on.
+- Rerunning the installer is an update:
+  - it backs up the UI's state, `/etc/kvm-edge` and the agent's top-level records to `/var/backups/kvm-edge/` (five kept);
+  - it keeps the running version as `/opt/kvm-edge.previous`;
+  - after restarting, it waits for both services and an HTTP answer from the UI;
+  - if they don't come, it puts the previous files, units and state back.
+- `kvm-edge` (`/usr/local/sbin`, `kvmedge/updater.py`) offers `version` and `update [--check] [--version vX.Y.Z] [--force]`.
+  - It reads the latest release from GitHub's API, and downloads the tag's tarball into `/var/lib/kvm-edge-update` (0700, 200 MiB at most).
+  - It unpacks only plain files and directories inside that directory (links are skipped), then runs that release's `install.sh`.
+  - `UPDATE_REPO` in `install.conf` points it at a fork.
+- `VERSION` holds the release number; a checkout off the tag installs as `X.Y.Z+git.<commit>`. [RELEASING.md](RELEASING.md) has the release steps.
+- The README now leads with Ubuntu, and its bridged-network guide starts with netplan (`netplan try` undoes a change that cuts off SSH).
+- Tested in Ubuntu 24.04 and 22.04 minimal cloud-image VMs:
+  - a fresh install, all the way to the services running and the UI answering;
+  - a rerun as an update, with the state backed up;
+  - a broken update rolled back to the previous version by itself;
+  - a host with nginx on port 80 and ufw on, installed `--no-docker`, then turned back on with `--with-docker`.
+
+  On 22.04, Caddy was skipped with a warning and Compose came from `docker-compose-v2`. Not yet tested on Ubuntu 26.04 (only `--check`), or with Docker's own `docker-ce`, the Docker snap, or LXD already installed.
+
+Left for later: refusing an update while the agent has a backup, restore or stack job running, showing the version and available updates in the UI, an optional timer that checks for releases, and signed releases.
