@@ -79,6 +79,15 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(status["services"]["caddy"]["status"], "ok")
         self.assertEqual(status["checkedAt"], "1970-01-01T00:00:00Z")
 
+    def test_websites_on_this_host_are_checked_on_loopback(self):
+        config = example_config()
+        config["routes"].append({**config["routes"][0], "id": "9" * 32, "guestId": "host", "domain": "c.example.com",
+                                 "targetPort": 3000})
+        probes = FakeProbes()
+        status = probes.check(config, facts(running=False))
+        self.assertIn(("http", "127.0.0.1", 3000, "c.example.com"), probes.calls)  # Even with the VM off.
+        self.assertEqual(status["routes"]["9" * 32]["upstream"]["status"], "ok")
+
     def test_forward_outcomes(self):
         rule = example_config()["forwards"][0]
         for outcome, status, text in (("refused", "bad", "Nothing listens on port 22"),

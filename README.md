@@ -177,6 +177,36 @@ KVM Edge picks how snapshots are kept, and the panel says which:
 
 CD-ROMs, read-only disks, and shared disks aren't part of a snapshot.
 
+### Backups
+
+The **Backups** page makes full copies of VMs: their disks and their definition, plus UEFI variables and TPM state when they have them, so a VM can be restored on this host or a new one. Back up any VMs by hand with **Back up now** (also on each VM's page), or add **schedules**: daily or weekly at a time of day in the host's time zone, for chosen VMs or all of them, keeping the last few backups of each. A backup the host was off for runs once when it's back. Backups run one at a time; the page shows progress, and each can be cancelled.
+
+- **Encrypted, always.** Before using backups, set a **passphrase**. Each backup is compressed (with `zstd`, when installed) and encrypted on this host with `openssl` (AES-256, the key derived from the passphrase with PBKDF2), so it's safe on any storage. An HMAC beside it lets a restore spot a damaged or altered backup before it creates anything. The host keeps the passphrase, readable by root only, so schedules can run. **Keep a copy elsewhere**, such as in a password manager: restoring on a new host needs it, and if it's lost, so are the backups. Changing it applies to new backups; older ones still need the old one.
+- **Consistent copies.** A running VM keeps running: libvirt's backup job (`virsh backup-begin`, libvirt 7.2 or newer) copies every disk as it was at the moment it started. When the QEMU guest agent runs in the VM, its filesystems are frozen for that moment, so they're clean; otherwise they're as after a power cut, which journaling filesystems and databases recover from. A shut-off VM's disks are copied with `qemu-img`, and the VM can't be started until that's done. Base images are folded in, so a backup doesn't depend on anything else.
+- **Destinations:**
+  - **A directory on this host**: another disk, or a NAS share mounted here (NFS or SMB). Not a home directory, which the agent can't see.
+  - **SFTP**, such as a storage box or another server. KVM Edge shows the server's key fingerprint to confirm once, makes its own SSH key for the destination, and shows the public half to add to the server's `~/.ssh/authorized_keys`. Accounts limited to SFTP work.
+  - **FTP**, with TLS (FTPS) unless you turn it off.
+  - **S3-compatible storage**: Amazon S3, Wasabi, Akamai (Linode), Backblaze B2, Cloudflare R2, MinIO, and others. Use keys for the bucket only, allowed to list, read, write, and delete objects. Large backups upload in parts.
+
+  **Test** writes, lists, reads, and deletes a small file. Passwords and secret keys stay on the host; the UI is only told they're set.
+- **Room to work.** Disks are copied to a work directory (`/var/lib/kvm-edge-agent/backup-work` unless you choose another), then compressed, encrypted, and sent as they're read, so it needs room for the VM's disks once. KVM Edge checks before starting.
+- **Restore** from a destination's list of backups. It creates a VM, shut off, with its disks in the storage pool you choose. If the original VM still exists, the copy gets a new UUID and new MAC addresses; otherwise it comes back as it was. A network it used that isn't on this host is left in its definition: use **Move** to connect it elsewhere.
+
+Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` and its `.json` index. Deleting a destination or a schedule keeps its backups. Restoring by hand, without KVM Edge: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in FILE | zstd -d | tar x` (leave out `zstd -d` if the index says no compression).
+
+### Containers
+
+When Docker is installed (Debian's `docker.io`, or Docker's own `docker-ce`), the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, read their logs, or open a **Shell** in a running one: bash when the image has it, sh otherwise, in a terminal that resizes with the window. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
+
+**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Removing a stack deletes that directory, and its named volumes if you ask. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2: `sudo apt install docker-compose-v2` (Debian 13, Ubuntu), or `docker-compose-plugin` with Docker's packages.
+
+**Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
+
+KVM Edge's agent talks to Docker through its socket, which only root can use; the UI asks the agent for one of a fixed set of things, the same way it changes VMs. Anything that can run containers, including a compose file, can do what root can, such as mount the host's files: KVM Edge's sign-in guards this as it guards the VMs. The agent can't read `/root`, so Docker's client settings, such as registry logins for private images, are in `/var/lib/kvm-edge-agent/docker-config` (`sudo DOCKER_CONFIG=/var/lib/kvm-edge-agent/docker-config docker login REGISTRY`).
+
+**Published ports skip the host firewall.** Docker forwards a published port with rules of its own, before the host firewall sees the traffic, so a port published on every address (`-p 8080:80`) is open to anyone who can reach the host, even with **Firewall** turned on. The page warns about these. To keep a port private, publish it on 127.0.0.1 (`-p 127.0.0.1:8080:80`) and give it a website, or reach it through an SSH tunnel.
+
 ### How VM changes are made
 
 Every VM action goes through the root agent, which checks each value again (a VM is named only by its UUID, and settings are numbers within this host's CPU count and memory) and runs `virsh` with fixed arguments. The UI never passes libvirt XML or file paths: disks and ISOs are named by storage pool and volume name, and networks by name. The one path it sends is a new pool's directory, which the agent checks as described in [Storage](#storage). VM actions take effect at once and aren't revisions: libvirt keeps each VM's definition itself. The agent logs each action to its journal (`journalctl -u kvm-edge-agent`).

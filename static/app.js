@@ -9,7 +9,7 @@ import {
   accessPage, behindRouter, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable,
   forwardsPage, guestsPage, heading, networkById, networkEditPage, networkOf, networkPage, outsideText, overview, pages,
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
-  totpSetupBody, upstreamVia,
+  totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import { deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
@@ -17,7 +17,15 @@ import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, rest
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import {
-  downloadBody, isoVolumes, poolBody, poolByName, runningJobs, showPoolKind, spareVolumes, storagePage, uploadBody, volumeBody,
+  containerById, containersPage, logsBody, pullsRunning, shellHeading, shellKey, shellTarget, stackBody,
+  openOutputs,
+} from "./containers.js";
+import {
+  backupsPage, destinationBody, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
+  scheduleBody, showDestinationKind, S3_PROVIDERS,
+} from "./backups.js";
+import {
+  directoryPools, downloadBody, isoVolumes, poolBody, poolByName, runningJobs, showPoolKind, spareVolumes, storagePage, uploadBody, volumeBody,
 } from "./storage.js";
 
 const $ = selector => document.querySelector(selector);
@@ -286,6 +294,470 @@ function reserveVm(uuid, mac) {
   if (!nic) return;
   const network = config.networks.find(item => item.name === nic.network || (nic.bridge && item.bridge === nic.bridge));
   vmDialog(null, network?.id || null, { name: vm.name, mac: nic.mac });
+}
+
+// ---------- Docker
+
+let dockerTimer = null;
+let statsTimer = null;
+let loadingDocker = false;
+let shownDocker = "";
+
+async function refreshDocker() {
+  if (loadingDocker) return;
+  loadingDocker = true;
+  clearTimeout(dockerTimer);
+  dockerTimer = null;
+  try {
+    store.docker = (await getJSON("/api/docker")).docker;
+  } catch (error) {
+    if (!store.docker && currentPage() === "containers") setNotice(error.message, true);
+  } finally {
+    loadingDocker = false;
+  }
+  showDocker();
+  if (currentPage() === "containers" && !document.hidden) {
+    dockerTimer = setTimeout(refreshDocker, pullsRunning() ? 1500 : 10_000);
+    if (store.docker?.available && !statsTimer && !pageArgument()) refreshStats();
+  }
+}
+
+// Docker measures each container's CPU over a second, so use is read on its own, more slowly.
+async function refreshStats() {
+  clearTimeout(statsTimer);
+  statsTimer = null;
+  try {
+    store.dockerStats = (await getJSON("/api/docker/stats")).stats;
+    showDocker();
+  } catch {
+    // Keep the last reading.
+  }
+  statsTimer = currentPage() === "containers" && !pageArgument() && !document.hidden ? setTimeout(refreshStats, 5000) : null;
+}
+
+function showDocker() {
+  const shown = JSON.stringify([store.docker, store.dockerStats]);
+  if (shown !== shownDocker && currentPage() === "containers" && !dialog.open && safeToRender()) {
+    shownDocker = shown;
+    render();
+  }
+}
+
+async function sendDocker(path, body) {
+  const answer = await sendJSON(`/api/docker/${path}`, "POST", body);
+  if (answer.docker) store.docker = answer.docker;
+  return answer;
+}
+
+function dockerDialog({ title, body, submitLabel, danger = false, send }) {
+  openDialog({
+    title, body, submitLabel, danger,
+    submit: async () => {
+      try {
+        const answer = await send();
+        if (answer === null) return false;
+        setNotice([answer.message, ...(answer.notes || [])].filter(Boolean).join(" "));
+        render();
+        refreshDocker();
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
+function containerAction(id, action) {
+  const container = containerById(id);
+  if (!container) return;
+  if (action === "remove" || action === "kill" || action === "stop") {
+    const words = {
+      stop: ["Stop", `Docker asks ${container.name} to stop, and ends it after 10 seconds if it hasn't.`],
+      kill: ["Kill", `${container.name} is ended at once, losing anything it hasn't saved.`],
+      remove: ["Remove", `${container.name} is deleted with its own files. Volumes it used are kept.${container.project
+        ? " It belongs to a Compose project, which will make it again when the project next starts." : ""}`],
+    }[action];
+    dockerDialog({
+      title: `${words[0]} ${container.name}?`, submitLabel: words[0], danger: action !== "stop",
+      body: `<p class="wide">${esc(words[1])}</p>`,
+      send: () => sendDocker("container", { id, action }),
+    });
+    return;
+  }
+  sendDocker("container", { id, action })
+    .then(answer => { setNotice(answer.message); render(); })
+    .catch(error => setNotice(error.message, true));
+}
+
+async function logsDialog(id, tail = 200) {
+  const container = containerById(id);
+  let answer;
+  try {
+    answer = await sendDocker("logs", { id, tail });
+  } catch (error) {
+    setNotice(error.message, true);
+    return;
+  }
+  openDialog({
+    title: `${container?.name || answer.name}: last ${tail} lines`, submitLabel: "Refresh",
+    body: logsBody(answer),
+    submit: async () => {
+      try {
+        const again = await sendDocker("logs", { id, tail });
+        dialogFields.querySelector(".container-logs").textContent = again.logs || "No output.";
+        scrollLogs();
+      } catch (error) {
+        failure(dialogError, error, false);
+      }
+      return false;  // Stay open.
+    },
+  });
+  dialog.classList.add("wide-dialog");
+  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
+  scrollLogs();
+}
+
+function scrollLogs() {
+  const pre = dialogFields.querySelector(".container-logs");
+  if (pre) pre.scrollTop = pre.scrollHeight;
+}
+
+function pullDialog() {
+  dockerDialog({
+    title: "Pull an image", submitLabel: "Pull",
+    body: field({ scope: "dk", name: "reference", label: "Image", wide: true, placeholder: "nginx:1.27", maxlength: 255,
+      hint: "From Docker Hub by name (<code>nginx</code>, <code>postgres:17</code>), or from another registry with its address (<code>ghcr.io/owner/app:2.1</code>). Without a tag, the latest." }),
+    send: () => sendDocker("pull", { reference: value(dialogFields, "reference") })
+      .then(answer => ({ ...answer, message: `Pulling ${answer.job.reference}. Its progress shows under Images.` })),
+  });
+  active.context.freeText = true;
+}
+
+async function stackDialog(name = null) {
+  let stack = null;
+  if (name) {
+    try {
+      stack = (await sendDocker("stack", { name })).stack;
+    } catch (error) {
+      setNotice(error.message, true);
+      return;
+    }
+  }
+  dockerDialog({
+    title: name ? `Edit ${name}` : "New stack", submitLabel: name ? "Save" : "Create",
+    body: stackBody(stack, !name),
+    send: async () => {
+      const stackName = name || dialogFields.querySelector('[name="name"]').value.trim();
+      const start = checked(dialogFields, "start");
+      const saved = await sendDocker("stack-save", {
+        name: stackName, compose: dialogFields.querySelector('[name="compose"]').value,
+        env: dialogFields.querySelector('[name="env"]').value, create: !name,
+      });
+      if (!start) return saved;
+      try {
+        await sendDocker("stack-action", { name: stackName, action: "up" });
+      } catch (error) {
+        return { ...saved, message: `${saved.message} It didn't start: ${error.message}` };
+      }
+      return { ...saved, message: `${saved.message} Starting it: its progress shows under Stacks.` };
+    },
+  });
+  active.context.freeText = true;
+  dialog.classList.add("wide-dialog");
+  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
+}
+
+// Which stack jobs' output is shown, so a redraw keeps it open. Toggle events don't bubble.
+view.addEventListener("toggle", event => {
+  const job = event.target.closest?.("[data-job-output]")?.dataset.jobOutput;
+  if (!job) return;
+  if (event.target.open) openOutputs.add(job);
+  else openOutputs.delete(job);
+}, true);
+
+function stackRemoveDialog(name) {
+  dockerDialog({
+    title: `Remove ${name}?`, submitLabel: "Remove", danger: true,
+    body: `<p class="wide">Its containers and networks are removed, then its compose file, its .env, and anything kept in
+        its directory, such as <code>./data</code> folders.</p>
+      <label class="check-inline wide"><input type="checkbox" name="volumes"> Also delete its named volumes, and the data in them</label>`,
+    send: () => sendDocker("stack-remove", { name, volumes: checked(dialogFields, "volumes") }),
+  });
+}
+
+// ---------- backups
+
+let backupsTimer = null;
+let loadingBackups = false;
+let loadingList = false;
+let shownBackups = "";
+
+async function refreshBackups() {
+  if (loadingBackups) return;
+  loadingBackups = true;
+  clearTimeout(backupsTimer);
+  backupsTimer = null;
+  const before = runningBackups().length;
+  try {
+    store.backups = (await getJSON("/api/backups")).backups;
+  } catch (error) {
+    if (!store.backups && currentPage() === "backups") setNotice(error.message, true);
+  } finally {
+    loadingBackups = false;
+  }
+  // Something finished: what a destination holds may have changed.
+  if (before > runningBackups().length) store.backupList = null;
+  const shown = JSON.stringify(store.backups);
+  if (shown !== shownBackups && ["backups", "guests"].includes(currentPage()) && !dialog.open && safeToRender()) {
+    shownBackups = shown;
+    render();
+  }
+  scheduleBackups();
+}
+
+function scheduleBackups() {
+  clearTimeout(backupsTimer);
+  backupsTimer = currentPage() === "backups" && !document.hidden
+    ? setTimeout(() => { backupsTimer = null; refreshBackups(); }, runningBackups().length ? 2000 : 20_000) : null;
+}
+
+async function sendBackups(path, body) {
+  const answer = await sendJSON(`/api/backups/${path}`, "POST", body);
+  // Listing and deleting answer with a destination's backups (a list); everything else with the backup state.
+  if (answer.backups && !Array.isArray(answer.backups)) store.backups = answer.backups;
+  return answer;
+}
+
+async function listBackups(destination) {
+  loadingList = true;
+  store.backupList = { destination, backups: null };
+  try {
+    const answer = await sendBackups("list", { destination });
+    store.backupList = { destination, backups: answer.backups };
+  } catch (error) {
+    store.backupList = { destination, error: error.message };
+  } finally {
+    loadingList = false;
+  }
+  if (currentPage() === "backups" && pageArgument() === destination) render();
+}
+
+function backupDialog({ title, body, submitLabel = "Save", danger = false, send, done, after = null, context = {} }) {
+  openDialog({
+    title, body, submitLabel, danger, context,
+    submit: async () => {
+      try {
+        const answer = await send();
+        if (answer === null) return false;
+        setNotice([done(answer), ...(answer.notes || [])].join(" "));
+        render();
+        scheduleBackups();
+        if (after) setTimeout(() => after(answer));
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
+function passphraseDialog() {
+  const set = store.backups.passphraseSet;
+  backupDialog({
+    title: set ? "Change the backup passphrase" : "Set the backup passphrase", submitLabel: set ? "Change" : "Set passphrase",
+    body: passphraseBody(field, set),
+    send: () => {
+      if (value(dialogFields, "passphrase") !== value(dialogFields, "confirm")) {
+        failure(dialogError, { message: "The two passphrases are different." }, false);
+        return Promise.resolve(null);
+      }
+      return sendBackups("passphrase", { passphrase: dialogFields.querySelector('[name="passphrase"]').value,
+        current: set ? dialogFields.querySelector('[name="current"]').value : "" });
+    },
+    done: () => (set ? "Changed the passphrase." : "Set the passphrase. Now add a destination."),
+  });
+}
+
+function destinationDialog(id) {
+  const existing = id ? destinationById(id) : null;
+  backupDialog({
+    title: existing ? `Edit ${existing.name}` : "Add a backup destination", submitLabel: existing ? "Save" : "Add destination",
+    body: destinationBody(field, selectField, checkField, existing),
+    context: { destination: { hostKeys: existing?.hostKeys || null }, freeText: true },
+    send: () => {
+      const kind = value(dialogFields, "kind");
+      const entry = { id: existing?.id || null, kind, name: value(dialogFields, "name") };
+      if (kind === "local") entry.path = value(dialogFields, "path");
+      if (kind === "sftp" || kind === "ftp") {
+        Object.assign(entry, { host: value(dialogFields, "host"), port: number(dialogFields, "port"),
+          user: value(dialogFields, "user"), path: value(dialogFields, "remote") });
+      }
+      if (kind === "sftp") entry.hostKeys = active.context.destination.hostKeys;
+      if (kind === "ftp") {
+        Object.assign(entry, { password: dialogFields.querySelector('[name="password"]').value, tls: checked(dialogFields, "tls"),
+          verify: checked(dialogFields, "verify") });
+      }
+      if (kind === "s3") {
+        Object.assign(entry, { endpoint: value(dialogFields, "endpoint"), region: value(dialogFields, "region"),
+          bucket: value(dialogFields, "bucket"), prefix: value(dialogFields, "prefix"),
+          addressing: value(dialogFields, "addressing"), accessKey: value(dialogFields, "accessKey"),
+          secretKey: dialogFields.querySelector('[name="secretKey"]').value });
+      }
+      return sendBackups("destinations", { destination: entry });
+    },
+    done: () => (existing ? `Saved ${value(dialogFields, "name")}.` : `Added ${value(dialogFields, "name")}.`),
+    after: answer => {
+      const saved = destinationById(answer.id);
+      if (saved?.kind === "sftp" && !existing) publicKeyDialog(saved);
+    },
+  });
+  active.context.backupDestination = true;
+  showDestinationKind(dialogFields);
+}
+
+function publicKeyDialog(destination) {
+  openDialog({
+    title: `Let KVM Edge into ${destination.host}`, submitLabel: "Test it",
+    body: `<p class="wide">Add this key to <code>~/.ssh/authorized_keys</code> for <strong>${esc(destination.user)}</strong> on
+        ${esc(destination.host)}. It's KVM Edge's own key for this destination; its private half never leaves this host.</p>
+      <textarea class="wide public-key" readonly rows="3">${esc(destination.publicKey)}</textarea>
+      <p class="wide dialog-note">Storage boxes that only offer SFTP usually take keys in their control panel, or through
+        <code>ssh-copy-id</code>. Then test the destination.</p>`,
+    submit: async () => {
+      try {
+        const answer = await sendBackups("destinations/test", { id: destination.id });
+        setNotice(answer.notes.join(" "));
+        render();
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
+async function hostKeysCheck() {
+  const host = value(dialogFields, "host");
+  const port = number(dialogFields, "port") || 22;
+  const holder = dialogFields.querySelector("[data-host-key]");
+  holder.querySelector("button").disabled = true;
+  try {
+    const answer = await sendBackups("host-keys", { host, port });
+    holder.innerHTML = hostKeysBody(answer.keys);
+    holder.querySelector('[name="trust"]').addEventListener("change", event => {
+      active.context.destination.hostKeys = event.target.checked ? answer.keys.map(key => key.line) : null;
+    });
+    active.context.destination.hostKeys = null;
+  } catch (error) {
+    failure(dialogError, error, false);
+    holder.querySelector("button").disabled = false;
+  }
+}
+
+function scheduleDialog(id) {
+  const existing = id ? store.backups.schedules.find(item => item.id === id) : null;
+  const vms = (store.vms?.vms || []).filter(vm => vm.persistent);
+  backupDialog({
+    title: existing ? `Edit ${existing.name}` : "Add a backup schedule", submitLabel: existing ? "Save" : "Add schedule",
+    body: scheduleBody(field, selectField, checkField, existing, vms),
+    context: { schedule: true, freeText: true },
+    send: () => sendBackups("schedules", { schedule: {
+      id: existing?.id || null, name: value(dialogFields, "name"), destination: value(dialogFields, "destination"),
+      all: checked(dialogFields, "all"), vms: [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value),
+      frequency: value(dialogFields, "frequency"), weekday: Number(value(dialogFields, "weekday")),
+      time: value(dialogFields, "time"), keep: number(dialogFields, "keep"),
+    } }),
+    done: () => `Saved schedule ${value(dialogFields, "name")}.`,
+  });
+  showScheduleFields();
+}
+
+function showScheduleFields() {
+  dialogFields.querySelector("[data-vms]").hidden = checked(dialogFields, "all");
+  dialogFields.querySelector('[data-field="weekday"]').hidden = value(dialogFields, "frequency") !== "weekly";
+}
+
+async function runBackupDialog(uuid = null) {
+  if (!store.backups) await refreshBackups();
+  if (!store.vms) await refreshVms();
+  if (!store.backups?.passphraseSet || !store.backups.destinations.length) {
+    openDialog({ title: "Back up", body: `<p class="wide">Set a passphrase and add a destination on the
+      <a href="#backups">Backups page</a> first.</p>` });
+    return;
+  }
+  const vms = (store.vms?.vms || []).filter(vm => vm.persistent);
+  backupDialog({
+    title: uuid ? `Back up ${vmByUuid(uuid)?.name || "the VM"}` : "Back up now", submitLabel: "Back up",
+    body: runBody(selectField, vms, uuid ? [uuid] : []),
+    send: () => {
+      const uuids = [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value);
+      if (!uuids.length) {
+        failure(dialogError, { message: "Choose at least one VM." }, false);
+        return Promise.resolve(null);
+      }
+      return sendBackups("run", { uuids, destination: value(dialogFields, "destination") });
+    },
+    done: () => (currentPage() === "backups" ? "Backing up. Progress shows below."
+      : "Backing up. Follow it on the Backups page."),
+  });
+}
+
+async function backupRestoreDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    setNotice(error.message, true);
+    return;
+  }
+  await withStorage();
+  const pools = directoryPools();
+  const taken = new Set((store.vms?.vms || []).map(vm => vm.name));
+  const original = info.backup.vm.name;
+  const suggested = taken.has(original) ? `${original}-restored` : original;
+  if (!pools.length) {
+    openDialog({ title: "Restore", body: `<p class="wide">There's no running directory pool to restore the disks into.
+      Add one on the <a href="#storage">Storage page</a>.</p>` });
+    return;
+  }
+  backupDialog({
+    title: `Restore ${original}`, submitLabel: "Restore",
+    body: restoreBody(field, selectField, info, pools, suggested),
+    send: () => sendBackups("restore", { destination, name, vmName: value(dialogFields, "vmName"),
+      pool: value(dialogFields, "pool"), passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }),
+    done: () => `Restoring as ${value(dialogFields, "vmName")}. It appears under Virtual machines, shut off, when it's done.`,
+    after: () => {
+      keepNotice = true;
+      location.hash = "#backups";
+    },
+  });
+}
+
+function backupDeleteDialog(destination, name) {
+  backupDialog({
+    title: "Delete this backup?", danger: true, submitLabel: "Delete",
+    body: `<p class="wide"><code>${esc(name)}</code> is deleted from ${esc(destinationById(destination)?.name || "the destination")}.
+      It can't be undone.</p>`,
+    send: async () => {
+      const answer = await sendBackups("delete", { destination, name });
+      store.backupList = { destination, backups: answer.backups };
+      return answer;
+    },
+    done: () => "Deleted the backup.",
+  });
+}
+
+function workDirDialog() {
+  backupDialog({
+    title: "Work directory", submitLabel: "Save",
+    body: field({ scope: "bw", name: "workDir", label: "Directory", value: store.backups.workDir, wide: true, maxlength: 255,
+      optional: true, hint: "Disk copies wait here while they're sent, so it needs room for the largest VM's disks. Leave empty for the default." }),
+    send: () => sendBackups("settings", { workDir: value(dialogFields, "workDir") }),
+    done: () => "Saved the work directory.",
+  });
 }
 
 // ---------- storage
@@ -1354,11 +1826,15 @@ function render() {
   // #guests/<uuid> is a VM's page, and #guests/<uuid>/console[/text] its console.
   const [machine, sub, mode] = page === "guests" ? pageArgument().split("/") : [];
   const onConsole = Boolean(machine) && machine !== NEW_VM && sub === CONSOLE;
+  // #containers/<id>/shell is a shell in a container.
+  const [containerId, containerSub] = page === "containers" ? pageArgument().split("/") : [];
+  const onShell = Boolean(containerId) && containerSub === "shell";
   $("#breadcrumb").textContent = setup ? "Get started"
     : editing ? `${pages[page]} / ${network ? network.name : "New network"}`
       : machine === NEW_VM ? `${pages[page]} / New VM`
         : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : ""}`
-          : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
+          : onShell ? `${pages[page]} / ${containerById(containerId)?.name || "Container"} / Shell`
+            : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -1372,19 +1848,24 @@ function render() {
     guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
       : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
+    backups: () => backupsPage(pageArgument()),
+    containers: () => containersPage(pageArgument()),
   };
   // A console stays connected while its page redraws, so only its heading is redrawn.
   const consoleVm = onConsole && vmByUuid(machine);
-  const keep = activeConsole?.key === (onConsole && consoleKey(machine, mode)) && consoleLive(consoleVm)
-    && activeConsole.element.isConnected;
+  const shellContainer = onShell && containerById(containerId);
+  const wanted = onConsole ? consoleKey(machine, mode) : onShell ? shellKey(containerId) : null;
+  const live = onConsole ? consoleLive(consoleVm) : onShell && shellContainer?.state === "running";
+  const keep = Boolean(wanted) && activeConsole?.key === wanted && live && activeConsole.element.isConnected;
   if (activeConsole && !keep) {
     activeConsole.stop();
     activeConsole = null;
   }
-  if (keep) view.querySelector(".console-heading").outerHTML = consoleHeading(consoleVm, mode);
-  else view.innerHTML = renderers[page]();
+  if (keep) {
+    view.querySelector(".console-heading").outerHTML = onShell ? shellHeading(shellContainer) : consoleHeading(consoleVm, mode);
+  } else view.innerHTML = renderers[page]();
   const panel = !keep && view.querySelector("[data-console]");
-  if (panel) activeConsole = new ConsoleSession(panel, consoleVm, mode);
+  if (panel) activeConsole = new ConsoleSession(panel, onShell ? shellTarget(shellContainer) : consoleVm, mode);
   // Bar widths come from script: the page's security policy refuses inline styles.
   for (const element of view.querySelectorAll("[data-width]")) element.style.width = `${element.dataset.width}%`;
   const storageShown = page === "storage" || machine === NEW_VM;
@@ -1392,6 +1873,15 @@ function render() {
   else if (storageShown && !storageTimer) scheduleStorage();
   renderedVms = vmShape();
   if (page === "guests" && machine && machine !== NEW_VM && !onConsole && !store.snapshots[machine]) loadSnapshots(machine);
+  if (page === "backups" || (page === "guests" && machine && machine !== NEW_VM)) {
+    if (!store.backups && !loadingBackups) refreshBackups();
+    else if (page === "backups" && !backupsTimer) scheduleBackups();
+  }
+  if (page === "backups" && !store.vms && !loadingVms) refreshVms();
+  if (page === "containers" && !dockerTimer && !loadingDocker) refreshDocker();
+  if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
+    listBackups(pageArgument());
+  }
   if (page === "guests") {
     showUsage();
     if (!vmTimer && !loadingVms) refreshVms();
@@ -2139,9 +2629,10 @@ function removeRuleDialog(kind, id) {
   });
 }
 
-function canExpose() {
+// Websites can also send to a service on this host, so they don't need a VM.
+function canExpose(service = "") {
   const { config } = store.saved;
-  if (!config.guests.length) {
+  if (!config.guests.length && service !== "web") {
     setNotice("Add a VM first, then expose its services.");
     vmDialog();
     return false;
@@ -2183,8 +2674,8 @@ function exposeDialog(context = {}) {
   });
 }
 
-function exposeForm({ guestId = "", service, editKind = null, editId = null, back = null }) {
-  if (!editKind && !canExpose()) return;
+function exposeForm({ guestId = "", service, editKind = null, editId = null, back = null, port = null }) {
+  if (!editKind && !canExpose(service)) return;
   const { config } = store.saved;
   const { network } = config;
   const entry = editKind ? config[editKind].find(item => item.id === editId) : null;
@@ -2206,6 +2697,14 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
     scope: "svc", name: "guestId", label: "Virtual machine", wide: true, value: chosenGuest,
     options: [["", "Choose a VM"], ...choices.map(guest => [guest.id, label(guest)])],
   });
+  // A website can send to this host's loopback instead, where containers publish ports privately.
+  const webTarget = entry?.guestId || guestId || (config.guests.length === 1 ? config.guests[0].id : "");
+  const targetSelect = selectField({
+    scope: "svc", name: "guestId", label: "Sends visitors to", wide: true, value: webTarget,
+    options: [["", "Choose a VM or this host"], ...config.guests.map(guest => [guest.id, label(guest)]),
+      [HOST_TARGET, "This host · 127.0.0.1 (containers and other local services)"]],
+    hint: "For a container, publish its port on 127.0.0.1, such as <code>-p 127.0.0.1:3000:3000</code>, so it's reached only through the website.",
+  });
 
   if (service === "web") {
     const routeId = editId || newId();
@@ -2214,16 +2713,16 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
     openDialog({
       title: entry ? `Edit ${entry.domain}` : "Add a website",
       back,
-      body: `${vmSelect}
+      body: `${targetSelect}
         ${field({ scope: "svc", name: "domain", label: "Hostname", value: entry?.domain, wide: true,
           placeholder: "app.example.com", hint: "You can paste a full URL; only the hostname is kept." })}
-        ${field({ scope: "svc", name: "targetPort", label: "VM web server port", type: "number", value: entry?.targetPort ?? 80,
-          hint: "The port the VM's web server listens on. Caddy adds HTTPS in front of it." })}
+        ${field({ scope: "svc", name: "targetPort", label: "Web server port", type: "number", value: entry?.targetPort ?? port ?? 80,
+          hint: "The port the web server listens on, on the VM or on 127.0.0.1. Caddy adds HTTPS in front of it." })}
         <details class="wide website-options"${options ? " open" : ""}>
-          <summary>Options <small>HTTPS to the VM, www redirect, password</small><span>Show</span></summary>
+          <summary>Options <small>HTTPS to the web server, www redirect, password</small><span>Show</span></summary>
           <div class="form-grid">
-            ${checkField({ scope: "svc", name: "upstreamHttps", label: "The VM serves HTTPS", checked: entry?.upstreamHttps,
-              hint: "For web servers that only offer HTTPS, such as Proxmox or Cockpit. Caddy accepts the VM's own certificate, even a self-signed one." })}
+            ${checkField({ scope: "svc", name: "upstreamHttps", label: "The web server serves HTTPS", checked: entry?.upstreamHttps,
+              hint: "For web servers that only offer HTTPS, such as Proxmox or Cockpit. Caddy accepts their own certificate, even a self-signed one." })}
             ${checkField({ scope: "svc", name: "redirectWww", label: `Also redirect <span data-alias>${esc(wwwAlias(entry?.domain || "") || "the www name")}</span> here`,
               checked: entry?.redirectWww, hint: "Visitors to the other name are sent to this one. It needs its own DNS record too." })}
             ${checkField({ scope: "svc", name: "basicAuth", label: "Require a password", checked: Boolean(auth),
@@ -2747,6 +3246,45 @@ const actions = {
   "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
   "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
   "pool-add": () => poolDialog(),
+  "docker-refresh": () => refreshDocker(),
+  "docker-container": ({ id, do: action }) => containerAction(id, action),
+  "docker-logs": ({ id }) => logsDialog(id),
+  "docker-pull": () => pullDialog(),
+  "docker-image-remove": ({ image, label }) => dockerDialog({
+    title: `Remove ${label}?`, submitLabel: "Remove", danger: true,
+    body: '<p class="wide">The image is deleted from this host. Pull it again to use it.</p>',
+    send: () => sendDocker("image-remove", { image }).then(answer => ({ ...answer, message: `Removed ${label}.` })),
+  }),
+  "docker-prune": ({ what }) => dockerDialog({
+    title: what === "images" ? "Remove unnamed images?" : "Remove stopped containers?", submitLabel: "Remove", danger: true,
+    body: `<p class="wide">${what === "images"
+      ? "Images without a name that no container uses are deleted: usually old versions left behind by pulls and builds."
+      : "Every stopped container is deleted with its own files. Volumes are kept."}</p>`,
+    send: () => sendDocker("prune", { what }),
+  }),
+  "backup-passphrase": () => passphraseDialog(),
+  "backup-destination": ({ id }) => destinationDialog(id || null),
+  "backup-host-keys": () => hostKeysCheck(),
+  "backup-destination-test": ({ id }) => sendBackups("destinations/test", { id })
+    .then(answer => { setNotice(answer.notes.join(" ")); render(); })
+    .catch(error => setNotice(error.message, true)),
+  "backup-destination-remove": ({ id }) => backupDialog({
+    title: `Remove ${destinationById(id)?.name}?`, danger: true, submitLabel: "Remove",
+    body: '<p class="wide">KVM Edge stops using this destination and forgets its settings and key. Backups already there stay.</p>',
+    send: () => sendBackups("destinations/remove", { id }), done: () => "Removed the destination.",
+  }),
+  "backup-schedule": ({ id }) => (store.vms ? scheduleDialog(id || null) : refreshVms().then(() => scheduleDialog(id || null))),
+  "backup-schedule-remove": ({ id }) => sendBackups("schedules/remove", { id })
+    .then(answer => { setNotice(["Removed the schedule.", ...answer.notes].join(" ")); render(); })
+    .catch(error => setNotice(error.message, true)),
+  "backup-run": ({ uuid }) => runBackupDialog(uuid || null),
+  "backup-cancel": ({ job }) => sendBackups("cancel", { job })
+    .then(() => { setNotice("Cancelling."); render(); })
+    .catch(error => setNotice(error.message, true)),
+  "backup-list": ({ id }) => listBackups(id),
+  "backup-restore": ({ destination, name }) => backupRestoreDialog(destination, name),
+  "backup-delete": ({ destination, name }) => backupDeleteDialog(destination, name),
+  "backup-workdir": () => workDirDialog(),
   "pool-remove": ({ name }) => poolRemoveDialog(name),
   "pool-start": ({ name }) => sendStorage("/api/storage/pools/start", { name })
     .then(() => { setNotice(`Started pool ${name}.`); render(); })
@@ -2767,6 +3305,23 @@ const actions = {
   "storage-upload": ({ pool }) => uploadDialog(pool),
   "storage-cancel": ({ job }) => sendStorage("/api/storage/jobs/cancel", { job })
     .then(() => render()).catch(error => setNotice(error.message, true)),
+  "docker-stack-new": () => stackDialog(),
+  "docker-stack-edit": ({ name }) => stackDialog(name),
+  "docker-stack-remove": ({ name }) => stackRemoveDialog(name),
+  "docker-stack-action": ({ name, do: action }) => {
+    if (action === "stop") {
+      dockerDialog({
+        title: `Stop ${name}?`, submitLabel: "Stop",
+        body: `<p class="wide">Its containers stop, and stay until it's started again.</p>`,
+        send: () => sendDocker("stack-action", { name, action }),
+      });
+      return;
+    }
+    sendDocker("stack-action", { name, action })
+      .then(answer => { setNotice(answer.message); render(); refreshDocker(); })
+      .catch(error => setNotice(error.message, true));
+  },
+  "docker-website": ({ port }) => exposeForm({ guestId: HOST_TARGET, service: "web", port: Number(port) }),
   expose: ({ guest, service, mode }) => {
     if (service) exposeForm({ guestId: guest, service });
     else exposeDialog({ guestId: guest, mode });
@@ -2930,6 +3485,13 @@ function websiteOption(input) {
 
 dialogFields.addEventListener("change", event => {
   if (active?.context?.pool && event.target.name === "kind") showPoolKind(dialogFields);
+  if (active?.context?.backupDestination && event.target.name === "kind") showDestinationKind(dialogFields);
+  if (active?.context?.backupDestination && event.target.name === "provider") {
+    const provider = S3_PROVIDERS[event.target.value];
+    dialogFields.querySelector('[name="endpoint"]').value = provider.endpoint;
+    dialogFields.querySelector('[name="region"]').value = provider.region;
+  }
+  if (active?.context?.schedule && ["all", "frequency"].includes(event.target.name)) showScheduleFields();
   if (event.target.name === "source") {
     dialogFields.querySelector("[data-new]").hidden = event.target.value !== "new";
   }
@@ -3084,6 +3646,8 @@ window.addEventListener("hashchange", () => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && store.saved && currentPage() === "guests") refreshVms();
   if (!document.hidden && store.saved && currentPage() === "storage") refreshStorage();
+  if (!document.hidden && store.saved && currentPage() === "backups") refreshBackups();
+  if (!document.hidden && store.saved && currentPage() === "containers") refreshDocker();
   if (!document.hidden && store.saved && Date.now() - Date.parse(store.status?.checkedAt || 0) > STATUS_EVERY) {
     refreshStatus();
   }

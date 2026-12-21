@@ -228,11 +228,31 @@ Asked for on 2026-12-20, after Phase 5d: adopting VMs made before KVM Edge or wi
 
 Left out: LVM, iSCSI, and other pool kinds; checking NFS exports from the UI (`showmount`); renaming pools.
 
-### 8b: Backups (planned)
+### 8b: Backups (done)
 
-Full-VM backups: each VM's disks, taken consistently through a temporary external snapshot (or with the VM shut off), plus its definition, so it can be restored on another host. On demand and on a schedule (daily or weekly), keeping the last N per destination. Always encrypted on the host before leaving it (the host's `openssl`, with a passphrase the user keeps; a lost passphrase means lost backups). Destinations: SFTP and FTP(S), S3-compatible object storage (AWS S3, Wasabi, Linode, Backblaze B2, MinIO) signed with SigV4 from the standard library, and a local or mounted network directory. Restore creates the VM again from a chosen backup.
+- `kvmedge/backups.py`: settings in the agent's state (`backups.json`, root only), a worker that runs jobs one at a time, and a scheduler thread. Running VMs are copied with a push-mode `backup-begin` into a work directory, frozen with `domfsfreeze`/`domfsthaw` around the start when the guest agent answers; shut-off ones with `qemu-img convert`. The archive (tar: `manifest.json`, `domain.xml`, `disks/*.qcow2`, `nvram/`, `tpm/`) streams through `zstd` and `openssl enc` (AES-256-CBC, PBKDF2-SHA256 600,000 iterations, passphrase through a pipe) to the destination; an HMAC-SHA256 of the ciphertext under a separately derived key goes in the index, with a key check so a wrong passphrase is caught at once.
+- `kvmedge/destinations.py`: a directory, SFTP (a small SFTP v3 client over `ssh -s sftp`, pipelined, with the confirmed host key and a per-destination ed25519 key), FTP(S) through `ftplib`, and S3 (SigV4, multipart in parts sized to fit 10,000, path-style or virtual-hosted). All stream; uploads go to a part file and are renamed.
+- Retention by file name: a schedule deletes only its own oldest backups of each VM.
+- Restore unpacks only known members (no links, no paths outside the pool), checks the HMAC before defining, keeps the UUID and MACs only when the original is gone, and removes what it wrote on any failure.
+- UI: a Backups page, each destination's backups, and a panel on each VM's page.
+- Also: pools and backup directories in `/home` are refused, since the agent runs with `ProtectHome`.
 
-## Phase 9: Docker containers (planned)
+Left for later: incremental backups (libvirt checkpoints), restoring over an existing VM, email or webhook alerts when a scheduled backup fails, and bandwidth limits.
 
-Built into KVM Edge rather than integrating Portainer or Dockge, or forking one: a second UI would mean a second sign-in and another app holding Docker's root-equivalent socket, and a fork brings another language stack to maintain. The root agent talks to the Docker Engine API on its unix socket with a fixed set of calls; the UI gets containers (start, stop, restart, logs, a shell through the existing browser console, stats), images (pull, remove, prune), and Compose stacks (`docker compose` with files KVM Edge keeps). Docker publishes ports around the host firewall, so KVM Edge shows which container ports are reachable from outside, and can put containers behind Caddy websites like VMs.
+## Phase 9: Docker containers
 
+Built into KVM Edge rather than integrating Portainer or Dockge, or forking one: a second UI would mean a second sign-in and another app holding Docker's root-equivalent socket, and a fork brings another language stack to maintain. The root agent talks to the Docker Engine API on its unix socket with a fixed set of calls, and the UI never gets the socket.
+
+### 9a: Containers and images (done)
+
+- `kvmedge/docker.py`: an HTTP client over the unix socket (API 1.41, Docker 20.10 and newer), with containers named only by hex ID and images by ID or a checked reference. Commands: state, stats (CPU and memory, measured in parallel and read on their own slower timer), container start, stop, restart, pause, resume, kill, and remove (refused while running), logs (the last 1 to 2,000 lines, unframed for containers without a terminal), pull (in the background, with layer progress), image remove, and pruning unnamed images or stopped containers.
+- A Containers page: containers grouped by Compose project, with state, published ports, and use; a warning naming containers that publish ports on every address, since Docker's rules bypass the host firewall; images with their size and the containers using them; logs in a dialog.
+- Without Docker, the page says how to install it.
+
+### 9b: Compose stacks, shells, and websites (done)
+
+- Shells: the agent creates a Docker exec with a terminal, sends the upgrade request on its own socket, reads the reply a byte at a time so no output is lost to a buffer, and passes the socket to the UI with the same ticket and WebSocket bridge as a VM's serial console. The browser's terminal tells Docker its size as the window changes.
+- `kvmedge/stacks.py`: stacks in the agent's state (`stacks/NAME/compose.yaml` and `.env`, 0600), checked with `docker compose config` in a scratch project before they replace the saved files. Up, update (pull, then up), restart, stop, and remove (down, then the directory, and named volumes if asked) run as background jobs keeping their output. Compose v2 only, as a plugin or standalone; Docker's client settings live in the agent's state because of `ProtectHome`.
+- Websites can target `host`, meaning 127.0.0.1, which the Caddyfile, health checks, and change descriptions understand; ports 80 and 443 are refused there. The Containers page offers a website beside each published TCP port.
+
+Left for later: building images from a Dockerfile, private registry logins from the UI, container networks and volumes as their own lists, and creating single containers without a compose file.

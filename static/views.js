@@ -8,6 +8,8 @@ export const pages = {
   overview: "Overview",
   guests: "Virtual machines",
   storage: "Storage",
+  backups: "Backups",
+  containers: "Containers",
   forwards: "Port forwarding",
   routes: "Domain routes",
   dns: "DNS",
@@ -366,7 +368,10 @@ function table(columns, rows, empty) {
     <tbody>${rows || `<tr><td colspan="${columns.length + 1}">${empty}</td></tr>`}</tbody></table></div>`;
 }
 
+export const HOST_TARGET = "host";  // A website sending to a service on this host's 127.0.0.1.
+
 function guestName(id) {
+  if (id === HOST_TARGET) return '<span class="muted">This host</span>';
   return esc(guestById(id)?.name || "removed VM");
 }
 
@@ -687,8 +692,8 @@ export function routesPage() {
   return `${heading("Domain routes", "Serve many websites from one public IP. Caddy handles HTTPS certificates automatically.",
       `${routes.length ? button("Check DNS again", "dns-refresh") : ""}${add}`)}
     ${routes.length ? publicDnsCallout(target, network) : ""}
-    <section class="panel">${table(["Hostname", "Virtual machine", "VM port", "DNS", "HTTPS"], rows,
-      emptyState("◎", "No websites yet", "Give a VM's web server its own hostname. Many hostnames can share this host's ports 80 and 443.", add))}</section>`;
+    <section class="panel">${table(["Hostname", "Sends to", "Port", "DNS", "HTTPS"], rows,
+      emptyState("◎", "No websites yet", "Give a VM's or a container's web server its own hostname. Many hostnames can share this host's ports 80 and 443.", add))}</section>`;
 }
 
 function plural(count, word) {

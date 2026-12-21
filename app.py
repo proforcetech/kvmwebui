@@ -51,6 +51,7 @@ VENDOR = ROOT / "static" / "vendor" / "novnc"
 VENDOR_FILES = {f"/vendor/novnc/{path.relative_to(VENDOR).as_posix()}": path
                 for path in sorted(VENDOR.rglob("*.js"))} if VENDOR.is_dir() else {}
 RESTORE = re.compile(r"/api/revisions/([1-9][0-9]{0,8})/restore")
+SHELL_PATH = re.compile(r"/api/docker/containers/([0-9a-f]{12,64})/shell")
 VM_PATH = re.compile(r"/api/vms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([a-z-]+)")
 VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their defaults)
     "power": ("vm-power", {"action": None}),
@@ -76,6 +77,36 @@ STORAGE_ACTIONS = {
     "/api/storage/download": ("storage-download", {"pool": None, "url": None, "name": None, "sha256": None}),
     "/api/storage/jobs/cancel": ("storage-cancel", {"job": None}),
     "/api/storage/cloud-image": ("storage-cloud-image", {"image": None}),
+}
+# Backups: the agent keeps their settings and secrets; the UI only passes requests on.
+BACKUP_ACTIONS = {
+    "/api/backups/passphrase": ("backup-passphrase", {"passphrase": None, "current": ""}),
+    "/api/backups/settings": ("backup-settings", {"workDir": ""}),
+    "/api/backups/destinations": ("backup-destination-save", {"destination": None}),
+    "/api/backups/destinations/remove": ("backup-destination-remove", {"id": None}),
+    "/api/backups/destinations/test": ("backup-destination-test", {"id": None}),
+    "/api/backups/host-keys": ("backup-host-keys", {"host": None, "port": 22}),
+    "/api/backups/schedules": ("backup-schedule-save", {"schedule": None}),
+    "/api/backups/schedules/remove": ("backup-schedule-remove", {"id": None}),
+    "/api/backups/run": ("backup-run", {"uuids": None, "destination": None}),
+    "/api/backups/cancel": ("backup-cancel", {"job": None}),
+    "/api/backups/list": ("backup-list", {"destination": None}),
+    "/api/backups/info": ("backup-info", {"destination": None, "name": None}),
+    "/api/backups/delete": ("backup-delete", {"destination": None, "name": None}),
+    "/api/backups/restore": ("backup-restore", {"destination": None, "name": None, "vmName": None, "pool": None,
+                                                "passphrase": ""}),
+}
+DOCKER_ACTIONS = {
+    "/api/docker/container": ("docker-container", {"id": None, "action": None}),
+    "/api/docker/logs": ("docker-logs", {"id": None, "tail": 200}),
+    "/api/docker/pull": ("docker-pull", {"reference": None}),
+    "/api/docker/image-remove": ("docker-image-remove", {"image": None}),
+    "/api/docker/prune": ("docker-prune", {"what": None}),
+    "/api/docker/shell-resize": ("docker-shell-resize", {"exec": None, "cols": None, "rows": None}),
+    "/api/docker/stack": ("docker-stack-get", {"name": None}),
+    "/api/docker/stack-save": ("docker-stack-save", {"name": None, "compose": None, "env": "", "create": False}),
+    "/api/docker/stack-action": ("docker-stack-action", {"name": None, "action": None}),
+    "/api/docker/stack-remove": ("docker-stack-remove", {"name": None, "volumes": False}),
 }
 VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firmware": "bios", "disk": None,
                            "install": None, "network": None, "mac": None, "autostart": False, "start": True})
@@ -123,11 +154,10 @@ class AgentClient:
             raise AgentRefused(reply.get("error", "The agent refused the request."), reply)
         return reply
 
-    def open_console(self, uuid, kind):
+    def open_console(self, command, **arguments):
         """The agent's reply and the console's open file, which the caller closes."""
         try:
-            reply, fd = agent_protocol.call(self.path, {"command": "vm-console", "uuid": uuid, "kind": kind},
-                                            timeout=30, with_fd=True)
+            reply, fd = agent_protocol.call(self.path, {"command": command, **arguments}, timeout=30, with_fd=True)
         except FileNotFoundError as error:
             raise AgentUnavailable("The apply agent isn't installed or isn't running.") from error
         except PermissionError as error:
@@ -533,6 +563,9 @@ class Handler(BaseHTTPRequestHandler):
             console = VM_PATH.fullmatch(path)
             if console and console.group(2) == "console":
                 return self.console(console.group(1), query.get("ticket", [None])[0])
+            shell = SHELL_PATH.fullmatch(path)
+            if shell:
+                return self.console(shell.group(1), query.get("ticket", [None])[0])
             if path == "/api/session":
                 return self.send_json(HTTPStatus.OK, self.session_state())
             if path == "/api/config":
@@ -560,6 +593,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.deploy_state(with_plan="plan" in query))
             if path == "/api/vms":
                 return self.send_json(HTTPStatus.OK, self.server.vms.get(refresh="refresh" in query))
+            if path == "/api/docker":
+                return self.docker_action("docker-state", {}, {})
+            if path == "/api/docker/stats":
+                return self.docker_action("docker-stats", {}, {})
+            if path == "/api/backups":
+                return self.backup_action("backup-state", {}, {})
             if path == "/api/storage":
                 return self.send_json(HTTPStatus.OK, {**self.server.storage.get(refresh="refresh" in query),
                                                       "jobs": storage_jobs(self.server.agent)})
@@ -702,8 +741,9 @@ class Handler(BaseHTTPRequestHandler):
         restore = RESTORE.fullmatch(path)
         vm = VM_PATH.fullmatch(path)
         vm = vm if vm and (vm.group(2) in VM_ACTIONS or vm.group(2) == "console") else None
-        known = (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
-                 or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
+        shell = SHELL_PATH.fullmatch(path)
+        known = shell or (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
+                 or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
         if path == "/api/storage/upload":
             return self.upload()
         if not known:
@@ -715,10 +755,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.agent_action(path, payload)
         if vm and vm.group(2) == "console":
             return self.open_console(vm.group(1), payload)
+        if shell:
+            return self.open_shell(shell.group(1), payload)
         if vm:
             return self.vm_action(vm.group(1), vm.group(2), payload)
         if path in STORAGE_ACTIONS:
             return self.storage_action(*STORAGE_ACTIONS[path], payload)
+        if path in BACKUP_ACTIONS:
+            return self.backup_action(*BACKUP_ACTIONS[path], payload)
+        if path in DOCKER_ACTIONS:
+            return self.docker_action(*DOCKER_ACTIONS[path], payload)
         if path == "/api/vms/create":
             return self.vm_create(payload)
         if path in ROUTER_ACTIONS:
@@ -790,6 +836,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
         return None
 
+    def docker_action(self, command, defaults, payload):
+        """A Docker request; changes are answered with Docker's state afterwards."""
+        reply = self.call_agent(command, defaults, payload)
+        if reply is None:
+            return
+        answer = {key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS}
+        if command in ("docker-container", "docker-pull", "docker-image-remove", "docker-prune", "docker-stack-save",
+                       "docker-stack-action", "docker-stack-remove"):
+            try:
+                answer["docker"] = self.server.agent.call("docker-state")["docker"]
+            except (AgentUnavailable, AgentRefused):
+                pass
+        self.send_json(HTTPStatus.OK, answer)
+
+    def backup_action(self, command, defaults, payload):
+        reply = self.call_agent(command, defaults, payload)
+        if reply is None:
+            return
+        if command == "backup-restore":
+            discovery.forget()
+        self.send_json(HTTPStatus.OK, {key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS})
+
     def vm_action(self, uuid, action, payload):
         """A VM change, answered with the VM list as it is afterwards."""
         reply = self.call_agent(*VM_ACTIONS[action], payload, uuid=uuid)
@@ -827,17 +895,28 @@ class Handler(BaseHTTPRequestHandler):
         """Have the agent open a VM's console, and hand back a ticket for the WebSocket."""
         if not isinstance(payload, dict) or set(payload) != {"kind"}:
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object with: kind."})
+        self.issue_console(uuid, "console", lambda reply: reply["console"]["kind"],
+                           "vm-console", uuid=uuid, kind=payload["kind"])
+
+    def open_shell(self, container_id, payload):
+        """Have the agent start a shell in a container, and hand back a ticket for the WebSocket."""
+        if not isinstance(payload, dict) or set(payload) != {"cols", "rows"}:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object with: cols, rows."})
+        self.issue_console(container_id, "shell", lambda reply: "shell",
+                           "docker-shell", id=container_id, cols=payload["cols"], rows=payload["rows"])
+
+    def issue_console(self, target, key, kind_of, command, **arguments):
         try:
-            reply, fd = self.server.agent.open_console(uuid, payload["kind"])
+            reply, fd = self.server.agent.open_console(command, **arguments)
         except AgentUnavailable as error:
             return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
         except AgentRefused as error:
             return self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
         try:
-            ticket = self.server.tickets.issue(fd, uuid, reply["console"]["kind"], self.session_key())
+            ticket = self.server.tickets.issue(fd, target, kind_of(reply), self.session_key())
         except Busy as error:
             return self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(error)})
-        self.send_json(HTTPStatus.OK, {"ticket": ticket, "console": reply["console"]})
+        self.send_json(HTTPStatus.OK, {"ticket": ticket, key: reply[key]})
 
     def console(self, uuid, ticket):
         """Carry a console's bytes over a WebSocket until either side closes it."""

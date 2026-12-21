@@ -31,6 +31,10 @@ from .snapshots import Snapshots
 from .machines import Machines, VmError
 from .newvm import Creator
 from .volumes import Storage
+from .backups import Backups
+from .destinations import DestinationError
+from .docker import Docker, DockerError
+from .stacks import Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .renderers import DEFAULT_UI_PORT
 
@@ -75,6 +79,36 @@ COMMANDS = {
     "storage-jobs": (),
     "storage-cancel": ("job",),
     "storage-cloud-image": ("image",),
+    # Backups. Making and restoring them run one at a time in the background.
+    "backup-state": (),
+    "backup-passphrase": ("passphrase", "current"),
+    "backup-settings": ("workDir",),
+    "backup-destination-save": ("destination",),
+    "backup-destination-remove": ("id",),
+    "backup-destination-test": ("id",),
+    "backup-host-keys": ("host", "port"),
+    "backup-schedule-save": ("schedule",),
+    "backup-schedule-remove": ("id",),
+    "backup-run": ("uuids", "destination"),
+    "backup-cancel": ("job",),
+    "backup-list": ("destination",),
+    "backup-info": ("destination", "name"),
+    "backup-delete": ("destination", "name"),
+    "backup-restore": ("destination", "name", "vmName", "pool", "passphrase"),
+    # Docker, through its socket, which only the agent may open.
+    "docker-state": (),
+    "docker-stats": (),
+    "docker-container": ("id", "action"),
+    "docker-logs": ("id", "tail"),
+    "docker-pull": ("reference",),
+    "docker-image-remove": ("image",),
+    "docker-prune": ("what",),
+    "docker-shell": ("id", "cols", "rows"),
+    "docker-shell-resize": ("exec", "cols", "rows"),
+    "docker-stack-get": ("name",),
+    "docker-stack-save": ("name", "compose", "env", "create"),
+    "docker-stack-action": ("name", "action"),
+    "docker-stack-remove": ("name", "volumes"),
 }
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
@@ -144,7 +178,7 @@ class AgentState:
 
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
-                 ui_port=DEFAULT_UI_PORT, machines=None, storage=None):
+                 ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None):
         self.applier = applier
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
@@ -152,6 +186,9 @@ class Agent:
         self.creator = Creator(self.machines, self.storage)
         self.consoles = Consoles(self.machines)
         self.snapshots = Snapshots(self.machines)
+        self.backups = backups or Backups(self.machines, self.storage, Path(agent_state).parent, start_threads=False)
+        self.docker = docker or Docker()
+        self.stacks = stacks or Stacks(Path(agent_state).parent / "stacks")
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -171,6 +208,7 @@ class Agent:
     def stop(self):
         if self.timer:
             self.timer.cancel()
+        self.backups.stop()
 
     # ---------- protocol
 
@@ -185,7 +223,7 @@ class Agent:
             if "revision" in arguments and (type(arguments["revision"]) is not int or arguments["revision"] < 1):
                 raise AgentError("Revision must be a positive integer.")
             return {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
-        except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError) as error:
+        except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError) as error:
             return {"ok": False, "error": str(error), **self.status()}
         except ET.ParseError as error:
             return {"ok": False, "error": f"libvirt returned XML KVM Edge can't read: {error}", **self.status()}
@@ -313,6 +351,99 @@ class Agent:
 
     def storage_cancel(self, job):
         return self.storage.cancel(job)
+
+    # ---------- Docker
+
+    def docker_state(self):
+        state = self.docker.state()
+        if state["available"]:
+            state.update(self.stacks.state(state["containers"]))
+        return {"docker": state}
+
+    def docker_stats(self):
+        return self.docker.stats()
+
+    def docker_container(self, id, action):
+        return self.docker.act(id, action)
+
+    def docker_logs(self, id, tail):
+        return self.docker.logs(id, tail)
+
+    def docker_pull(self, reference):
+        return self.docker.pull(reference)
+
+    def docker_image_remove(self, image):
+        return self.docker.remove_image(image)
+
+    def docker_prune(self, what):
+        return self.docker.prune(what)
+
+    def docker_shell(self, id, cols, rows):
+        info, fd = self.docker.shell(id, cols, rows)
+        return {"shell": info, FD: fd}
+
+    def docker_shell_resize(self, exec, cols, rows):
+        return self.docker.resize(exec, cols, rows)
+
+    def docker_stack_get(self, name):
+        return {"stack": self.stacks.get(name)}
+
+    def docker_stack_save(self, name, compose, env, create):
+        projects = {item["project"] for item in self.docker.state()["containers"] if item.get("project")} if create else ()
+        return self.stacks.save(name, compose, env, create, projects)
+
+    def docker_stack_action(self, name, action):
+        return self.stacks.act(name, action)
+
+    def docker_stack_remove(self, name, volumes):
+        return self.stacks.remove(name, volumes)
+
+    # ---------- backups
+
+    def backup_state(self):
+        return {"backups": self.backups.state()}
+
+    def backup_passphrase(self, passphrase, current):
+        return self.backups.set_passphrase(passphrase, current)
+
+    def backup_settings(self, workDir):
+        return self.backups.set_work_dir(workDir)
+
+    def backup_destination_save(self, destination):
+        return self.backups.save_destination(destination)
+
+    def backup_destination_remove(self, id):
+        return self.backups.remove_destination(id)
+
+    def backup_destination_test(self, id):
+        return self.backups.test_destination(id)
+
+    def backup_host_keys(self, host, port):
+        return self.backups.host_keys(host, port)
+
+    def backup_schedule_save(self, schedule):
+        return self.backups.save_schedule(schedule)
+
+    def backup_schedule_remove(self, id):
+        return self.backups.remove_schedule(id)
+
+    def backup_run(self, uuids, destination):
+        return self.backups.run_now(uuids, destination)
+
+    def backup_cancel(self, job):
+        return self.backups.cancel(job)
+
+    def backup_list(self, destination):
+        return self.backups.list(destination)
+
+    def backup_info(self, destination, name):
+        return self.backups.info(destination, name)
+
+    def backup_delete(self, destination, name):
+        return self.backups.delete(destination, name)
+
+    def backup_restore(self, destination, name, vmName, pool, passphrase):
+        return self.backups.restore(destination, name, vmName, pool, passphrase)
 
     def plan(self):
         with self.lock:
@@ -536,6 +667,7 @@ def main():
         boot_firewall(args.firewall, host, applier, args.agent_state)
         return
     agent = Agent(applier, args.state_dir, args.agent_state, args.confirm_seconds, ui_port=args.ui_port)
+    agent.backups.start()
     agent.start()
     server = AgentServer(args.socket, agent, args.group)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())

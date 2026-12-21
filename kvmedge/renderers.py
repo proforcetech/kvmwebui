@@ -4,7 +4,7 @@ import ipaddress
 from xml.etree import ElementTree as ET
 
 from .firewall import COMMENT, addresses, host_table, rule_versions, traffic
-from .model import dhcp6_range, internal_dns, ipv6_gateway, network_uuid, validate, www_alias
+from .model import HOST_ADDRESS, HOST_TARGET, dhcp6_range, internal_dns, ipv6_gateway, network_uuid, validate, www_alias
 
 
 DEFAULT_UI_PORT = 8080
@@ -297,6 +297,7 @@ def caddyfile(data, ui_port=DEFAULT_UI_PORT):
     if not data["routes"] and access["mode"] == "off":
         return header + "# No websites configured.\n"
     guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
+    guests[HOST_TARGET] = HOST_ADDRESS
     blocks = [header]
     for route in data["routes"]:
         blocks.append(website(route, guests[route["guestId"]]))

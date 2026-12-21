@@ -58,7 +58,9 @@ uninstall() {
 
 KVM Edge's services and program files are removed. These were kept:
   $STATE              saved configuration and revision history
-  /var/lib/kvm-edge-agent   record of what was applied
+  /var/lib/kvm-edge-agent   record of what was applied, backup settings (the passphrase,
+                            destinations' passwords and keys), and Docker stacks'
+                            compose files and data in stacks/ (root only)
   $CONF               firewall rules and Caddy websites
   /etc/sysctl.d/90-kvm-edge.conf (and 91-kvm-edge-ipv6.conf, if VMs had IPv6)
 The libvirt network, the loaded nftables tables (ip kvmwebui, ip6 kvmwebui6,
@@ -76,6 +78,9 @@ install_packages() {
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
         python3 iproute2 nftables libvirt-daemon-system libvirt-clients
+    # For backups: encryption, copying shut-off VMs' disks, compression, and SFTP destinations.
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssl qemu-utils zstd openssh-client \
+        || warn "Couldn't install openssl, qemu-utils, zstd and openssh-client, which backups use."
     if [ "$with_caddy" = yes ]; then
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq caddy \
             || warn "Couldn't install Caddy. Port forwarding works without it; install it before adding websites."
