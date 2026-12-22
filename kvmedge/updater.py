@@ -1,15 +1,16 @@
-"""`kvm-edge`: the installed command for KVM Edge's version and updates.
+"""`kvm-edge`: the installed command for KVM Edge's version, updates and services.
 
     kvm-edge version
     kvm-edge update [--check] [--version vX.Y.Z] [--force]
+    kvm-edge status | start | stop [--force] | restart [--force]   (see service.py)
 
 An update downloads a tagged release from GitHub (the newest, unless --version
 names one), unpacks it into /var/lib/kvm-edge-update, and runs its install.sh. The
 installer reuses the choices saved at install time, backs up KVM Edge's state,
 and puts the previous version back if the services don't come up.
 
-Standalone, with no imports from the rest of KVM Edge, so it keeps working
-whatever else an update changes.
+Standalone, with no imports from the rest of KVM Edge but service.py (standalone
+too), so it keeps working whatever else an update changes.
 """
 
 import argparse
@@ -24,6 +25,8 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+
+from kvmedge.service import Service, ServiceError
 
 
 REPOSITORY = "proforcetech/kvmwebui"
@@ -194,15 +197,31 @@ class Updater:
         return code
 
 
-def main(arguments=None, updater=None):
-    parser = argparse.ArgumentParser(prog="kvm-edge", description="KVM Edge's version and updates.")
+def main(arguments=None, updater=None, service=None):
+    parser = argparse.ArgumentParser(prog="kvm-edge", description="KVM Edge's version, updates and services.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("version", help="Show the installed version.")
     update = commands.add_parser("update", help="Install the newest release.")
     update.add_argument("--check", action="store_true", help="Only say whether there's a newer release.")
     update.add_argument("--version", dest="tag", help="Install this release, such as v1.2.0, even if it's older.")
     update.add_argument("--force", action="store_true", help="Reinstall the newest release even if it's installed.")
+    commands.add_parser("status", help="Show whether KVM Edge is running, and what it's doing.")
+    commands.add_parser("start", help="Start KVM Edge's agent and web UI.")
+    for name, verb in (("stop", "Stop"), ("restart", "Restart")):
+        command = commands.add_parser(name, help=f"{verb} KVM Edge's agent and web UI. VMs, containers, websites "
+                                                 "and port forwards carry on.")
+        command.add_argument("--force", action="store_true",
+                             help=f"{verb} even if it interrupts a backup, download or pull, or an unconfirmed change.")
     options = parser.parse_args(arguments)
+    if options.command in ("status", "start", "stop", "restart"):
+        try:
+            service = service or Service()
+            if options.command in ("stop", "restart"):
+                return getattr(service, options.command)(force=options.force)
+            return getattr(service, options.command)()
+        except ServiceError as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
     try:
         updater = updater or Updater()
         if options.command == "version":
