@@ -505,7 +505,8 @@ Open it from your workstation through an SSH tunnel:
 then browse to http://127.0.0.1:$port. Changes are applied from the
 Deployments page; each one must be confirmed or it rolls back.
 
-Check the services with: systemctl status kvm-edge-agent kvm-edge-ui
+Check on it with:        kvm-edge status
+Stop, start or restart:  sudo kvm-edge stop|start|restart
 Update later with:       sudo kvm-edge update
 EOF
 }

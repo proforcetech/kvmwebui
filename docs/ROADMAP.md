@@ -299,7 +299,10 @@ Ubuntu LTS (22.04, 24.04, 26.04) is the target. The installer works on a fresh s
   - it keeps the running version as `/opt/kvm-edge.previous`;
   - after restarting, it waits for both services and an HTTP answer from the UI;
   - if they don't come, it puts the previous files, units and state back.
-- `kvm-edge` (`/usr/local/sbin`, `kvmedge/updater.py`) offers `version` and `update [--check] [--version vX.Y.Z] [--force]`.
+- `kvm-edge` (`/usr/local/sbin`, `kvmedge/updater.py`) offers `version` and `update [--check] [--version vX.Y.Z] [--force]`, plus `status`, `start`, `stop [--force]` and `restart [--force]` (`kvmedge/service.py`, standalone like the updater).
+  - `stop` and `restart` cover the agent and UI only. The firewall unit is never stopped or restarted, so port forwards and VM rules stay loaded.
+  - They first ask the agent over its socket for an unconfirmed change and running backup, restore, download, pull and stack jobs, and refuse while there are any, unless `--force`.
+  - `start` and `restart` wait up to 30 seconds for both services and an HTTP answer, like the installer.
   - It reads the latest release from GitHub's API, and downloads the tag's tarball into `/var/lib/kvm-edge-update` (0700, 200 MiB at most).
   - It unpacks only plain files and directories inside that directory (links are skipped), then runs that release's `install.sh`.
   - `UPDATE_REPO` in `install.conf` points it at a fork.

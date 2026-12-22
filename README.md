@@ -82,6 +82,26 @@ The restart interrupts anything the agent is doing, so update when nothing is in
 
 KVM, Docker and Caddy themselves are updated by apt, as usual.
 
+### Starting and stopping
+
+```sh
+kvm-edge status                 # running? answering? doing anything?
+sudo kvm-edge stop
+sudo kvm-edge start
+sudo kvm-edge restart
+```
+
+These start and stop the agent and the web UI only. VMs, containers and websites carry on, and so do port forwards and KVM Edge's firewall rules: `kvm-edge-firewall` stays loaded, and a restart leaves it alone. Stopped services start again at boot.
+
+Stopping or restarting interrupts the agent, as an update does. So `stop` and `restart` first ask the agent what it's doing, and refuse while any of these are under way, listing them:
+
+- a backup or restore;
+- a download into a storage pool;
+- an image pull or a stack job;
+- a change waiting to be confirmed, which would roll back.
+
+Add `--force` to go ahead anyway. Consoles and shells disconnect either way. `start` and `restart` wait up to 30 seconds for the UI to answer, and say where to look if it doesn't. `status` exits 0 when KVM Edge is running and answering, and 3 when it isn't. Without root it can't open the agent's socket, so it doesn't show what the agent is doing.
+
 ## Open the UI
 
 The UI listens on `127.0.0.1` only, and never on a network interface. **Reach it from your workstation through an SSH tunnel.** The tunnel reuses your existing SSH login and keys, encrypts the session, and keeps the management UI off the network entirely:
