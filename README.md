@@ -19,7 +19,7 @@ The host can be a fresh server or one that already runs VMs or containers. The i
 - **installs what's missing**:
   - KVM: `qemu-system-x86`, `qemu-utils`, `ovmf`, `libvirt-daemon-system`, `libvirt-clients` and `dnsmasq-base`, plus `swtpm` for Windows 11's TPM;
   - Docker: Ubuntu's own `docker.io` and `docker-compose-v2`;
-  - Caddy, for websites;
+  - Caddy, for websites. Where the system's own packages have no Caddy, as on Ubuntu 22.04, it comes from Caddy's own package source, added to `/etc/apt/sources.list.d/caddy-stable.list`. Its signing key is only trusted if its fingerprint is Caddy's, `6576 0C51 EDEA 2017 CEA2 CA15 155B 6D79 CA56 EA34`;
   - `nftables`, `iproute2`, and the tools backups use (`openssl`, `zstd`, `openssh-client`).
 
   It only installs packages that aren't there, and never upgrades or replaces ones that are. apt keeps them updated as usual.
@@ -32,7 +32,7 @@ The host can be a fresh server or one that already runs VMs or containers. The i
   - VirtualBox or VMware loaded, whose VMs can't run alongside KVM's;
   - LXD's or Incus's bridges, and every bridge's subnet, which KVM Edge's networks must avoid;
   - ufw or firewalld dropping forwarded traffic;
-  - another web server on ports 80 and 443. Caddy isn't installed then; port forwarding works without it.
+  - another web server on ports 80 and 443. Caddy is still installed, but kept stopped rather than failing to start. Websites need those ports, while port forwarding works without them; once they're free, `sudo systemctl enable --now caddy`.
 - **stops before changing anything** if the UI's port is taken, or a package it needs isn't in the host's package sources. Ubuntu keeps some in its universe component: `sudo add-apt-repository universe`.
 - **remembers your choices** in `/etc/kvm-edge/install.conf` for the next run and for updates.
   - Skip parts with `--no-kvm` (just libvirt, for networks and containers), `--no-docker`, `--no-caddy`, or `--no-packages` (install nothing).

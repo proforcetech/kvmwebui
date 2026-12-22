@@ -27,6 +27,12 @@ CADDYFILE=/etc/caddy/Caddyfile
 IMPORT_LINE="import $CONF/caddy/*.caddy"
 CADDY_DROPIN=/etc/systemd/system/caddy.service.d/kvm-edge.conf
 CADDY_ADMIN_SOCKET=/run/caddy/admin.sock
+# Caddy's own package source, for systems that don't have Caddy (Ubuntu 22.04). Its signing
+# key is only trusted if its fingerprint is Caddy's, as published since 2016.
+CADDY_KEY_URL=https://dl.cloudsmith.io/public/caddy/stable/gpg.key
+CADDY_FINGERPRINT=65760C51EDEA2017CEA2CA15155B6D79CA56EA34
+CADDY_KEYRING=/usr/share/keyrings/caddy-stable-archive-keyring.asc
+CADDY_SOURCE=/etc/apt/sources.list.d/caddy-stable.list
 REPOSITORY=proforcetech/kvmwebui
 SOURCE=$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)
 export DEBIAN_FRONTEND=noninteractive
@@ -120,6 +126,7 @@ Remove them by hand if you no longer want them. Caddy's admin API stays on
 its private socket ($CADDY_DROPIN and the "admin" line in
 $CADDYFILE), which is safer whether or not you use KVM Edge.
 KVM, Docker and Caddy stay installed: remove them with apt if you no longer want them.
+If the installer added Caddy's package source, it's in $CADDY_SOURCE.
 EOF
 }
 
@@ -162,11 +169,69 @@ plan_packages() {
         --caddy "$with_caddy" --packages "$with_packages" --out "$1"
 }
 
+add_caddy_source() {
+    say "Adding Caddy's own package source, as this system has no Caddy package"
+    local key fingerprint
+    key=$(mktemp)
+    if ! python3 -I -c '
+import sys, urllib.request
+request = urllib.request.Request(sys.argv[1], headers={"User-Agent": "kvm-edge-installer"})
+with urllib.request.urlopen(request, timeout=30) as response, open(sys.argv[2], "wb") as output:
+    output.write(response.read(256 * 1024))' "$CADDY_KEY_URL" "$key" 2>/dev/null; then
+        rm -f "$key"
+        warn "Couldn't download Caddy's package key from $CADDY_KEY_URL."
+        return 1
+    fi
+    fingerprint=$(python3 -I "$SOURCE/kvmedge/hostsetup.py" fingerprint "$key" 2>/dev/null || true)
+    if [ "$fingerprint" != "$CADDY_FINGERPRINT" ]; then
+        rm -f "$key"
+        warn "The key at $CADDY_KEY_URL isn't Caddy's (fingerprint ${fingerprint:-unreadable}, expected $CADDY_FINGERPRINT), so Caddy's package source wasn't added."
+        return 1
+    fi
+    install -m 0644 "$key" "$CADDY_KEYRING"
+    rm -f "$key"
+    printf '%s\n' "# Added by KVM Edge: Caddy's own packages, signed by key $CADDY_FINGERPRINT." \
+        "deb [signed-by=$CADDY_KEYRING] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" \
+        > "$CADDY_SOURCE"
+    apt-get update -qq || warn "apt-get update failed after adding Caddy's package source."
+}
+
+install_stopped() {
+    # Install a package without starting its service (policy-rc.d tells the package's scripts not to),
+    # then keep it from starting at boot, where it would fail on ports another program holds.
+    local name=$1 policy=/usr/sbin/policy-rc.d made=no
+    if [ ! -e "$policy" ]; then
+        printf '#!/bin/sh\n# Left by KVM Edge'"'"'s installer if it was interrupted; safe to delete.\nexit 101\n' > "$policy"
+        chmod 0755 "$policy"
+        made=yes
+    fi
+    apt-get install -y -qq --no-install-recommends "$name" >/dev/null || warn "Couldn't install $name."
+    if [ "$made" = yes ]; then rm -f "$policy"; fi
+    systemctl disable --now "$name" >/dev/null 2>&1 || true
+}
+
 install_packages() {
-    local plan=$1 required=() optional=() kind name
+    local plan=$1 required=() optional=() stopped=() kept=() kind name skip_caddy=no
     while read -r kind name; do
-        case "$kind" in required) required+=("$name") ;; optional) optional+=("$name") ;; esac
+        case "$kind" in
+            source) if [ "$name" = caddy ]; then add_caddy_source || skip_caddy=yes; fi ;;
+            required) required+=("$name") ;;
+            optional) optional+=("$name") ;;
+            stopped) stopped+=("$name") ;;
+        esac
     done < "$plan"
+    if [ "$skip_caddy" = yes ]; then
+        warn "Caddy wasn't installed, so websites can't be served yet. Port forwarding works without it."
+        for name in "${stopped[@]}"; do if [ "$name" != caddy ]; then kept+=("$name"); fi; done
+        stopped=("${kept[@]}") kept=()
+    fi
+    # Packages kept stopped are installed on their own, at the end.
+    for name in "${optional[@]}"; do
+        case " ${stopped[*]} " in *" $name "*) continue ;; esac
+        if [ "$name" = caddy ] && [ "$skip_caddy" = yes ]; then continue; fi
+        kept+=("$name")
+    done
+    optional=("${kept[@]}")
     if [ ${#required[@]} -gt 0 ]; then
         say "Installing ${required[*]}"
         apt-get install -y -qq --no-install-recommends "${required[@]}" >/dev/null \
@@ -180,6 +245,10 @@ install_packages() {
             done
         fi
     fi
+    for name in "${stopped[@]}"; do
+        say "Installing $name, kept stopped"
+        install_stopped "$name"
+    done
 }
 
 prepare_kvm() {
@@ -352,10 +421,12 @@ secure_caddy() {
     cp -p "$CADDYFILE" "$backup"
     python3 -I "$PREFIX/kvmedge/caddyadmin.py" write "$CADDYFILE" >/dev/null
     if caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
-        # A reload would look for the new socket before Caddy listens on it: restart instead.
-        systemctl try-restart caddy || warn "Caddy didn't restart. Check it with: systemctl status caddy"
         echo "    Added \"admin unix/$CADDY_ADMIN_SOCKET\" to $CADDYFILE (backup: $backup)."
-        echo "    Caddy restarted to move it, so its sites paused for a moment."
+        if systemctl is-active --quiet caddy; then
+            # A reload would look for the new socket before Caddy listens on it: restart instead.
+            systemctl try-restart caddy || warn "Caddy didn't restart. Check it with: systemctl status caddy"
+            echo "    Caddy restarted to move it, so its sites paused for a moment."
+        fi
     else
         cp -p "$backup" "$CADDYFILE"
         warn "Caddy rejected its configuration with the admin socket, so $CADDYFILE was left unchanged."

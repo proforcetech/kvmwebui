@@ -292,7 +292,7 @@ Ubuntu LTS (22.04, 24.04, 26.04) is the target. The installer works on a fresh s
   - ufw's forward policy and firewalld.
 
   It plans only missing packages, after checking apt can install each (`apt-cache policy`). `install.sh --check` prints that report and changes nothing.
-- Docker of any other kind (docker-ce, snap, podman-docker, or a bare binary) is never installed over. Compose v2 is added from the engine's own source. Caddy isn't installed when another program holds port 80 or 443, or when the package sources lack it (Ubuntu 22.04).
+- Docker of any other kind (docker-ce, snap, podman-docker, or a bare binary) is never installed over. Compose v2 is added from the engine's own source. Caddy is always installed. On systems whose packages lack it (Ubuntu 22.04), it comes from Caddy's own apt source: the key is downloaded from Caddy's address, checked against its pinned fingerprint (`hostsetup.py fingerprint`, an OpenPGP v4 fingerprint in the standard library, so no gpg), and named in the source's `signed-by`. Where another program holds port 80 or 443, Caddy is installed with a `policy-rc.d` that keeps its service from starting, then disabled, and the installer says how to start it once the ports are free.
 - Choices go in `/etc/kvm-edge/install.conf`; flags override them, and `--with-...` turns parts back on.
 - Rerunning the installer is an update:
   - it backs up the UI's state, `/etc/kvm-edge` and the agent's top-level records to `/var/backups/kvm-edge/` (five kept);
@@ -311,6 +311,6 @@ Ubuntu LTS (22.04, 24.04, 26.04) is the target. The installer works on a fresh s
   - a broken update rolled back to the previous version by itself;
   - a host with nginx on port 80 and ufw on, installed `--no-docker`, then turned back on with `--with-docker`.
 
-  On 22.04, Caddy was skipped with a warning and Compose came from `docker-compose-v2`. Not yet tested on Ubuntu 26.04 (only `--check`), or with Docker's own `docker-ce`, the Docker snap, or LXD already installed.
+  On 22.04, Compose came from `docker-compose-v2` and Caddy from Caddy's own source. Not yet tested on Ubuntu 26.04 (only `--check`), or with Docker's own `docker-ce`, the Docker snap, or LXD already installed.
 
 Left for later: refusing an update while the agent has a backup, restore or stack job running, showing the version and available updates in the UI, an optional timer that checks for releases, and signed releases.

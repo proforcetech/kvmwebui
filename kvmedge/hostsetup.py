@@ -6,9 +6,16 @@ install.sh runs this before it changes anything:
 
 It prints a report of what it found (the system, hardware virtualization, libvirt,
 Docker, other hypervisors and container tools, firewalls, ports in use, bridges)
-and what it will install, then writes the packages to install to FILE, one per
-line as "required NAME" or "optional NAME". It exits 2 when the install can't go
-ahead, saying why.
+and what it will install, then writes the plan to FILE, one line each:
+"required NAME" or "optional NAME" for packages, "source caddy" when Caddy's own
+package source has to be added first, and "stopped caddy" when Caddy has to be
+installed without starting, because another program holds its ports. It exits 2
+when the install can't go ahead, saying why.
+
+    python3 -I hostsetup.py fingerprint KEY.asc
+
+prints the fingerprint of an ASCII-armoured OpenPGP public key, so install.sh can
+check Caddy's signing key without gpg.
 
 It only ever adds what's missing. Software already on the host, from whatever
 source, is left as it is: an existing libvirt, Docker from Docker's own packages or
@@ -19,6 +26,8 @@ with python3 -I from a checkout, before anything is installed.
 """
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -91,7 +100,7 @@ def parse_listeners(text):
             continue
         names = re.findall(r'\(\("([^"]+)"', line)
         found.setdefault(int(port), [])
-        for name in names or ["an unnamed program"]:
+        for name in names or ["another program"]:
             if name not in found[int(port)]:
                 found[int(port)].append(name)
     return found
@@ -186,7 +195,7 @@ def candidates(runner, names):
 def plan(facts, kvm=True, docker=True, caddy=True, packages=True, available=None):
     """What to install and what to say about the host: {"required", "optional", "notes", "warnings", "errors"}.
     available is {package: apt can install it}, or None when unknown."""
-    result = {"required": [], "optional": [], "notes": [], "warnings": [], "errors": []}
+    result = {"required": [], "optional": [], "sources": [], "stopped": [], "notes": [], "warnings": [], "errors": []}
     installed = facts["packages"]
     os_release = facts["os"]
     system, version = os_release.get("ID", ""), os_release.get("VERSION_ID", "")
@@ -280,23 +289,26 @@ def plan(facts, kvm=True, docker=True, caddy=True, packages=True, available=None
     if facts["bridges"]:
         note("Bridges already here: " + "; ".join(facts["bridges"]) + ". KVM Edge's networks must use other subnets.")
 
-    # Caddy, for websites: never where another web server holds the ports.
+    # Caddy, for websites: from the system's packages, or Caddy's own where the system has none (Ubuntu 22.04).
+    # Where another web server holds its ports, it's installed but kept stopped, rather than failing to start.
     listeners = facts["listeners"]
     web_ports = {port: [program for program in listeners.get(str(port), []) if program != "caddy"] for port in (80, 443)}
+    busy = "; ".join(f"port {port} is in use by {', '.join(programs)}" for port, programs in web_ports.items() if programs)
     if facts["commands"].get("caddy"):
         note("Caddy: installed" + ("" if facts["active"].get("caddy") else ", but not running"))
+        if not facts["active"].get("caddy"):
+            warn(f"Caddy can't serve websites while {busy}. Move that program off ports 80 and 443, then: "
+                 "sudo systemctl enable --now caddy" if busy else
+                 "Caddy isn't running, so websites aren't served. Start it with: sudo systemctl enable --now caddy")
     elif caddy:
-        busy = {port: programs for port, programs in web_ports.items() if programs}
+        result["optional"].append("caddy")
+        if available is not None and not available.get("caddy", False):
+            result["sources"].append("caddy")
+            note(f"Caddy: from Caddy's own package source, as {name} has none")
         if busy:
-            warn("Caddy wasn't installed: " + "; ".join(f"port {port} is in use by {', '.join(programs)}"
-                                                         for port, programs in busy.items())
-                 + ". Websites need Caddy on ports 80 and 443; port forwarding works without it.")
-        elif available is not None and not available.get("caddy", False):
-            warn("Caddy isn't in this host's package sources (Ubuntu has it from 24.04), so websites can't be served yet. "
-                 "Install it from Caddy's own packages (https://caddyserver.com/docs/install#debian-ubuntu-raspbian), "
-                 "then rerun the installer. Port forwarding works without it.")
-        else:
-            result["optional"].append("caddy")
+            result["stopped"].append("caddy")
+            warn(f"Caddy will be installed but kept stopped, because {busy}. Websites need Caddy on ports 80 and 443; "
+                 "port forwarding works without it. Once they're free: sudo systemctl enable --now caddy")
     for program in sorted({program for programs in web_ports.values() for program in programs}
                           & set(OTHER_WEB_SERVERS)):
         note(f"{program}: running on port 80 or 443, left as it is")
@@ -327,6 +339,46 @@ def plan(facts, kvm=True, docker=True, caddy=True, packages=True, available=None
     return result
 
 
+def fingerprint(armoured):
+    """The fingerprint of the first key in an ASCII-armoured OpenPGP public key block (version 4 keys)."""
+    lines = armoured.strip().splitlines()
+    if not lines or lines[0].strip() != "-----BEGIN PGP PUBLIC KEY BLOCK-----":
+        raise ValueError("not an armoured public key")
+    body, in_body = [], False
+    for line in lines[1:]:
+        line = line.strip()
+        if line.startswith("-----END") or (in_body and line.startswith("=")):
+            break
+        if in_body:
+            body.append(line)
+        elif not line:
+            in_body = True  # Armour headers end with a blank line.
+    data = base64.b64decode("".join(body), validate=True)
+    first = data[0]
+    if not first & 0x80:
+        raise ValueError("not an OpenPGP packet")
+    if first & 0x40:  # New packet format.
+        tag, size = first & 0x3F, data[1]
+        if size < 192:
+            length, start = size, 2
+        elif size < 224:
+            length, start = ((size - 192) << 8) + data[2] + 192, 3
+        elif size == 255:
+            length, start = int.from_bytes(data[2:6], "big"), 6
+        else:
+            raise ValueError("a partial-length key packet")
+    else:
+        tag, kind = (first >> 2) & 0x0F, first & 0x03
+        if kind == 3:
+            raise ValueError("an indeterminate-length key packet")
+        width = (1, 2, 4)[kind]
+        length, start = int.from_bytes(data[1:1 + width], "big"), 1 + width
+    packet = data[start:start + length]
+    if tag != 6 or len(packet) != length or not packet or packet[0] != 4:
+        raise ValueError("not a version 4 public key")
+    return hashlib.sha1(b"\x99" + length.to_bytes(2, "big") + packet).hexdigest().upper()
+
+
 def report(result, out):
     print("==> This host", file=out)
     for line in result["notes"]:
@@ -341,13 +393,21 @@ def report(result, out):
 
 def main(arguments=None, runner=None, out=sys.stdout):
     parser = argparse.ArgumentParser(description="Check this host and plan KVM Edge's installation.")
-    parser.add_argument("command", choices=["plan"])
+    parser.add_argument("command", choices=["plan", "fingerprint"])
+    parser.add_argument("key", nargs="?", help="For fingerprint: the key file.")
     parser.add_argument("--port", type=int, default=8080)
     for name in ("kvm", "docker", "caddy", "packages"):
         parser.add_argument(f"--{name}", choices=["yes", "no"], default="yes")
     parser.add_argument("--out", help="Write the packages to install here, one per line.")
     parser.add_argument("--root", default="/", help=argparse.SUPPRESS)
     options = parser.parse_args(arguments)
+    if options.command == "fingerprint":
+        try:
+            print(fingerprint(Path(options.key or "").read_text(errors="replace")), file=out)
+        except (OSError, ValueError, IndexError) as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
+        return 0
     runner = runner or Runner(options.root)
     facts = detect(runner, options.port)
     wanted = {"kvm": options.kvm == "yes", "docker": options.docker == "yes", "caddy": options.caddy == "yes",
@@ -361,11 +421,11 @@ def main(arguments=None, runner=None, out=sys.stdout):
         result["notes"].append("apt's package lists are empty, so whether apt has each package isn't known yet. "
                                "The installer updates them first.")
     if not wanted["packages"]:
-        result["required"], result["optional"] = [], []
+        result["required"], result["optional"], result["sources"], result["stopped"] = [], [], [], []
     report(result, out)
     if options.out:
-        Path(options.out).write_text("".join(f"required {name}\n" for name in result["required"])
-                                     + "".join(f"optional {name}\n" for name in result["optional"]))
+        Path(options.out).write_text("".join(f"{kind} {name}\n" for kind in ("source", "required", "optional", "stopped")
+                                             for name in result["sources" if kind == "source" else kind]))
     return 2 if result["errors"] else 0
 
 
