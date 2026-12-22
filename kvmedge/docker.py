@@ -15,7 +15,9 @@ it. The agent offers a small set of calls, each with checked arguments:
   browser's terminal the way it carries a VM's serial console.
 
 Containers are named by ID, images by ID or a reference such as nginx:1.27.
-API version 1.41 (Docker 20.10, Debian 12's) is the oldest spoken.
+The API version is agreed with Docker, as the docker command does: Docker's own
+version, up to the newest checked here. API 1.41 (Docker 20.10, Debian 12's) is
+the oldest spoken; Docker 29 refuses anything older than 1.44.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -31,7 +33,13 @@ import time
 import urllib.parse
 
 
-API = "1.41"
+OLDEST_API = "1.41"
+# Docker's API changelog was checked up to this version for every field and call used here.
+NEWEST_API = "1.57"
+# What Docker answers to a version it won't speak, such as "client version 1.41 is too old.
+# Minimum supported API version is 1.44, please upgrade your client to a newer version".
+VERSION_REFUSED = re.compile(r"client version \S+ is too (?:old|new)", re.IGNORECASE)
+MINIMUM_API = re.compile(r"minimum supported API version is (\d+\.\d+)", re.IGNORECASE)
 SOCKET = "/var/run/docker.sock"
 CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
 IMAGE_ID = re.compile(r"(sha256:)?[0-9a-f]{12,64}")
@@ -54,6 +62,12 @@ EXEC_ID = re.compile(r"[0-9a-f]{64}")
 # bash where the image has it, sh otherwise. Images without a shell (distroless ones) can't have one.
 SHELL = ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash; fi; exec /bin/sh"]
 MAX_HEADER = 16384
+
+
+def api_key(version):
+    """(1, 44) for "1.44", or None."""
+    match = re.fullmatch(r"(\d+)\.(\d+)", str(version or "").strip())
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 class DockerError(RuntimeError):
@@ -166,29 +180,62 @@ class Docker:
         self.jobs = []
         self.shells = []  # Exec IDs of shells opened here, which the UI may resize.
         self.lock = threading.Lock()
+        self.agreed = None  # The API version agreed with Docker, until Docker restarts or refuses it.
 
     # ---------- the wire
 
-    def request(self, method, path, query=None, body=None, timeout=30, raw=False):
-        if not os.path.exists(self.socket_path):
-            raise DockerError("Docker isn't running on this host.")
-        url = f"/v{API}{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
+    def api(self, minimum=None):
+        """The API version to speak: Docker's own, from its ping, no newer than NEWEST_API
+        and no older than the minimum Docker last asked for."""
+        if self.agreed and not minimum:
+            return self.agreed
+        status, headers, _ = self.send("GET", "/_ping", timeout=5)
+        offered = api_key(headers.get("API-Version"))
+        if status >= 400 or offered is None:
+            offered = api_key(OLDEST_API)  # Docker from before API 1.25 sent no version.
+        chosen = min(offered, api_key(NEWEST_API))
+        if minimum and api_key(minimum) and api_key(minimum) > chosen:
+            chosen = min(api_key(minimum), offered)  # Newer than checked here, but the only version Docker accepts.
+        if chosen < api_key(OLDEST_API):
+            raise DockerError(f"Docker here speaks API {offered[0]}.{offered[1]}, older than {OLDEST_API} "
+                              f"(Docker 20.10), the oldest KVM Edge speaks. Update Docker.")
+        self.agreed = f"{chosen[0]}.{chosen[1]}"
+        return self.agreed
+
+    def send(self, method, url, body=None, timeout=30):
         connection = UnixConnection(self.socket_path, timeout)
         try:
             headers = {"Content-Type": "application/json"} if body is not None else {}
             connection.request(method, url, body=json.dumps(body) if body is not None else None, headers=headers)
             response = connection.getresponse()
-            data = response.read()
+            return response.status, response.headers, response.read()
         except (OSError, http.client.HTTPException) as error:
+            self.agreed = None  # Docker may have restarted as another version.
             raise DockerError(f"Couldn't reach Docker: {error}.") from error
         finally:
             connection.close()
-        if response.status >= 400:
-            try:
-                message = json.loads(data).get("message")
-            except ValueError:
-                message = data.decode(errors="replace").strip()
-            raise DockerError(message or f"Docker answered {response.status}.")
+
+    @staticmethod
+    def message(status, data):
+        try:
+            message = json.loads(data).get("message")
+        except (ValueError, AttributeError):
+            message = data.decode(errors="replace").strip()
+        return message or f"Docker answered {status}."
+
+    def request(self, method, path, query=None, body=None, timeout=30, raw=False):
+        if not os.path.exists(self.socket_path):
+            raise DockerError("Docker isn't running on this host.")
+        suffix = path + (f"?{urllib.parse.urlencode(query)}" if query else "")
+        status, _, data = self.send(method, f"/v{self.api()}{suffix}", body, timeout)
+        if status == 400:
+            message = self.message(status, data)
+            if VERSION_REFUSED.search(message):  # Docker changed since the version was agreed: agree again, once.
+                minimum = MINIMUM_API.search(message)
+                self.agreed = None
+                status, _, data = self.send(method, f"/v{self.api(minimum and minimum.group(1))}{suffix}", body, timeout)
+        if status >= 400:
+            raise DockerError(self.message(status, data))
         if raw:
             return data
         return json.loads(data) if data.strip() else None
@@ -291,7 +338,7 @@ class Docker:
             "Env": ["TERM=xterm"], "Cmd": SHELL,
         })
         exec_id = created["Id"]
-        connection = self.upgrade(f"/v{API}/exec/{exec_id}/start", {"Detach": False, "Tty": True})
+        connection = self.upgrade(f"/v{self.api()}/exec/{exec_id}/start", {"Detach": False, "Tty": True})
         try:
             with self.lock:
                 self.shells = (self.shells + [exec_id])[-64:]
@@ -409,21 +456,19 @@ class Docker:
         query = {"fromImage": image, **({"tag": tag} if tag else {})}
         connection = UnixConnection(self.socket_path, 600)
         try:
-            connection.request("POST", f"/v{API}/images/create?{urllib.parse.urlencode(query)}")
+            connection.request("POST", f"/v{self.api()}/images/create?{urllib.parse.urlencode(query)}")
             response = connection.getresponse()
             if response.status >= 400:
-                data = response.read()
-                try:
-                    raise DockerError(json.loads(data).get("message") or f"Docker answered {response.status}.")
-                except ValueError:
-                    raise DockerError(data.decode(errors="replace").strip()) from None
+                raise DockerError(self.message(response.status, response.read()))
             for line in response:
                 try:
                     event = json.loads(line)
                 except ValueError:
                     continue
-                if event.get("error"):
-                    raise DockerError(event["error"])
+                # "error" is deprecated from API 1.48 in favour of errorDetail.
+                failed = (event.get("errorDetail") or {}).get("message") or event.get("error")
+                if failed:
+                    raise DockerError(failed)
                 if event.get("id") and event.get("progressDetail") is not None:
                     detail = event["progressDetail"]
                     layer = job.layers.setdefault(event["id"], {})

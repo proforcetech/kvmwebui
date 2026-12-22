@@ -3,13 +3,16 @@
 import io
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
+from unittest import mock
 
 from kvmedge import hostsetup
 from kvmedge.hostsetup import parse_candidates, parse_listeners, plan
 
 
+ROOT = Path(__file__).resolve().parent.parent
 UBUNTU_2404 = 'PRETTY_NAME="Ubuntu 24.04.3 LTS"\nNAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\nID_LIKE=debian\n'
 
 
@@ -67,19 +70,54 @@ class PlanTests(unittest.TestCase):
         self.assertIn("not the snap", " ".join(plan(facts(snaps=["docker"]))["warnings"]))
         self.assertIn("Podman's isn't supported", " ".join(plan(facts(packages={"podman-docker": "4"}))["warnings"]))
 
-    def test_caddy_isnt_installed_where_another_web_server_has_the_ports(self):
+    def test_caddy_is_installed_stopped_where_another_web_server_has_the_ports(self):
         result = plan(facts(listeners={"80": ["nginx"], "443": ["nginx"]}))
-        self.assertNotIn("caddy", result["optional"])
-        self.assertIn("port 80 is in use by nginx; port 443 is in use by nginx", " ".join(result["warnings"]))
+        self.assertIn("caddy", result["optional"])
+        self.assertEqual(result["stopped"], ["caddy"])
+        self.assertIn("Caddy will be installed but kept stopped, because port 80 is in use by nginx; port 443 is in "
+                      "use by nginx.", " ".join(result["warnings"]))
         self.assertIn("nginx: running on port 80 or 443, left as it is", result["notes"])
+        # Installed and stopped already, the next run says how to start it once the ports are free.
+        installed = facts(commands={"apt-get": True, "systemctl": True, "caddy": True})
+        self.assertIn("Caddy isn't running", " ".join(plan(installed)["warnings"]))
+        busy = facts(commands={"apt-get": True, "systemctl": True, "caddy": True}, listeners={"80": ["nginx"]})
+        self.assertIn("Caddy can't serve websites while port 80 is in use by nginx", " ".join(plan(busy)["warnings"]))
+        self.assertEqual(plan(installed)["optional"].count("caddy"), 0)
+
+    def test_caddy_comes_from_its_own_source_where_the_system_has_none(self):
+        available = {name: True for name in hostsetup.BASE + hostsetup.KVM_X86 + hostsetup.TPM + hostsetup.BACKUP_TOOLS
+                     + ["docker.io", "docker-compose-v2"]}
+        jammy = facts(os=hostsetup.parse_os_release(UBUNTU_2404.replace("24.04", "22.04")))
+        result = plan(jammy, available=available)
+        self.assertEqual((result["sources"], result["optional"][-1]), (["caddy"], "caddy"))
+        self.assertIn("Caddy: from Caddy's own package source, as Ubuntu 22.04.3 LTS has none", result["notes"])
+        self.assertEqual(plan(facts(), available={**available, "caddy": True})["sources"], [])
+        self.assertEqual(plan(jammy, available=available, caddy=False)["sources"], [])
+
+    def test_caddys_key_is_checked_by_its_fingerprint(self):
+        pinned = re.search(r"^CADDY_FINGERPRINT=([0-9A-F]{40})$", (ROOT / "install.sh").read_text(), re.M).group(1)
+        key = (ROOT / "tests" / "caddy-stable-key.asc").read_text()
+        self.assertEqual(hostsetup.fingerprint(key), pinned)
+        out = io.StringIO()
+        self.assertEqual(hostsetup.main(["fingerprint", str(ROOT / "tests" / "caddy-stable-key.asc")], out=out), 0)
+        self.assertEqual(out.getvalue(), pinned + "\n")
+        lines = key.splitlines()
+        body = next(index for index, line in enumerate(lines) if not line.strip()) + 1
+        lines[body] = "A" + lines[body][1:]  # Another key, or a damaged one, gives another answer.
+        try:
+            self.assertNotEqual(hostsetup.fingerprint("\n".join(lines)), pinned)
+        except ValueError:
+            pass
+        for bad in ("", "hello", "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----"):
+            with self.assertRaises(ValueError):
+                hostsetup.fingerprint(bad)
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(hostsetup.main(["fingerprint", "/nonexistent"], out=io.StringIO()), 1)
 
     def test_packages_apt_cant_find_are_reported(self):
         available = {name: True for name in hostsetup.BASE + hostsetup.KVM_X86 + hostsetup.TPM + hostsetup.BACKUP_TOOLS
                      + ["docker.io", "docker-compose-v2"]}
         jammy = facts(os=hostsetup.parse_os_release(UBUNTU_2404.replace("24.04", "22.04")))
-        result = plan(jammy, available=available)
-        self.assertNotIn("caddy", result["optional"])
-        self.assertIn("Caddy isn't in this host's package sources", " ".join(result["warnings"]))
         available.update({"qemu-system-x86": False, "qemu-utils": False, "zstd": False})
         result = plan(jammy, available=available)
         # Said once each, in one line per kind, though qemu-utils is wanted twice.
@@ -119,7 +157,7 @@ class ParsingTests(unittest.TestCase):
         text = ('LISTEN 0 4096 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=10,fd=6),("nginx",pid=11,fd=6))\n'
                 'LISTEN 0 4096 [::]:443 [::]:* users:(("caddy",pid=12,fd=7))\n'
                 'LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*\n')
-        self.assertEqual(parse_listeners(text), {80: ["nginx"], 443: ["caddy"], 8080: ["an unnamed program"]})
+        self.assertEqual(parse_listeners(text), {80: ["nginx"], 443: ["caddy"], 8080: ["another program"]})
 
     def test_candidates(self):
         text = ("caddy:\n  Installed: (none)\n  Candidate: (none)\n  Version table:\n"
@@ -188,7 +226,10 @@ class DetectTests(unittest.TestCase):
             plan_file = Path(root) / "plan"
             code = hostsetup.main(["plan", "--docker", "no", "--out", str(plan_file)], runner=runner, out=out)
             self.assertEqual(code, 0)
-            self.assertEqual(plan_file.read_text().splitlines()[:2], ["required iproute2", "required nftables"])
+            lines = plan_file.read_text().splitlines()
+            # Caddy's own source comes first, since apt here has no Caddy; then the packages, required ones first.
+            self.assertEqual(lines[:3], ["source caddy", "required iproute2", "required nftables"])
+            self.assertEqual(lines[-1], "optional caddy")
             self.assertIn("aren't in this host's package sources: swtpm (a TPM for Windows 11 VMs), swtpm-tools (a TPM "
                           "for Windows 11 VMs), zstd (backups)", out.getvalue())
             runner.which = lambda name: False  # No apt-get, no systemctl.
