@@ -267,7 +267,7 @@ Built into KVM Edge rather than integrating Portainer or Dockge, or forking one:
 
 ### 9a: Containers and images (done)
 
-- `kvmedge/docker.py`: an HTTP client over the unix socket (API 1.41, Docker 20.10 and newer), with containers named only by hex ID and images by ID or a checked reference. Commands: state, stats (CPU and memory, measured in parallel and read on their own slower timer), container start, stop, restart, pause, resume, kill, and remove (refused while running), logs (the last 1 to 2,000 lines, unframed for containers without a terminal), pull (in the background, with layer progress), image remove, and pruning unnamed images or stopped containers.
+- `kvmedge/docker.py`: an HTTP client over the unix socket (Docker 20.10 and newer: the API version is agreed with Docker from its ping, from 1.41 up to 1.57, the newest checked against Docker's API changelog, and agreed again when Docker refuses it, as Docker 29 does for anything before 1.44), with containers named only by hex ID and images by ID or a checked reference. Commands: state, stats (CPU and memory, measured in parallel and read on their own slower timer), container start, stop, restart, pause, resume, kill, and remove (refused while running), logs (the last 1 to 2,000 lines, unframed for containers without a terminal), pull (in the background, with layer progress), image remove, and pruning unnamed images or stopped containers.
 - A Containers page: containers grouped by Compose project, with state, published ports, and use; a warning naming containers that publish ports on every address, since Docker's rules bypass the host firewall; images with their size and the containers using them; logs in a dialog.
 - Without Docker, the page says how to install it.
 

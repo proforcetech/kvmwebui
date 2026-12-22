@@ -49,16 +49,31 @@ class Engine(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def route(self):
+        """(path, query) past the API version, or (None, None) when the version was refused, as Docker 29 does."""
         url = urlsplit(self.path)
-        assert url.path.startswith(f"/v{docker.API}/"), url.path
-        return url.path[len(f"/v{docker.API}"):], parse_qs(url.query)
+        version, _, path = url.path[2:].partition("/")
+        assert url.path.startswith("/v") and docker.api_key(version), url.path
+        self.state["versions"].append(version)
+        if docker.api_key(version) < docker.api_key(self.state["minimum"]):
+            self.reply(400, {"message": f"client version {version} is too old. Minimum supported API version is "
+                                        f"{self.state['minimum']}, please upgrade your client to a newer version"})
+            return None, None
+        return "/" + path, parse_qs(url.query)
 
     def find(self, path):
         parts = path.split("/")
         return self.state["containers"].get(parts[2]) if len(parts) > 2 else None
 
     def do_GET(self):
+        if self.path == "/_ping":
+            self.send_response(200)
+            self.send_header("API-Version", self.state["api"])
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            return self.wfile.write(b"OK")
         path, query = self.route()
+        if path is None:
+            return None
         containers = self.state["containers"]
         if path == "/version":
             return self.reply(200, {"Version": "28.1.1", "ApiVersion": "1.49"})
@@ -91,6 +106,8 @@ class Engine(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path, query = self.route()
+        if path is None:
+            return None
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if path.startswith("/exec/"):
             return self.exec(path, query, body)
@@ -152,6 +169,8 @@ class Engine(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path, _ = self.route()
+        if path is None:
+            return None
         if path.startswith("/images/"):
             image = path.split("/", 2)[2]
             if image == NGINX:
@@ -188,7 +207,7 @@ class EngineCase(unittest.TestCase):
             },
             "images": [{"Id": NGINX, "RepoTags": ["nginx:1.27"], "Size": 190 * 2 ** 20, "Created": 1},
                        {"Id": OLD, "RepoTags": ["<none>:<none>"], "Size": 400 * 2 ** 20, "Created": 1}],
-            "actions": [], "pulled": [], "execs": {},
+            "actions": [], "pulled": [], "execs": {}, "api": "1.49", "minimum": "1.24", "versions": [],
         }
         self.server = Server(str(self.path), Engine)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -210,6 +229,39 @@ class DockerTests(EngineCase):
         images = {image["id"]: image for image in state["images"]}
         self.assertEqual(images[NGINX]["usedBy"], ["web"])
         self.assertEqual(images[OLD]["tags"], [])
+
+    def test_the_api_version_is_agreed_with_docker(self):
+        # Docker's own version, once per Docker.
+        self.assertTrue(self.docker.state()["available"])
+        self.assertEqual(set(Engine.state["versions"]), {"1.49"})
+        # Never newer than checked here; never older than KVM Edge speaks.
+        for offered, spoken in (("1.99", docker.NEWEST_API), ("1.41", "1.41"), (None, "1.41")):
+            with self.subTest(offered=offered):
+                Engine.state["api"] = offered or ""
+                self.assertEqual(Docker(str(self.path), log=lambda _: None).api(), spoken)
+        Engine.state["api"] = "1.40"
+        with self.assertRaisesRegex(DockerError, "speaks API 1.40, older than 1.41"):
+            Docker(str(self.path), log=lambda _: None).api()
+
+    def test_a_version_docker_refuses_is_agreed_again(self):
+        # Docker 29 refuses API versions before 1.44; and Docker can be updated under the agent.
+        self.docker.agreed = "1.41"
+        Engine.state.update(api="1.52", minimum="1.44")
+        state = self.docker.state()
+        self.assertTrue(state["available"], state.get("reason"))
+        self.assertEqual((self.docker.agreed, Engine.state["versions"][:2]), ("1.52", ["1.41", "1.52"]))
+        # A Docker whose minimum is newer than checked here is still spoken to, at its minimum.
+        Engine.state.update(api="1.70", minimum="1.60", versions=[])
+        self.docker.agreed = "1.41"
+        self.assertTrue(self.docker.state()["available"])
+        self.assertEqual(self.docker.agreed, "1.60")
+        # Pulls and shells use the agreed version too.
+        self.docker.pull("nginx:1.27")
+        for _ in range(100):
+            if self.docker.jobs[-1].state != "running":
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.docker.jobs[-1].state, "done", self.docker.jobs[-1].error)
 
     def test_without_docker_the_state_says_so(self):
         state = Docker(str(self.path) + ".missing").state()
