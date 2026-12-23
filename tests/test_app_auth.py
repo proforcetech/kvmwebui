@@ -107,6 +107,25 @@ class AuthAppTests(unittest.TestCase):
         self.assertEqual(body["errors"][0]["section"], "access")
         self.assertEqual(self.call("GET", "/", host=REMOTE)[0], 403)  # Not configured, so unknown.
 
+    def test_an_ssh_tunnel_on_another_local_port_works(self):
+        # ssh -L 9090:127.0.0.1:8080: the browser asks for 127.0.0.1:9090, whatever port the UI listens on.
+        for host in ("127.0.0.1:9090", "localhost:9090", "[::1]:8443", "127.0.0.1", "LOCALHOST:9090"):
+            with self.subTest(host=host):
+                status, saved = self.call("GET", "/api/config", host=host)
+                self.assertEqual(status, 200)
+                self.assertEqual(self.call("PUT", "/api/config", {"revision": saved["revision"], "config": saved["config"]},
+                                           host=host)[0], 200)
+        # Only loopback names: anything else is DNS rebinding, or another site.
+        for host in ("127.0.0.2:8080", "127.0.0.1.evil.example:8080", "localhost.evil.example", "127.0.0.1:8080:1",
+                     "127.0.0.1:port"):
+            with self.subTest(host=host):
+                self.assertEqual(self.call("GET", "/api/config", host=host)[0], 403)
+        # A page on another local port can't make changes here: its Origin isn't the Host it asked.
+        saved = self.call("GET", "/api/config")[1]
+        status, _ = self.call("PUT", "/api/config", {"revision": saved["revision"], "config": saved["config"]},
+                              host="127.0.0.1:9090", origin="http://127.0.0.1:9999")
+        self.assertEqual(status, 403)
+
     def test_remote_access_waits_for_an_account(self):
         self.create_account()
         self.assertEqual(self.save(self.remote_config())[0], 200)

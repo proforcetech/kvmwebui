@@ -107,10 +107,14 @@ Add `--force` to go ahead anyway. Consoles and shells disconnect either way. `st
 The UI listens on `127.0.0.1` only, and never on a network interface. **Reach it from your workstation through an SSH tunnel.** The tunnel reuses your existing SSH login and keys, encrypts the session, and keeps the management UI off the network entirely:
 
 ```sh
-ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 admin@debian-host
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 admin@debian-host
 ```
 
-Then open `http://127.0.0.1:8080` on your workstation. Keep the tunnel as your normal way in. [Remote access](#sign-in-and-remote-access) lets you skip SSH, but it adds an exposed service to secure and maintain, so prefer the tunnel when it's enough.
+Then open `http://127.0.0.1:8080` on your workstation.
+
+The first port is your workstation's, and can be any free one: `-L 127.0.0.1:9090:127.0.0.1:8080` opens on `http://127.0.0.1:9090`. Without `ExitOnForwardFailure`, ssh only warns when that port is taken and stays connected, and your browser reaches whatever already holds the port. That might be another KVM Edge, such as one running on your workstation.
+
+Browsers share sign-in cookies across all ports of `127.0.0.1`. So if you use two KVM Edges this way, signing in to one signs you out of the other. Keep the tunnel as your normal way in. [Remote access](#sign-in-and-remote-access) lets you skip SSH, but it adds an exposed service to secure and maintain, so prefer the tunnel when it's enough.
 
 ### Without installing
 
