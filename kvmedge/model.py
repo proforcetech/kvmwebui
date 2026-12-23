@@ -71,8 +71,11 @@ def default_network(name="kvm-edge", **values):
 # Remote access to KVM Edge itself, served by Caddy: off, a public hostname with a
 # certificate from Let's Encrypt, or a LAN address with Caddy's own certificate.
 # allowFrom limits it to some IPv4 addresses and subnets; empty allows any.
+# cloudflareProxy: the hostname goes through Cloudflare's proxy, so it gets a
+# Cloudflare origin certificate, and visitors' addresses come from Cloudflare.
 ACCESS_MODES = ("off", "hostname", "address")
-ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443, "allowFrom": []}
+ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443, "allowFrom": [],
+                   "cloudflareProxy": False}
 MAX_ALLOW_FROM = 32
 # The host's own firewall: off until turned on, then only what rules allow gets in.
 # VMs listed in restrictOutbound may only open the outgoing connections their rules allow.
@@ -104,7 +107,7 @@ RECORD_FIELDS = {
     # ip6 is reserved by hostname: libvirt's DHCPv6 can't match a VM by its MAC address.
     "guests": ("id", "networkId", "name", "mac", "ip", "ip6"),
     "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort", "from"),
-    "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth"),
+    "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth", "cloudflareProxy"),
     "dnsRecords": ("id", "networkId", "type", "name", "value"),
     "hostRules": ("id", "name", "protocol", "ports", "from"),
     # Incoming (from outside, to a VM on a routed network) or outgoing (from a VM).
@@ -116,7 +119,7 @@ RECORD_FIELDS = {
 # with the address of a VM or A record, so it follows that address as it changes.
 RECORD_TYPES = ("A", "alias", "TXT")
 # Per-website options, added after routes first existed.
-ROUTE_DEFAULTS = {"upstreamHttps": False, "redirectWww": False, "basicAuth": None}
+ROUTE_DEFAULTS = {"upstreamHttps": False, "redirectWww": False, "basicAuth": None, "cloudflareProxy": False}
 MAX_RECORDS = 512
 
 PRIVATE_SUBNETS = tuple(map(ipaddress.IPv4Network, (
@@ -255,6 +258,7 @@ def upgrade(config):
     config.setdefault("access", {**ACCESS_DEFAULTS, "allowFrom": []})
     if isinstance(config["access"], dict):
         config["access"].setdefault("allowFrom", [])
+        config["access"].setdefault("cloudflareProxy", False)
     config.setdefault("dnsRecords", [])
     config.setdefault("firewall", {"hostInput": False})
     if isinstance(config["firewall"], dict):
@@ -485,7 +489,7 @@ def validate(data):
                          *where("targetPort"))
         if domain:
             claim("domain", domain, where("domain"))
-        for name in ("upstreamHttps", "redirectWww"):
+        for name in ("upstreamHttps", "redirectWww", "cloudflareProxy"):
             if type(route[name]) is not bool:
                 problems.add("Choose on or off.", *where(name))
         if route["redirectWww"] is True and domain:
@@ -816,6 +820,8 @@ def validate_access(access, data, problems):
         elif port_value and any(rule["protocol"] == "tcp" and rule["externalPort"] == port_value
                                 for rule in data["forwards"]):
             problems.add(f"A port forward already uses TCP {port_value}. Choose another port.", *at("port"))
+    if type(access["cloudflareProxy"]) is not bool:
+        problems.add("Choose on or off.", *at("cloudflareProxy"))
     validate_allow_from(access["allowFrom"], problems.add, at("allowFrom"))
 
 
@@ -1078,6 +1084,8 @@ def describe(section, entry, config):
         options.append(f"redirect from {www_alias(entry['domain'])}")
     if entry.get("basicAuth"):
         options.append(f"password for {entry['basicAuth']['username']}")
+    if entry.get("cloudflareProxy"):
+        options.append("behind Cloudflare's proxy")
     return f"{text} ({', '.join(options)})" if options else text
 
 
@@ -1124,6 +1132,11 @@ def changes(before, after):
     was, now = access_url(before.get("access", {})), access_url(after.get("access", {}))
     if was != now:
         summary.append({"kind": "changed", "text": f"Remote access: {was or 'off'} → {now or 'off'}"})
+    was_proxied = before.get("access", {}).get("mode") == "hostname" and before["access"].get("cloudflareProxy", False)
+    now_proxied = after["access"].get("mode") == "hostname" and after["access"].get("cloudflareProxy", False)
+    if was and now and was_proxied != now_proxied:
+        summary.append({"kind": "changed", "text": "Remote access behind Cloudflare's proxy: "
+                                                   f"{'on' if was_proxied else 'off'} → {'on' if now_proxied else 'off'}"})
     old_allow, new_allow = before.get("access", {}).get("allowFrom", []), after["access"].get("allowFrom", [])
     if now and list(old_allow) != list(new_allow):
         summary.append({"kind": "changed", "text": "Remote access allowed from: "

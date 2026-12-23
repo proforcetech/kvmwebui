@@ -44,9 +44,9 @@ class AuthAppTests(unittest.TestCase):
         self.server.server_close()
         self.handle.cleanup()
 
-    def call(self, method, path, body=None, host=None, origin=None, cookie=True, forwarded=None):
+    def call(self, method, path, body=None, host=None, origin=None, cookie=True, forwarded=None, headers=None):
         host = host or f"127.0.0.1:{self.port}"
-        headers = {"Host": host}
+        headers = {"Host": host, **(headers or {})}
         if cookie and self.cookie:
             headers["Cookie"] = self.cookie
         if forwarded:
@@ -75,7 +75,8 @@ class AuthAppTests(unittest.TestCase):
 
     def remote_config(self):
         config = example_config()
-        config["access"] = {"mode": "hostname", "hostname": REMOTE, "address": "", "port": 8443, "allowFrom": []}
+        config["access"] = {"mode": "hostname", "hostname": REMOTE, "address": "", "port": 8443, "allowFrom": [],
+                            "cloudflareProxy": False}
         return config
 
     def code(self):
@@ -207,6 +208,46 @@ class AuthAppTests(unittest.TestCase):
         status, body = self.call("POST", "/api/account/delete", {"password": PASSWORD}, host=REMOTE)
         self.assertEqual(status, 422)
         self.assertIn("Turn off remote access first", body["error"])
+
+    def test_behind_cloudflares_proxy_the_visitors_own_address_counts(self):
+        self.create_account()
+        config = self.remote_config()
+        config["access"].update(cloudflareProxy=True, allowFrom=["198.51.100.0/24"])
+        self.assertEqual(self.save(config)[0], 200)
+        self.sign_in(host=REMOTE)
+        cloudflare = "173.245.48.5"  # Where Caddy says the connection came from: Cloudflare's proxy.
+
+        def session(forwarded, visitor):
+            return self.call("GET", "/api/session", host=REMOTE, forwarded=forwarded,
+                             headers={"CF-Connecting-IP": visitor} if visitor else None)
+
+        status, body = session(cloudflare, "198.51.100.7")
+        self.assertEqual((status, body["clientAddress"]), (200, "198.51.100.7"))
+        # A visitor through Cloudflare who isn't on the list is turned away here, as Caddy can't tell.
+        status, body = session(cloudflare, "203.0.113.9")
+        self.assertEqual((status, body), (403, {"error": "Remote access isn't allowed from your address."}))
+        self.assertEqual(session(cloudflare, "2001:db8::7")[0], 403)
+        # The header only counts from Cloudflare: anyone else's copy is ignored (Caddy checks them itself).
+        status, body = session("203.0.113.9", "198.51.100.7")
+        self.assertEqual(body["clientAddress"], "203.0.113.9")
+        self.assertEqual(session(cloudflare, "not an address")[1]["clientAddress"], cloudflare)
+        self.assertEqual(session(cloudflare, None)[1]["clientAddress"], cloudflare)
+
+    def test_sign_in_attempts_through_cloudflare_are_counted_per_visitor(self):
+        self.create_account()
+        config = self.remote_config()
+        config["access"]["cloudflareProxy"] = True
+        self.save(config)
+        for _ in range(12):
+            self.call("POST", "/api/session", {"username": "admin", "password": "wrong password"}, host=REMOTE,
+                      forwarded="173.245.48.5", headers={"CF-Connecting-IP": "203.0.113.9"})
+        status, _ = self.call("POST", "/api/session", {"username": "admin", "password": PASSWORD}, host=REMOTE,
+                              forwarded="173.245.48.5", headers={"CF-Connecting-IP": "203.0.113.9"})
+        self.assertEqual(status, 429)
+        # Another visitor through the same Cloudflare address isn't held up by them.
+        status, body = self.call("POST", "/api/session", {"username": "admin", "password": PASSWORD}, host=REMOTE,
+                                 forwarded="173.245.48.5", headers={"CF-Connecting-IP": "198.51.100.7"})
+        self.assertEqual((status, body), (200, {"stage": "second-factor"}))
 
     def test_an_address_list_that_shuts_you_out_is_refused(self):
         self.create_account()

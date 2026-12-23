@@ -14,6 +14,7 @@ from xml.etree import ElementTree as ET
 from .host import dns_host_element, dns_txt_element, host_element, parse_network
 from .model import TYPE_LABELS, network_uuid
 from .firewall import HOST_TABLE, host_on, host_table
+from .origincerts import CERT_DIR, needs as origin_needs, read_info, wanted
 from .renderers import DEFAULT_UI_PORT, FIREWALL, PROXY, firewalled, render
 
 
@@ -64,6 +65,9 @@ class Desired:
     wan: str = ""
     # Matches for KVM Edge's accept rules in Docker's DOCKER-USER chain, if Docker is there.
     docker_rules: list = field(default_factory=list)
+    # [name, [hostnames]] for each site behind Cloudflare's proxy, whose Caddy block needs
+    # that name's origin certificate installed. For checking only; a snapshot leaves it empty.
+    origin: list = field(default_factory=list)
 
     @property
     def sites(self):
@@ -92,6 +96,7 @@ class Desired:
             ipv6=any(network["subnet6"] for network in firewalled(config)),
             wan=ingress["wanInterface"],
             docker_rules=docker_rules(config),
+            origin=[[name, domains] for name, domains in wanted(config)],
         )
 
     def to_dict(self):
@@ -190,10 +195,11 @@ def firewall_summary(desired):
 
 
 class Applier:
-    def __init__(self, host, nft_path=NFT_PATH, caddy_path=CADDY_PATH):
+    def __init__(self, host, nft_path=NFT_PATH, caddy_path=CADDY_PATH, origin_dir=CERT_DIR):
         self.host = host
         self.nft_path = nft_path
         self.caddy_path = caddy_path
+        self.origin_dir = origin_dir
 
     # ---------- reading the host
 
@@ -509,6 +515,10 @@ class Applier:
                                 f"\"import {self.caddy_path.rsplit('/', 1)[0]}/*.caddy\" to the Caddyfile, "
                                 "or rerun install.sh.")
                 return
+        for name, domains in desired.origin:
+            if origin_needs(read_info(name, self.origin_dir), domains) in ("missing", "names"):
+                blockers.append(f"There's no Cloudflare origin certificate for {', '.join(domains)} yet, which "
+                                "Caddy needs for a website behind Cloudflare's proxy.")
         remote = " and remote access to KVM Edge" if desired.remote_access else ""
         if desired.proxy is None:
             summary = "Remove KVM Edge websites from Caddy"

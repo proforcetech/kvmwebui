@@ -11,6 +11,7 @@ presents for the hostname.
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import hashlib
 import re
 import shutil
 import socket
@@ -123,6 +124,39 @@ def probe_certificate(address, domain, port=443, timeout=TLS_TIMEOUT, clock=time
     return result("ok", message, label="HTTPS ready", **extra)
 
 
+def probe_origin(address, domain, info, port=443, timeout=TLS_TIMEOUT, clock=time.time):
+    """A website behind Cloudflare's proxy: whether Caddy serves the origin certificate KVM Edge
+    installed for it. Browsers don't trust these, and don't need to: they see Cloudflare's."""
+    if info is None:
+        return result("warning", "No Cloudflare origin certificate yet. KVM Edge gets one when you open the "
+                                 "Deployments page.", label="No certificate yet")
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE  # Compared with the installed one instead.
+    try:
+        with socket.create_connection((address, port), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=domain) as tls:
+                served = tls.getpeercert(binary_form=True)
+    except ConnectionRefusedError:
+        return result("bad", "Nothing listens on port 443. Check that Caddy is running.", label="HTTPS down")
+    except (ssl.SSLError, OSError):
+        return result("warning", f"Couldn't connect to port 443 on {address}.", label="HTTPS unchecked")
+    extra = {"expires": info.get("expires"), "issuer": "Cloudflare Origin CA"}
+    if not served or hashlib.sha256(served).hexdigest() != info.get("fingerprint"):
+        return result("warning", "Caddy isn't serving the Cloudflare origin certificate yet. Apply the configuration "
+                                 "on the Deployments page.", label="Not applied", **extra)
+    remaining = info.get("notAfter", 0) - clock()
+    if remaining <= 0:
+        return result("bad", f"The origin certificate expired on {info.get('expires')}.", label="Certificate expired",
+                      **extra)
+    message = (f"A Cloudflare origin certificate, valid until {info.get('expires')}. Cloudflare checks it; visitors "
+               "see Cloudflare's own certificate.")
+    if remaining < 30 * 86400:
+        return result("warning", message + " KVM Edge gets a new one when you next open the Deployments page.",
+                      label="Renewal due", **extra)
+    return result("ok", message, label="HTTPS ready", **extra)
+
+
 def add_certificate_reasons(status, config, reasons):
     """Replace "no certificate yet" and the like with why Caddy couldn't get one,
     from reasons(): {hostname: {"message", ...}} read from Caddy's log."""
@@ -138,9 +172,10 @@ def add_certificate_reasons(status, config, reasons):
 
 
 def certificate_names(status, config):
-    """Hostnames of websites whose certificate isn't in order."""
+    """Hostnames of websites whose certificate from Let's Encrypt isn't in order."""
     return [route["domain"] for route in config["routes"]
-            if status["routes"].get(route["id"], {}).get("certificate", {}).get("status", "ok") != "ok"]
+            if not route.get("cloudflareProxy")
+            and status["routes"].get(route["id"], {}).get("certificate", {}).get("status", "ok") != "ok"]
 
 
 def read_neighbors():
@@ -205,8 +240,11 @@ def forward_result(rule, outcome):
 
 
 def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_certificate,
-          neighbors=read_neighbors, caddy=caddy_state, caddy_admin=caddy_admin_open, clock=time.time):
-    """Check every VM, port forward, and website in a configuration."""
+          neighbors=read_neighbors, caddy=caddy_state, caddy_admin=caddy_admin_open, clock=time.time,
+          origin=None, origin_certificate=probe_origin):
+    """Check every VM, port forward, and website in a configuration. origin maps each
+    hostname with a Cloudflare origin certificate to its installed certificate's information."""
+    origin = origin or {}
     networks = {network["id"]: network for network in config["networks"]}
     guests = {guest["id"]: guest for guest in config["guests"]}
     libvirt = facts.get("libvirt") or {}
@@ -245,7 +283,11 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
             upstreams[route["id"]] = (result("neutral", "The VM is shut off.", label="VM off") if guest and stopped(guest)
                                       else pool.submit(http, guest["ip"] if guest else HOST_ADDRESS, route["targetPort"],
                                                        route["domain"], route.get("upstreamHttps", False)))
-            certificates[route["id"]] = pool.submit(certificate, caddy_address, route["domain"])
+            if route.get("cloudflareProxy"):
+                certificates[route["id"]] = pool.submit(origin_certificate, caddy_address, route["domain"],
+                                                        origin.get(route["domain"]))
+            else:
+                certificates[route["id"]] = pool.submit(certificate, caddy_address, route["domain"])
         uses_caddy = bool(config["routes"]) or config["access"]["mode"] != "off"
         caddy_future = pool.submit(caddy) if config["routes"] else None
         admin_future = pool.submit(caddy_admin) if uses_caddy else None

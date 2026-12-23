@@ -2196,6 +2196,7 @@ function accessDraft(form) {
     address: value(form, "address"),
     port: number(form, "port"),
     allowFrom: value(form, "allowFrom").split(/[\s,]+/).filter(Boolean),
+    cloudflareProxy: checked(form, "cloudflareProxy"),
   };
   return { config: { ...store.saved.config, access }, section: "access", ids: [], box: form.querySelector(".form-error") };
 }
@@ -2738,7 +2739,7 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
   if (service === "web") {
     const routeId = editId || newId();
     const auth = entry?.basicAuth;
-    const options = Boolean(entry?.upstreamHttps || entry?.redirectWww || auth);
+    const options = Boolean(entry?.upstreamHttps || entry?.redirectWww || auth || entry?.cloudflareProxy);
     openDialog({
       title: entry ? `Edit ${entry.domain}` : "Add a website",
       back,
@@ -2748,7 +2749,7 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
         ${field({ scope: "svc", name: "targetPort", label: "Web server port", type: "number", value: entry?.targetPort ?? port ?? 80,
           hint: "The port the web server listens on, on the VM or on 127.0.0.1. Caddy adds HTTPS in front of it." })}
         <details class="wide website-options"${options ? " open" : ""}>
-          <summary>Options <small>HTTPS to the web server, www redirect, password</small><span>Show</span></summary>
+          <summary>Options <small>HTTPS to the web server, www redirect, password, Cloudflare's proxy</small><span>Show</span></summary>
           <div class="form-grid">
             ${checkField({ scope: "svc", name: "upstreamHttps", label: "The web server serves HTTPS", checked: entry?.upstreamHttps,
               hint: "For web servers that only offer HTTPS, such as Proxmox or Cockpit. Caddy accepts their own certificate, even a self-signed one." })}
@@ -2762,6 +2763,8 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
                 optional: Boolean(auth), autocomplete: "new-password",
                 hint: auth ? "Leave empty to keep the current password." : "At least 8 characters. Only a hash is saved." })}
             </div>
+            ${checkField({ scope: "svc", name: "cloudflareProxy", label: "Behind Cloudflare's proxy", checked: entry?.cloudflareProxy,
+              hint: "Let's Encrypt often can't reach Caddy through Cloudflare's proxy, so KVM Edge gets a Cloudflare origin certificate instead, and turns the proxy on for the hostname's DNS record. Needs Cloudflare connected, with a token that can edit SSL and Certificates. Set the zone's SSL/TLS mode to Full (strict)." })}
           </div>
         </details>
         <div class="callout wide">After saving, create a DNS <code>A</code> record pointing the hostname to
@@ -2778,7 +2781,7 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
           id: routeId, guestId: value(dialogFields, "guestId"),
           domain: normalizeDomain(value(dialogFields, "domain")), targetPort: number(dialogFields, "targetPort"),
           upstreamHttps: checked(dialogFields, "upstreamHttps"), redirectWww: checked(dialogFields, "redirectWww"),
-          basicAuth,
+          basicAuth, cloudflareProxy: checked(dialogFields, "cloudflareProxy"),
         };
         return { config: withEntries("routes", [route], [routeId]), section: "routes", ids: [routeId], box: dialogError, route };
       },
@@ -2922,6 +2925,7 @@ function connectDnsDialog() {
       <ol class="linked">
         <li>In Cloudflare, open <strong>My Profile → API Tokens</strong> and choose <strong>Create Token</strong>.</li>
         <li>Use the <strong>Edit zone DNS</strong> template. Under Zone Resources, pick the domains your websites use.</li>
+        <li>For websites behind Cloudflare's proxy, also add <strong>Zone → SSL and Certificates → Edit</strong>, so KVM Edge can get their origin certificates, and <strong>Zone → Zone Settings → Read</strong>, so it can check the zone's SSL/TLS mode.</li>
         <li>Create the token and paste it below. Cloudflare shows it only once.</li>
       </ol></div>
       ${field({ scope: "cloudflare", name: "token", label: "API token", type: "password", wide: true,

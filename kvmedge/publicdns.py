@@ -19,6 +19,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+from .origincerts import needs, wanted
+
 API = "https://api.cloudflare.com/client/v4"
 # Records KVM Edge creates carry this comment. Only those are ever removed when a
 # website goes away; records that already existed are only repointed.
@@ -26,6 +28,8 @@ COMMENT = "Managed by KVM Edge"
 TOKEN = r"[A-Za-z0-9_-]{20,200}"
 TIMEOUT = 15
 CACHE_SECONDS = 30
+# After Cloudflare refuses an origin certificate, wait this long before asking again.
+ORIGIN_RETRY_SECONDS = 300
 MAX_PAGES = 20
 
 
@@ -56,7 +60,7 @@ class Cloudflare:
         self.token = token
         self.opener = opener
 
-    def call(self, method, path, query=None, body=None):
+    def call(self, method, path, query=None, body=None, permission="DNS → Edit for your zones"):
         url = API + path + (f"?{urlencode(query)}" if query else "")
         request = Request(url, method=method, data=None if body is None else json.dumps(body).encode(), headers={
             "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
@@ -72,7 +76,7 @@ class Cloudflare:
                 detail = ""
             if error.code in (401, 403):
                 raise ProviderError("Cloudflare didn't accept the token, or it isn't allowed to do this. "
-                                    "Check that it can edit DNS for your zones." + (f" ({detail})" if detail else ""),
+                                    f"Check that it has Zone → {permission}." + (f" ({detail})" if detail else ""),
                                     "token") from error
             raise ProviderError(f"Cloudflare refused the request: {detail or f'HTTP {error.code}'}.") from error
         except (URLError, TimeoutError, OSError, ValueError) as error:
@@ -105,12 +109,31 @@ class Cloudflare:
         found = self.pages(f"/zones/{quote(zone)}/dns_records", {"comment.exact": COMMENT}, 100)
         return [record for record in found if record.get("comment") == COMMENT]
 
-    def create(self, zone, name, content):
+    def create(self, zone, name, content, proxied=False):
         self.call("POST", f"/zones/{quote(zone)}/dns_records", body={
-            "type": "A", "name": name, "content": content, "ttl": 1, "proxied": False, "comment": COMMENT})
+            "type": "A", "name": name, "content": content, "ttl": 1, "proxied": proxied, "comment": COMMENT})
 
-    def update(self, zone, record, content):
-        self.call("PATCH", f"/zones/{quote(zone)}/dns_records/{quote(record)}", body={"content": content})
+    def update(self, zone, record, content=None, proxied=None):
+        body = {**({"content": content} if content else {}), **({"proxied": True} if proxied else {})}
+        self.call("PATCH", f"/zones/{quote(zone)}/dns_records/{quote(record)}", body=body)
+
+    def origin_certificate(self, csr, hostnames):
+        """A Cloudflare Origin CA certificate for the request, valid for 15 years: its PEM text."""
+        payload = self.call("POST", "/certificates", body={
+            "csr": csr, "hostnames": hostnames, "request_type": "origin-ecc", "requested_validity": 5475,
+        }, permission="SSL and Certificates → Edit, so KVM Edge can get origin certificates")
+        certificate = (payload.get("result") or {}).get("certificate")
+        if not isinstance(certificate, str):
+            raise ProviderError("Cloudflare didn't send a certificate back.")
+        return certificate
+
+    def ssl_mode(self, zone):
+        """The zone's SSL/TLS encryption mode (off, flexible, full or strict), or None if it can't be read."""
+        try:
+            value = (self.call("GET", f"/zones/{quote(zone)}/settings/ssl").get("result") or {}).get("value")
+        except ProviderError:
+            return None
+        return value if isinstance(value, str) else None
 
     def delete(self, zone, record):
         self.call("DELETE", f"/zones/{quote(zone)}/dns_records/{quote(record)}")
@@ -122,19 +145,41 @@ def zone_for(name, zones):
     return max(matches, key=lambda zone: len(zone["name"]), default=None)
 
 
-def change(action, zone, name, text, record_type="A", content="", record="", was=""):
+def change(action, zone, name, text, record_type="A", content="", record="", was="", proxied=False):
     """One change at Cloudflare. was is what an updated record held before."""
-    key = f"{action}:{record_type}:{name}:{content}:{record}"
+    key = f"{action}:{record_type}:{name}:{content}:{record}" + (":proxied" if proxied else "")
     return {"key": key, "action": action, "zone": zone, "name": name, "type": record_type,
-            "content": content, "record": record, "text": text, "was": was}
+            "content": content, "record": record, "text": text, "was": was, "proxied": proxied}
 
 
-def plan(names, expected, zones, existing, managed):
+SSL_MODES = {"off": "Off", "flexible": "Flexible", "full": "Full", "strict": "Full (strict)"}
+
+
+def proxy_message(expected, mode, zone):
+    """(status, message) for a name behind Cloudflare's proxy, given its zone's SSL/TLS mode."""
+    message = f"Points to {expected} through Cloudflare's proxy, with a Cloudflare origin certificate here."
+    where = f"Set it to Full (strict) in Cloudflare's dashboard, under {zone} → SSL/TLS."
+    if mode in ("off", "flexible"):
+        return "proxyWarning", (f"Cloudflare's SSL/TLS mode for {zone} is {SSL_MODES[mode]}, so it doesn't reach this "
+                                f"host over HTTPS and visitors may be sent in circles. {where}")
+    if mode == "full":
+        return "proxyWarning", (message + f" Cloudflare's SSL/TLS mode for {zone} is Full, which doesn't check the "
+                                f"certificate. {where}")
+    if mode is None:
+        return "proxied", message + f" Check that {zone}'s SSL/TLS mode is Full (strict)."
+    return "proxied", message
+
+
+def plan(names, expected, zones, existing, managed, proxied=(), modes=None):
     """What should change at Cloudflare so every name points at `expected`.
 
     existing maps each name that has a zone to the records at it; managed lists
-    the records KVM Edge created, each with its "zone". Returns one item per name,
-    for display, and the changes, in the order they must run."""
+    the records KVM Edge created, each with its "zone". Names in proxied go
+    through Cloudflare's proxy: their records are created proxied, or have the
+    proxy turned on. Names not in it are left as they are. modes maps zone IDs
+    to their SSL/TLS mode, where known. Returns one item per name, for display,
+    and the changes, in the order they must run."""
+    proxied, modes = set(proxied), modes or {}
     items, changes = [], []
     for name in names:
         zone = zone_for(name, zones)
@@ -153,23 +198,34 @@ def plan(names, expected, zones, existing, managed):
                                   record.get("content", ""), record["id"]))
         right = [record for record in a if record.get("content") == expected]
         wrong = [record for record in a if record.get("content") != expected]
+        proxy = name in proxied
+        through = " through Cloudflare's proxy" if proxy else ""
         if not a:
-            changes.append(change("create", zone["id"], name, f"Create {name} → {expected}", content=expected))
+            changes.append(change("create", zone["id"], name, f"Create {name} → {expected}{through}", content=expected,
+                                  proxied=proxy))
         elif not right:
             first, wrong = wrong[0], wrong[1:]
+            turn_on = proxy and not first.get("proxied")
             changes.append(change("update", zone["id"], name, f"Point {name} at {expected} "
-                                  f"(now {first.get('content')})", content=expected, record=first["id"],
-                                  was=first.get("content", "")))
+                                  f"(now {first.get('content')})" + (", through Cloudflare's proxy" if turn_on else ""),
+                                  content=expected, record=first["id"], was=first.get("content", ""), proxied=turn_on))
+        elif proxy and not any(record.get("proxied") for record in right):
+            changes.append(change("update", zone["id"], name, f"Turn on Cloudflare's proxy for {name}",
+                                  record=right[0]["id"], was=expected, proxied=True))
         for record in wrong:
             changes.append(change("delete", zone["id"], name, f"Remove the extra A record {name} → "
                                   f"{record.get('content')}", content=record.get("content", ""), record=record["id"]))
         if len(changes) > before:
             items.append({"name": name, "status": "change", "message": "; ".join(
                 item["text"] for item in changes[before:]) + "."})
+        elif proxy:
+            status, message = proxy_message(expected, modes.get(zone["id"]), zone["name"])
+            items.append({"name": name, "status": status, "message": message})
         elif any(record.get("proxied") for record in right):
-            items.append({"name": name, "status": "proxied",
-                          "message": f"Points to {expected} through Cloudflare's proxy, so lookups show "
-                                     "Cloudflare's addresses instead."})
+            items.append({"name": name, "status": "proxyWarning",
+                          "message": f"Points to {expected} through Cloudflare's proxy, which often keeps Let's Encrypt "
+                                     "from giving Caddy a certificate. Mark it as behind Cloudflare's proxy in KVM Edge, "
+                                     "so it gets a Cloudflare origin certificate instead."})
         else:
             items.append({"name": name, "status": "ok", "message": f"Points to {expected}."})
     wanted = set(names)
@@ -232,7 +288,8 @@ class PublicDns:
         zones = self.client(token).zones()
         if not zones:
             raise ProviderError("This token can't see any zones. Give it Zone → DNS → Edit for your domains, "
-                                "and Zone → Zone → Read if they still don't appear.", "token")
+                                "and Zone → Zone → Read if they still don't appear. Websites behind Cloudflare's "
+                                "proxy also need Zone → SSL and Certificates → Edit.", "token")
         with self.lock:
             self.save({"provider": "cloudflare", "token": token, "zones": zones, "touched": [], "follow": True})
             self.cache = None
@@ -263,7 +320,7 @@ class PublicDns:
 
     # ---------- planning and changing records
 
-    def gather(self, data, names, expected):
+    def gather(self, data, names, expected, proxied=()):
         api = self.client(data["token"])
         zones = api.zones()
         if zones != data["zones"]:
@@ -281,9 +338,15 @@ class PublicDns:
             if zone_id in known:
                 used.setdefault(zone_id, known[zone_id])
         managed = [{**record, "zone": zone_id} for zone_id in used for record in api.managed(zone_id)]
-        return plan(names, expected, zones, existing, managed)
+        # Proxied names need the zone's SSL/TLS mode on Full (strict); say so where it isn't.
+        modes = {}
+        for name in proxied:
+            zone = zone_for(name, zones)
+            if zone and zone["id"] not in modes:
+                modes[zone["id"]] = api.ssl_mode(zone["id"])
+        return plan(names, expected, zones, existing, managed, proxied, modes)
 
-    def state(self, names, expected, refresh=False):
+    def state(self, names, expected, refresh=False, proxied=()):
         with self.lock:
             data = self.load()
             if not data:
@@ -292,21 +355,21 @@ class PublicDns:
             reason = blocker(expected)
             if reason:
                 return {**base, "blocker": reason}
-            key = (tuple(names), expected)
+            key = (tuple(names), expected, tuple(sorted(proxied)))
             if not refresh and self.cache and self.cache[0] == key and self.clock() - self.cache[1] < self.seconds:
                 return self.cache[2]
             try:
-                state = {**base, **self.gather(data, names, expected)}
+                state = {**base, **self.gather(data, names, expected, proxied)}
                 state["zones"] = sorted(zone["name"] for zone in data["zones"])
             except ProviderError as error:
                 return {**base, "error": str(error)}
             self.cache = (key, self.clock(), state)
             return state
 
-    def apply(self, names, expected, keys):
+    def apply(self, names, expected, keys, proxied=()):
         """Make the changes the person reviewed, if they're still exactly what's needed."""
         with self.lock:
-            state = self.state(names, expected, refresh=True)
+            state = self.state(names, expected, refresh=True, proxied=proxied)
             if not state.get("connected"):
                 raise ProviderError("Connect Cloudflare first.")
             if state.get("blocker"):
@@ -325,9 +388,9 @@ class PublicDns:
                         if item["zone"] not in data["touched"]:
                             data["touched"].append(item["zone"])
                             self.save(data)
-                        api.create(item["zone"], item["name"], item["content"])
+                        api.create(item["zone"], item["name"], item["content"], proxied=item["proxied"])
                     elif item["action"] == "update":
-                        api.update(item["zone"], item["record"], item["content"])
+                        api.update(item["zone"], item["record"], item["content"] or None, proxied=item["proxied"])
                     else:
                         api.delete(item["zone"], item["record"])
                     done.append(item["text"])
@@ -337,7 +400,7 @@ class PublicDns:
                 self.cache = None
             return {"done": done}
 
-    def follow(self, names, old, new):
+    def follow(self, names, old, new, proxied=()):
         """When the public address changes from old to new, repoint the records that
         pointed at old, without waiting for someone to review them: they were right
         a moment ago. Anything else still waits for review. None when Cloudflare
@@ -346,7 +409,7 @@ class PublicDns:
             data = self.load()
             if not data or not data.get("follow", True):
                 return None
-            state = self.state(names, new, refresh=True)
+            state = self.state(names, new, refresh=True, proxied=proxied)
             problem = state.get("blocker") or state.get("error")
             if problem:
                 return {"done": [], "error": problem}
@@ -355,10 +418,59 @@ class PublicDns:
             try:
                 for item in state["changes"]:
                     if item["action"] == "update" and item["was"] == old:
-                        api.update(item["zone"], item["record"], item["content"])
+                        api.update(item["zone"], item["record"], item["content"], proxied=item["proxied"])
                         done.append(f"Pointed {item['name']} at {new}")
             except ProviderError as error:
                 return {"done": done, "error": f"Couldn't point {item['name']} at {new}: {error}"}
             finally:
                 self.cache = None
             return {"done": done}
+
+
+class OriginIssuer:
+    """Gets the Cloudflare origin certificates a configuration needs, through the agent,
+    which makes and keeps the keys. call(command, **arguments) asks the agent, raising
+    ProviderError when it can't."""
+
+    def __init__(self, public_dns, call, clock=time.monotonic, retry=ORIGIN_RETRY_SECONDS):
+        self.public_dns, self.call, self.clock, self.retry = public_dns, call, clock, retry
+        self.lock = threading.Lock()
+        self.failures = {}  # (name, names) -> (when, message)
+
+    def issue(self, name, domains):
+        data = self.public_dns.load()
+        if not data:
+            raise ProviderError("connect KVM Edge to Cloudflare first, on the Websites page, so it can get one.")
+        csr = self.call("origin-request", name=name, domains=domains)["csr"]
+        certificate = self.public_dns.client(data["token"]).origin_certificate(csr, domains)
+        return self.call("origin-install", name=name, domains=domains, certificate=certificate)["certificate"]
+
+    def ensure(self, config):
+        """Get any certificate the configuration needs and doesn't have, or that expires soon.
+        Returns why any couldn't be got, as sentences."""
+        wants = wanted(config)
+        if not wants:
+            return []
+        with self.lock:
+            try:
+                installed = {info["name"]: info for info in self.call("origin-list")["certificates"]}
+            except ProviderError as error:
+                return [f"Couldn't check Cloudflare origin certificates: {error}"]
+            errors = []
+            for name, domains in wants:
+                if needs(installed.get(name), domains) is None:
+                    continue
+                key = (name, tuple(domains))
+                failed = self.failures.get(key)
+                if failed and self.clock() - failed[0] < self.retry:
+                    errors.append(failed[1])
+                    continue
+                try:
+                    self.issue(name, domains)
+                except ProviderError as error:
+                    message = f"Couldn't get a Cloudflare origin certificate for {', '.join(domains)}: {error}"
+                    self.failures[key] = (self.clock(), message)
+                    errors.append(message)
+                else:
+                    self.failures.pop(key, None)
+            return errors
