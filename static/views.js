@@ -190,7 +190,7 @@ const DNS_LABELS = {
   ok: ["DNS ready", "good"], partial: ["Check DNS", "warning"], mismatch: ["Wrong IP", "bad"],
   missing: ["No DNS record", "bad"], unverified: ["Unverified", "neutral"], unknown: ["Unverified", "neutral"],
   timeout: ["Lookup timed out", "neutral"],
-  proxied: ["Cloudflare proxy", "good"], propagating: ["Updating", "neutral"],
+  proxied: ["Cloudflare proxy", "good"], proxyWarning: ["Check Cloudflare", "warning"], propagating: ["Updating", "neutral"],
 };
 
 export function heading(title, description, action = "") {
@@ -270,7 +270,7 @@ function warningsFor(section, id) {
 function dnsResult(domain) {
   const result = store.dns[domain];
   const cloud = store.publicDns?.items?.find(item => item.name === domain);
-  if (cloud?.status === "proxied") return { domain, status: "proxied", message: cloud.message };
+  if (cloud?.status === "proxied" || cloud?.status === "proxyWarning") return { domain, status: cloud.status, message: cloud.message };
   if (result && result.status !== "ok" && cloud?.status === "ok") {
     return { ...result, status: "propagating",
       message: "Cloudflare has the right record. Lookups from this host can take a few minutes to see it." };
@@ -337,6 +337,7 @@ function routeOptions(route) {
     alias && `<span class="option-tag">Redirects from ${esc(alias)} ${dnsBadge(alias)}</span>`,
     route.basicAuth && `<span class="option-tag" title="Visitors sign in as ${esc(route.basicAuth.username)}">Password</span>`,
     route.upstreamHttps && '<span class="option-tag" title="Caddy connects to the VM over HTTPS">HTTPS to the VM</span>',
+    route.cloudflareProxy && '<span class="option-tag" title="Through Cloudflare\'s proxy, with a Cloudflare origin certificate">Cloudflare proxy</span>',
   ].filter(Boolean);
   return tags.length ? `<span class="option-tags">${tags.join("")}</span>` : "";
 }
@@ -1209,6 +1210,9 @@ export function accessPage() {
                 placeholder: "192.168.1.5", only: "address", hint: "One of this host's addresses, usually its LAN address." })}
               ${field({ scope: "access", name: "port", label: "Port", value: access.port, type: "number", only: "address",
                 hint: "KVM Edge's host firewall allows it; allow it in any other firewall the host has." })}
+              ${checkField({ scope: "access", name: "cloudflareProxy", label: "Behind Cloudflare's proxy",
+                checked: access.cloudflareProxy, only: "hostname",
+                hint: "KVM Edge gets a Cloudflare origin certificate for the hostname instead of one from Let's Encrypt, turns the proxy on for its DNS record, and checks the allow list below against each visitor's own address, which Cloudflare passes on." })}
               ${field({ scope: "access", name: "allowFrom", label: "Allow only from", value: access.allowFrom.join(", "),
                 placeholder: "203.0.113.7, 198.51.100.0/24", optional: true, wide: true, only: "hostname address", maxlength: 800,
                 hint: allowFromHint(session) })}

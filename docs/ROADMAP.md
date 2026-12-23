@@ -317,3 +317,24 @@ Ubuntu LTS (22.04, 24.04, 26.04) is the target. The installer works on a fresh s
   On 22.04, Compose came from `docker-compose-v2` and Caddy from Caddy's own source. Not yet tested on Ubuntu 26.04 (only `--check`), or with Docker's own `docker-ce`, the Docker snap, or LXD already installed.
 
 Left for later: refusing an update while the agent has a backup, restore or stack job running, showing the version and available updates in the UI, an optional timer that checks for releases, and signed releases.
+
+## Phase 11: Websites behind Cloudflare's proxy (done)
+
+Let's Encrypt often can't reach Caddy through Cloudflare's proxy: TLS-ALPN never passes it, and HTTP-01 fails under settings such as Always Use HTTPS. Websites, and remote access by hostname, can be marked **Behind Cloudflare's proxy** (`cloudflareProxy`) and get a Cloudflare Origin CA certificate instead.
+
+- **Keys stay with root.** `kvmedge/origincerts.py` works as follows:
+  - The agent makes an EC P-256 key and a certificate request with `openssl`.
+  - The UI posts the request to `POST /certificates` (`origin-ecc`, 15 years).
+  - The agent checks the certificate against its key, the names and the issuer, then installs it in `/etc/kvm-edge/certs`: the certificate 0644, the key 0640 root:caddy, plus a JSON file with names, expiry and fingerprint.
+  - The agent's `origin-request` and `origin-install` only accept names the saved configuration puts behind the proxy.
+  - Certificates no confirmed or saved configuration uses are removed when a change is confirmed.
+- **Getting them when needed.** The Deployments page's plan first gets any certificate that's missing, lacks a name, or has under 30 days left (`OriginIssuer`). A refusal is reported in place of the agent's blocker, and not retried for five minutes.
+- **Caddy:** `tls CERT KEY` in the site block, and in its www redirect's.
+- **DNS:** proxied names are created proxied, or get a "Turn on Cloudflare's proxy" change. Each zone's SSL/TLS mode is read (`settings/ssl`), with a warning unless it's Full (strict). A proxied record not marked in KVM Edge is left alone, with a warning.
+- **Health:** the certificate Caddy serves is compared with the installed one's fingerprint, since the Origin CA's roots expire before the certificates do.
+- **Allow list:**
+  - For a proxied remote-access hostname, Caddy's `remote_ip` list adds Cloudflare's published ranges.
+  - The UI checks `CF-Connecting-IP` against the saved and applied lists, but only when the connecting address Caddy reports is Cloudflare's.
+  - Sign-in throttling counts that visitor address too.
+  - **Known gap:** WARP and Workers share Cloudflare's ranges. Closing it needs Authenticated Origin Pulls, which isn't done yet.
+- **Tests:** `tests/test_origin_certs.py` signs requests with a fake Origin CA through openssl, and has a real Caddy 2.6 serve the result while the health probe checks it.

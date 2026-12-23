@@ -36,6 +36,7 @@ from .destinations import DestinationError
 from .docker import Docker, DockerError
 from .stacks import Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
+from .origincerts import OriginCertificates, OriginError, wanted
 from .renderers import DEFAULT_UI_PORT
 
 
@@ -46,6 +47,10 @@ COMMANDS = {
     "status": (),
     "plan": (),
     "drift": (),
+    # Cloudflare origin certificates: the key is made and kept here; the UI has Cloudflare sign the request.
+    "origin-request": ("name", "domains"),
+    "origin-install": ("name", "domains", "certificate"),
+    "origin-list": (),
     "apply": ("revision",),
     "confirm": ("revision",),
     "rollback": (),
@@ -180,8 +185,10 @@ class AgentState:
 
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
-                 ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None):
+                 ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None,
+                 origin=None):
         self.applier = applier
+        self.origin = origin or OriginCertificates(applier.origin_dir)
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
@@ -225,7 +232,8 @@ class Agent:
             if "revision" in arguments and (type(arguments["revision"]) is not int or arguments["revision"] < 1):
                 raise AgentError("Revision must be a positive integer.")
             return {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
-        except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError) as error:
+        except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError,
+                OriginError) as error:
             return {"ok": False, "error": str(error), **self.status()}
         except ET.ParseError as error:
             return {"ok": False, "error": f"libvirt returned XML KVM Edge can't read: {error}", **self.status()}
@@ -512,7 +520,43 @@ class Agent:
             self.state.data["applied"] = {key: pending[key] for key in ("revision", "appliedAt", "config")}
             self.state.data["pending"] = None
             self.record("confirmed", revision, "Changes kept.")
+            self.prune_origin(pending["config"])
             return self.status()
+
+    def prune_origin(self, config):
+        """Remove origin certificates neither the confirmed configuration nor the saved one uses."""
+        keep = {name for name, _ in wanted(upgrade(deepcopy(config)))}
+        try:
+            keep |= {name for name, _ in wanted(upgrade(read_saved(self.state_dir)["config"]))}
+        except (OSError, ValueError, KeyError, AgentError):
+            return  # Without the saved configuration, keep everything.
+        try:
+            for name in self.origin.prune(keep):
+                print(f"Removed the Cloudflare origin certificate for {name}: no website uses it now", flush=True)
+        except OSError as error:
+            print(f"Couldn't remove unused origin certificates: {error}", flush=True)
+
+    # ---------- origin certificates
+
+    def check_origin(self, name, domains):
+        """Only names the saved configuration puts behind Cloudflare's proxy get keys and certificates."""
+        wants = dict(wanted(upgrade(read_saved(self.state_dir)["config"])))
+        if wants.get(name) != domains:
+            raise AgentError(f"The saved configuration doesn't put {name} behind Cloudflare's proxy with those names.")
+
+    def origin_request(self, name, domains):
+        self.check_origin(name, domains)
+        return self.origin.request(name, domains)
+
+    def origin_install(self, name, domains, certificate):
+        self.check_origin(name, domains)
+        result = self.origin.install(name, domains, certificate)
+        print(f"Installed a Cloudflare origin certificate for {', '.join(domains)}, "
+              f"valid until {result['certificate']['expires']}", flush=True)
+        return result
+
+    def origin_list(self):
+        return {"certificates": self.origin.installed()}
 
     def rollback(self, reason="you asked to roll back"):
         with self.lock:
@@ -670,7 +714,7 @@ def main():
     config_dir = Path(args.config_dir)
     host = Host(caddyfile=args.caddyfile, caddy_dir=config_dir / "caddy")
     applier = Applier(host, nft_path=str(config_dir / "kvmwebui.nft"),
-                      caddy_path=str(config_dir / "caddy" / "kvm-edge.caddy"))
+                      caddy_path=str(config_dir / "caddy" / "kvm-edge.caddy"), origin_dir=config_dir / "certs")
     if args.firewall:
         boot_firewall(args.firewall, host, applier, args.agent_state)
         return

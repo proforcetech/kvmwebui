@@ -116,6 +116,21 @@ class AppTests(unittest.TestCase):
         self.assertEqual(status, 422)
         self.assertEqual({e["field"] for e in result["errors"]}, {"ip", "domain"})
 
+    def test_the_plan_says_why_an_origin_certificate_is_missing(self):
+        config = example_config()
+        config["routes"][0]["cloudflareProxy"] = True
+        current = self.call("GET", "/api/config")[1]["revision"]
+        self.assertEqual(self.call("PUT", "/api/config", {"revision": current, "config": config})[0], 200)
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(self.agent.applier, "origin_dir", Path(directory)):
+            blockers = self.call("GET", "/api/deploy?plan=1")[1]["plan"]["blockers"]
+        # Cloudflare isn't connected here, so KVM Edge couldn't get one: that replaces "there's none yet".
+        self.assertIn("Couldn't get a Cloudflare origin certificate for app.example.com: connect KVM Edge to "
+                      "Cloudflare first, on the Websites page, so it can get one.", blockers)
+        self.assertFalse([item for item in blockers if item.startswith("There's no Cloudflare origin certificate")])
+        current = self.call("GET", "/api/config")[1]["revision"]
+        self.call("PUT", "/api/config", {"revision": current, "config": example_config()})
+
     def test_apply_confirm_through_the_ui(self):
         current = self.call("GET", "/api/config")[1]["revision"]
         saved = self.call("PUT", "/api/config", {"revision": current, "config": example_config()})[1]
@@ -141,7 +156,7 @@ class AppTests(unittest.TestCase):
     def test_live_status_is_cached_and_includes_drift(self):
         calls = []
 
-        def check(config, facts):
+        def check(config, facts, **_):
             calls.append(config)
             return {"guests": {}, "forwards": {}, "routes": {}, "services": {}}
 
@@ -168,7 +183,7 @@ class AppTests(unittest.TestCase):
                         "identifier": route["domain"], "problem": {
                             "type": "urn:ietf:params:acme:error:dns", "detail": "NXDOMAIN"}})]
 
-        def check(config, facts):
+        def check(config, facts, **_):
             return {"guests": {}, "forwards": {}, "services": {}, "routes": {route["id"]: {
                 "status": "warning", "message": "No certificate yet.",
                 "upstream": {"status": "ok", "message": "The web server answers (HTTP 200)."},

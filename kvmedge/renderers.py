@@ -4,6 +4,7 @@ import ipaddress
 from xml.etree import ElementTree as ET
 
 from .firewall import COMMENT, addresses, host_table, rule_versions, traffic
+from .origincerts import CLOUDFLARE_RANGES, paths as origin_paths
 from .model import HOST_ADDRESS, HOST_TARGET, dhcp6_range, internal_dns, ipv6_gateway, network_uuid, validate, www_alias
 
 
@@ -304,22 +305,34 @@ def caddyfile(data, ui_port=DEFAULT_UI_PORT):
     if access["mode"] != "off":
         # KVM Edge's own UI. It still only listens on localhost, and requires sign-in
         # for every request that arrives this way.
+        proxied = access["mode"] == "hostname" and access.get("cloudflareProxy", False)
         if access["mode"] == "hostname":
-            site, tls = access["hostname"], ""
+            site, tls = access["hostname"], origin_tls(access["hostname"]) if proxied else ""
         else:
             site, tls = f"https://{access['address']}:{access['port']}", "\ttls internal\n"
         allow = access["allowFrom"]
         # remote_ip is the address that connected, which a visitor can't fake with a header.
-        limit = (f"\t@elsewhere not remote_ip {' '.join(allow)}\n\trespond @elsewhere 403\n" if allow else "")
+        # Behind Cloudflare's proxy that's always Cloudflare, so its ranges get through, and
+        # KVM Edge checks the visitor's address Cloudflare passes on (CF-Connecting-IP).
+        let_in = allow + ([str(network) for network in CLOUDFLARE_RANGES] if proxied and allow else [])
+        limit = (f"\t@elsewhere not remote_ip {' '.join(let_in)}\n\trespond @elsewhere 403\n" if allow else "")
         note = " Only from the listed addresses." if allow else ""
         blocks.append(f"# Remote access to KVM Edge, with sign-in.{note}\n{site} {{\n{tls}{limit}"
                       f"\treverse_proxy 127.0.0.1:{ui_port}\n}}\n")
     return "\n".join(blocks)
 
 
+def origin_tls(name):
+    """Caddy's tls line for a hostname behind Cloudflare's proxy: its Cloudflare origin certificate."""
+    certificate, key, _ = origin_paths(name)
+    return f"\ttls {certificate} {key}\n"
+
+
 def website(route, ip):
     domain, port = route["domain"], route["targetPort"]
     lines = [f"{domain} {{"]
+    if route.get("cloudflareProxy"):
+        lines.append(origin_tls(domain).rstrip("\n"))
     auth = route["basicAuth"]
     if auth:
         # "basicauth" rather than "basic_auth": Debian's Caddy 2.6 only knows the
@@ -336,7 +349,8 @@ def website(route, ip):
     block = "\n".join(lines) + "\n}\n"
     alias = www_alias(domain) if route["redirectWww"] else None
     if alias:
-        block += f"\n{alias} {{\n\tredir https://{domain}{{uri}} permanent\n}}\n"
+        tls = origin_tls(domain) if route.get("cloudflareProxy") else ""  # The certificate covers both names.
+        block += f"\n{alias} {{\n{tls}\tredir https://{domain}{{uri}} permanent\n}}\n"
     return block
 
 

@@ -26,7 +26,7 @@ def example_config():
     }]
     data["routes"] = [{
         "id": "3" * 32, "guestId": GUEST_ID, "domain": "app.example.com", "targetPort": 8080,
-        "upstreamHttps": False, "redirectWww": False, "basicAuth": None,
+        "upstreamHttps": False, "redirectWww": False, "basicAuth": None, "cloudflareProxy": False,
     }]
     return data
 
@@ -75,7 +75,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_multiple_hostname_routes_share_ingress(self):
         self.data["routes"].append({
             "id": "4" * 32, "guestId": GUEST_ID, "domain": "docs.example.com", "targetPort": 9090,
-            "upstreamHttps": False, "redirectWww": False, "basicAuth": None,
+            "upstreamHttps": False, "redirectWww": False, "basicAuth": None, "cloudflareProxy": False,
         })
         caddy = render(self.data, "Caddyfile")
         self.assertNotIn("default_bind", caddy)  # Global options would clash when imported.
@@ -110,7 +110,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_a_website_can_send_to_a_service_on_this_host(self):
         self.data["routes"].append({
             "id": "4" * 32, "guestId": "host", "domain": "grafana.example.com", "targetPort": 3000,
-            "upstreamHttps": False, "redirectWww": False, "basicAuth": None,
+            "upstreamHttps": False, "redirectWww": False, "basicAuth": None, "cloudflareProxy": False,
         })
         validate(self.data)
         self.assertIn("grafana.example.com {\n\treverse_proxy 127.0.0.1:3000\n}", render(self.data, "Caddyfile"))

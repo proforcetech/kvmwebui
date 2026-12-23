@@ -286,7 +286,7 @@ class PlanTests(unittest.TestCase):
         status = {item["name"]: item["status"] for item in result["items"]}
         self.assertEqual(status, {"new.example.com": "change", "moved.example.com": "change",
                                   "fine.example.com": "ok", "extra.example.com": "change",
-                                  "cdn.example.com": "proxied", "cname.sub.example.com": "change",
+                                  "cdn.example.com": "proxyWarning", "cname.sub.example.com": "change",
                                   "app.other.org": "outside"})
         self.assertEqual(result["changes"][1]["text"], "Point moved.example.com at 1.2.3.4 (now 192.0.2.1)")
 

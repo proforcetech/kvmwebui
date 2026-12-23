@@ -14,6 +14,7 @@ from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -32,7 +33,8 @@ from kvmedge.tickets import Busy, Tickets
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
-from kvmedge.publicdns import ProviderError, PublicDns, Stale
+from kvmedge.origincerts import from_cloudflare, wanted as origin_wanted
+from kvmedge.publicdns import OriginIssuer, ProviderError, PublicDns, Stale
 from kvmedge.renderers import artifacts, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
 from kvmedge.watch import Watcher
@@ -228,7 +230,11 @@ def certificate_reasons(agent, names):
 
 def live_status(server):
     saved = server.store.get()
-    status = health.check(saved["config"], discovery.host_facts(refresh=True))
+    try:
+        origin = {info["name"]: info for info in server.agent.call("origin-list")["certificates"]}
+    except (AgentUnavailable, AgentRefused, KeyError, TypeError):
+        origin = {}
+    status = health.check(saved["config"], discovery.host_facts(refresh=True), origin=origin)
     reasons = certificate_reasons(server.agent, health.certificate_names(status, saved["config"]))
     health.add_certificate_reasons(status, saved["config"], reasons)
     status["revision"] = saved["revision"]
@@ -265,25 +271,40 @@ class RemoteHosts:
         self.seconds = seconds
         self.clock = clock
         self.lock = threading.Lock()
-        self.applied, self.at = set(), None
+        self.applied, self.at = None, None  # The applied revision's access settings.
 
-    def get(self):
-        hosts = set()
+    def settings(self):
+        """Remote access settings, saved and applied, of those that aren't off."""
+        found = []
         try:
-            hosts |= remote_authorities(self.server.store.get()["config"]["access"])
+            found.append(self.server.store.get()["config"]["access"])
         except (OSError, ValueError, KeyError):
             pass
         with self.lock:
             if self.at is None or self.clock() - self.at > self.seconds:
                 self.applied, self.at = self.read_applied(), self.clock()
-            return hosts | self.applied
+            if self.applied:
+                found.append(self.applied)
+        return [access for access in found if access.get("mode", "off") != "off"]
+
+    def get(self):
+        hosts = set()
+        for access in self.settings():
+            hosts |= remote_authorities(access)
+        return hosts
+
+    def allows(self, address):
+        """Whether either revision's allow list lets the address in, so neither saving nor
+        applying a change shuts out the browser making it."""
+        found = self.settings()
+        return not found or any(allowed(access, address) for access in found)
 
     def read_applied(self):
         try:
             applied = self.server.agent.call("status").get("applied")
         except (AgentUnavailable, AgentRefused):
-            return set()
-        return remote_authorities(upgrade(applied["config"]).get("access", {})) if applied else set()
+            return None
+        return upgrade(applied["config"]).get("access") if applied else None
 
 
 def caddy_hash_password(password):
@@ -357,7 +378,18 @@ def deploy_detected(server, before, revision):
 
 
 def follow_dns(server, old, new):
-    return server.public_dns.follow(public_names(server.store.get()["config"]), old, new)
+    config = server.store.get()["config"]
+    return server.public_dns.follow(public_names(config), old, new, proxied_names(config))
+
+
+def agent_for_origin(server):
+    """The agent's calls for origin certificates, failing as ProviderError."""
+    def call(command, **arguments):
+        try:
+            return server.agent.call(command, **arguments)
+        except (AgentUnavailable, AgentRefused) as error:
+            raise ProviderError(str(error)) from error
+    return call
 
 
 def default_gateway():
@@ -414,6 +446,7 @@ def setup(server, state_dir, agent_socket):
     server.remote_hosts = RemoteHosts(server)
     server.hash_password = caddy_hash_password
     server.public_dns = PublicDns(Path(state_dir) / "dns-provider.json")
+    server.origin = OriginIssuer(server.public_dns, agent_for_origin(server))
     server.watcher = Watcher(server.store, Path(state_dir) / "router.json",
                              applied=lambda: applied_config(server),
                              deploy=lambda before, revision: deploy_detected(server, before, revision),
@@ -444,6 +477,11 @@ def public_names(config):
     if config["access"]["mode"] == "hostname":
         names.append(config["access"]["hostname"])
     return names
+
+
+def proxied_names(config):
+    """Hostnames that go through Cloudflare's proxy, with their www names."""
+    return [name for _, domains in origin_wanted(config) for name in domains]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -495,6 +533,11 @@ class Handler(BaseHTTPRequestHandler):
                              "Create one through the SSH tunnel first."})
                 return False
             self.remote = True
+            # Caddy checks the address that connected. Behind Cloudflare's proxy that's Cloudflare's,
+            # so there the visitor's own address is checked here.
+            if self.through_cloudflare() and not self.server.remote_hosts.allows(self.client()):
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Remote access isn't allowed from your address."})
+                return False
         if path in OPEN_PATHS or (method == "GET" and (path == "/" or STATIC_FILE.fullmatch(path) or path in VENDOR_FILES)):
             return True
         if not self.server.accounts.exists() or self.session("full"):
@@ -506,11 +549,23 @@ class Handler(BaseHTTPRequestHandler):
         return f"{'https' if self.remote else 'http'}://{self.authority}"
 
     def client(self):
-        """Who is guessing passwords, for throttling. Caddy puts the visitor's address last."""
+        """The visitor's address, for throttling and the allow list. Caddy puts the address that
+        connected last in X-Forwarded-For. When that's Cloudflare's proxy, the visitor is in the
+        CF-Connecting-IP header Cloudflare sets; anyone else's copy of that header is ignored."""
         if not self.remote:
             return "local"
-        forwarded = self.headers.get("X-Forwarded-For", "")
-        return forwarded.rsplit(",", 1)[-1].strip() or "remote"
+        return self.through_cloudflare() or self.headers.get("X-Forwarded-For", "").rsplit(",", 1)[-1].strip() or "remote"
+
+    def through_cloudflare(self):
+        """The visitor's address when the request came through Cloudflare's proxy, else None."""
+        connected = self.headers.get("X-Forwarded-For", "").rsplit(",", 1)[-1].strip()
+        visitor = self.headers.get_all("CF-Connecting-IP", [])
+        if not self.remote or not from_cloudflare(connected) or len(visitor) != 1:
+            return None
+        try:
+            return str(ipaddress.ip_address(visitor[0].strip()))
+        except ValueError:
+            return None
 
     def lockout(self, payload):
         """Why a configuration would shut out the browser saving it through remote
@@ -673,10 +728,17 @@ class Handler(BaseHTTPRequestHandler):
                         if saved["revision"] else []),
         }
         if with_plan and saved["revision"]:
+            # Websites behind Cloudflare's proxy need their origin certificates before Caddy can use them.
+            problems = self.server.origin.ensure(saved["config"])
             try:
                 result["plan"] = self.server.agent.call("plan")
             except (AgentUnavailable, AgentRefused) as error:
                 result["planError"] = str(error)
+            if problems and "plan" in result:
+                # Say why, in place of the agent's "there's no certificate yet".
+                blockers = [item for item in result["plan"]["blockers"]
+                            if not item.startswith("There's no Cloudflare origin certificate for ")]
+                result["plan"]["blockers"] = problems + blockers
         return result
 
     def static(self, filename):
@@ -1060,7 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
     def public_dns_state(self, refresh=False):
         config = self.server.store.get()["config"]
         return self.server.public_dns.state(public_names(config), dns.expected_address(config["network"]),
-                                            refresh=refresh)
+                                            refresh=refresh, proxied=proxied_names(config))
 
     def connect_dns(self, payload):
         self.server.public_dns.connect(payload.get("token"))
@@ -1079,7 +1141,8 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the changes you reviewed."})
         config = self.server.store.get()["config"]
-        result = self.server.public_dns.apply(public_names(config), dns.expected_address(config["network"]), keys)
+        result = self.server.public_dns.apply(public_names(config), dns.expected_address(config["network"]), keys,
+                                              proxied_names(config))
         self.send_json(HTTPStatus.OK, {**result, "state": self.public_dns_state()})
 
     # ---------- signing in
