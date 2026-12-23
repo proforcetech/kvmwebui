@@ -320,6 +320,12 @@ function guestBadge(guest) {
   return vmForGuest(guest) ? "" : libvirtStatus(guest);
 }
 
+// Replaces a website's Cloudflare origin certificate, and revokes the old one.
+function renewOriginButton(name) {
+  return `<button class="text-button" type="button" data-action="renew-origin" data-name="${esc(name)}"
+    title="Get a new Cloudflare origin certificate, with a new key, and revoke the old one">New certificate</button>`;
+}
+
 function routeNotes(route) {
   const result = live("routes", route.id);
   return result ? liveNote(result.upstream) + liveNote(result.certificate) : "";
@@ -553,6 +559,7 @@ function serviceList(guest) {
       <span class="service-main"><strong>${esc(route.domain)}</strong> → port ${esc(route.targetPort)}${routeOptions(route)}</span>
       ${dnsBadge(route.domain)}${liveBadge(live("routes", route.id)?.certificate)}
       <span class="service-actions">
+        ${route.cloudflareProxy ? renewOriginButton(route.domain) : ""}
         <button class="text-button" type="button" data-action="edit-rule" data-kind="routes" data-id="${esc(route.id)}">Edit</button>
         <button class="text-button remove" type="button" data-action="remove-rule" data-kind="routes" data-id="${esc(route.id)}">Remove</button>
       </span>
@@ -1198,7 +1205,8 @@ export function accessPage() {
         <p class="section-note">The SSH tunnel is the safest way in, because it opens no port. Remote access serves KVM Edge through
           Caddy instead, so you can use it from a browser without SSH. KVM Edge itself keeps listening only on this host.</p>
         ${url ? `<div class="callout">${store.deploy?.applied?.revision === store.saved.revision ? "KVM Edge is reachable" : "After you apply it, KVM Edge will be reachable"} at
-          <code>${esc(url)}</code>.${dns ? ` ${dnsBadge(access.hostname)}` : ""}</div>` : ""}
+          <code>${esc(url)}</code>.${dns ? ` ${dnsBadge(access.hostname)}` : ""}${access.mode === "hostname" && access.cloudflareProxy
+            ? ` Behind Cloudflare's proxy, with a Cloudflare origin certificate. ${renewOriginButton(access.hostname)}` : ""}</div>` : ""}
         <form id="access-form" novalidate data-form="access" data-type="${esc(access.mode)}">
           <fieldset class="plain"${session.account ? "" : " disabled"}>
             ${session.account ? "" : '<p class="callout">Create an account above first.</p>'}

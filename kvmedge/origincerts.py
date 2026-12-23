@@ -55,6 +55,9 @@ CLOUDFLARE_RANGES = tuple(ipaddress.ip_network(item) for item in (
 CERTIFICATE_BLOCK = re.compile(r"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----")
 
 
+CLOUDFLARE_ID = r"[A-Za-z0-9-]{0,100}"  # Cloudflare's id for an origin certificate, if it gave one.
+
+
 class OriginError(RuntimeError):
     """Something to tell the user about an origin certificate."""
 
@@ -194,11 +197,14 @@ class OriginCertificates:
         return ssl.cert_time_to_seconds(ends.group(1).strip()), fingerprint, [item.lower() for item in names], \
             (issuer.group(1) if issuer else ""), public
 
-    def install(self, name, domains, certificate):
-        """Install the certificate Cloudflare signed for the request made for name."""
+    def install(self, name, domains, certificate, cloudflare_id=""):
+        """Install the certificate Cloudflare signed for the request made for name. cloudflare_id
+        is Cloudflare's id for it, kept so it can be revoked when it's replaced."""
         check_names(name, domains)
         if not isinstance(certificate, str) or len(certificate) > MAX_CERTIFICATE:
             raise OriginError("That isn't a certificate.")
+        if not isinstance(cloudflare_id, str) or not re.fullmatch(CLOUDFLARE_ID, cloudflare_id):
+            raise OriginError("That isn't a Cloudflare certificate id.")
         blocks = CERTIFICATE_BLOCK.findall(certificate)
         if len(blocks) != 1:
             raise OriginError("Send exactly one PEM certificate.")
@@ -221,7 +227,7 @@ class OriginCertificates:
         self.write(crt_path, pem, 0o644)
         info = {"name": name, "domains": names, "notAfter": int(not_after),
                 "expires": datetime.fromtimestamp(not_after, timezone.utc).strftime("%Y-%m-%d"),
-                "fingerprint": fingerprint, "installed": int(self.clock())}
+                "fingerprint": fingerprint, "installed": int(self.clock()), "cloudflareId": cloudflare_id or None}
         self.write(info_path, json.dumps(info, indent=2) + "\n", 0o644)
         key.unlink(missing_ok=True)
         return {"certificate": info}

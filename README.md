@@ -360,7 +360,12 @@ Let's Encrypt often can't give Caddy a certificate for a hostname that goes thro
 - **Caddy** serves that certificate for the hostname, rather than asking Let's Encrypt.
 - **DNS**: the hostname's record is created proxied, or has the proxy turned on, as a change you review on the DNS page.
 - **Cloudflare's SSL/TLS mode** for the zone must be **Full (strict)**, so Cloudflare checks the certificate. The DNS page warns when it's Full, Flexible or Off. That check needs **Zone → Zone Settings → Read** on the token. KVM Edge doesn't change the setting itself, as it applies to the whole zone.
-- **Health checks** confirm that Caddy serves the installed certificate.
+- **Health checks** confirm that Caddy serves the installed certificate. The website's badge on the Websites page says **HTTPS ready** with the expiry date, or **Not applied** if Caddy serves something else. To look at one yourself: `openssl x509 -in /etc/kvm-edge/certs/app.example.com.crt -noout -subject -issuer -enddate -ext subjectAltName`.
+- **A new certificate on request.** **New certificate**, beside the website (or in the remote access note), replaces the certificate now, for instance if you think its key got out:
+  - KVM Edge makes a new key, has Cloudflare sign it, and reloads Caddy, which then serves the new certificate;
+  - then it revokes the old certificate at Cloudflare, which needs no other permission.
+
+  If Caddy couldn't reload, the old certificate is left valid, so the website keeps working, and the message says what to do. Renewals reload Caddy the same way. Caddy only reads certificate files when it loads, and a new certificate keeps the same file names, so the configuration doesn't change. `systemctl reload caddy` forces a reload in both Ubuntu's and Caddy's own packages.
 
 Browsers don't trust origin certificates, and don't need to: they only see Cloudflare's own. So if you turn the proxy off for the hostname, untick the option too, and Caddy goes back to Let's Encrypt. Certificates no website uses any more are removed when the next change is confirmed.
 

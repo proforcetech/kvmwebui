@@ -2970,6 +2970,27 @@ function disconnectDnsDialog() {
   });
 }
 
+function renewOriginDialog(name) {
+  openDialog({
+    title: `New certificate for ${name}?`,
+    body: `<p class="wide">KVM Edge makes a new private key, has Cloudflare sign a new origin certificate for it, and has Caddy
+      serve it. Then it revokes the old certificate at Cloudflare, so a copy of the old key is no use to anyone.
+      Visitors don't notice: they see Cloudflare's own certificate.</p>`,
+    submitLabel: "Get a new certificate",
+    submit: async () => {
+      try {
+        const result = await sendJSON("/api/dns/origin/renew", "POST", { name });
+        setNotice(result.message);
+        refreshStatus(true);
+        return true;
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
 function dnsChangesDialog() {
   const changes = store.publicDns?.changes || [];
   if (!changes.length) return;
@@ -3369,6 +3390,7 @@ const actions = {
   },
   "edit-rule": ({ kind, id }) => exposeForm({ editKind: kind, editId: id }),
   "remove-rule": ({ kind, id }) => removeRuleDialog(kind, id),
+  "renew-origin": ({ name }) => renewOriginDialog(name),
   "add-record": ({ network }) => {
     if (networkById(network)?.domain) recordDialog(network);
     else domainDialog(network);

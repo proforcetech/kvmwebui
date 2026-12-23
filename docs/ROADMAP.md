@@ -332,6 +332,9 @@ Let's Encrypt often can't reach Caddy through Cloudflare's proxy: TLS-ALPN never
 - **Caddy:** `tls CERT KEY` in the site block, and in its www redirect's.
 - **DNS:** proxied names are created proxied, or get a "Turn on Cloudflare's proxy" change. Each zone's SSL/TLS mode is read (`settings/ssl`), with a warning unless it's Full (strict). A proxied record not marked in KVM Edge is left alone, with a warning.
 - **Health:** the certificate Caddy serves is compared with the installed one's fingerprint, since the Origin CA's roots expire before the certificates do.
+- **Replacing a certificate:**
+  - `origin-install` reloads Caddy when the applied revision, or one waiting for confirmation, uses the name. Same files mean an unchanged configuration, so only a forced reload rereads them (`systemctl reload caddy` runs `caddy reload --force`; the Caddy test checks both).
+  - **New certificate** (`POST /api/dns/origin/renew`) issues a new key and certificate now, then revokes the old one by its Cloudflare id (`DELETE /certificates/{id}`), but only once Caddy has reloaded.
 - **Allow list:**
   - For a proxied remote-access hostname, Caddy's `remote_ip` list adds Cloudflare's published ranges.
   - The UI checks `CF-Connecting-IP` against the saved and applied lists, but only when the connecting address Caddy reports is Cloudflare's.
