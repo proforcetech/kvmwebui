@@ -45,6 +45,10 @@ CONTENT_TYPES = {
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
 }
+# The SSH tunnel's address: a loopback name, on whatever local port the tunnel chose (ssh -L 9090:127.0.0.1:8080
+# arrives as 127.0.0.1:9090). Only the name guards against DNS rebinding; another site's page is still refused,
+# as its Origin won't match the Host it sends.
+LOOPBACK_HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?", re.IGNORECASE)
 STATIC_FILE = re.compile(r"/([a-z0-9-]+\.(?:js|css))")
 # noVNC, vendored: only the modules shipped in static/vendor/novnc, by their exact paths.
 VENDOR = ROOT / "static" / "vendor" / "novnc"
@@ -476,14 +480,12 @@ class Handler(BaseHTTPRequestHandler):
         """Check the Host header, and the session where one is needed. False after an error reply."""
         self.set_cookies = []
         self.remote = False
-        port = self.server.server_port
-        local = ("127.0.0.1", "localhost") if port == 80 else (f"127.0.0.1:{port}", f"localhost:{port}")
         hosts = self.headers.get_all("Host", [])
         if len(hosts) != 1:
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Use the local server address."})
             return False
         self.authority = hosts[0]
-        if self.authority not in local:
+        if not LOOPBACK_HOST.fullmatch(self.authority):
             if self.authority.lower() not in self.server.remote_hosts.get():
                 self.send_json(HTTPStatus.FORBIDDEN, {"error": "Use the local server address."})
                 return False

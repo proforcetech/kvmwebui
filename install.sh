@@ -500,7 +500,7 @@ KVM Edge $version is running on 127.0.0.1:$port of this host.
 
 Open it from your workstation through an SSH tunnel:
 
-    ssh -N -L 127.0.0.1:$port:127.0.0.1:$port you@$host
+    ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:$port:127.0.0.1:$port you@$host
 
 then browse to http://127.0.0.1:$port. Changes are applied from the
 Deployments page; each one must be confirmed or it rolls back.
