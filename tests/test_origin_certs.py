@@ -100,7 +100,10 @@ class StoreTests(unittest.TestCase):
         self.assertIn("BEGIN CERTIFICATE REQUEST", csr)
         pending = self.root / "certs" / ".app.example.com.key.pending"
         self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
-        info = self.certs.install("app.example.com", self.names, self.ca.sign(csr, self.names))["certificate"]
+        with self.assertRaisesRegex(OriginError, "isn't a Cloudflare certificate id"):
+            self.certs.install("app.example.com", self.names, self.ca.sign(csr, self.names), "../x")
+        info = self.certs.install("app.example.com", self.names, self.ca.sign(csr, self.names), "1234")["certificate"]
+        self.assertEqual(info["cloudflareId"], "1234")
         self.assertEqual((info["name"], info["domains"]), ("app.example.com", self.names))
         self.assertGreater(info["notAfter"] - self.now[0], 14 * 365 * 86400)
         self.assertEqual(len(info["fingerprint"]), 64)
@@ -183,11 +186,11 @@ class CaddyTests(unittest.TestCase):
             names = ["app.example.com"]
             info = certs.install("app.example.com", names,
                                  ca.sign(certs.request("app.example.com", names)["csr"], names))["certificate"]
-            port, http_port = free_port(), free_port()
+            port, http_port, admin = free_port(), free_port(), free_port()
             with mock.patch.object(renderers, "origin_paths", lambda name: origincerts.paths(name, root / "certs")):
                 tls = renderers.origin_tls("app.example.com")
             caddyfile = root / "Caddyfile"
-            caddyfile.write_text(f"{{\n\tadmin off\n\thttp_port {http_port}\n\tauto_https disable_redirects\n}}\n"
+            caddyfile.write_text(f"{{\n\tadmin 127.0.0.1:{admin}\n\thttp_port {http_port}\n\tauto_https disable_redirects\n}}\n"
                                  f"https://app.example.com:{port} {{\n{tls}\trespond \"ok\"\n}}\n")
             env = {**os.environ, "HOME": str(root), "XDG_DATA_HOME": str(root / "data"),
                    "XDG_CONFIG_HOME": str(root / "config")}
@@ -201,6 +204,20 @@ class CaddyTests(unittest.TestCase):
                 other = {**info, "fingerprint": "0" * 64}
                 self.assertEqual(health.probe_origin("127.0.0.1", "app.example.com", other, port=port)["label"],
                                  "Not applied")
+                # A replaced certificate has the same files, so the configuration doesn't change: Caddy only
+                # reads the new one when forced to reload, as Ubuntu's caddy.service does (reload --force).
+                new = certs.install("app.example.com", names,
+                                    ca.sign(certs.request("app.example.com", names)["csr"], names))["certificate"]
+                self.assertNotEqual(new["fingerprint"], info["fingerprint"])
+
+                def reload(*extra):
+                    subprocess.run([CADDY, "reload", "--config", str(caddyfile), "--adapter", "caddyfile",
+                                    "--address", f"127.0.0.1:{admin}", *extra], env=env, check=True,
+                                   capture_output=True, timeout=30)
+                    return health.probe_origin("127.0.0.1", "app.example.com", new, port=port)["label"]
+
+                self.assertEqual(reload(), "Not applied")
+                self.assertEqual(reload("--force"), "HTTPS ready")
             finally:
                 caddy.terminate()
                 caddy.communicate(timeout=10)
@@ -265,8 +282,10 @@ class AgentTests(unittest.TestCase):
         reply = self.agent.handle({"command": "origin-request", "name": "app.example.com", "domains": names})
         self.assertTrue(reply["ok"], reply)
         reply = self.agent.handle({"command": "origin-install", "name": "app.example.com", "domains": names,
-                                   "certificate": self.ca.sign(reply["csr"], names)})
+                                   "certificate": self.ca.sign(reply["csr"], names), "cloudflareId": "1"})
         self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["caddy"], "unused")  # Nothing applied uses it yet.
+        self.assertEqual(self.agent.applier.host.reloads, 0)
         listed = self.agent.handle({"command": "origin-list"})["certificates"]
         self.assertEqual([info["name"] for info in listed], ["app.example.com"])
         # Once a configuration without it is confirmed, the certificate goes.
@@ -275,6 +294,29 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(self.agent.handle({"command": "apply", "revision": 2})["ok"])
         self.assertTrue(self.agent.handle({"command": "confirm", "revision": 2})["ok"])
         self.assertEqual(self.agent.handle({"command": "origin-list"})["certificates"], [])
+
+
+    def replace(self):
+        names = ["app.example.com"]
+        csr = self.agent.handle({"command": "origin-request", "name": "app.example.com", "domains": names})["csr"]
+        return self.agent.handle({"command": "origin-install", "name": "app.example.com", "domains": names,
+                                  "certificate": self.ca.sign(csr, names), "cloudflareId": ""})
+
+    def test_caddy_is_reloaded_when_a_certificate_it_serves_is_replaced(self):
+        self.agent.handle({"command": "origin-request", "name": "app.example.com", "domains": ["app.example.com"]})
+        self.assertEqual(self.replace()["caddy"], "unused")
+        self.assertTrue(self.agent.handle({"command": "apply", "revision": 1})["ok"])
+        host = self.agent.applier.host
+        reloads = host.reloads
+        # Waiting for confirmation counts: its Caddy files are in place.
+        reply = self.replace()
+        self.assertEqual((reply["ok"], reply["caddy"]), (True, "reloaded"))
+        self.assertEqual(host.reloads, reloads + 1)
+        self.assertTrue(self.agent.handle({"command": "confirm", "revision": 1})["ok"])
+        host.fail_on = "caddy_reload"
+        reply = self.replace()
+        self.assertEqual((reply["ok"], reply["caddy"], reply["caddyError"]), (True, "failed", "caddy_reload exploded"))
+        self.assertIsNotNone(read_info("app.example.com", self.root / "certs"))
 
 
 class Response(io.BytesIO):
@@ -293,13 +335,17 @@ class CloudflareClientTests(unittest.TestCase):
             sent.append((request.get_method(), request.full_url, json.loads(request.data) if request.data else None))
             if request.full_url.endswith("/settings/ssl"):
                 return Response(json.dumps({"success": True, "result": {"id": "ssl", "value": "full"}}).encode())
-            return Response(json.dumps({"success": True, "result": {"certificate": "PEM"}}).encode())
+            if request.get_method() == "DELETE":
+                return Response(json.dumps({"success": True, "result": {"id": "77"}}).encode())
+            return Response(json.dumps({"success": True, "result": {"certificate": "PEM", "id": "77"}}).encode())
 
         api = Cloudflare("t" * 40, opener=opener)
-        self.assertEqual(api.origin_certificate("CSR", ["a.example.com"]), "PEM")
+        self.assertEqual(api.origin_certificate("CSR", ["a.example.com"]), {"certificate": "PEM", "id": "77"})
         self.assertEqual(sent[0], ("POST", "https://api.cloudflare.com/client/v4/certificates", {
             "csr": "CSR", "hostnames": ["a.example.com"], "request_type": "origin-ecc", "requested_validity": 5475}))
         self.assertEqual(api.ssl_mode("z1"), "full")
+        api.revoke_origin_certificate("77")
+        self.assertEqual(sent[-1], ("DELETE", "https://api.cloudflare.com/client/v4/certificates/77", None))
 
         def refused(request, timeout):
             raise HTTPError(request.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"errors": []}'))
@@ -338,7 +384,8 @@ class CloudflareClientTests(unittest.TestCase):
 
 class FakeDns:
     def __init__(self, certificates):
-        self.certificates, self.requests = certificates, []
+        self.certificates, self.requests, self.revoked = certificates, [], []
+        self.refuse_revoke = False
         self.connected = True
 
     def load(self):
@@ -353,13 +400,19 @@ class FakeDns:
                 answer = outer.certificates.pop(0)
                 if isinstance(answer, Exception):
                     raise answer
-                return answer
+                return {"certificate": answer, "id": f"id {answer}"}
+
+            def revoke_origin_certificate(self, identifier):
+                if outer.refuse_revoke:
+                    raise ProviderError("Cloudflare refused the request: no.")
+                outer.revoked.append(identifier)
         return Client()
 
 
 class IssuerTests(unittest.TestCase):
     def setUp(self):
         self.installed, self.calls, self.now = {}, [], [0.0]
+        self.caddy = "reloaded"
 
         def call(command, **arguments):
             self.calls.append(command)
@@ -367,9 +420,12 @@ class IssuerTests(unittest.TestCase):
                 return {"certificates": list(self.installed.values())}
             if command == "origin-request":
                 return {"csr": f"CSR for {arguments['name']}"}
-            info = {"name": arguments["name"], "domains": arguments["domains"], "notAfter": time.time() + 10 ** 8}
+            self.assertTrue(arguments["certificate"].startswith("PEM"))
+            info = {"name": arguments["name"], "domains": arguments["domains"], "notAfter": time.time() + 10 ** 8,
+                    "expires": "2041-12-19", "cloudflareId": arguments["cloudflareId"] or None}
             self.installed[arguments["name"]] = info
-            return {"certificate": info}
+            reply = {"certificate": info, "caddy": self.caddy}
+            return {**reply, "caddyError": "it broke"} if self.caddy == "failed" else reply
 
         self.dns = FakeDns(["PEM 1", ProviderError("Cloudflare refused the request: quota."), "PEM 2"])
         self.issuer = OriginIssuer(self.dns, call, clock=lambda: self.now[0])
@@ -395,11 +451,47 @@ class IssuerTests(unittest.TestCase):
         self.assertEqual(self.issuer.ensure(proxied_config(access=True)), [])
         self.assertEqual(len(self.dns.requests), 3)
 
+    def test_a_new_certificate_on_request_and_the_old_one_revoked(self):
+        self.dns.certificates = ["PEM 1", "PEM 2", "PEM 3", "PEM 4", "PEM 5"]
+        config = proxied_config()
+        with self.assertRaisesRegex(ProviderError, "doesn't put other.example.com behind") as caught:
+            self.issuer.renew(config, "other.example.com")
+        self.assertEqual(caught.exception.field, "name")
+        # The first one, with nothing to revoke.
+        result = self.issuer.renew(config, "app.example.com")
+        self.assertEqual((result["caddy"], result["revoked"], self.dns.revoked), ("reloaded", False, []))
+        self.assertEqual(result["message"], "KVM Edge got a new origin certificate for app.example.com, valid until "
+                                            "2041-12-19. Caddy is serving it now.")
+        result = self.issuer.renew(config, "app.example.com")
+        self.assertEqual((result["revoked"], self.dns.revoked), (True, ["id PEM 1"]))
+        self.assertTrue(result["message"].endswith("The old one is revoked at Cloudflare."))
+        # If Caddy couldn't switch, the old one is still in use, so it's kept.
+        self.caddy = "failed"
+        result = self.issuer.renew(config, "app.example.com")
+        self.assertEqual((result["revoked"], self.dns.revoked), (False, ["id PEM 1"]))
+        self.assertIn("Caddy couldn't reload to use it (it broke)", result["message"])
+        self.assertIn("revoke it under SSL/TLS → Origin Server once Caddy serves the new one", result["message"])
+        self.caddy = "unused"
+        self.dns.refuse_revoke = True
+        result = self.issuer.renew(config, "app.example.com")
+        self.assertIn("Caddy uses it once you apply the configuration.", result["message"])
+        self.assertIn("Couldn't revoke the old certificate at Cloudflare (Cloudflare refused the request: no). "
+                      "Revoke it under SSL/TLS → Origin Server.", result["message"])
+        # One installed before KVM Edge kept ids.
+        self.installed["app.example.com"]["cloudflareId"] = None
+        self.assertIn("as KVM Edge doesn't know its id", self.issuer.renew(config, "app.example.com")["message"])
+
+    def test_a_renewal_caddy_couldnt_load_is_reported(self):
+        self.caddy = "failed"
+        self.assertEqual(self.issuer.ensure(proxied_config()), [
+            "KVM Edge got a new origin certificate for app.example.com, but Caddy couldn't reload to use it: it broke. "
+            "Run: sudo systemctl reload caddy"])
+
     def test_without_cloudflare_connected(self):
         self.dns.connected = False
         self.assertEqual(self.issuer.ensure(proxied_config()), [
             "Couldn't get a Cloudflare origin certificate for app.example.com: connect KVM Edge to Cloudflare first, "
-            "on the Websites page, so it can get one."])
+            "on the DNS page, so it can get one."])
 
 
 if __name__ == "__main__":

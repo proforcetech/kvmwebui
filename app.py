@@ -1145,6 +1145,13 @@ class Handler(BaseHTTPRequestHandler):
                                               proxied_names(config))
         self.send_json(HTTPStatus.OK, {**result, "state": self.public_dns_state()})
 
+    def renew_origin(self, payload):
+        name = payload.get("name")
+        if not isinstance(name, str):
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the hostname."})
+        result = self.server.origin.renew(self.server.store.get()["config"], name)
+        self.send_json(HTTPStatus.OK, result)
+
     # ---------- signing in
 
     def throttled(self):
@@ -1298,6 +1305,7 @@ DNS_ACTIONS = {  # path -> Handler method
     "/api/dns/provider/disconnect": "disconnect_dns",
     "/api/dns/provider/follow": "follow_dns_setting",
     "/api/dns/public": "update_dns",
+    "/api/dns/origin/renew": "renew_origin",
 }
 ROUTER_ACTIONS = {  # path -> Watcher method, each run now rather than when it's due
     "/api/router/detect": "detect_now",

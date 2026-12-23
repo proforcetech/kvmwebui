@@ -49,7 +49,7 @@ COMMANDS = {
     "drift": (),
     # Cloudflare origin certificates: the key is made and kept here; the UI has Cloudflare sign the request.
     "origin-request": ("name", "domains"),
-    "origin-install": ("name", "domains", "certificate"),
+    "origin-install": ("name", "domains", "certificate", "cloudflareId"),
     "origin-list": (),
     "apply": ("revision",),
     "confirm": ("revision",),
@@ -548,12 +548,31 @@ class Agent:
         self.check_origin(name, domains)
         return self.origin.request(name, domains)
 
-    def origin_install(self, name, domains, certificate):
+    def origin_install(self, name, domains, certificate, cloudflareId):
+        """Install a certificate, and reload Caddy if what it runs uses that name: Caddy reads
+        certificate files only when it loads, and the Caddyfile doesn't change when one is replaced."""
         self.check_origin(name, domains)
-        result = self.origin.install(name, domains, certificate)
-        print(f"Installed a Cloudflare origin certificate for {', '.join(domains)}, "
-              f"valid until {result['certificate']['expires']}", flush=True)
-        return result
+        with self.lock:  # Not while an apply or a rollback rewrites Caddy's files.
+            result = self.origin.install(name, domains, certificate, cloudflareId)
+            print(f"Installed a Cloudflare origin certificate for {', '.join(domains)}, "
+                  f"valid until {result['certificate']['expires']}", flush=True)
+            if name not in self.running_origin_names():
+                return {**result, "caddy": "unused"}
+            try:
+                self.applier.host.caddy_reload()
+            except HostError as error:
+                print(f"Couldn't reload Caddy to serve the new certificate: {error}", flush=True)
+                return {**result, "caddy": "failed", "caddyError": str(error)}
+            return {**result, "caddy": "reloaded"}
+
+    def running_origin_names(self):
+        """Names with origin certificates in what the host runs: the applied revision, and one
+        waiting for confirmation, whose Caddy files are in place."""
+        found = set()
+        for entry in (self.state.data["pending"], self.state.data["applied"]):
+            if entry and entry.get("config"):
+                found |= {name for name, _ in wanted(upgrade(deepcopy(entry["config"])))}
+        return found
 
     def origin_list(self):
         return {"certificates": self.origin.installed()}

@@ -126,8 +126,15 @@ class AppTests(unittest.TestCase):
             blockers = self.call("GET", "/api/deploy?plan=1")[1]["plan"]["blockers"]
         # Cloudflare isn't connected here, so KVM Edge couldn't get one: that replaces "there's none yet".
         self.assertIn("Couldn't get a Cloudflare origin certificate for app.example.com: connect KVM Edge to "
-                      "Cloudflare first, on the Websites page, so it can get one.", blockers)
+                      "Cloudflare first, on the DNS page, so it can get one.", blockers)
         self.assertFalse([item for item in blockers if item.startswith("There's no Cloudflare origin certificate")])
+        status, body = self.call("POST", "/api/dns/origin/renew", {"name": "other.example.com"})
+        self.assertEqual((status, body["error"]), (422, "The saved configuration doesn't put other.example.com "
+                                                        "behind Cloudflare's proxy."))
+        status, body = self.call("POST", "/api/dns/origin/renew", {"name": "app.example.com"})
+        self.assertEqual((status, body["error"]), (422, "connect KVM Edge to Cloudflare first, on the DNS page, so it "
+                                                        "can get one."))
+        self.assertEqual(self.call("POST", "/api/dns/origin/renew", {"name": 5})[0], 422)
         current = self.call("GET", "/api/config")[1]["revision"]
         self.call("PUT", "/api/config", {"revision": current, "config": example_config()})
 

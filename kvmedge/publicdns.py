@@ -19,7 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-from .origincerts import needs, wanted
+from .origincerts import CLOUDFLARE_ID, needs, wanted
 
 API = "https://api.cloudflare.com/client/v4"
 # Records KVM Edge creates carry this comment. Only those are ever removed when a
@@ -30,6 +30,8 @@ TIMEOUT = 15
 CACHE_SECONDS = 30
 # After Cloudflare refuses an origin certificate, wait this long before asking again.
 ORIGIN_RETRY_SECONDS = 300
+ORIGIN_PERMISSION = "SSL and Certificates → Edit, so KVM Edge can get origin certificates"
+ORIGIN_PAGE = "SSL/TLS → Origin Server"
 MAX_PAGES = 20
 
 
@@ -118,14 +120,23 @@ class Cloudflare:
         self.call("PATCH", f"/zones/{quote(zone)}/dns_records/{quote(record)}", body=body)
 
     def origin_certificate(self, csr, hostnames):
-        """A Cloudflare Origin CA certificate for the request, valid for 15 years: its PEM text."""
+        """A Cloudflare Origin CA certificate for the request, valid for 15 years:
+        {"certificate": its PEM text, "id": Cloudflare's id for it, or ""}."""
         payload = self.call("POST", "/certificates", body={
             "csr": csr, "hostnames": hostnames, "request_type": "origin-ecc", "requested_validity": 5475,
-        }, permission="SSL and Certificates → Edit, so KVM Edge can get origin certificates")
-        certificate = (payload.get("result") or {}).get("certificate")
+        }, permission=ORIGIN_PERMISSION)
+        result = payload.get("result") or {}
+        certificate = result.get("certificate")
         if not isinstance(certificate, str):
             raise ProviderError("Cloudflare didn't send a certificate back.")
-        return certificate
+        identifier = result.get("id")
+        if not isinstance(identifier, str) or not re.fullmatch(CLOUDFLARE_ID, identifier):
+            identifier = ""
+        return {"certificate": certificate, "id": identifier}
+
+    def revoke_origin_certificate(self, identifier):
+        """Revoke an origin certificate, so Cloudflare no longer accepts it from the origin."""
+        self.call("DELETE", f"/certificates/{quote(identifier, safe='')}", permission=ORIGIN_PERMISSION)
 
     def ssl_mode(self, zone):
         """The zone's SSL/TLS encryption mode (off, flexible, full or strict), or None if it can't be read."""
@@ -438,12 +449,18 @@ class OriginIssuer:
         self.failures = {}  # (name, names) -> (when, message)
 
     def issue(self, name, domains):
+        """A new key and certificate for name, installed by the agent: its reply, which says
+        whether Caddy was reloaded to serve it."""
         data = self.public_dns.load()
         if not data:
-            raise ProviderError("connect KVM Edge to Cloudflare first, on the Websites page, so it can get one.")
+            raise ProviderError("connect KVM Edge to Cloudflare first, on the DNS page, so it can get one.", "provider")
         csr = self.call("origin-request", name=name, domains=domains)["csr"]
-        certificate = self.public_dns.client(data["token"]).origin_certificate(csr, domains)
-        return self.call("origin-install", name=name, domains=domains, certificate=certificate)["certificate"]
+        signed = self.public_dns.client(data["token"]).origin_certificate(csr, domains)
+        return self.call("origin-install", name=name, domains=domains, certificate=signed["certificate"],
+                         cloudflareId=signed["id"])
+
+    def installed(self):
+        return {info["name"]: info for info in self.call("origin-list")["certificates"]}
 
     def ensure(self, config):
         """Get any certificate the configuration needs and doesn't have, or that expires soon.
@@ -453,7 +470,7 @@ class OriginIssuer:
             return []
         with self.lock:
             try:
-                installed = {info["name"]: info for info in self.call("origin-list")["certificates"]}
+                installed = self.installed()
             except ProviderError as error:
                 return [f"Couldn't check Cloudflare origin certificates: {error}"]
             errors = []
@@ -466,11 +483,57 @@ class OriginIssuer:
                     errors.append(failed[1])
                     continue
                 try:
-                    self.issue(name, domains)
+                    reply = self.issue(name, domains)
                 except ProviderError as error:
                     message = f"Couldn't get a Cloudflare origin certificate for {', '.join(domains)}: {error}"
                     self.failures[key] = (self.clock(), message)
                     errors.append(message)
-                else:
-                    self.failures.pop(key, None)
+                    continue
+                self.failures.pop(key, None)
+                if reply.get("caddy") == "failed":
+                    errors.append(f"KVM Edge got a new origin certificate for {', '.join(domains)}, but Caddy couldn't "
+                                  f"reload to use it: {reply.get('caddyError')}. Run: sudo systemctl reload caddy")
             return errors
+
+    def renew(self, config, name):
+        """Replace name's certificate now, with a new key, and revoke the old one at Cloudflare
+        once Caddy serves the new one. Returns {"certificate", "caddy", "revoked", "message"}."""
+        wants = dict(wanted(config))
+        if name not in wants:
+            raise ProviderError(f"The saved configuration doesn't put {name} behind Cloudflare's proxy.", "name")
+        domains = wants[name]
+        with self.lock:
+            old = self.installed().get(name) or {}
+            reply = self.issue(name, domains)
+            self.failures.pop((name, tuple(domains)), None)
+            info, caddy = reply["certificate"], reply.get("caddy")
+            sentences = [f"KVM Edge got a new origin certificate for {', '.join(domains)}, valid until {info['expires']}."]
+            if caddy == "reloaded":
+                sentences.append("Caddy is serving it now.")
+            elif caddy == "failed":
+                sentences.append(f"Caddy couldn't reload to use it ({reply.get('caddyError')}), so it still serves the "
+                                 "old one. Run: sudo systemctl reload caddy")
+            else:
+                sentences.append("Caddy uses it once you apply the configuration.")
+            revoked, old_id = False, old.get("cloudflareId")
+            if not old:
+                pass
+            elif caddy == "failed":
+                sentences.append(f"The old certificate is still valid at Cloudflare: revoke it under {ORIGIN_PAGE} "
+                                 "once Caddy serves the new one.")
+            elif not old_id:
+                sentences.append(f"Revoke the old certificate in Cloudflare under {ORIGIN_PAGE}, as KVM Edge doesn't "
+                                 "know its id.")
+            elif old_id != info.get("cloudflareId"):
+                try:
+                    data = self.public_dns.load()
+                    if not data:
+                        raise ProviderError("Cloudflare isn't connected any more")
+                    self.public_dns.client(data["token"]).revoke_origin_certificate(old_id)
+                except ProviderError as error:
+                    sentences.append(f"Couldn't revoke the old certificate at Cloudflare ({str(error).rstrip('.')}). "
+                                     f"Revoke it under {ORIGIN_PAGE}.")
+                else:
+                    revoked = True
+                    sentences.append("The old one is revoked at Cloudflare.")
+            return {"certificate": info, "caddy": caddy, "revoked": revoked, "message": " ".join(sentences)}
