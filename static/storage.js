@@ -1,7 +1,7 @@
 // Storage pools, their volumes, and files being downloaded or uploaded into them.
 // Every value from libvirt passes through esc().
 
-import { esc, store } from "./api.js";
+import { esc, feature, lacks, store } from "./api.js";
 import { button, heading } from "./views.js";
 import { formatBytes } from "./vms.js";
 
@@ -130,9 +130,12 @@ export function storagePage() {
 // ---------- dialogs' contents
 
 export function poolBody(field, selectField) {
+  // NFS is still offered when this host's support isn't known; only a known lack holds it back.
+  const nfs = !lacks("storage.nfs");
   return `${selectField({ scope: "pool", name: "kind", label: "Where", wide: true, value: "dir",
-      options: [["dir", "A directory on this host"], ["netfs", "An NFS share"]],
-      hint: "A directory can be on any disk mounted on this host. libvirt mounts NFS shares itself, and again when the host starts." })}
+      options: [["dir", "A directory on this host"], ...(nfs ? [["netfs", "An NFS share"]] : [])],
+      hint: nfs ? "A directory can be on any disk mounted on this host. libvirt mounts NFS shares itself, and again when the host starts."
+        : `A directory can be on any disk mounted on this host. NFS shares aren't offered: ${esc(feature("storage.nfs").reason)}` })}
     ${field({ scope: "pool", name: "name", label: "Pool name", placeholder: "vms", maxlength: 64,
       hint: "Letters, numbers, dots, hyphens, underscores." })}
     ${field({ scope: "pool", name: "path", label: "Directory", placeholder: "/srv/vms", wide: true, maxlength: 255,

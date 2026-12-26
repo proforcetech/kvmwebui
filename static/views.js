@@ -16,6 +16,7 @@ export const pages = {
   network: "Network settings",
   firewall: "Firewall",
   access: "Remote access",
+  host: "Host",
   deploy: "Deployments",
 };
 

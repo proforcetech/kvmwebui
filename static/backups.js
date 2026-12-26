@@ -1,7 +1,7 @@
 // Backups: the passphrase, destinations, schedules, and what's running, plus each destination's backups.
 // Every value from the agent or a destination passes through esc().
 
-import { esc, store } from "./api.js";
+import { esc, feature, lacks, store } from "./api.js";
 import { button, heading } from "./views.js";
 import { formatBytes } from "./vms.js";
 
@@ -74,6 +74,7 @@ function toolsNotice(tools) {
   if (!tools.qemuImg) lines.push("<strong>qemu-img</strong> isn't installed, so shut-off VMs can't be backed up: <code>sudo apt install qemu-utils</code>.");
   if (!tools.zstd) lines.push("<strong>zstd</strong> isn't installed, so backups aren't compressed: <code>sudo apt install zstd</code>.");
   if (!tools.ssh) lines.push("<strong>ssh</strong> isn't installed, which SFTP destinations need: <code>sudo apt install openssh-client</code>.");
+  if (lacks("backups.live")) lines.push(esc(feature("backups.live").reason));
   return lines.length ? `<div class="callout warning"><p>${lines.join("<br>")}</p></div>` : "";
 }
 

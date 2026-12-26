@@ -2,6 +2,8 @@
 
 The goal is the most user-friendly way to manage a KVM host's guest networking, with port forwarding and a shared reverse proxy, while downloading, exporting, and uploading as few configuration files as possible.
 
+Phases 0–11 are the history so far. [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md) plans what comes next, from Phase 12; each part is recorded here once it's done.
+
 ## Decisions
 
 - **Apply changes directly.** A small root agent will apply configuration on the host, so routine changes need no exported files. The export bundle stays available as an advanced fallback.
@@ -344,3 +346,31 @@ Let's Encrypt often can't reach Caddy through Cloudflare's proxy: TLS-ALPN never
   - The installer installs Caddy from Caddy's own source everywhere, and upgrades a Caddy package older than 2.10 (`--only-upgrade`, keeping the Caddyfile). If the source can't be added, the system's Caddy is installed instead, with a warning.
   - Host facts include `caddy version`. Below 2.10, with a website or remote access behind the proxy, the configuration warns once, the Deployments plan carries the warning, and proxied websites' badges say **Caddy too old** instead of **HTTPS ready**.
 - **Tests:** `tests/test_origin_certs.py` signs requests with a fake Origin CA through openssl, and has a real Caddy 2.6 serve the result while the health probe checks it.
+
+## Phase 12: Platform foundation
+
+Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-foundation-and-safe-operations-p0-l).
+
+### 12a: Capabilities (done)
+
+- **`kvmedge/capabilities.py`**, run by the agent as root (`capabilities` command, kept for five minutes). It reads:
+  - `/dev/kvm` and the CPU's flags;
+  - `virsh version --daemon`;
+  - `virsh domcapabilities --machine q35`: KVM first, then QEMU's emulation if KVM fails;
+  - `virsh pool-capabilities` and the NFS client;
+  - `swtpm`, the backup tools, `nft --version` and `iptables --version`;
+  - `caddy version`, Docker's `/version`, Compose's version, and `/sys/kernel/iommu_groups`.
+- **What it reports:**
+  - items, each with a status (ok, limited, missing, unknown or info), a version, details and a fix;
+  - features (`vm.create`, `vm.uefi`, `vm.secureBoot`, `vm.tpm`, `backups.live`, `storage.nfs`, `docker`, `compose`, `websites` and `cloudflareProxy`), each available, unavailable or unknown, with a reason.
+- **`GET /api/capabilities`** (`?refresh=1` reads the host again). Without the agent it answers `available: false` with no features.
+- **The Host page** shows the items by area.
+- **Gating:** `lacks(id)` in `static/api.js` is true only for a feature known to be missing, so unknown never hides anything. It's used for:
+  - UEFI, Secure Boot and the TPM on the New VM page;
+  - NFS pools in the new pool dialog;
+  - live backups on the Backups page.
+- **Tests:** real `domcapabilities` and `pool-capabilities` output from libvirt 12.0 with QEMU 10.2. The older host (Ubuntu 22.04's libvirt 8.0 and QEMU 6.2) is derived from it, without OVMF, swtpm, or a backup feature. Also covered: a bare host, Docker not answering, KVM failing, and the endpoint with and without the agent.
+- **Left for later parts of Phase 12:**
+  - checking the agent's own commands against these features (for example refusing UEFI where there's none, rather than letting libvirt fail);
+  - more features as later phases need them, such as passthrough and Docker networks.
+

@@ -418,6 +418,14 @@ def firewall_lockout(payload, sessions=None):
         return None
 
 
+def capabilities_state(agent, refresh=False):
+    """What this host can do, from the agent. Without it, nothing is known, and nothing is held back."""
+    try:
+        return {"available": True, **agent.call("capabilities", refresh=refresh)["capabilities"]}
+    except (AgentUnavailable, AgentRefused) as error:
+        return {"available": False, "reason": str(error), "items": [], "features": {}}
+
+
 def firewall_state(agent):
     """What the Firewall page shows beside the configuration: SSH, and each rule's counter."""
     ports, peers = ssh_sessions()
@@ -645,6 +653,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, firewall_state(self.server.agent))
             if path == "/api/router":
                 return self.send_json(HTTPStatus.OK, self.server.watcher.state())
+            if path == "/api/capabilities":
+                return self.send_json(HTTPStatus.OK, capabilities_state(self.server.agent, "refresh" in query))
             if path == "/api/status":
                 saved = self.server.store.get()
                 return self.send_json(HTTPStatus.OK, self.server.status.get(saved["revision"], "refresh" in query))

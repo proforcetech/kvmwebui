@@ -1,7 +1,7 @@
 // The New VM page: from a cloud image (ready in a minute, set up by cloud-init)
 // or from an installer ISO. Every value from libvirt passes through esc().
 
-import { esc, store } from "./api.js";
+import { esc, feature, lacks, store } from "./api.js";
 import { cardChoice, field, heading, selectField } from "./views.js";
 import { isoVolumes } from "./storage.js";
 import { formatBytes } from "./vms.js";
@@ -61,6 +61,22 @@ function textArea({ scope, name, label, hint = "", rows = 3, placeholder = "" })
   </div>`;
 }
 
+// What this host can't do for a new VM, from the Host page's checks; nothing when it isn't known.
+function hostLimits() {
+  return lacks("vm.create") ? `<div class="callout warn">${esc(feature("vm.create").reason)} <a href="#host">Host page</a></div>` : "";
+}
+
+function windowsHint() {
+  const missing = [
+    lacks("vm.uefi") && "UEFI, which Windows 11 needs (sudo apt install ovmf)",
+    !lacks("vm.uefi") && lacks("vm.secureBoot") && "Secure Boot (sudo apt install ovmf)",
+    lacks("vm.tpm") && "a TPM (sudo apt install swtpm swtpm-tools)",
+  ].filter(Boolean);
+  return missing.length
+    ? `Windows gets devices its installer knows. This host can't give it ${esc(missing.join(", or "))}.`
+    : "Windows gets devices its installer knows, Secure Boot, and a TPM.";
+}
+
 export function newVmPage(suggestIp) {
   const back = '<a class="button" href="#guests"><span aria-hidden="true">←</span> Virtual machines</a>';
   const intro = "From a cloud image, ready to sign in to in about a minute, or from an installer ISO.";
@@ -86,7 +102,7 @@ export function newVmPage(suggestIp) {
   const isos = isoVolumes();
   const first = networks[0];
   const ip = reserves(first.network) ? suggestIp(first.network) : "";
-  return `${heading("New VM", intro, back)}
+  return `${heading("New VM", intro, back)}${hostLimits()}
     <form id="new-vm-form" class="panel config-form" novalidate data-form="newvm" data-kind="cloud">
       <section>
         <h2>Name and system</h2>
@@ -125,7 +141,7 @@ export function newVmPage(suggestIp) {
               : [["", "No ISOs yet: download or upload one on the Storage page"]] })}
           ${selectField({ scope: "nv", name: "guest", label: "System", value: "linux",
             options: [["linux", "Linux or BSD (virtio devices)"], ["windows", "Windows 10 or 11"]],
-            hint: "Windows gets devices its installer knows, Secure Boot, and a TPM." })}
+            hint: windowsHint() })}
         </div>
       </section>
       <section>
@@ -139,8 +155,12 @@ export function newVmPage(suggestIp) {
             hint: "It only takes space as the VM fills it." })}
           ${selectField({ scope: "nv", name: "pool", label: "Disk in pool", value: pools.find(pool => pool.name === "default")?.name || pools[0].name,
             options: pools.map(pool => [pool.name, `${pool.name} · ${formatBytes(pool.available)} free`]) })}
-          ${selectField({ scope: "nv", name: "firmware", label: "Firmware", value: "bios",
-            options: [["bios", "BIOS"], ["uefi", "UEFI"]], hint: "UEFI needs the ovmf package on the host." })}
+          ${lacks("vm.uefi")
+            ? selectField({ scope: "nv", name: "firmware", label: "Firmware", value: "bios", options: [["bios", "BIOS"]],
+              hint: `UEFI isn't offered: ${esc(feature("vm.uefi").reason)}` })
+            : selectField({ scope: "nv", name: "firmware", label: "Firmware", value: "bios",
+              options: [["bios", "BIOS"], ["uefi", "UEFI"]], hint: feature("vm.uefi").available ? ""
+                : "UEFI needs the ovmf package on the host." })}
         </div>
       </section>
       <section>

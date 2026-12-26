@@ -167,6 +167,8 @@ dialog .form-grid p { font-size: 14px; line-height: 1.55; }
 .badge.warning { background: #fff2d9; color: #815322; }
 .badge.bad { background: #fff0ee; color: #8e2530; }
 .badge.neutral { background: #f1f4f9; color: #4a5a72; }
+.capabilities td:first-child { white-space: nowrap; }
+.capability-fix { margin: 4px 0 0; color: #4a5a72; }
 .pill.web { background: #f1ebff; color: #6237aa; }
 
 .callout { background: #f3f6ff; border: 1px solid #d6e1fb; border-radius: 8px; padding: 11px 13px; font-size: 13px; line-height: 1.5; color: #25344d; margin-bottom: 15px; }
