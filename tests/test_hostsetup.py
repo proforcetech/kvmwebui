@@ -91,8 +91,48 @@ class PlanTests(unittest.TestCase):
         result = plan(jammy, available=available)
         self.assertEqual((result["sources"], result["optional"][-1]), (["caddy"], "caddy"))
         self.assertIn("Caddy: from Caddy's own package source, as Ubuntu 22.04.3 LTS has none", result["notes"])
-        self.assertEqual(plan(facts(), available={**available, "caddy": True})["sources"], [])
         self.assertEqual(plan(jammy, available=available, caddy=False)["sources"], [])
+
+    def test_caddy_comes_from_its_own_source_where_the_systems_is_too_old(self):
+        # Ubuntu's and Debian's Caddy 2.6 can't take Cloudflare's post-quantum key exchange.
+        result = plan(facts(), available={"caddy": True})
+        self.assertEqual((result["sources"], result["upgrades"], result["optional"][-1]), (["caddy"], [], "caddy"))
+        self.assertIn("Caddy: from Caddy's own package source, as Ubuntu 24.04.3 LTS's is too old for websites "
+                      "behind Cloudflare's proxy", result["notes"])
+        self.assertEqual(plan(facts(commands={"systemctl": True}), packages=False)["sources"], [])
+
+    def test_an_old_caddy_package_is_upgraded(self):
+        def caddy(package=None, running=None, **changes):
+            return facts(commands={"apt-get": True, "systemctl": True, "caddy": True}, active={"caddy": True},
+                         packages={"caddy": package} if package else {}, caddyVersion=running, **changes)
+
+        result = plan(caddy("2.6.2-6", "2.6.2"))
+        self.assertEqual((result["sources"], result["upgrades"]), (["caddy"], ["caddy"]))
+        self.assertNotIn("caddy", result["optional"])  # It's there; it's only upgraded.
+        self.assertIn("Caddy: 2.6.2-6 installed, to be upgraded from Caddy's own package source, as Caddy before "
+                      "2.10 can't serve websites behind Cloudflare's proxy", result["notes"])
+        for new in ("2.10.0", "2.11.1", "1:2.10.2-1"):
+            with self.subTest(version=new):
+                result = plan(caddy(new))
+                self.assertEqual((result["sources"], result["upgrades"]), ([], []))
+                self.assertIn(f"Caddy: {new} installed", result["notes"])
+        # Not a package: the installer leaves it alone, and says why it matters.
+        result = plan(caddy(running="v2.9.1 h1:OEYiZ7DbCzAWVb6TNEkjRcSCRGHVoZsJinoDR/n9oaY="))
+        self.assertEqual(result["upgrades"], [])
+        self.assertIn("Caddy 2.9.1 can't serve websites behind Cloudflare's proxy, which needs Caddy 2.10 or later. "
+                      "It isn't from a package, so upgrade it yourself.", result["warnings"])
+        for options in ({"caddy": False}, {"packages": False}):
+            with self.subTest(**options):
+                result = plan(caddy("2.6.2-6"), **options)
+                self.assertEqual(result["upgrades"], [])
+                self.assertIn("Rerun without --no-packages or --no-caddy to upgrade it", result["warnings"][-1])
+        self.assertEqual(plan(caddy())["upgrades"], [])  # Version unknown: left alone.
+
+    def test_caddy_versions(self):
+        for text, version in (("2.6.2-6", (2, 6)), ("v2.10.0 h1:abc=", (2, 10)), ("1:2.10.2-1", (2, 10)),
+                              ("", None), ("unknown", None), (None, None)):
+            with self.subTest(text=text):
+                self.assertEqual(hostsetup.caddy_version(text), version)
 
     def test_caddys_key_is_checked_by_its_fingerprint(self):
         pinned = re.search(r"^CADDY_FINGERPRINT=([0-9A-F]{40})$", (ROOT / "install.sh").read_text(), re.M).group(1)

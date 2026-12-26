@@ -8,9 +8,10 @@ It prints a report of what it found (the system, hardware virtualization, libvir
 Docker, other hypervisors and container tools, firewalls, ports in use, bridges)
 and what it will install, then writes the plan to FILE, one line each:
 "required NAME" or "optional NAME" for packages, "source caddy" when Caddy's own
-package source has to be added first, and "stopped caddy" when Caddy has to be
-installed without starting, because another program holds its ports. It exits 2
-when the install can't go ahead, saying why.
+package source has to be added first, "upgrade caddy" when an older Caddy package
+has to be upgraded from it, and "stopped caddy" when Caddy has to be installed
+without starting, because another program holds its ports. It exits 2 when the
+install can't go ahead, saying why.
 
     python3 -I hostsetup.py fingerprint KEY.asc
 
@@ -19,7 +20,9 @@ check Caddy's signing key without gpg.
 
 It only ever adds what's missing. Software already on the host, from whatever
 source, is left as it is: an existing libvirt, Docker from Docker's own packages or
-the snap store, or Caddy is never upgraded, replaced, or installed a second time.
+the snap store, or Caddy is never replaced or installed a second time. The one
+exception: a Caddy package older than 2.10 is upgraded from Caddy's own packages,
+since it can't serve websites behind Cloudflare's proxy (Ubuntu and Debian ship 2.6).
 
 Standalone, with no imports from the rest of KVM Edge, so install.sh can run it
 with python3 -I from a checkout, before anything is installed.
@@ -48,6 +51,14 @@ KVM_X86 = ["qemu-system-x86", "qemu-utils", "ovmf"]
 TPM = ["swtpm", "swtpm-tools"]
 DOCKER_ENGINES = ("docker.io", "docker-ce", "moby-engine")
 OTHER_WEB_SERVERS = ("nginx", "apache2", "httpd", "lighttpd", "haproxy", "traefik")
+# Older Caddy can't take Cloudflare's post-quantum key exchange, the only one Cloudflare offers origins.
+CADDY_MINIMUM = (2, 10)
+
+
+def caddy_version(text):
+    """(major, minor) of "2.6.2-6" (a package), "v2.10.0 h1:…" (`caddy version`) or "1:2.6.2", or None."""
+    found = re.match(r"\s*(?:\d+:)?v?(\d+)\.(\d+)", text or "")
+    return (int(found.group(1)), int(found.group(2))) if found else None
 
 
 class Runner:
@@ -141,6 +152,10 @@ def detect(runner, port):
     for service in ("libvirtd", "virtqemud", "docker", "firewalld", "caddy", "kvm-edge-ui", "multipathd"):
         code, out = runner.run("systemctl", "is-active", service)
         facts["active"][service] = out.strip() == "active"
+    facts["caddyVersion"] = None
+    if facts["commands"]["caddy"]:
+        code, out = runner.run("caddy", "version")
+        facts["caddyVersion"] = out.strip() if code == 0 and out.strip() else None
     # Docker's Compose v2, as a CLI plugin or the standalone command.
     facts["composeV2"] = False
     if facts["commands"]["docker"]:
@@ -195,7 +210,8 @@ def candidates(runner, names):
 def plan(facts, kvm=True, docker=True, caddy=True, packages=True, available=None):
     """What to install and what to say about the host: {"required", "optional", "notes", "warnings", "errors"}.
     available is {package: apt can install it}, or None when unknown."""
-    result = {"required": [], "optional": [], "sources": [], "stopped": [], "notes": [], "warnings": [], "errors": []}
+    result = {"required": [], "optional": [], "sources": [], "stopped": [], "upgrades": [], "notes": [], "warnings": [],
+              "errors": []}
     installed = facts["packages"]
     os_release = facts["os"]
     system, version = os_release.get("ID", ""), os_release.get("VERSION_ID", "")
@@ -289,22 +305,39 @@ def plan(facts, kvm=True, docker=True, caddy=True, packages=True, available=None
     if facts["bridges"]:
         note("Bridges already here: " + "; ".join(facts["bridges"]) + ". KVM Edge's networks must use other subnets.")
 
-    # Caddy, for websites: from the system's packages, or Caddy's own where the system has none (Ubuntu 22.04).
-    # Where another web server holds its ports, it's installed but kept stopped, rather than failing to start.
+    # Caddy, for websites: from Caddy's own packages, as the systems' are too old for Cloudflare's proxy
+    # (or missing, on Ubuntu 22.04). Where another web server holds its ports, it's installed but kept
+    # stopped, rather than failing to start.
     listeners = facts["listeners"]
     web_ports = {port: [program for program in listeners.get(str(port), []) if program != "caddy"] for port in (80, 443)}
     busy = "; ".join(f"port {port} is in use by {', '.join(programs)}" for port, programs in web_ports.items() if programs)
     if facts["commands"].get("caddy"):
-        note("Caddy: installed" + ("" if facts["active"].get("caddy") else ", but not running"))
+        packaged = installed.get("caddy")
+        found = packaged or facts.get("caddyVersion") or ""
+        version, shown = caddy_version(found), found.split()[0].lstrip("v") if found.strip() else ""
+        old = version is not None and version < CADDY_MINIMUM
+        if old and packaged and caddy and packages and facts["commands"].get("apt-get"):
+            result["sources"].append("caddy")
+            result["upgrades"].append("caddy")
+            note(f"Caddy: {shown} installed, to be upgraded from Caddy's own package source, as Caddy before 2.10 "
+                 "can't serve websites behind Cloudflare's proxy")
+        else:
+            note(f"Caddy: {shown + ' ' if shown else ''}installed" + ("" if facts["active"].get("caddy") else ", but not running"))
+            if old:
+                warn(f"Caddy {shown} can't serve websites behind Cloudflare's proxy, which needs Caddy 2.10 or later. "
+                     + ("It isn't from a package, so upgrade it yourself." if not packaged else
+                        "Rerun without --no-packages or --no-caddy to upgrade it from Caddy's own packages."))
         if not facts["active"].get("caddy"):
             warn(f"Caddy can't serve websites while {busy}. Move that program off ports 80 and 443, then: "
                  "sudo systemctl enable --now caddy" if busy else
                  "Caddy isn't running, so websites aren't served. Start it with: sudo systemctl enable --now caddy")
     elif caddy:
         result["optional"].append("caddy")
-        if available is not None and not available.get("caddy", False):
+        if facts["commands"].get("apt-get"):
             result["sources"].append("caddy")
-            note(f"Caddy: from Caddy's own package source, as {name} has none")
+            note(f"Caddy: from Caddy's own package source, as {name} has none" if available is not None
+                 and not available.get("caddy", False) else
+                 f"Caddy: from Caddy's own package source, as {name}'s is too old for websites behind Cloudflare's proxy")
         if busy:
             result["stopped"].append("caddy")
             warn(f"Caddy will be installed but kept stopped, because {busy}. Websites need Caddy on ports 80 and 443; "
@@ -421,11 +454,13 @@ def main(arguments=None, runner=None, out=sys.stdout):
         result["notes"].append("apt's package lists are empty, so whether apt has each package isn't known yet. "
                                "The installer updates them first.")
     if not wanted["packages"]:
-        result["required"], result["optional"], result["sources"], result["stopped"] = [], [], [], []
+        result["required"], result["optional"], result["sources"], result["stopped"], result["upgrades"] = [], [], [], [], []
     report(result, out)
     if options.out:
-        Path(options.out).write_text("".join(f"{kind} {name}\n" for kind in ("source", "required", "optional", "stopped")
-                                             for name in result["sources" if kind == "source" else kind]))
+        Path(options.out).write_text("".join(
+            f"{kind} {name}\n" for kind, group in (("source", "sources"), ("upgrade", "upgrades"), ("required", "required"),
+                                                   ("optional", "optional"), ("stopped", "stopped"))
+            for name in result[group]))
     return 2 if result["errors"] else 0
 
 

@@ -128,6 +128,11 @@ class AppTests(unittest.TestCase):
         self.assertIn("Couldn't get a Cloudflare origin certificate for app.example.com: connect KVM Edge to "
                       "Cloudflare first, on the DNS page, so it can get one.", blockers)
         self.assertFalse([item for item in blockers if item.startswith("There's no Cloudflare origin certificate")])
+        self.assertEqual(self.call("GET", "/api/deploy?plan=1")[1]["plan"]["warnings"], [])
+        with mock.patch("kvmedge.discovery.host_facts", return_value={"caddyVersion": "2.6.2"}):
+            warnings = self.call("GET", "/api/deploy?plan=1")[1]["plan"]["warnings"]
+        self.assertEqual(len(warnings), 1)
+        self.assertTrue(warnings[0].startswith("Caddy 2.6.2 can't serve websites behind Cloudflare's proxy"))
         status, body = self.call("POST", "/api/dns/origin/renew", {"name": "other.example.com"})
         self.assertEqual((status, body["error"]), (422, "The saved configuration doesn't put other.example.com "
                                                         "behind Cloudflare's proxy."))

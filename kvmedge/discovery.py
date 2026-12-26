@@ -15,6 +15,8 @@ import threading
 import time
 from xml.etree import ElementTree as ET
 
+from .origincerts import old_caddy_message
+
 
 LIBVIRT_URI = "qemu:///system"
 COMMAND_TIMEOUT = 5
@@ -275,6 +277,7 @@ def gather():
         "libvirt": libvirt,
         "bridges": host_bridges(interfaces, libvirt),
         "suggestion": suggest(interfaces, default_route, routes, libvirt),
+        "caddyVersion": (run("caddy", "version") or "").strip() or None,
     }
 
 
@@ -389,6 +392,13 @@ def warnings(config, facts):
         if access["address"] not in owned:
             warn(f"{access['address']} isn't one of this host's addresses, so Caddy can't serve KVM Edge there. "
                  f"This host has: {', '.join(sorted(owned)) or 'no IPv4 address'}.", "access", None, "address")
+
+    # Once for all of them, rather than once per website.
+    old_caddy = old_caddy_message(facts.get("caddyVersion"))
+    if old_caddy and any(route.get("cloudflareProxy") for route in config["routes"]):
+        warn(old_caddy, "routes")
+    if old_caddy and access.get("mode") == "hostname" and access.get("cloudflareProxy"):
+        warn(old_caddy, "access", None, "cloudflareProxy")
 
     wildcard = {"0.0.0.0", "*", "::", ingress["ingressAddress"]}
     listening = {(item["protocol"], item["port"]) for item in facts.get("listening", [])

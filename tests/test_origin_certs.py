@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 from urllib.error import HTTPError
 
-from kvmedge import health, origincerts, renderers
+from kvmedge import discovery, health, origincerts, renderers
 from kvmedge.agent import Agent
 from kvmedge.applier import Applier, Desired
 from kvmedge.origincerts import OriginCertificates, OriginError, from_cloudflare, needs, read_info, wanted
@@ -222,6 +222,41 @@ class CaddyTests(unittest.TestCase):
                 caddy.terminate()
                 caddy.communicate(timeout=10)
         self.assertEqual(health.probe_origin("127.0.0.1", "app.example.com", None)["label"], "No certificate yet")
+
+
+    @unittest.skipUnless(CADDY and OPENSSL, "Caddy or openssl isn't installed")
+    def test_the_version_rule_matches_what_caddy_accepts(self):
+        """Offer only Cloudflare's key exchange, as Cloudflare does, and check the warning is right about this
+        Caddy (KVM_EDGE_TEST_CADDY picks another build)."""
+        if "MLKEM768" not in subprocess.run([OPENSSL, "list", "-kem-algorithms"], capture_output=True, text=True).stdout:
+            self.skipTest("this openssl can't offer X25519MLKEM768 (it needs 3.5 or later)")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
+                "-keyout", str(root / "k.pem"), "-out", str(root / "c.pem"), "-subj", "/CN=app.example.com")
+            port = free_port()
+            caddyfile = root / "Caddyfile"
+            caddyfile.write_text(f"{{\n\tadmin off\n\thttp_port {free_port()}\n\tauto_https disable_redirects\n}}\n"
+                                 f"https://app.example.com:{port} {{\n\ttls {root}/c.pem {root}/k.pem\n\trespond \"ok\"\n}}\n")
+            env = {**os.environ, "HOME": str(root), "XDG_DATA_HOME": str(root / "data"),
+                   "XDG_CONFIG_HOME": str(root / "config")}
+            caddy = subprocess.Popen([CADDY, "run", "--config", str(caddyfile), "--adapter", "caddyfile"], env=env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                wait_for(port)
+
+                def handshake(groups):
+                    done = subprocess.run([OPENSSL, "s_client", "-connect", f"127.0.0.1:{port}", "-servername",
+                                           "app.example.com", "-groups", groups], input="", capture_output=True,
+                                          text=True, timeout=20)
+                    return "Cipher is" in done.stdout and "New, (NONE)" not in done.stdout
+
+                self.assertTrue(handshake("X25519"))
+                version = subprocess.run([CADDY, "version"], capture_output=True, text=True).stdout
+                self.assertEqual(origincerts.old_caddy_message(version) is None, handshake("X25519MLKEM768"), version)
+            finally:
+                caddy.terminate()
+                caddy.communicate(timeout=10)
 
 
 def free_port():
@@ -492,6 +527,42 @@ class IssuerTests(unittest.TestCase):
         self.assertEqual(self.issuer.ensure(proxied_config()), [
             "Couldn't get a Cloudflare origin certificate for app.example.com: connect KVM Edge to Cloudflare first, "
             "on the DNS page, so it can get one."])
+
+
+class OldCaddyTests(unittest.TestCase):
+    """Caddy before 2.10 refuses Cloudflare's post-quantum key exchange: error 525 for every visitor."""
+
+    def test_versions(self):
+        for text, old in (("2.6.2", True), ("v2.9.1 h1:OEYiZ7Db=", True), ("v2.10.0 h1:fonubSaQ=", False),
+                          ("v2.11.9 h1:x=", False), ("v3.0.0", False), ("", False), (None, False), ("weird", False)):
+            with self.subTest(text=text):
+                self.assertEqual(origincerts.old_caddy_message(text) is not None, old)
+        self.assertEqual(origincerts.parse_caddy_version("v2.10.0 h1:abc="), (2, 10, 0))
+        self.assertTrue(origincerts.old_caddy_message("2.6.2").startswith("Caddy 2.6.2 can't serve websites behind "
+                                                                         "Cloudflare's proxy"))
+
+    def test_warned_once_for_all_the_websites(self):
+        config = proxied_config(access=True)
+        second = {**config["routes"][0], "id": "r2", "domain": "two.example.com"}
+        config["routes"].append(second)
+        found = [item for item in discovery.warnings(config, {"caddyVersion": "2.6.2"}) if "Caddy 2.6.2" in item["message"]]
+        self.assertEqual([(item["section"], item["id"]) for item in found], [("routes", None), ("access", None)])
+        for facts in ({"caddyVersion": "v2.10.0 h1:x="}, {}):
+            self.assertFalse([item for item in discovery.warnings(config, facts) if "can't serve websites" in item["message"]])
+        self.assertFalse([item for item in discovery.warnings(example_config(), {"caddyVersion": "2.6.2"})
+                          if "can't serve websites" in item["message"]])
+
+    def test_proxied_websites_arent_called_ready(self):
+        from tests.test_health import FakeProbes, facts
+        config = proxied_config()
+        config["routes"].append({**config["routes"][0], "id": "r2", "domain": "plain.example.com", "cloudflareProxy": False})
+        status = FakeProbes().check(config, {**facts(), "caddyVersion": "2.6.2"})
+        proxied, plain = (status["routes"][route["id"]] for route in config["routes"])
+        self.assertEqual((proxied["status"], proxied["certificate"]["label"]), ("bad", "Caddy too old"))
+        self.assertEqual(proxied["upstream"]["status"], "ok")
+        self.assertEqual(plain["certificate"]["message"], "No certificate yet.")
+        status = FakeProbes().check(config, {**facts(), "caddyVersion": "v2.10.0 h1:x="})
+        self.assertEqual(status["routes"][config["routes"][0]["id"]]["certificate"]["label"], "No certificate yet")
 
 
 if __name__ == "__main__":

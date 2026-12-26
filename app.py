@@ -33,7 +33,7 @@ from kvmedge.tickets import Busy, Tickets
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
-from kvmedge.origincerts import from_cloudflare, wanted as origin_wanted
+from kvmedge.origincerts import from_cloudflare, old_caddy_message, wanted as origin_wanted
 from kvmedge.publicdns import OriginIssuer, ProviderError, PublicDns, Stale
 from kvmedge.renderers import artifacts, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
@@ -739,6 +739,10 @@ class Handler(BaseHTTPRequestHandler):
                 blockers = [item for item in result["plan"]["blockers"]
                             if not item.startswith("There's no Cloudflare origin certificate for ")]
                 result["plan"]["blockers"] = problems + blockers
+            if "plan" in result:
+                old_caddy = old_caddy_message(discovery.host_facts().get("caddyVersion"))
+                # Applying still works; Cloudflare just can't reach those websites until Caddy is upgraded.
+                result["plan"]["warnings"] = [old_caddy] if old_caddy and origin_wanted(saved["config"]) else []
         return result
 
     def static(self, filename):

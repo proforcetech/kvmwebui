@@ -251,6 +251,8 @@ export function problemLabel(problem, config = store.saved.config) {
   if (problem.section === "network") return "Ingress settings";
   if (problem.section === "firewall") return "";
   if (problem.section === "networks" && !record) return "Networks";
+  if (problem.section === "routes" && !record) return "Websites";
+  if (problem.section === "access") return "Remote access";
   if (!record) return "";
   if (problem.section === "networks") return `Network ${record.name}`;
   if (problem.section === "guests") return `VM ${record.name}`;
@@ -328,7 +330,9 @@ function renewOriginButton(name) {
 
 function routeNotes(route) {
   const result = live("routes", route.id);
-  return result ? liveNote(result.upstream) + liveNote(result.certificate) : "";
+  // An old Caddy is explained once, at the top of the page: the badge says enough here.
+  const certificate = result?.certificate?.label === "Caddy too old" ? null : result?.certificate;
+  return result ? liveNote(result.upstream) + liveNote(certificate) : "";
 }
 
 // The redirect name a website also answers on, if it has one.
@@ -412,7 +416,8 @@ function attentionItems() {
     for (const route of config.routes) {
       const result = live("routes", route.id);
       for (const part of [result?.upstream, result?.certificate]) {
-        if (wrong(part)) items.push({ text: part.message, label: route.domain, href: "#routes" });
+        // An old Caddy is listed once, as a warning, not for every website behind Cloudflare's proxy.
+        if (wrong(part) && part.label !== "Caddy too old") items.push({ text: part.message, label: route.domain, href: "#routes" });
       }
     }
     if (wrong(status.services?.caddy)) items.unshift({ text: status.services.caddy.message, label: "Caddy", href: "#routes" });
@@ -700,6 +705,7 @@ export function routesPage() {
   return `${heading("Domain routes", "Serve many websites from one public IP. Caddy handles HTTPS certificates automatically.",
       `${routes.length ? button("Check DNS again", "dns-refresh") : ""}${add}`)}
     ${routes.length ? publicDnsCallout(target, network) : ""}
+    ${warningsFor("routes", null).map(item => `<div class="callout warn">${esc(item.message)}</div>`).join("")}
     <section class="panel">${table(["Hostname", "Sends to", "Port", "DNS", "HTTPS"], rows,
       emptyState("◎", "No websites yet", "Give a VM's or a container's web server its own hostname. Many hostnames can share this host's ports 80 and 443.", add))}</section>`;
 }
@@ -1310,10 +1316,11 @@ function planBody() {
   }
   if (deploy.planError) return `<div class="callout bad">${esc(deploy.planError)}</div>`;
   if (!deploy.plan) return '<p class="state-line muted">Checking the host…</p>';
-  const { steps, blockers, notes = [] } = deploy.plan;
+  const { steps, blockers, notes = [], warnings = [] } = deploy.plan;
   const upToDate = applied?.revision === revision;
+  const warned = warnings.map(item => `<div class="callout warn">${esc(item)}</div>`).join("");
   if (!steps.length && upToDate) {
-    return `<p class="all-good"><span aria-hidden="true">✓</span> The host matches revision ${revision}.</p>`;
+    return `<p class="all-good"><span aria-hidden="true">✓</span> The host matches revision ${revision}.</p>${warned}`;
   }
   const summary = upToDate
     ? `<div class="callout warn">The host no longer matches revision ${revision}: something was changed outside KVM Edge. Applying puts it back.</div>`
@@ -1323,7 +1330,7 @@ function planBody() {
   return `${summary}
     ${steps.length ? `<h3>What happens on the host</h3>${stepList(steps)}`
       : `<p class="state-line">The host already matches. Applying records revision ${revision} as applied.</p>`}
-    ${notes.map(note => `<div class="callout">${esc(note)}</div>`).join("")}
+    ${notes.map(note => `<div class="callout">${esc(note)}</div>`).join("")}${warned}
     ${blockers.length ? `<div class="callout bad"><strong>Fix ${blockers.length === 1 ? "this" : "these"} first:</strong>
       <ul>${blockers.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
     <div class="apply-actions">

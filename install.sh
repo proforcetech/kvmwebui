@@ -27,8 +27,9 @@ CADDYFILE=/etc/caddy/Caddyfile
 IMPORT_LINE="import $CONF/caddy/*.caddy"
 CADDY_DROPIN=/etc/systemd/system/caddy.service.d/kvm-edge.conf
 CADDY_ADMIN_SOCKET=/run/caddy/admin.sock
-# Caddy's own package source, for systems that don't have Caddy (Ubuntu 22.04). Its signing
-# key is only trusted if its fingerprint is Caddy's, as published since 2016.
+# Caddy's own package source: Ubuntu 22.04 has no Caddy, and the 2.6 in later Ubuntu and Debian
+# releases can't serve websites behind Cloudflare's proxy (that needs 2.10). Its signing key is
+# only trusted if its fingerprint is Caddy's, as published since 2016.
 CADDY_KEY_URL=https://dl.cloudsmith.io/public/caddy/stable/gpg.key
 CADDY_FINGERPRINT=65760C51EDEA2017CEA2CA15155B6D79CA56EA34
 CADDY_KEYRING=/usr/share/keyrings/caddy-stable-archive-keyring.asc
@@ -170,7 +171,7 @@ plan_packages() {
 }
 
 add_caddy_source() {
-    say "Adding Caddy's own package source, as this system has no Caddy package"
+    say "Adding Caddy's own package source"
     local key fingerprint
     key=$(mktemp)
     if ! python3 -I -c '
@@ -210,16 +211,42 @@ install_stopped() {
     systemctl disable --now "$name" >/dev/null 2>&1 || true
 }
 
+upgrade_caddy() {
+    # Keep the Caddyfile as it is (KVM Edge's import line is in it), and Caddy stopped if it was.
+    local policy=/usr/sbin/policy-rc.d made=no
+    say "Upgrading Caddy from Caddy's own packages"
+    if ! systemctl is-active --quiet caddy && [ ! -e "$policy" ]; then
+        printf '#!/bin/sh\n# Left by KVM Edge'"'"'s installer if it was interrupted; safe to delete.\nexit 101\n' > "$policy"
+        chmod 0755 "$policy"
+        made=yes
+    fi
+    apt-get install -y -qq --only-upgrade -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+        caddy >/dev/null || warn "Couldn't upgrade Caddy. Websites behind Cloudflare's proxy need Caddy 2.10 or later."
+    if [ "$made" = yes ]; then rm -f "$policy"; fi
+}
+
 install_packages() {
-    local plan=$1 required=() optional=() stopped=() kept=() kind name skip_caddy=no
+    local plan=$1 required=() optional=() stopped=() kept=() kind name skip_caddy=no source_failed=no upgrade=no
     while read -r kind name; do
         case "$kind" in
-            source) if [ "$name" = caddy ]; then add_caddy_source || skip_caddy=yes; fi ;;
+            source) if [ "$name" = caddy ]; then add_caddy_source || source_failed=yes; fi ;;
+            upgrade) if [ "$name" = caddy ]; then upgrade=yes; fi ;;
             required) required+=("$name") ;;
             optional) optional+=("$name") ;;
             stopped) stopped+=("$name") ;;
         esac
     done < "$plan"
+    if [ "$source_failed" = yes ]; then
+        if [ "$upgrade" = yes ]; then
+            upgrade=no
+            warn "Caddy wasn't upgraded, so websites behind Cloudflare's proxy won't work until it's 2.10 or later."
+        elif apt-cache policy caddy 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+            warn "Installing this system's Caddy instead, which serves websites but not ones behind Cloudflare's proxy (that needs Caddy 2.10 or later)."
+        else
+            skip_caddy=yes
+        fi
+    fi
+    if [ "$upgrade" = yes ]; then upgrade_caddy; fi
     if [ "$skip_caddy" = yes ]; then
         warn "Caddy wasn't installed, so websites can't be served yet. Port forwarding works without it."
         for name in "${stopped[@]}"; do if [ "$name" != caddy ]; then kept+=("$name"); fi; done
