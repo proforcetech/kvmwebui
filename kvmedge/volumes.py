@@ -19,11 +19,9 @@ import ipaddress
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import stat
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,6 +29,7 @@ from xml.etree import ElementTree as ET
 
 from .machines import LIBVIRT_URI, VmError, libvirt_message
 from .storage import CLOUD_IMAGES, POOL_NAME, STANDARD_POOLS, VOLUME_NAME
+from .tasks import EXCLUSIVE, SHARED, Task, Tasks
 from .vms import parse_domain
 
 
@@ -122,14 +121,16 @@ def default_name(url):
     return name if VOLUME_NAME.fullmatch(name) else None
 
 
-class Job:
+PARTIAL = ".kvm-edge-part"
+
+
+class Job(Task):
     def __init__(self, kind, pool, name, total=None):
-        self.id = secrets.token_hex(8)
+        super().__init__(f"{'Download' if kind == 'download' else 'Add the upload'} {name} into pool {pool}",
+                         {f"pool:{pool}": SHARED, f"file:{pool}/{name}": EXCLUSIVE},
+                         {"type": "volume", "id": f"{pool}/{name}", "name": name})
         self.kind, self.pool, self.name = kind, pool, name
-        self.total, self.done = total, 0
-        self.state, self.error = "running", None
-        self.started = time.time()
-        self.cancelled = threading.Event()
+        self.total = total
 
     def describe(self):
         return {"id": self.id, "kind": self.kind, "pool": self.pool, "name": self.name, "total": self.total,
@@ -137,8 +138,9 @@ class Job:
 
 
 class Storage:
-    def __init__(self, run, uploads_dir, opener=None, log=print):
+    def __init__(self, run, uploads_dir, opener=None, log=print, tasks=None):
         self.run = run
+        self.tasks = tasks or Tasks()
         self.uploads = Path(uploads_dir)
         self.opener = opener or urllib.request.build_opener(HttpsOnly)
         self.log = log
@@ -302,6 +304,7 @@ class Storage:
     def pool_remove(self, name):
         """Forgets a pool, keeping its files. Refused while a VM uses anything in it."""
         self.named(name)
+        self.tasks.check({f"pool:{name}": EXCLUSIVE}, error=VmError, doing=f"remove pool {name}")
         path = self.pool_paths().get(name)
         server = ET.fromstring(self.must("Couldn't read the pool", "pool-dumpxml", name)).find("source/host")
         using = []
@@ -358,6 +361,8 @@ class Storage:
         with self.lock:
             if sum(1 for other in self.jobs if other.state == "running") >= 4:
                 raise VmError("Four downloads or uploads are already running. Wait for one to finish.")
+            job.canceller = lambda task: task.cancelled.set()
+            self.tasks.add(job, error=VmError, busy=f"{job.name} is already on its way into {job.pool}.")
             self.jobs.append(job)
             del self.jobs[:-MAX_JOBS]
         threading.Thread(target=self.finish, args=(job, work), daemon=True).start()
@@ -366,19 +371,34 @@ class Storage:
     def finish(self, job, work):
         try:
             work(job)
-            job.state = "done"
+            self.tasks.finish(job, "done")
             self.log(f"{job.kind} of {job.pool}/{job.name} finished")
         except Exception as error:  # Reported to the UI; the job thread must not die silently.
-            job.state = "cancelled" if job.cancelled.is_set() else "failed"
-            job.error = "Cancelled." if job.cancelled.is_set() else str(error)
+            cancelled = job.cancelled.is_set()
+            self.tasks.finish(job, "cancelled" if cancelled else "failed", "Cancelled." if cancelled else str(error))
             self.log(f"{job.kind} of {job.pool}/{job.name} {job.state}: {job.error}")
 
+    @staticmethod
+    def recover(record):
+        """After a restart: remove the file the download or upload was writing."""
+        partial = (record.get("recovery") or {}).get("partial")
+        again = "Upload the file again." if record.get("kind") == "upload" else "Download it again."
+        if not isinstance(partial, str) or not os.path.basename(partial).endswith(PARTIAL):
+            return again
+        try:
+            info = os.lstat(partial)
+        except FileNotFoundError:
+            return again
+        if not stat.S_ISREG(info.st_mode):
+            return again
+        os.unlink(partial)
+        return f"The part it had written was removed. {again}"
     def target(self, pool, name):
         """The final and partial paths for a new file in a directory pool."""
         directory = self.pool(pool, directory=True)["path"]
         if self.volume_path(pool, name) or os.path.lexists(os.path.join(directory, name)):
             raise VmError(f"{pool} already has a file called {name}.")
-        return os.path.join(directory, name), os.path.join(directory, f".{name}.kvm-edge-part")
+        return os.path.join(directory, name), os.path.join(directory, f".{name}{PARTIAL}")
 
     def place(self, job, partial, final):
         if os.path.lexists(final):
@@ -427,6 +447,7 @@ class Storage:
     def fetch(self, pool, url, name, algorithm, expected):
         final, partial = self.target(pool, name)
         job = Job("download", pool, name)
+        job.recovery["partial"] = partial
 
         def work(job):
             digest = hashlib.new(algorithm)
@@ -488,6 +509,7 @@ class Storage:
             os.close(fd)
             raise
         job = Job("upload", pool, name, total=info.st_size)
+        job.recovery["partial"] = partial
 
         def work(job):
             # A copy, never a link: a linked file would stay the same inode the UI's user
@@ -511,7 +533,11 @@ class Storage:
                 os.close(fd)
                 Path(partial).unlink(missing_ok=True)
 
-        return self.start(job, work)
+        try:
+            return self.start(job, work)
+        except VmError:
+            os.close(fd)  # The work that would have closed it won't run.
+            raise
 
     def write_file(self, pool, name, data):
         """Put a small file KVM Edge made, such as a cloud-init seed, into a directory

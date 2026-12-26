@@ -235,6 +235,30 @@ class AppTests(unittest.TestCase):
         self.assertEqual((body["available"], body["items"], body["features"]), (False, [], {}))
         self.assertTrue(body["reason"])
 
+    def test_tasks_are_listed_and_cancelled_through_the_agent(self):
+        from kvmedge.tasks import Task
+
+        task = self.agent.tasks.add(Task("Pull nginx:1.27"))
+        task.canceller = lambda item: item.cancelled.set()
+        try:
+            status, body = self.call("GET", "/api/tasks")
+            self.assertEqual((status, body["available"], body["tasks"][0]["title"]), (200, True, "Pull nginx:1.27"))
+            status, body = self.call("POST", "/api/tasks/cancel", {"id": task.id})
+            self.assertEqual((status, body["task"]["cancelling"]), (200, True))
+            status, body = self.call("POST", "/api/tasks/cancel", {"id": "nope"})
+            self.assertEqual(status, 409)
+            self.assertIn("has finished", body["error"])
+            self.assertEqual(self.call("POST", "/api/tasks/cancel", {"task": task.id})[0], 422)
+        finally:
+            self.agent.tasks.finish(task, "cancelled")
+        client = self.server.agent
+        self.server.agent = app.AgentClient(Path(self.handle.name) / "missing.sock")
+        try:
+            body = self.call("GET", "/api/tasks")[1]
+        finally:
+            self.server.agent = client
+        self.assertEqual((body["available"], body["tasks"]), (False, []))
+
     def test_without_agent_the_ui_falls_back_to_export(self):
         working = self.server.agent
         self.server.agent = app.AgentClient(Path(self.handle.name) / "missing.sock")

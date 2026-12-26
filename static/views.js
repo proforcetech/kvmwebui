@@ -10,6 +10,7 @@ export const pages = {
   storage: "Storage",
   backups: "Backups",
   containers: "Containers",
+  tasks: "Tasks",
   forwards: "Port forwarding",
   routes: "Domain routes",
   dns: "DNS",

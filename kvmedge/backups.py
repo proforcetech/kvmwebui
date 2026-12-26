@@ -50,6 +50,7 @@ from . import alerts, destinations
 from .alerts import Alerts
 from .destinations import DestinationError
 from .machines import DISK_TARGET, INACTIVE, UUID, VM_NAME, VmError, libvirt_message, preserve_namespaces
+from .tasks import EXCLUSIVE, SHARED, Task, Tasks
 from .vms import parse_domain
 from .volumes import SAFE_PATH, SYSTEM_TREES, under
 
@@ -215,16 +216,26 @@ def check_limit(value):
     return round(float(value), 1)
 
 
-class Job:
+class Job(Task):
     def __init__(self, kind, vm, destination, **extra):
-        self.id = secrets.token_hex(8)
+        if kind == "restore":
+            title = f"Restore {vm['name']} {'over it' if extra.get('replace') else 'as ' + str(extra.get('restoreAs'))} " \
+                    f"from {destination['name']}"
+            locks = {f"destination:{destination['id']}": SHARED, f"pool:{extra.get('pool')}": SHARED,
+                     **({f"vm:{vm.get('uuid')}": EXCLUSIVE} if extra.get("replace")
+                        else {f"vm-name:{extra.get('restoreAs')}": EXCLUSIVE})}
+        else:
+            title = f"Back up {vm['name']} to {destination['name']}"
+            locks = {f"vm:{vm.get('uuid')}": SHARED, f"destination:{destination['id']}": SHARED}
+        super().__init__(title, locks, {"type": "vm", "id": vm.get("uuid"), "name": vm["name"]}, state="queued")
         self.kind, self.vm, self.destination = kind, vm, destination
         self.extra = extra
-        self.state, self.phase, self.error, self.notes = "queued", "Waiting", None, []
-        self.done, self.total, self.name = 0, None, None
-        self.started, self.finished = time.time(), None
-        self.cancelled = threading.Event()
+        self.phase = "Waiting"
+        self.name = None
         self.processes = []
+        # What the Backups page's history needs, should a restart interrupt it.
+        self.recovery = {"vm": vm["name"], "destination": destination["name"], "destinationId": destination["id"],
+                         "schedule": extra.get("schedule")}
 
     def describe(self):
         return {"id": self.id, "kind": self.kind, "vm": self.vm["name"], "vmUuid": self.vm.get("uuid"),
@@ -232,13 +243,14 @@ class Job:
                 "state": self.state, "phase": self.phase, "error": self.error, "notes": self.notes,
                 "done": self.done, "total": self.total, "name": self.name, "schedule": self.extra.get("schedule"),
                 "incremental": bool(self.extra.get("incremental")),
-                "started": iso(self.started), "finished": iso(self.finished) if self.finished else None}
+                "started": iso(self.started or self.created), "finished": iso(self.finished) if self.finished else None}
 
 
 class Backups:
     def __init__(self, machines, storage, state_dir, log=print, clock=time.time, tools=None, popen=subprocess.Popen,
-                 run=subprocess.run, start_threads=True, alerts=None):
+                 run=subprocess.run, start_threads=True, alerts=None, tasks=None):
         self.machines, self.storage = machines, storage
+        self.tasks = tasks or Tasks()
         self.alerts = alerts or Alerts()
         self.state_dir = Path(state_dir)
         self.path = self.state_dir / "backups.json"
@@ -619,9 +631,11 @@ class Backups:
 
     # ---------- running jobs
 
-    def enqueue(self, job, action):
+    def enqueue(self, job, action, busy=None):
         with self.lock:
             job.action = action
+            job.canceller = lambda task: self.cancel(task.id)
+            self.tasks.add(job, error=VmError, busy=busy)
             self.jobs.append(job)
             self.jobs = [item for item in self.jobs if item.state in ("queued", "running")] + \
                 [item for item in self.jobs if item.state not in ("queued", "running")][-30:]
@@ -642,27 +656,74 @@ class Backups:
 
     def execute(self, job):
         if job.cancelled.is_set():
-            job.state, job.finished = "cancelled", self.clock()
+            job.finished = self.clock()
+            self.tasks.finish(job, "cancelled")
             return
-        job.state, job.started = "running", self.clock()
+        self.tasks.start(job, self.clock())
+        state, error = "failed", "It stopped unexpectedly."
         try:
             job.action(job)
-            job.state, job.phase = "done", "Done"
-        except (VmError, DestinationError, OSError, subprocess.SubprocessError, tarfile.TarError, ET.ParseError) as error:
-            job.state = "cancelled" if job.cancelled.is_set() else "failed"
-            job.error = "Cancelled." if job.cancelled.is_set() else str(error)
-            job.phase = "Cancelled" if job.cancelled.is_set() else "Failed"
-            self.log(f"Backup job {job.id} ({job.kind} of {job.vm['name']}) {job.state}: {job.error}")
+            state, error, job.phase = "done", None, "Done"
+        except (VmError, DestinationError, OSError, subprocess.SubprocessError, tarfile.TarError, ET.ParseError) as failure:
+            cancelled = job.cancelled.is_set()
+            state, error = ("cancelled", "Cancelled.") if cancelled else ("failed", str(failure))
+            job.phase = "Cancelled" if cancelled else "Failed"
+            self.log(f"Backup job {job.id} ({job.kind} of {job.vm['name']}) {state}: {error}")
         finally:
-            job.finished = self.clock()
-            with self.lock:
-                entry = job.describe()
-                entry.pop("done", None)
-                entry["size"] = job.done
-                self.data["history"] = (self.data["history"] + [entry])[-MAX_HISTORY:]
-                self.save()
+            job.state, job.error, job.finished = state, error, self.clock()
+            self.add_history(job.describe(), job.done)
+            self.tasks.finish(job, state, error)
             if job.kind == "backup":
                 self.notify(job)
+
+    def add_history(self, entry, size):
+        with self.lock:
+            entry.pop("done", None)
+            entry["size"] = size
+            self.data["history"] = (self.data["history"] + [entry])[-MAX_HISTORY:]
+            self.save()
+
+    def recover(self, record):
+        """After a restart: stop libvirt's copy of a running VM, remove the work directory, and what a
+        restore had begun writing, and list the backup or restore in the history."""
+        info, vm = record.get("recovery") or {}, record.get("resource") or {}
+        uuid, notes = vm.get("id"), []
+        if isinstance(uuid, str) and UUID.fullmatch(uuid):
+            if info.get("live") and self.job_info(self.machines.virsh("domjobinfo", uuid).stdout).get("operation") == "Backup":
+                self.machines.virsh("domjobabort", uuid)
+                notes.append("libvirt's copy of its disks was stopped.")
+            checkpoint = info.get("checkpoint")
+            with self.lock:
+                kept = {chain.get("checkpoint") for chain in self.data["chains"].values()}
+            if checkpoint and checkpoint not in kept:
+                self.machines.virsh("checkpoint-delete", uuid, checkpoint)  # It marks changes no backup holds.
+        work = Path(info["work"]) if isinstance(info.get("work"), str) else None
+        if work and work.name == record.get("id") and work.is_dir() and not work.is_symlink():
+            shutil.rmtree(work, ignore_errors=True)
+        removed = []
+        for path in info.get("written") or []:
+            if isinstance(path, str) and os.path.isfile(path) and not os.path.islink(path) and not self.storage.users(path, "", ""):
+                os.unlink(path)
+                removed.append(path)
+        if removed:
+            notes.append(f"The disk files it had begun writing were removed: {', '.join(removed)}.")
+        if info.get("swapping"):
+            notes.append(f"It had begun replacing {vm.get('name')}'s disks: check them before starting it.")
+        if record.get("kind") == "backup":
+            notes.append("Its schedule runs it again next time." if info.get("schedule") else "Start it again.")
+        else:
+            notes.append("Start the restore again.")
+        error = f"KVM Edge's agent stopped while it was {'waiting' if record.get('state') == 'queued' else 'running'}."
+        job = Job(record.get("kind") if record.get("kind") in ("backup", "restore") else "backup",
+                  {"name": vm.get("name") or info.get("vm") or "?", "uuid": uuid},
+                  {"name": info.get("destination") or "?", "id": info.get("destinationId")}, schedule=info.get("schedule"))
+        job.id, job.state, job.phase, job.error, job.notes = record.get("id") or job.id, "interrupted", "Interrupted", error, notes
+        job.finished = self.clock()
+        self.add_history(job.describe(), 0)
+        if job.kind == "backup":
+            job.state = "failed"  # For the alert, which says a scheduled backup didn't happen.
+            self.notify(job)
+        return " ".join(notes)
 
     def cancel(self, job_id):
         with self.lock:
@@ -672,7 +733,8 @@ class Backups:
             job.cancelled.set()
             if job in self.queue:
                 self.queue.remove(job)
-                job.state, job.phase, job.finished = "cancelled", "Cancelled", self.clock()
+                job.phase, job.finished = "Cancelled", self.clock()
+                self.tasks.finish(job, "cancelled")
         for process in list(job.processes):
             if process.poll() is None:
                 process.terminate()
@@ -689,9 +751,16 @@ class Backups:
         if not isinstance(uuid_list, list) or not uuid_list or len(uuid_list) > 256:
             raise VmError("Choose the VMs to back up.")
         vms = [self.machines.find(item) for item in dict.fromkeys(uuid_list)]
+        refused = []
         for vm in vms:
-            self.enqueue(Job("backup", vm, destination), lambda job: self.backup(job))
-        return {"notes": [], "backups": self.state()}
+            try:
+                self.enqueue(Job("backup", vm, destination), lambda job: self.backup(job),
+                             busy=f"{vm['name']} is being restored, so it can't be backed up now.")
+            except VmError as error:
+                refused.append(str(error))
+        if refused and len(refused) == len(vms):
+            raise VmError(" ".join(refused))
+        return {"notes": refused, "backups": self.state()}
 
     def scheduler(self):
         while not self.stopping.wait(30):
@@ -722,9 +791,13 @@ class Backups:
                         vm = self.machines.find(vm_uuid)
                     except VmError:
                         continue
-                    self.enqueue(Job("backup", vm, destination, schedule=schedule["id"], keep=schedule["keep"],
-                                     fullEvery=schedule.get("fullEvery", 1)),
-                                 lambda job: self.backup(job))
+                    try:
+                        self.enqueue(Job("backup", vm, destination, schedule=schedule["id"], keep=schedule["keep"],
+                                         fullEvery=schedule.get("fullEvery", 1)),
+                                     lambda job: self.backup(job),
+                                     busy=f"{vm['name']} is being restored, so it can't be backed up now.")
+                    except VmError as error:
+                        self.log(f"Backup schedule {schedule['name']}: {error}")
 
     def stop(self):
         self.stopping.set()
@@ -757,6 +830,7 @@ class Backups:
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
         work = base / job.id
         work.mkdir(mode=0o700)
+        self.tasks.remember(job, work=str(work))
         return work
 
     @staticmethod
@@ -915,6 +989,7 @@ class Backups:
             raise VmError(f"Couldn't start copying {vm['name']}'s disks: {message}")
         if plan:
             plan["started"] = True
+        self.tasks.remember(job, live=True, checkpoint=plan["checkpoint"] if plan else None)
         while True:
             if self.stopping.wait(POLL_SECONDS):
                 self.machines.virsh("domjobabort", vm["uuid"])
@@ -1271,7 +1346,10 @@ class Backups:
             job.notes.append(f"It holds the changes since an earlier backup, so {len(chain)} backups were downloaded, "
                              f"starting with the full one, {chain[0]['name']}.")
         keys = {index["name"]: key}
-        self.enqueue(job, lambda job: self.restore_job(job, chain, keys, passphrase, vm_name, pool, placements, replace))
+        busy = (f"A backup or restore of {vm['name']} is waiting or running. Let it finish first." if replace
+                else f"Another restore is making a VM called {vm_name}. Choose another name.")
+        self.enqueue(job, lambda job: self.restore_job(job, chain, keys, passphrase, vm_name, pool, placements, replace),
+                     busy=busy)
         return {"notes": [], "backups": self.state()}
 
     def replacing(self, index, pool_path):
@@ -1324,6 +1402,7 @@ class Backups:
         target = self.open_destination(job.destination)
         work = self.work_dir(job)
         written = []
+        self.tasks.remember(job, written=[str(first) for first, _ in placements.values()])
         try:
             for number, index in enumerate(chain):
                 key = keys.get(index["name"]) or derive(passphrase, bytes.fromhex(index["salt"]))
@@ -1343,6 +1422,7 @@ class Backups:
                 raise VmError("The backup has no VM definition in it.")
             if replace:
                 job.phase = "Replacing the disks"
+                self.tasks.remember(job, swapping=True)
                 self.swap(placements, written)
             job.phase = "Defining the VM"
             self.define(job, xml, vm_name, pool, placements, part, written, replace)

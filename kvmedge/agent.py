@@ -39,6 +39,7 @@ from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
 from .origincerts import OriginCertificates, OriginError, wanted
 from .renderers import DEFAULT_UI_PORT
+from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
 
 
 MAX_REQUEST = 16384  # A new VM's request carries its SSH public keys.
@@ -58,6 +59,9 @@ COMMANDS = {
     "certificates": ("names",),
     "firewall-counters": (),
     "capabilities": ("refresh",),
+    # Background work of every kind: pulls, stack actions, downloads and uploads, backups and restores.
+    "task-list": (),
+    "task-cancel": ("id",),
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
@@ -188,9 +192,10 @@ class AgentState:
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
                  ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None,
-                 origin=None, capabilities=None):
+                 origin=None, capabilities=None, tasks=None):
         self.applier = applier
         self.origin = origin or OriginCertificates(applier.origin_dir)
+        self.tasks = tasks or Tasks(Path(agent_state).parent / "tasks.json")
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
@@ -200,6 +205,13 @@ class Agent:
         self.backups = backups or Backups(self.machines, self.storage, Path(agent_state).parent, start_threads=False)
         self.docker = docker or Docker()
         self.stacks = stacks or Stacks(Path(agent_state).parent / "stacks")
+        # One registry for every module's tasks, so they can't race each other.
+        for owner in (self.storage, self.backups, self.docker, self.stacks):
+            owner.tasks = self.tasks
+        for kind, recover in (("download", self.storage.recover), ("upload", self.storage.recover),
+                              ("backup", self.backups.recover), ("restore", self.backups.recover),
+                              ("pull", self.docker.recover), ("stack", self.stacks.recover)):
+            self.tasks.recovering(kind, recover)
         self.capability_report = capabilities or Capabilities(lambda: gather_capabilities(
             docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
         self.ui_port = ui_port
@@ -213,10 +225,12 @@ class Agent:
     # ---------- lifecycle
 
     def start(self):
-        """An apply left unconfirmed by a restart or crash is rolled back."""
+        """An apply left unconfirmed by a restart or crash is rolled back, and what a restart
+        interrupted is cleaned up after."""
         with self.lock:
             if self.state.data["pending"]:
                 self.rollback("the agent restarted before the change was confirmed")
+        self.tasks.recover()
 
     def stop(self):
         if self.timer:
@@ -237,7 +251,7 @@ class Agent:
                 raise AgentError("Revision must be a positive integer.")
             return {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
         except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError,
-                OriginError) as error:
+                OriginError, TaskError) as error:
             return {"ok": False, "error": str(error), **self.status()}
         except ET.ParseError as error:
             return {"ok": False, "error": f"libvirt returned XML KVM Edge can't read: {error}", **self.status()}
@@ -271,6 +285,14 @@ class Agent:
             raise AgentError("refresh must be true or false.")
         return {"capabilities": self.capability_report.get(refresh=refresh)}
 
+    def task_list(self):
+        return self.tasks.list()
+
+    def task_cancel(self, id):
+        if not isinstance(id, str):
+            raise AgentError("Say which task to cancel.")
+        return {"task": self.tasks.cancel(id), **self.tasks.list()}
+
     def firewall_counters(self):
         """Packets each of KVM Edge's firewall rules has matched since it was loaded: the host
         firewall's, port forwards', and VM traffic rules'. Rule ids are distinct across tables."""
@@ -296,36 +318,50 @@ class Agent:
         return {"certificates": certlog.reasons(self.applier.host.caddy_log(), names)}
 
     # VM actions don't take the apply lock: libvirt orders them itself, and a VM can
-    # be started or stopped while a network change waits for confirmation.
+    # be started or stopped while a network change waits for confirmation. They're
+    # refused while a task needs the VM as it is: a backup, which can't follow a VM's
+    # disks changing or the VM going, or a restore over it, which needs it shut off.
+
+    def need_vm(self, uuid, doing, mode=EXCLUSIVE):
+        self.tasks.check({f"vm:{uuid}": mode}, error=VmError, doing=doing)
 
     def vm_power(self, uuid, action):
+        self.need_vm(uuid, "start or stop the VM", SHARED)
         return self.machines.power(uuid, action)
 
     def vm_settings(self, uuid, name, vcpus, memoryMiB, autostart):
+        self.need_vm(uuid, "change the VM", SHARED)
         return self.machines.settings(uuid, name, vcpus, memoryMiB, autostart)
 
     def vm_delete(self, uuid, disks):
+        self.need_vm(uuid, "delete the VM")
         self.snapshots.check_delete_vm(uuid)
         result = self.machines.delete(uuid, disks)
         self.snapshots.forget_vm(uuid)
         return result
 
     def vm_snapshot_create(self, uuid, name, description):
+        self.need_vm(uuid, "take a snapshot")
         return self.snapshots.create(uuid, name, description)
 
     def vm_snapshot_revert(self, uuid, name):
+        self.need_vm(uuid, "revert to a snapshot")
         return self.snapshots.revert(uuid, name)
 
     def vm_snapshot_delete(self, uuid, name):
+        self.need_vm(uuid, "delete a snapshot")
         return self.snapshots.delete(uuid, name)
 
     def vm_disk_add(self, uuid, pool, name, sizeGiB):
+        self.need_vm(uuid, "add a disk")
         return self.machines.disk_add(uuid, pool, name, sizeGiB)
 
     def vm_disk_resize(self, uuid, target, sizeGiB):
+        self.need_vm(uuid, "resize a disk")
         return self.machines.disk_resize(uuid, target, sizeGiB)
 
     def vm_disk_detach(self, uuid, target):
+        self.need_vm(uuid, "detach a disk")
         return self.machines.disk_detach(uuid, target)
 
     def vm_cdrom(self, uuid, target, pool, name):
@@ -345,6 +381,8 @@ class Agent:
         return {"console": info, FD: fd}
 
     def vm_create(self, name, vcpus, memoryMiB, firmware, disk, install, network, mac, autostart, start):
+        if isinstance(name, str):
+            self.tasks.check({f"vm-name:{name}": EXCLUSIVE}, error=VmError, doing=f"create a VM called {name}")
         return self.creator.create(name, vcpus, memoryMiB, firmware, disk, install, network, mac, autostart, start)
 
     def storage_cloud_image(self, image):
@@ -753,8 +791,8 @@ def main():
         boot_firewall(args.firewall, host, applier, args.agent_state)
         return
     agent = Agent(applier, args.state_dir, args.agent_state, args.confirm_seconds, ui_port=args.ui_port)
+    agent.start()  # First, so what a restart interrupted is cleaned up before new backups begin.
     agent.backups.start()
-    agent.start()
     server = AgentServer(args.socket, agent, args.group)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     print(f"KVM Edge agent listening on {args.socket}", flush=True)

@@ -17,6 +17,7 @@ import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, rest
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import { hostPage } from "./host.js";
+import { tasksActive, tasksPage } from "./tasks.js";
 import {
   containerById, containersPage, logsBody, pullsRunning, shellHeading, shellKey, shellTarget, stackBody,
   openOutputs,
@@ -303,6 +304,31 @@ let dockerTimer = null;
 let statsTimer = null;
 let loadingDocker = false;
 let shownDocker = "";
+
+// Background tasks, followed closely on the Tasks page while any run.
+let tasksTimer = null;
+let loadingTasks = false;
+
+async function refreshTasks() {
+  if (loadingTasks) return;
+  loadingTasks = true;
+  clearTimeout(tasksTimer);
+  try {
+    store.tasks = await getJSON("/api/tasks");
+  } catch (error) {
+    store.tasks = { available: false, reason: error.message, tasks: [] };
+  } finally {
+    loadingTasks = false;
+  }
+  scheduleTasks();
+  if (currentPage() === "tasks" && safeToRender()) render();
+}
+
+function scheduleTasks() {
+  clearTimeout(tasksTimer);
+  tasksTimer = currentPage() === "tasks" && !document.hidden
+    ? setTimeout(() => { tasksTimer = null; refreshTasks(); }, tasksActive().length ? 2000 : 15_000) : null;
+}
 
 // What this host can do. The pages it gates redraw once it's known, unless a form is being filled in.
 const GATED_PAGES = ["host", "guests", "storage", "backups"];
@@ -1897,6 +1923,7 @@ function render() {
       : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
     host: hostPage,
+    tasks: tasksPage,
     backups: () => backupsPage(pageArgument()),
     containers: () => containersPage(pageArgument()),
   };
@@ -1928,6 +1955,7 @@ function render() {
   }
   if (page === "backups" && !store.vms && !loadingVms) refreshVms();
   if (page === "containers" && !dockerTimer && !loadingDocker) refreshDocker();
+  if (page === "tasks" && !tasksTimer && !loadingTasks) refreshTasks();
   if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
     listBackups(pageArgument());
   }
@@ -3352,6 +3380,16 @@ const actions = {
     .then(answer => { setNotice(["Removed the schedule.", ...answer.notes].join(" ")); render(); })
     .catch(error => setNotice(error.message, true)),
   "backup-run": ({ uuid }) => runBackupDialog(uuid || null),
+  "task-cancel": async ({ task }) => {
+    try {
+      store.tasks = await sendJSON("/api/tasks/cancel", "POST", { id: task });
+      setNotice("Cancelling.");
+    } catch (error) {
+      setNotice(error.message, true);
+    }
+    render();
+    scheduleTasks();
+  },
   "backup-cancel": ({ job }) => sendBackups("cancel", { job })
     .then(() => { setNotice("Cancelling."); render(); })
     .catch(error => setNotice(error.message, true)),
@@ -3738,6 +3776,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && store.saved && currentPage() === "storage") refreshStorage();
   if (!document.hidden && store.saved && currentPage() === "backups") refreshBackups();
   if (!document.hidden && store.saved && currentPage() === "containers") refreshDocker();
+  if (!document.hidden && store.saved && currentPage() === "tasks") refreshTasks();
   if (!document.hidden && store.saved && Date.now() - Date.parse(store.status?.checkedAt || 0) > STATUS_EVERY) {
     refreshStatus();
   }
