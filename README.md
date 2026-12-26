@@ -165,9 +165,30 @@ While you use KVM Edge, it checks every minute (or when you choose **Check now**
 
 Problems show beside each VM, port forward, and website, and on the Overview under **Needs attention**. These checks run as the UI's unprivileged user and only open connections; they change nothing.
 
+## What this host can do
+
+The **Host** page lists what KVM Edge relies on, with each version and, for anything missing, the command that installs it:
+
+- **Virtualization:**
+  - KVM acceleration, libvirt and QEMU;
+  - UEFI firmware, Secure Boot and an emulated TPM, which Windows 11 wants;
+  - IOMMU device groups, for passing devices through to VMs later.
+- **Storage:** NFS pools, which need libvirt's support and an NFS client, and the pool types libvirt here supports.
+- **Backups:** whether libvirt can back up a running VM (otherwise it has to be shut off, and every backup is full), and the tools backups use.
+- **Containers:** Docker Engine and its API version, and Docker Compose.
+- **Networking:** nftables, and whether Docker's port rules use iptables through nftables or legacy iptables.
+- **Websites:** Caddy, and whether it's new enough for websites [behind Cloudflare's proxy](#behind-cloudflares-proxy).
+
+The agent gathers this as root, mostly from libvirt itself (`virsh domcapabilities` for the q35 machine type, and `virsh pool-capabilities`), and keeps it for five minutes; **Check again** reads the host afresh. Other pages use it:
+- **New VM page:** UEFI is only offered where there's UEFI firmware, and the Windows choice says if Secure Boot or a TPM is missing.
+- **Storage page:** a new pool can only be an NFS share where the host can mount one.
+- **Backups page:** says when running VMs can't be backed up.
+
+Anything that can't be told, for example without the agent, is offered as before: only something known to be missing is held back.
+
 ## What KVM Edge reads from the host
 
-To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, storage pools and their volumes, through libvirt's read-only socket, which Ubuntu and Debian open to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
+To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, `caddy version`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, storage pools and their volumes, through libvirt's read-only socket, which Ubuntu and Debian open to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
 
 ## Set up your network and VMs
 

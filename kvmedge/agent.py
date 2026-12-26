@@ -36,6 +36,7 @@ from .destinations import DestinationError
 from .docker import Docker, DockerError
 from .stacks import Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
+from .capabilities import Capabilities, gather as gather_capabilities
 from .origincerts import OriginCertificates, OriginError, wanted
 from .renderers import DEFAULT_UI_PORT
 
@@ -56,6 +57,7 @@ COMMANDS = {
     "rollback": (),
     "certificates": ("names",),
     "firewall-counters": (),
+    "capabilities": ("refresh",),
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
@@ -186,7 +188,7 @@ class AgentState:
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
                  ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None,
-                 origin=None):
+                 origin=None, capabilities=None):
         self.applier = applier
         self.origin = origin or OriginCertificates(applier.origin_dir)
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
@@ -198,6 +200,8 @@ class Agent:
         self.backups = backups or Backups(self.machines, self.storage, Path(agent_state).parent, start_threads=False)
         self.docker = docker or Docker()
         self.stacks = stacks or Stacks(Path(agent_state).parent / "stacks")
+        self.capability_report = capabilities or Capabilities(lambda: gather_capabilities(
+            docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -255,6 +259,17 @@ class Agent:
             "lastResult": data["lastResult"],
             "confirmSeconds": self.confirm_seconds,
         }
+
+    def docker_version(self):
+        """Docker's /version answer, or None without a Docker socket."""
+        if not os.path.exists(self.docker.socket_path):
+            return None
+        return self.docker.request("GET", "/version", timeout=5)
+
+    def capabilities(self, refresh):
+        if not isinstance(refresh, bool):
+            raise AgentError("refresh must be true or false.")
+        return {"capabilities": self.capability_report.get(refresh=refresh)}
 
     def firewall_counters(self):
         """Packets each of KVM Edge's firewall rules has matched since it was loaded: the host

@@ -21,9 +21,20 @@ export const store = {
   docker: null,     // Docker's containers, images, and image pulls, from the agent
   dockerStats: null, // container ID -> { cpu, memory, memoryLimit } of running containers
   backupList: null, // one destination's backups: { destination, backups } or { destination, error }
+  capabilities: null, // what this host can do, from the agent: { available, items, features }
   pendingDeadline: 0,
   applying: false,
 };
+
+// Whether this host offers a feature: { available: true, false or null, reason }. Only a feature
+// known to be missing (false) is held back; unknown (null) is offered as it always was.
+export function feature(id) {
+  return store.capabilities?.features?.[id] || { available: null, reason: null };
+}
+
+export function lacks(id) {
+  return feature(id).available === false;
+}
 
 export function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, char => ({
