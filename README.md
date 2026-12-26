@@ -76,7 +76,7 @@ If they don't, the previous version and its configuration are put back, and the 
 
 The restart interrupts anything the agent is doing, so update when nothing is in progress:
 
-- a backup, restore or stack job that's running fails, and a scheduled backup runs again next time;
+- a task that's running or waiting is interrupted, and cleaned up after when the agent starts again (see [Tasks](#tasks)); a scheduled backup runs again next time;
 - an apply waiting for confirmation rolls back;
 - consoles and shells disconnect.
 
@@ -95,9 +95,7 @@ These start and stop the agent and the web UI only. VMs, containers and websites
 
 Stopping or restarting interrupts the agent, as an update does. So `stop` and `restart` first ask the agent what it's doing, and refuse while any of these are under way, listing them:
 
-- a backup or restore;
-- a download into a storage pool;
-- an image pull or a stack job;
+- a [task](#tasks) running or waiting: a backup or restore, a download or upload into a storage pool, an image pull or a stack action;
 - a change waiting to be confirmed, which would roll back.
 
 Add `--force` to go ahead anyway. Consoles and shells disconnect either way. `start` and `restart` wait up to 30 seconds for the UI to answer, and say where to look if it doesn't. `status` exits 0 when KVM Edge is running and answering, and 3 when it isn't. Without root it can't open the agent's socket, so it doesn't show what the agent is doing.
@@ -164,6 +162,30 @@ While you use KVM Edge, it checks every minute (or when you choose **Check now**
 - **Changes made outside KVM Edge:** the agent compares the host with the applied revision, for example after someone flushes the firewall or edits the libvirt network by hand. The revision badge and the Overview say so, and Deployments lists what differs; applying again puts it back.
 
 Problems show beside each VM, port forward, and website, and on the Overview under **Needs attention**. These checks run as the UI's unprivileged user and only open connections; they change nothing.
+
+## Tasks
+
+The agent does slow work in the background, so it carries on when you close the browser: image pulls, stack actions, downloads and uploads into storage pools, and backups and restores. The **Tasks** page lists them all, running and waiting first, then the last 200 finished, with their progress and how they ended. Each can be cancelled there, as on its own page:
+- **A pull:** Docker stops pulling.
+- **A stack action:** Docker Compose is stopped, leaving the stack as far as it got.
+- **A download or upload:** the part written is removed.
+- **A backup or restore:** a waiting one never starts, and a running one is stopped, with what it wrote removed.
+
+The list is kept in `/var/lib/kvm-edge-agent/tasks.json`, readable by root only. When the agent starts after a restart, crash or update, the tasks it was doing are marked **Interrupted**, and it cleans up after them:
+- **Download or upload:** the part written is removed.
+- **Running VM's backup:** libvirt's copy of its disks is stopped. The agent then deletes that copy, and the checkpoint it set if no backup holds it.
+- **Restore:** the disk files it had begun writing are removed, unless a VM uses them.
+- **Stack action:** says to check the stack.
+
+Each interrupted task says what was done and what to do next. An interrupted backup also shows in the Backups page's history, and a scheduled one sends a failure alert, if alerts are set up.
+
+A task also holds what it works on, so nothing can change it underneath:
+- **While a backup or restore of a VM is waiting or running:** the VM can't be deleted, its snapshots can't be taken, reverted or deleted, and its disks can't be added, resized or detached. Starting or stopping it is allowed; a backup cut short that way fails and says why.
+- **While a restore replaces a VM's disks:** the VM can't be started, changed or backed up.
+- **While anything is downloaded, uploaded or restored into a storage pool:** the pool can't be removed.
+- **The same file, image or stack:** only one task at a time works on it.
+
+What's refused says which task is in the way.
 
 ## What this host can do
 

@@ -374,3 +374,41 @@ Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-founda
   - checking the agent's own commands against these features (for example refusing UEFI where there's none, rather than letting libvirt fail);
   - more features as later phases need them, such as passthrough and Docker networks.
 
+### 12b: Tasks (done)
+
+- **`kvmedge/tasks.py`:** a `Task` base class and the agent's one `Tasks` registry.
+  - Image pulls, stack actions, downloads and uploads, and backups and restores are `Task`s. Each module still runs its own: Backups keeps its queue and single worker, Storage its limit of four transfers, and each page its own view.
+  - States: queued, running, done, failed, cancelled and interrupted.
+  - Every task that hasn't finished, and the last 200 that have, are kept in the agent's `tasks.json`. It's written when a task starts, finishes, or records recovery data, and not for progress.
+- **Locks:** a task holds resource keys, shared or exclusive: `vm:<uuid>`, `vm-name:<name>`, `pool:<name>`, `file:<pool>/<name>`, `destination:<id>`, `image:<reference>` and `stack:<name>`.
+  - A task that would clash is refused, with the module's own message.
+  - So is an operation that would clash, through `Tasks.check()`. The agent checks it for VM deletion, snapshots, disk changes, power and settings (shared, so it only meets restores over the VM), VM creation by name, and pool removal.
+  - The checks for one pull per image and one action per stack, and the backup/restore check, now go through the locks.
+- **Cancelling:** `Task.canceller` is set by the owner.
+  - Pulls are newly cancellable: their Unix socket is shut down, and Docker stops pulling when its client goes.
+  - Stack actions are newly cancellable: Compose gets SIGTERM.
+  - Transfers, backups and restores keep their existing cancellation.
+  - `task-cancel` reaches any of them.
+- **Recovery:** each module records what it would need to clean up (`Tasks.remember`), and registers a handler for its kinds. `Agent.start()` runs them, now before the backup threads start. Each handler returns a sentence for the task's notes.
+  - **Downloads and uploads:** the partial file.
+  - **Backups:**
+    - libvirt's backup job, if `domjobinfo` still shows one;
+    - the work directory;
+    - the new checkpoint, unless a chain uses it;
+    - a Backups history entry, and the alert for a scheduled backup.
+  - **Restores:** the disk files it was writing, unless a VM uses them, and a warning if it had begun swapping disks in.
+  - **Pulls and stack actions:** advice only.
+- **Commands and endpoints:** `task-list` and `task-cancel`, `GET /api/tasks` and `POST /api/tasks/cancel`.
+- **CLI:** `kvm-edge stop`, `restart` and `status` list tasks from `task-list`. They fall back to the per-module commands for an older agent, as during an update.
+- **The Tasks page:** running and waiting tasks with progress and Cancel; finished tasks with their result and notes; a callout for tasks interrupted in the last day. The Backups and Containers pages show the new interrupted and cancelled states.
+- **Tests (`tests/test_tasks.py`):**
+  - the registry, persistence and its bounds, locks, cancelling, and recovery;
+  - a download holding its file and pool;
+  - real backup and restore runs stopped part-way, with the task file left as a crash leaves it, then recovered;
+  - cancelling a real Compose process, and a pull against the fake engine, which sees the client go;
+  - the agent's commands and VM guards, and the endpoints with and without the agent.
+- **Left for later:**
+  - Backups still keeps its own history in `backups.json` for the Backups page, beside the task history.
+  - VM creation and snapshots still run in the request rather than as tasks.
+  - Audit events (12c) will record who started or cancelled a task.
+

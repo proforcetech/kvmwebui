@@ -25,12 +25,13 @@ import http.client
 import json
 import os
 import re
-import secrets
 import socket
 import struct
 import threading
 import time
 import urllib.parse
+
+from .tasks import EXCLUSIVE, Task, Tasks
 
 
 OLDEST_API = "1.41"
@@ -83,7 +84,9 @@ class UnixConnection(http.client.HTTPConnection):
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.settimeout(self.timeout)
         connection.connect(self.socket_path)
-        self.sock = connection
+        # Kept after http.client lets go of sock, as it does once a response is to be read to its end,
+        # so a pull can be cancelled by shutting it down.
+        self.sock = self.unix_socket = connection
 
 
 def check_container(container_id):
@@ -156,27 +159,33 @@ def exposure(port):
     return "address"
 
 
-class Job:
+class Job(Task):
+    kind = "pull"
+
     def __init__(self, reference):
-        self.id = secrets.token_hex(8)
+        super().__init__(f"Pull {reference}", {f"image:{reference}": EXCLUSIVE},
+                         {"type": "image", "id": reference, "name": reference})
         self.reference = reference
-        self.state, self.error, self.status = "running", None, "Starting"
+        self.status = "Starting"
         self.layers = {}
-        self.started, self.finished = time.time(), None
+        self.connection = None
+
+    def progress(self):
+        totals = [layer for layer in self.layers.values() if layer.get("total")]
+        return self.status, sum(layer.get("current", 0) for layer in totals), sum(layer["total"] for layer in totals) or None
 
     def describe(self):
-        totals = [layer for layer in self.layers.values() if layer.get("total")]
-        done = sum(layer.get("current", 0) for layer in totals)
-        total = sum(layer["total"] for layer in totals)
+        _, done, total = self.progress()
         return {"id": self.id, "kind": "pull", "reference": self.reference, "state": self.state, "error": self.error,
-                "status": self.status, "done": done, "total": total or None, "started": round(self.started),
+                "status": self.status, "done": done, "total": total, "started": round(self.started),
                 "finished": round(self.finished) if self.finished else None}
 
 
 class Docker:
-    def __init__(self, socket_path=SOCKET, log=print):
+    def __init__(self, socket_path=SOCKET, log=print, tasks=None):
         self.socket_path = socket_path
         self.log = log
+        self.tasks = tasks or Tasks()
         self.jobs = []
         self.shells = []  # Exec IDs of shells opened here, which the UI may resize.
         self.lock = threading.Lock()
@@ -443,19 +452,34 @@ class Docker:
         check_image(reference)
         if IMAGE_ID.fullmatch(reference):
             raise DockerError("Pull an image by its name, such as nginx:1.27.")
+        job = Job(reference)
+        job.canceller = self.cancel_pull
         with self.lock:
-            if any(job.state == "running" and job.reference == reference for job in self.jobs):
-                raise DockerError(f"{reference} is already being pulled.")
-            job = Job(reference)
+            self.tasks.add(job, error=DockerError, busy=f"{reference} is already being pulled.")
             self.jobs = (self.jobs + [job])[-MAX_JOBS:]
         threading.Thread(target=self.pulling, args=(job,), daemon=True).start()
         return {"notes": [], "job": job.describe()}
+
+    def cancel_pull(self, job):
+        """Docker stops pulling when the connection following the pull closes."""
+        job.cancelled.set()
+        job.status = "Cancelling"
+        unix_socket = getattr(job.connection, "unix_socket", None)
+        if unix_socket is not None:
+            try:
+                unix_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # It closed meanwhile.
 
     def pulling(self, job):
         image, tag = split_reference(job.reference)
         query = {"fromImage": image, **({"tag": tag} if tag else {})}
         connection = UnixConnection(self.socket_path, 600)
+        job.connection = connection
+        state, error = "failed", "It stopped unexpectedly."
         try:
+            if job.cancelled.is_set():
+                raise DockerError("Cancelled.")
             connection.request("POST", f"/v{self.api()}/images/create?{urllib.parse.urlencode(query)}")
             response = connection.getresponse()
             if response.status >= 400:
@@ -477,13 +501,24 @@ class Docker:
                     elif event.get("status") in ("Pull complete", "Already exists") and layer.get("total"):
                         layer["current"] = layer["total"]
                 job.status = event.get("status") or job.status
-            job.state, job.status = "done", "Pulled"
+            if job.cancelled.is_set():
+                raise DockerError("Cancelled.")
+            state, error, job.status = "done", None, "Pulled"
             self.log(f"Docker image {job.reference} pulled")
-        except (DockerError, OSError, http.client.HTTPException) as error:
-            job.state, job.error = "failed", str(error)
+        except (DockerError, OSError, http.client.HTTPException) as failure:
+            error = str(failure)
         finally:
             connection.close()
+            job.connection = None
+            if state != "done" and job.cancelled.is_set():
+                state, error, job.status = "cancelled", "Cancelled.", "Cancelled"
             job.finished = time.time()
+            self.tasks.finish(job, state, error)
+
+    @staticmethod
+    def recover(record):
+        """After a restart: Docker stopped the pull when the agent did."""
+        return f"Docker stopped pulling {(record.get('resource') or {}).get('name', 'the image')} then. Pull it again."
 
     def describe_jobs(self):
         return [job.describe() for job in self.jobs][::-1]

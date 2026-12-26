@@ -19,9 +19,9 @@ import subprocess
 import tempfile
 import threading
 import time
-import secrets
 
 from .docker import DockerError
+from .tasks import EXCLUSIVE, Task, Tasks
 
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
@@ -58,17 +58,22 @@ def check_text(text, limit, what):
     return text if not text or text.endswith("\n") else text + "\n"
 
 
-class StackJob:
+class StackJob(Task):
+    kind = "stack"
+
     def __init__(self, stack, action):
-        self.id = secrets.token_hex(8)
+        doing = "Removing" if action.startswith("remove") else ACTIONS[action][0]
+        super().__init__(f"{doing} stack {stack}", {f"stack:{stack}": EXCLUSIVE},
+                         {"type": "stack", "id": stack, "name": stack})
         self.stack, self.action = stack, action
-        self.state, self.error = "running", None
         self.output = []
-        self.started, self.finished = time.time(), None
         self.process = None
 
     def add(self, line):
         self.output = (self.output + [line.rstrip("\r\n")])[-MAX_OUTPUT_LINES:]
+
+    def progress(self):
+        return (self.output[-1][:200] if self.output else None), self.done, self.total
 
     def describe(self):
         return {"id": self.id, "kind": "stack", "stack": self.stack, "action": self.action, "state": self.state,
@@ -77,9 +82,11 @@ class StackJob:
 
 
 class Stacks:
-    def __init__(self, directory, log=print, docker="docker", compose=None, popen=subprocess.Popen, run=subprocess.run):
+    def __init__(self, directory, log=print, docker="docker", compose=None, popen=subprocess.Popen, run=subprocess.run,
+                 tasks=None):
         self.directory = Path(directory)
         self.log = log
+        self.tasks = tasks or Tasks()
         self.docker = docker
         self.compose_command = compose  # Found on first use unless given.
         self.popen, self.run = popen, run
@@ -226,16 +233,30 @@ class Stacks:
         return {"notes": [], "job": job.describe(), "message": f"Removing {name}."}
 
     def enqueue(self, name, action):
+        job = StackJob(name, action)
+        job.canceller = self.cancel
         with self.lock:
-            if any(job.state == "running" and job.stack == name for job in self.jobs):
-                raise DockerError(f"{name} is busy. Wait for it to finish.")
-            job = StackJob(name, action)
+            self.tasks.add(job, error=DockerError, busy=f"{name} is busy. Wait for it to finish.")
             self.jobs = (self.jobs + [job])[-MAX_JOBS:]
         threading.Thread(target=self.working, args=(job,), daemon=True).start()
         return job
 
+    def cancel(self, job):
+        """Stop Docker Compose, which leaves the stack as far as it got."""
+        job.cancelled.set()
+        process = job.process
+        if process is not None and process.poll() is None:
+            process.terminate()
+
+    @staticmethod
+    def recover(record):
+        """After a restart: Compose stopped with the agent, part-way."""
+        name = (record.get("resource") or {}).get("name", "the stack")
+        return f"Docker Compose stopped part-way. Check {name}'s containers, and run the action again."
+
     def working(self, job):
         name = job.stack
+        state, error = "failed", "It stopped unexpectedly."
         try:
             if job.action == "update":
                 steps = [["pull"], ACTIONS["up"][1]]
@@ -244,19 +265,26 @@ class Stacks:
             else:
                 steps = [ACTIONS[job.action][1]]
             for arguments in steps:
+                if job.cancelled.is_set():
+                    raise DockerError("Cancelled.")
                 self.execute(job, self.argv(name, *arguments))
+            if job.cancelled.is_set():
+                raise DockerError("Cancelled.")
             if job.action in ("remove", "remove-volumes"):
                 # Bind-mounted data in the stack's directory goes with it; named volumes only if asked.
                 shutil.rmtree(self.directory / name)
-            job.state = "done"
+            state, error = "done", None
             self.log(f"Docker stack {name}: {job.action} done")
-        except DockerError as error:
-            job.state, job.error = "failed", str(error)
-            self.log(f"Docker stack {name}: {job.action} failed: {error}")
-        except OSError as error:
-            job.state, job.error = "failed", f"{error.strerror or error}."
+        except DockerError as failure:
+            error = str(failure)
+            self.log(f"Docker stack {name}: {job.action} failed: {failure}")
+        except OSError as failure:
+            error = f"{failure.strerror or failure}."
         finally:
+            if state != "done" and job.cancelled.is_set():
+                state, error = "cancelled", "Cancelled."
             job.finished = time.time()
+            self.tasks.finish(job, state, error)
 
     def execute(self, job, argv):
         subcommand = argv[len(self.need_compose()) + FIXED:]

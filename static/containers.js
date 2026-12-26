@@ -32,7 +32,8 @@ function recent(job) {
 
 function stackJob(job) {
   const badge = job.state === "running" ? '<span class="badge neutral">Running</span>'
-    : job.state === "done" ? '<span class="badge good">Done</span>' : '<span class="badge bad">Failed</span>';
+    : job.state === "done" ? '<span class="badge good">Done</span>'
+      : job.state === "cancelled" ? '<span class="badge warning">Cancelled</span>' : '<span class="badge bad">Failed</span>';
   const lines = job.output.split("\n");
   const words = job.state === "running" ? STACK_RUNNING : job.state === "done" ? STACK_ACTIONS : STACK_RUNNING;
   return `<li><div><strong>${esc(job.stack)}</strong>: ${esc(words[job.action] || job.action)}
@@ -186,7 +187,9 @@ function jobsPanel(docker) {
   if (!jobs.length) return "";
   return `<ul class="docker-jobs">${jobs.map(job => `<li><strong>${esc(job.reference)}</strong>
       ${job.state === "running" ? `${esc(job.status)}${job.total ? ` · ${esc(formatBytes(job.done))} of ${esc(formatBytes(job.total))}` : ""}`
-        : job.state === "done" ? '<span class="badge good">Pulled</span>' : `<span class="badge bad">Failed</span> ${esc(job.error)}`}</li>`).join("")}</ul>`;
+        : job.state === "done" ? '<span class="badge good">Pulled</span>'
+          : job.state === "cancelled" ? '<span class="badge warning">Cancelled</span>'
+            : `<span class="badge bad">Failed</span> ${esc(job.error)}`}</li>`).join("")}</ul>`;
 }
 
 function shortId(id) {

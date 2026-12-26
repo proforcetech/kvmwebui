@@ -61,6 +61,9 @@ function jobState(job) {
   if (job.state === "queued") return '<span class="badge neutral">Waiting</span>';
   if (job.state === "done") return `<span class="badge good">Done</span>${job.size ? ` ${esc(formatBytes(job.size))}` : ""}`;
   if (job.state === "cancelled") return '<span class="badge warning">Cancelled</span>';
+  if (job.state === "interrupted") {
+    return `<span class="badge warning">Interrupted</span> <small>${esc([job.error, ...(job.notes || [])].filter(Boolean).join(" "))}</small>`;
+  }
   return `<span class="badge bad">Failed</span> <small>${esc(job.error || "")}</small>`;
 }
 

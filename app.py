@@ -426,6 +426,14 @@ def capabilities_state(agent, refresh=False):
         return {"available": False, "reason": str(error), "items": [], "features": {}}
 
 
+def tasks_state(agent):
+    """Background work, running and finished, from the agent, which does it."""
+    try:
+        return {"available": True, "tasks": agent.call("task-list")["tasks"]}
+    except (AgentUnavailable, AgentRefused) as error:
+        return {"available": False, "reason": str(error), "tasks": []}
+
+
 def firewall_state(agent):
     """What the Firewall page shows beside the configuration: SSH, and each rule's counter."""
     ports, peers = ssh_sessions()
@@ -655,6 +663,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.server.watcher.state())
             if path == "/api/capabilities":
                 return self.send_json(HTTPStatus.OK, capabilities_state(self.server.agent, "refresh" in query))
+            if path == "/api/tasks":
+                return self.send_json(HTTPStatus.OK, tasks_state(self.server.agent))
             if path == "/api/status":
                 saved = self.server.store.get()
                 return self.send_json(HTTPStatus.OK, self.server.status.get(saved["revision"], "refresh" in query))
@@ -823,7 +833,8 @@ class Handler(BaseHTTPRequestHandler):
         vm = vm if vm and (vm.group(2) in VM_ACTIONS or vm.group(2) == "console") else None
         shell = SHELL_PATH.fullmatch(path)
         known = shell or (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
-                 or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
+                 or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS
+                 or path in ("/api/validate", "/api/vms/create", "/api/tasks/cancel") or restore or vm)
         if path == "/api/storage/upload":
             return self.upload()
         if not known:
@@ -847,6 +858,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.docker_action(*DOCKER_ACTIONS[path], payload)
         if path == "/api/vms/create":
             return self.vm_create(payload)
+        if path == "/api/tasks/cancel":
+            reply = self.call_agent("task-cancel", {"id": None}, payload)
+            if reply is not None:
+                self.send_json(HTTPStatus.OK, {"available": True, "task": reply["task"], "tasks": reply["tasks"]})
+            return
         if path in ROUTER_ACTIONS:
             try:
                 return self.send_json(HTTPStatus.OK, getattr(self.server.watcher, ROUTER_ACTIONS[path])())

@@ -17,6 +17,7 @@ export const store = {
   firewall: null,   // SSH ports and sessions, and each host firewall rule's packet counter
   snapshots: {},    // uuid -> the VM's snapshots, read when its page opens
   storage: null,    // storage pools, their volumes, and downloads and uploads under way
+  tasks: null,      // background work from the agent: {available, tasks: running first, then finished}
   backups: null,    // backup settings (no secrets), schedules, jobs, and history, from the agent
   docker: null,     // Docker's containers, images, and image pulls, from the agent
   dockerStats: null, // container ID -> { cpu, memory, memoryLimit } of running containers

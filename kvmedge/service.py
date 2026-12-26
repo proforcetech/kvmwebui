@@ -115,16 +115,34 @@ class Service:
         """What the agent is doing that a stop would interrupt, in words; None if the agent can't be asked."""
         try:
             status = self.ask(self.agent, "status")
+            listing = self.ask(self.agent, "task-list")
+            if listing.get("ok") is False:  # An agent from before the task list, such as one being updated.
+                return self.busy_before_tasks(status)
+        except (OSError, ValueError, AttributeError):
+            return None
+        found = self.pending(status)
+        for task in listing.get("tasks") or []:
+            if task.get("state") in ("queued", "running"):
+                found.append(f"{task.get('title')} ({'waiting' if task.get('state') == 'queued' else 'running'})")
+        return found
+
+    @staticmethod
+    def pending(status):
+        pending = status.get("pending")
+        if not pending:
+            return []
+        return [f"change {pending.get('revision')}, waiting to be confirmed ({pending.get('secondsLeft')}s "
+                "left). It's rolled back when the agent starts again."]
+
+    def busy_before_tasks(self, status):
+        """busy(), asking each part of an older agent for its jobs."""
+        try:
             backups = self.ask(self.agent, "backup-state").get("backups") or {}
             downloads = self.ask(self.agent, "storage-jobs")
             docker = self.ask(self.agent, "docker-state").get("docker") or {}
         except (OSError, ValueError, AttributeError):
             return None
-        found = []
-        pending = status.get("pending")
-        if pending:
-            found.append(f"change {pending.get('revision')}, waiting to be confirmed ({pending.get('secondsLeft')}s "
-                         "left). It's rolled back when the agent starts again.")
+        found = self.pending(status)
         for job in backups.get("jobs") or []:
             if job.get("state") in ("queued", "running"):
                 what = "restore" if job.get("kind") == "restore" else "backup"
