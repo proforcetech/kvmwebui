@@ -19,7 +19,7 @@ The host can be a fresh server or one that already runs VMs or containers. The i
 - **installs what's missing**:
   - KVM: `qemu-system-x86`, `qemu-utils`, `ovmf`, `libvirt-daemon-system`, `libvirt-clients` and `dnsmasq-base`, plus `swtpm` for Windows 11's TPM;
   - Docker: Ubuntu's own `docker.io` and `docker-compose-v2`;
-  - Caddy, for websites. Where the system's own packages have no Caddy, as on Ubuntu 22.04, it comes from Caddy's own package source, added to `/etc/apt/sources.list.d/caddy-stable.list`. Its signing key is only trusted if its fingerprint is Caddy's, `6576 0C51 EDEA 2017 CEA2 CA15 155B 6D79 CA56 EA34`;
+  - Caddy, for websites, from Caddy's own package source, added to `/etc/apt/sources.list.d/caddy-stable.list`. Ubuntu 22.04 has no Caddy, and the Caddy 2.6 in later Ubuntu and Debian releases can't serve websites [behind Cloudflare's proxy](#behind-cloudflares-proxy). For the same reason, a Caddy package older than 2.10 that's already installed is upgraded from there, keeping your Caddyfile; a Caddy that isn't from a package is left alone. If Caddy's source can't be added, the system's own Caddy is installed instead, with a warning. Its signing key is only trusted if its fingerprint is Caddy's, `6576 0C51 EDEA 2017 CEA2 CA15 155B 6D79 CA56 EA34`;
   - `nftables`, `iproute2`, and the tools backups use (`openssl`, `zstd`, `openssh-client`).
 
   It only installs packages that aren't there, and never upgrades or replaces ones that are. apt keeps them updated as usual.
@@ -350,6 +350,8 @@ Records KVM Edge creates are DNS-only (not proxied), so Caddy can get certificat
 ### Behind Cloudflare's proxy
 
 Let's Encrypt often can't give Caddy a certificate for a hostname that goes through Cloudflare's proxy. Its TLS challenge never passes the proxy, and its HTTP challenge fails under common zone settings such as **Always Use HTTPS**. So tick **Behind Cloudflare's proxy** on the website (under **Options**), or on remote access by hostname. KVM Edge then uses a certificate from Cloudflare's Origin CA instead:
+
+- **Caddy 2.10 or later.** Cloudflare connects to your server with a post-quantum key exchange (X25519MLKEM768) and offers nothing else, and only Caddy 2.10 and later accept it. With an older Caddy, such as the 2.6 in Ubuntu and Debian, every visitor gets Cloudflare's error 525, even though the certificate is right and the site works when you connect to it directly. The installer installs Caddy from Caddy's own packages, and upgrades an older Caddy package. KVM Edge warns on the Websites and Deployments pages while Caddy is too old; to upgrade, run `sudo kvm-edge update --force`.
 
 - **Getting it.** When you open the Deployments page, KVM Edge gets any certificate that's missing or expires within 30 days:
   - the agent makes a private key, as root, and a certificate request;

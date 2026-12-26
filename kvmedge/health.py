@@ -20,6 +20,7 @@ import time
 
 from .discovery import run, run_json
 from .model import HOST_ADDRESS
+from .origincerts import old_caddy_message
 
 
 CONNECT_TIMEOUT = 2.0
@@ -327,6 +328,13 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
         if route["guestId"] in silent and upstream.get("label") in unanswered:
             upstream = result("warning", "Can't check the web server: the VM itself isn't answering.",
                               label="VM not answering")
+            route_results[route["id"]] = {**worst(upstream, cert), "upstream": upstream, "certificate": cert}
+    # A direct check gets a handshake from old Caddy; Cloudflare doesn't, so don't call it ready.
+    old_caddy = old_caddy_message(facts.get("caddyVersion"))
+    for route in config["routes"] if old_caddy else []:
+        if route.get("cloudflareProxy"):
+            upstream = route_results[route["id"]]["upstream"]
+            cert = result("bad", old_caddy, label="Caddy too old")
             route_results[route["id"]] = {**worst(upstream, cert), "upstream": upstream, "certificate": cert}
     services = {}
     if caddy_status is not None:

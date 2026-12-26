@@ -58,6 +58,30 @@ CERTIFICATE_BLOCK = re.compile(r"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r
 CLOUDFLARE_ID = r"[A-Za-z0-9-]{0,100}"  # Cloudflare's id for an origin certificate, if it gave one.
 
 
+# Cloudflare connects to origin servers with a post-quantum key exchange (X25519MLKEM768) and
+# nothing else to fall back on; Caddy only accepts it from 2.10, so older Caddy fails every
+# handshake from Cloudflare (its error 525) while direct connections still work.
+CADDY_FOR_CLOUDFLARE = (2, 10)
+
+
+def parse_caddy_version(text):
+    """(major, minor, patch) from `caddy version` ("v2.10.0 h1:…", or Ubuntu's "2.6.2"), or None."""
+    found = re.match(r"\s*v?(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    return tuple(int(part or 0) for part in found.groups()) if found else None
+
+
+def old_caddy_message(version_text):
+    """Why websites behind Cloudflare's proxy fail with this Caddy, or None if it's new enough."""
+    version = parse_caddy_version(version_text)
+    if version is None or version[:2] >= CADDY_FOR_CLOUDFLARE:
+        return None
+    shown = ".".join(map(str, version))
+    return (f"Caddy {shown} can't serve websites behind Cloudflare's proxy: Cloudflare connects with a post-quantum "
+            "key exchange that only Caddy 2.10 and later accept, so visitors get Cloudflare's error 525. Upgrade "
+            "Caddy by rerunning KVM Edge's installer (sudo kvm-edge update --force), which installs it from "
+            "Caddy's own packages.")
+
+
 class OriginError(RuntimeError):
     """Something to tell the user about an origin certificate."""
 
