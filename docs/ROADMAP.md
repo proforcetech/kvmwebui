@@ -1111,3 +1111,26 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - automatic deploys from a webhook or polling, with signatures, approval and rollback;
   - SSH repositories;
   - submodules.
+
+## Phase 15f: One service at a time (done)
+
+- **`Stacks.service_action(name, service, action, count)`** queues a stack job for one service:
+  - `start` (`up --detach SERVICE`), `restart`, `stop`;
+  - `pull`, and `rebuild` (`build --pull`, only for a service with `build`);
+  - `recreate` (`up --detach --no-deps --force-recreate`);
+  - `scale` (`up --detach --no-deps --no-recreate --scale SERVICE=N`, 0 to 20).
+  - The service must be one Compose reads with the chosen profiles. Only scaling takes a count.
+  - These jobs hold the stack's lock like the others, and aren't recorded as deployments.
+- **`compose.services`** says whether a service can be scaled: not with a fixed `container_name` or a fixed host port, past one container.
+- **Containers carry their health** (`healthy`, `starting`, `unhealthy`), read from Docker's status.
+- **The command:** `docker-stack-service`, audited with the service, action and count.
+- **The UI:**
+  - The stack page's services table shows a health badge (the worst of a service's containers, with a count when there are several).
+  - Each service has an Actions dialog listing only what applies to it.
+  - Jobs name the service ("scaled app to 3").
+- **Already done:** the start order (15a) and the deployment history (15b).
+- **Tests:**
+  - every action's Compose arguments, and what's refused;
+  - that acting on one service isn't a deployment;
+  - health from status text;
+  - a browser test: the health badge, scaling, and what an unscalable or pulled-only service offers.

@@ -46,6 +46,17 @@ def unpinned(image):
     return ":" not in last or last.endswith(":latest")
 
 
+def unscalable(spec):
+    """Why a service can't run as more than one container, or None: a fixed name, or a fixed host port, is one only."""
+    if isinstance(spec.get("container_name"), str):
+        return f"it has a fixed container name, {spec['container_name']}"
+    fixed = [str(port["published"]) for port in spec.get("ports") or []
+             if isinstance(port, dict) and port.get("published") and "-" not in str(port["published"])]
+    if fixed:
+        return f"it publishes host port {', '.join(fixed)}, which only one container can have"
+    return None
+
+
 def services(config):
     found = []
     for name, spec in sorted(((config or {}).get("services") or {}).items())[:MAX_SERVICES]:
@@ -65,7 +76,10 @@ def services(config):
             "restart": spec.get("restart") if isinstance(spec.get("restart"), str) else None,
             "healthcheck": isinstance(spec.get("healthcheck"), dict) and not spec["healthcheck"].get("disable"),
             "replicas": replicas if isinstance(replicas, int) else None,
+            "containerName": spec.get("container_name") if isinstance(spec.get("container_name"), str) else None,
+            "unscalable": unscalable(spec),
         })
+        found[-1]["scalable"] = found[-1]["unscalable"] is None
     return found
 
 

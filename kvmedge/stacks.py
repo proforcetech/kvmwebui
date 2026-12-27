@@ -70,6 +70,17 @@ ACTIONS = {
     "stop": ("Stopping", ["stop"]),
     "down": ("Taking down", ["down", "--remove-orphans"]),
 }
+SERVICE_ACTIONS = {
+    # action: (what the job says, the compose arguments before the service's name)
+    "start": ("Starting", ["up", "--detach"]),
+    "restart": ("Restarting", ["restart"]),
+    "stop": ("Stopping", ["stop"]),
+    "pull": ("Pulling the image of", ["pull"]),
+    "rebuild": ("Building the image of", ["build", "--pull"]),
+    "recreate": ("Recreating", ["up", "--detach", "--no-deps", "--force-recreate"]),
+    "scale": ("Scaling", ["up", "--detach", "--no-deps", "--no-recreate", "--scale"]),
+}
+MAX_SCALE = 20
 TIMEOUT = 3600
 
 
@@ -175,13 +186,15 @@ def check_text(text, limit, what):
 class StackJob(Task):
     kind = "stack"
 
-    def __init__(self, stack, action, kept=None):
-        if action == "delete-kept":
+    def __init__(self, stack, action, kept=None, service=None, count=None):
+        if service:
+            title = f"{SERVICE_ACTIONS[action][0]} {service} in stack {stack}" + (f" to {count}" if action == "scale" else "")
+        elif action == "delete-kept":
             title = f"Deleting what was kept of stack {stack}"
         else:
             title = f"{'Removing' if action in REMOVALS else ACTIONS[action][0]} stack {stack}"
         super().__init__(title, {f"stack:{stack}": EXCLUSIVE}, {"type": "stack", "id": stack, "name": stack})
-        self.stack, self.action, self.kept = stack, action, kept
+        self.stack, self.action, self.kept, self.service, self.count = stack, action, kept, service, count
         self.output = []
         self.process = None
 
@@ -192,7 +205,8 @@ class StackJob(Task):
         return (self.output[-1][:200] if self.output else None), self.done, self.total
 
     def describe(self):
-        return {"id": self.id, "kind": "stack", "stack": self.stack, "action": self.action, "state": self.state,
+        return {"id": self.id, "kind": "stack", "stack": self.stack, "action": self.action, "service": self.service,
+                "count": self.count, "state": self.state,
                 "error": self.error, "output": "\n".join(self.output), "started": round(self.started),
                 "finished": round(self.finished) if self.finished else None}
 
@@ -606,6 +620,29 @@ class Stacks:
         job = self.enqueue(name, action)
         return {"notes": [], "job": job.describe(), "message": f"{ACTIONS[action][0]} {name}."}
 
+    def service_action(self, name, service, action, count=None):
+        """Start, restart, stop, pull, rebuild, recreate or scale one service of a stack, in the background."""
+        check_name(name)
+        if action not in SERVICE_ACTIONS:
+            raise DockerError(f"Choose one of: {', '.join(SERVICE_ACTIONS)}.")
+        found = {item["name"]: item for item in self.inspect(name)["services"]}
+        if not isinstance(service, str) or service not in found:
+            raise DockerError(f"{name} has no service {service}, or it's in a profile that isn't chosen.")
+        if action == "scale":
+            if type(count) is not int or not 0 <= count <= MAX_SCALE:
+                raise DockerError(f"Scale it to between 0 and {MAX_SCALE} containers.")
+            if count > 1 and not found[service]["scalable"]:
+                raise DockerError(f"{service} can't have more than one container: {found[service]['unscalable']}.")
+        elif count is not None:
+            raise DockerError("Only scaling takes a number of containers.")
+        if action == "rebuild" and not found[service]["build"]:
+            raise DockerError(f"{service} isn't built here: it uses {found[service]['image']}. Pull it instead.")
+        self.need_compose()
+        job = self.enqueue(name, action, service=service, count=count)
+        what = SERVICE_ACTIONS[action][0]
+        scaled = f" to {count} container{'' if count == 1 else 's'}." if action == "scale" else "."
+        return {"notes": [], "job": job.describe(), "message": f"{what} {service}{scaled}"}
+
     def remove(self, name, volumes, files):
         self.remove_plan(name, volumes, files)
         action = next(key for key, value in REMOVALS.items() if value == (volumes, files))
@@ -656,8 +693,8 @@ class Stacks:
         os.replace(self.directory / name, target)
         return target
 
-    def enqueue(self, name, action, kept=None, rollback=None):
-        job = StackJob(name, action, kept)
+    def enqueue(self, name, action, kept=None, rollback=None, service=None, count=None):
+        job = StackJob(name, action, kept, service, count)
         job.rollback = rollback
         job.canceller = self.cancel
         with self.lock:
@@ -682,10 +719,13 @@ class Stacks:
     def working(self, job):
         name = job.stack
         state, error = "failed", "It stopped unexpectedly."
-        deployment = self.deploying(job) if job.action in ("up", "update", "build") else None
+        deployment = self.deploying(job) if job.action in ("up", "update", "build") and not job.service else None
         try:
-            volumes, files = REMOVALS.get(job.action, (False, False))
-            if job.action == "delete-kept":
+            volumes, files = REMOVALS.get(job.action, (False, False)) if not job.service else (False, False)
+            if job.service:
+                arguments = SERVICE_ACTIONS[job.action][1] + ([f"{job.service}={job.count}"] if job.action == "scale" else [])
+                steps = [[*arguments, job.service]]
+            elif job.action == "delete-kept":
                 steps = []
             elif job.action == "update":
                 steps = [["pull"], ACTIONS["up"][1]]
@@ -699,7 +739,9 @@ class Stacks:
                 self.execute(job, arguments)
             if job.cancelled.is_set():
                 raise DockerError("Cancelled.")
-            if job.action == "delete-kept":
+            if job.service:
+                pass
+            elif job.action == "delete-kept":
                 job.add(f"Deleting {self.directory / KEPT / job.kept}")
                 shutil.rmtree(self.directory / KEPT / job.kept)
             elif job.action in REMOVALS and files:

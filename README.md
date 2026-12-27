@@ -543,6 +543,13 @@ Each shows what goes before anything does.
 - **Adopting** copies the files into a stack of its own. The project keeps its directory, so `./data` and the data in it stay where they are. The originals aren't changed, and changes made in KVM Edge don't change them. Files that changed after the review are refused, so review again.
 - **Removing it later** sets aside KVM Edge's copy only.
 
+**One service at a time.** On a stack's page, each service shows its containers' state and health (healthy, starting or unhealthy, for services with a health check). Its **Actions** do one thing to that service alone, in the background, with the output under **Jobs**:
+- **Start** (with what it waits for), **Restart** or **Stop**.
+- **Pull its image again**, or for a service built here **Build its image again**, pulling the base image. Neither restarts anything; **Recreate** then swaps its containers for ones from the new image, and leaves the other services alone.
+- **Run it as this many containers** (0 to 20). A service with a fixed container name or a fixed host port can only have one container. The stack's next start or update goes back to what the files say.
+
+These aren't deployments: the history's deployments are the stack's starts and updates.
+
 **Stacks from a Git repository.** **From Git**, beside **New stack**, or **Deploy from Git** on a stack's page, takes the compose file from a repository:
 - **What to give:** an `https://` address, a branch or tag, the directory the compose file is in, and for a private repository a user name and a read-only token, kept encrypted.
 - **Review:** KVM Edge fetches the branch one commit deep and shows that commit: what it changes in the compose files, Compose's reading of them, and what it opens.
