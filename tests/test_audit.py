@@ -474,12 +474,12 @@ class SignInAuditTests(Server):
         self.assertEqual(self.call("POST", "/api/session", {"username": "admin", "password": "wrong guess"})[0], 401)
         self.assertEqual(self.call("POST", "/api/session", {"username": "admin", "password": PASSWORD})[0], 200)
         self.assertEqual(self.call("POST", "/api/session/verify", {"code": self.code()})[0], 200)
-        self.assertEqual(self.call("POST", "/api/docker/prune", {"what": "images"})[0] in (200, 409, 503), True)
+        self.call("POST", "/api/docker/image-remove", {"image": "nginx"})
         events = self.ui_events()[::-1]
         self.assertEqual([(event["action"], event["outcome"], event["actor"]["kind"]) for event in events], [
             ("account.create", "ok", "user"), ("session.sign-out", "ok", "user"), ("session.sign-in", "denied", "visitor"),
             ("session.sign-in", "ok", "visitor"), ("session.second-factor", "ok", "user"),
-            ("docker.prune", events[-1]["outcome"], "user")])
+            ("image.remove", events[-1]["outcome"], "user")])
         self.assertEqual(events[4]["details"], {"usedRecovery": False})
         self.assertEqual(events[-1]["actor"]["session"], events[4]["actor"]["session"])
         self.assertEqual(len(events[-1]["actor"]["session"]), 12)

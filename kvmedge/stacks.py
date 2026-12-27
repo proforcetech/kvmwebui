@@ -223,14 +223,20 @@ class Stacks:
         return {"notes": [], "job": job.describe(), "message": f"{ACTIONS[action][0]} {name}."}
 
     def remove(self, name, volumes):
+        self.remove_plan(name, volumes)
+        job = self.enqueue(name, "remove-volumes" if volumes else "remove")
+        return {"notes": [], "job": job.describe(), "message": f"Removing {name}."}
+
+    def remove_plan(self, name, volumes):
+        """The stack's directory and what's in it, sorted, if remove() can go ahead. DockerError says why not."""
         check_name(name)
         if type(volumes) is not bool:
             raise DockerError("Say whether to delete the stack's volumes too.")
-        if not (self.directory / name / COMPOSE_FILE).is_file():
+        directory = self.directory / name
+        if not (directory / COMPOSE_FILE).is_file():
             raise DockerError(f"KVM Edge has no stack named {name}.")
         self.need_compose()
-        job = self.enqueue(name, "remove-volumes" if volumes else "remove")
-        return {"notes": [], "job": job.describe(), "message": f"Removing {name}."}
+        return directory, sorted(item.name for item in directory.iterdir())
 
     def enqueue(self, name, action):
         job = StackJob(name, action)

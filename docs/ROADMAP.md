@@ -447,3 +447,45 @@ Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-founda
   - export, and CSV formula escaping.
 - **Left for later:** per-user identities come with RBAC (Phase 19), and the actor already carries a name and session for them. Denied requests from roles, and a retention setting, come then too.
 
+### 12d: Reviewed changes, request checks and errors (done)
+
+- **Previews (`kvmedge/previews.py`):** the agent's `preview` command (action, arguments) runs a command's own checks without acting. It returns:
+  - `impact`: a title; changes, each with an effect (`delete`, `change` or `keep`) and a sentence; warnings; and the state the outcome depends on;
+  - `blockers`: the checks that fail;
+  - `digest`: a SHA-256 of the impact.
+
+  A preview holds names, paths and IDs only, never anything that changes by itself, such as a container's uptime.
+  - **vm-delete:** the definition, the disks chosen, internal snapshots, and the disks kept. It warns about backup schedules that name the VM.
+  - **vm-snapshot-revert:** what goes back, what's lost, a change of power state, and the other snapshots kept.
+  - **volume-delete:** the volume's path. It's blocked by VMs using it, base images, and tasks using the file.
+  - **docker-prune:** the exact containers or images. It warns when stacks lose containers, and says how much space is freed.
+  - **docker-stack-remove:** containers, networks, the directory with what's in it, and volumes deleted or kept.
+  - To share the checks, `Machines.delete_plan`, `Storage.volume_delete_plan` and `Stacks.remove_plan` were split from the operations. Volume deletion now also refuses while a task uses the file.
+- **Confirmations (`kvmedge/reviews.py`):** `POST /api/preview` {path, payload} issues a token. It's bound to:
+  - the session key;
+  - the command and its exact arguments;
+  - the digest.
+
+  It's single-use, lasts 120 s, and at most 200 are held. The five changes need `confirm`: without one the answer is 428, and with a bad one 409 with `review: true`.
+  - The UI sends the digest to the agent as the context's `expect`. `Agent.handle` recomputes the preview just before acting, and refuses with `changed: true` if there's a blocker now, or the digest differs.
+  - The audit event of a reviewed change has `reviewed: true`.
+- **Request checks:** `app.FIELD_TYPES` gives every field sent to the agent its exact JSON types (`true` isn't a number), or null. `call_agent` and the preview answer a wrong type with 422 and `field`. A test fails if a field has no type.
+- **Errors:** every error reply carries `requestId`.
+  - In the browser, `RequestError` keeps the method.
+  - Failed changes show **Reference**, which opens the audit log filtered to that request.
+  - A field the server names is marked in the dialog.
+- **UI (`static/review.js`):** `startReview(path, payload)` runs on the open dialog. It shows the preview in `[data-impact]`, disables Submit until a confirmation arrives, previews again when the dialog's fields change the payload, and previews again after a refusal. `reviewed(payload)` adds the confirmation.
+- **Tests (`tests/test_previews.py`, and updated endpoint tests):**
+  - confirmations: single use, owner, arguments, expiry, bound;
+  - field types;
+  - each preview against the fake libvirt and a stubbed Docker;
+  - digests that ignore uptime;
+  - rechecks refusing after a VM starts or a snapshot is added;
+  - the endpoints end to end.
+
+  The dialogs were also driven in headless Chromium, through a refused revert, a fresh preview, and deleting a VM with one disk.
+- **Left for later:**
+  - previews for restoring over a VM, pool removal, disk detach and image removal;
+  - field-level errors from the agent itself;
+  - a frontend form-validation component beyond the existing live validators.
+

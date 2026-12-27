@@ -341,19 +341,25 @@ class Storage:
         return {"pool": pool, "name": name, "path": self.volume_path(pool, name), "notes": []}
 
     def volume_delete(self, pool, name):
+        self.volume_delete_plan(pool, name)
+        self.must(f"Couldn't delete {name}", "vol-delete", "--pool", pool, name)
+        self.log(f"Volume {pool}/{name} deleted")
+        return {"pool": pool, "name": name, "notes": []}
+
+    def volume_delete_plan(self, pool, name):
+        """The path volume_delete() would delete, checked. VmError says why it can't."""
         self.pool(pool)
         path = self.volume_path(pool, name)
         if not path:
             raise VmError(f"{pool} has no volume called {name}.")
+        self.tasks.check({f"file:{pool}/{name}": EXCLUSIVE}, error=VmError, doing=f"delete {name}")
         using = self.users(path, pool, name)
         if using:
             raise VmError(f"{name} is used by {', '.join(using)}. Detach it from {'them' if len(using) > 1 else 'it'} first.")
         built = self.bases(path)
         if built:
             raise VmError(f"{name} is the base image of {', '.join(built)}, so deleting it would break them.")
-        self.must(f"Couldn't delete {name}", "vol-delete", "--pool", pool, name)
-        self.log(f"Volume {pool}/{name} deleted")
-        return {"pool": pool, "name": name, "notes": []}
+        return path
 
     # ---------- bringing files in
 

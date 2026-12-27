@@ -454,6 +454,17 @@ class EndpointTests(unittest.TestCase):
         status, answer = self.call("GET", f"/api/vms/{WEB}/disks")
         self.assertEqual((status, [(d["target"], d["removable"]) for d in answer["disks"]]), (200, [("vda", True)]))
         status, answer = self.call("POST", f"/api/vms/{WEB}/delete", {"disks": ["vda"]})
+        self.assertEqual((status, answer["review"]), (428, True))  # Deleting is reviewed first.
+        status, review = self.call("POST", "/api/preview", {"path": f"/api/vms/{WEB}/delete", "payload": {"disks": ["vda"]}})
+        self.assertEqual(status, 200, review)
+        self.assertEqual([(change["effect"], change["text"]) for change in review["impact"]["changes"]][:2], [
+            ("delete", "web's definition in libvirt, its firmware variables and saved state"),
+            ("delete", "Disk vda: /pool/web.qcow2")])
+        # The confirmation is for exactly what was reviewed.
+        status, answer = self.call("POST", f"/api/vms/{WEB}/delete", {"disks": [], "confirm": review["confirm"]})
+        self.assertEqual((status, answer["review"]), (409, True))
+        status, review = self.call("POST", "/api/preview", {"path": f"/api/vms/{WEB}/delete", "payload": {"disks": ["vda"]}})
+        status, answer = self.call("POST", f"/api/vms/{WEB}/delete", {"disks": ["vda"], "confirm": review["confirm"]})
         self.assertEqual((status, answer["vms"], answer["deletedDisks"]), (200, [], ["/pool/web.qcow2"]))
         self.assertEqual(self.call("GET", f"/api/vms/{WEB}/disks")[0], 404)
 

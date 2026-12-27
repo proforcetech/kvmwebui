@@ -32,6 +32,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from kvmedge import agent as agent_protocol, audit as auditing, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
 from kvmedge.audit import Audit, AuditError
+from kvmedge.previews import PREVIEWED
+from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
 from kvmedge.tickets import Busy, Tickets
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
@@ -210,6 +212,7 @@ AUDITED = {
     "/api/vms/create": audited("vm.create", "vm", "name", "name",
                                ("vcpus", "memoryMiB", "firmware", "network", "autostart", "start")),
     "/api/tasks/cancel": audited("task.cancel", "task", "id"),
+    "/api/preview": None,
     "restore": audited("config.restore", "config", reply=("revision",)),  # /api/revisions/<n>/restore
     "shell": audited("container.shell", "container"),  # /api/docker/containers/<id>/shell
     "/api/bundle": audited("config.export", "config"),  # GET
@@ -223,6 +226,34 @@ VM_AUDITED = {
     "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
 }
 AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
+
+# The JSON types each field of a request to the agent may have, as well as null; the agent checks
+# the values. One table, since a field means the same everywhere, and every field must be in it.
+TEXT, NUMBER, BOOL, LIST, OBJECT = (str,), (int,), (bool,), (list,), (dict,)
+FIELD_TYPES = {
+    "action": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
+    "firmware": TEXT, "format": TEXT, "host": TEXT, "id": TEXT, "image": TEXT, "job": TEXT, "kind": TEXT, "mac": TEXT,
+    "name": TEXT, "network": TEXT, "passphrase": TEXT, "path": TEXT, "pool": TEXT, "reference": TEXT, "sha256": TEXT,
+    "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
+    "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
+    "autostart": BOOL, "create": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
+    "disks": LIST, "uuids": LIST,
+    "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,
+    "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
+}
+KINDS = {str: "text", int: "a whole number", bool: "true or false", list: "a list", dict: "an object"}
+
+
+def type_problem(payload):
+    """(field, message) for the first field whose value has the wrong JSON type, or None."""
+    for name, value in payload.items():
+        allowed = FIELD_TYPES.get(name, ())
+        if value is None or not allowed:
+            continue
+        # Exact types: JSON's true and false aren't numbers, though Python's bool is an int.
+        if not any(type(value) is kind for kind in allowed):
+            return name, f"{name} must be {' or '.join(KINDS[kind] for kind in allowed)}."
+    return None
 
 
 def field(payload, path):
@@ -608,6 +639,7 @@ def setup(server, state_dir, agent_socket):
     clear_uploads(server.uploads)
     server.accounts = Accounts(Path(state_dir) / "auth.json")
     server.audit = Audit(Path(state_dir) / "audit.jsonl")
+    server.reviews = Reviews()
     server.sessions = Sessions()
     server.tickets = Tickets()
     server.throttle = Throttle()
@@ -682,6 +714,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_json(self, status, data):
+        if status >= 400 and isinstance(data, dict) and getattr(self, "request_id", None):
+            data = {**data, "requestId": self.request_id}  # So the problem can be found in the audit log.
         event = getattr(self, "audit_event", None)
         if event is not None and isinstance(data, dict):
             if isinstance(data.get("error"), str):
@@ -1142,7 +1176,8 @@ class Handler(BaseHTTPRequestHandler):
         shell = SHELL_PATH.fullmatch(path)
         known = shell or (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
                  or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS
-                 or path in ("/api/validate", "/api/vms/create", "/api/tasks/cancel", "/api/storage/upload")
+                 or path in ("/api/validate", "/api/vms/create", "/api/tasks/cancel", "/api/storage/upload",
+                             "/api/preview")
                  or restore or vm)
         if not known:
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
@@ -1182,6 +1217,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.docker_action(*DOCKER_ACTIONS[path], payload)
         if path == "/api/vms/create":
             return self.vm_create(payload)
+        if path == "/api/preview":
+            return self.preview(payload)
         if path == "/api/tasks/cancel":
             reply = self.call_agent("task-cancel", {"id": None}, payload)
             if reply is not None:
@@ -1242,23 +1279,90 @@ class Handler(BaseHTTPRequestHandler):
         self.server.watcher.wake()  # The router may need to forward different ports now.
         self.send_json(HTTPStatus.OK, public_status(reply))
 
-    def call_agent(self, command, defaults, payload, **fixed):
-        """Pass a request's fields to the agent, which checks every value again. Returns
-        its reply, or None after answering with the problem."""
+    def arguments(self, command, defaults, payload, fixed):
+        """The agent's arguments from a request's fields, or None after answering with the problem."""
         if not isinstance(payload, dict) or set(payload) - set(defaults):
             self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": f"Send a JSON object with: {', '.join(defaults)}."})
             return None
+        problem = type_problem(payload)
+        if problem:
+            self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": problem[1], "field": problem[0]})
+            return None
+        return {**fixed, **defaults, **payload}
+
+    def call_agent(self, command, defaults, payload, **fixed):
+        """Pass a request's fields to the agent, which checks every value again. Returns
+        its reply, or None after answering with the problem. A change the agent previews
+        needs the confirmation POST /api/preview handed out for it."""
+        confirm = None
+        if command in PREVIEWED and isinstance(payload, dict):
+            payload = dict(payload)
+            confirm = payload.pop("confirm", None)
+        arguments = self.arguments(command, defaults, payload, fixed)
+        if arguments is None:
+            return None
+        if command in PREVIEWED:
+            if confirm is None:
+                self.send_json(HTTPStatus.PRECONDITION_REQUIRED, {
+                    "error": "Review what this changes first: ask POST /api/preview, then send its confirmation.",
+                    "review": True})
+                return None
+            digest = self.server.reviews.redeem(confirm, self.session_key(), command, arguments)
+            if digest is None:
+                self.send_json(HTTPStatus.CONFLICT, {"error": "That review has expired, or was for something else. "
+                                                              "Review the change again.", "review": True})
+                return None
+            ACTING.context = {**(getattr(ACTING, "context", None) or {}), "expect": digest}
+            if self.audit_event is not None:
+                self.audit_event["details"]["reviewed"] = True
         try:
-            reply = self.server.agent.call(command, **fixed, **{**defaults, **payload})
+            reply = self.server.agent.call(command, **arguments)
         except AgentUnavailable as error:
             self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
             return None
         except AgentRefused as error:
-            self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+            changed = bool(error.status.get("changed"))
+            self.send_json(HTTPStatus.CONFLICT, {"error": str(error), **({"review": True} if changed else {})})
             return None
         if self.audit_event is not None and isinstance(reply.get("taskIds"), list):
             self.audit_event["tasks"] += [item for item in reply["taskIds"] if isinstance(item, str)]
         return reply
+
+    def preview(self, payload):
+        """What a dangerous change would do, and a confirmation for exactly that change.
+        Send {"path": the change's path, "payload": its fields}."""
+        if not isinstance(payload, dict) or set(payload) != {"path", "payload"} or not isinstance(payload["path"], str):
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object with: path, payload."})
+        found = self.previewable(payload["path"])
+        if found is None:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "That change has no preview."})
+        command, defaults, fixed = found
+        arguments = self.arguments(command, defaults, payload["payload"], fixed)
+        if arguments is None:
+            return None
+        try:
+            reply = self.server.agent.call("preview", action=command, arguments=arguments)
+        except AgentUnavailable as error:
+            return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
+        except AgentRefused as error:
+            return self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+        token = (self.server.reviews.issue(self.session_key(), command, arguments, reply["digest"])
+                 if reply.get("digest") else None)
+        self.send_json(HTTPStatus.OK, {"impact": reply.get("impact"), "blockers": reply.get("blockers", []),
+                                       "confirm": token, "seconds": REVIEW_SECONDS if token else None})
+
+    @staticmethod
+    def previewable(path):
+        """(command, defaults, fixed arguments) for a change's path that has a preview, or None."""
+        vm = VM_PATH.fullmatch(path)
+        if vm and vm.group(2) in VM_ACTIONS:
+            command, defaults = VM_ACTIONS[vm.group(2)]
+            fixed = {"uuid": vm.group(1)}
+        else:
+            command, defaults = (STORAGE_ACTIONS.get(path) or BACKUP_ACTIONS.get(path) or DOCKER_ACTIONS.get(path)
+                                 or (None, None))
+            fixed = {}
+        return (command, defaults, fixed) if command in PREVIEWED else None
 
     def docker_action(self, command, defaults, payload):
         """A Docker request; changes are answered with Docker's state afterwards."""
