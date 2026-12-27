@@ -111,6 +111,7 @@ Controls:
   - **Host paths:** they must exist, and neither the path nor its resolved target may be a system directory, Docker's, containerd's or libvirt's data, or `/var/run` with Docker's socket.
   - **Ports:** published on 127.0.0.1 by default. A port on every address or a public one, or the host's network, must be accepted by key, as for stacks.
   - **Why it still matters:** a host path outside those trees can still hold anything the administrator points at.
+- **Adopting a Compose project** reads only the files its containers' labels name, and only when asked, after a review whose digest covers the files. The agent's sandbox keeps home directories and `/root` out of reach, and the originals are never written (`kvmedge/adoption.py`).
 - **A stack's page** shows Compose's reading with environment values, build arguments, secret-looking labels and inline secret contents hidden. Interpolation puts `.env` values in it. The files themselves, `.env` included, are shown only to edit them, as before.
 - **A container's detail** leaves environment values out, and masks secret-looking labels and arguments. Values come only from a separate agent command behind its own path, which the audit log records (`container.reveal`).
 

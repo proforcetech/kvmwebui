@@ -52,7 +52,7 @@ function stackRow(stack, busy) {
     return `<tr><td><strong>${esc(stack.name)}</strong><br><small class="muted">Started elsewhere${stack.directory
         ? ` from <code>${esc(stack.directory)}</code>` : ""}</small></td>
       <td><span class="badge ${tone}">${esc(counts)}</span></td>
-      <td class="row-actions"><small class="muted">Manage it where it was started</small></td></tr>`;
+      <td class="row-actions">${button("Adopt", "docker-stack-adopt", { name: stack.name }, "small")}</td></tr>`;
   }
   return `<tr><td><a class="row-link" href="#containers/stack/${esc(stack.name)}"><strong>${esc(stack.name)}</strong></a>
       <br><small class="muted"><code>${esc(stack.directory)}</code></small></td>
@@ -1108,4 +1108,26 @@ export function diffBody(diff) {
     ${lines(diff.compose)}${lines(diff.override)}
     ${profiles ? `<h3 class="sub-heading">Profiles</h3><ul>${profiles}</ul>` : ""}
     ${env ? `<h3 class="sub-heading">.env variables</h3><p class="muted">Values aren't shown, only which changed.</p><ul>${env}</ul>` : ""}</div>`;
+}
+
+// What adopting a project started elsewhere would take in, as the agent planned it.
+export function adoptBody(plan) {
+  const list = items => `<ul>${items.map(item => `<li>${esc(item)}</li>`).join("")}</ul>`;
+  return `<div class="wide">
+    <p>KVM Edge copies the files its containers were started from into a stack of its own. The project keeps its
+      directory, <code>${esc(plan.workingDir)}</code>: relative paths such as <code>./data</code>, and the data in them, stay
+      there. The files there aren't changed, and changes made in KVM Edge don't change them.</p>
+    <dl class="details">
+      ${plan.files.map(file => `<div><dt>${esc(file.as)}</dt><dd>from <code>${esc(file.path)}</code></dd></div>`).join("")}
+      <div><dt>.env</dt><dd>${plan.envFile ? `from <code>${esc(plan.envFile)}</code>, ${plan.envKeys.length} variable${plan.envKeys.length === 1 ? "" : "s"}`
+        : '<span class="muted">None</span>'}</dd></div>
+      <div><dt>Services</dt><dd>${plan.services.map(service => `<code>${esc(service.name)}</code>`).join(", ") || "None"}
+        <small class="muted">(${plan.containers} container${plan.containers === 1 ? "" : "s"} running or stopped)</small></dd></div>
+    </dl>
+    ${plan.differences.length ? `<div class="callout warn"><p><strong>What runs differs from the files:</strong> they may have changed
+      since it was started. Once adopted, the files are what KVM Edge deploys.</p>${list(plan.differences)}</div>` : ""}
+    ${plan.warnings.length ? `<div class="callout warn"><p><strong>Worth a second look:</strong></p>${list(plan.warnings)}</div>` : ""}
+    ${plan.notes.map(note => `<p class="muted">${esc(note)}</p>`).join("")}
+    ${plan.unaccepted.length ? exposedBody(plan.unaccepted, `Project ${plan.name}`, null).replace("Save it with these open", "Adopt it with these open") : ""}
+  </div>`;
 }

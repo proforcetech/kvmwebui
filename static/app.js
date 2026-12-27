@@ -23,7 +23,7 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  connectBody, containerBody, containerById, containerSpec, containersPage, diffBody, exposedBody, imageBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
+  connectBody, containerBody, containerById, containerSpec, containersPage, adoptBody, diffBody, exposedBody, imageBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
   openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
   specChanges, stackBody,
 } from "./containers.js";
@@ -466,6 +466,30 @@ async function stackDiffDialog(name, older, newer, title = `Changes in revision 
     return;
   }
   openDialog({ title, submitLabel: "Close", body: diffBody(answer.diff), submit: () => true });
+  wideDialog();
+}
+
+async function stackAdoptDialog(name) {
+  let plan;
+  try {
+    plan = (await sendDocker("stack-adopt-plan", { name })).plan;
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  dockerDialog({
+    title: `Adopt ${name}?`, submitLabel: "Adopt", body: adoptBody(plan),
+    send: async () => {
+      const accept = checked(dialogFields, "acceptExposed");
+      if (plan.unaccepted.length && !accept) {
+        throw new Error("It opens ports to other networks: tick the box to adopt it with them open, or publish them on 127.0.0.1 where it was started first.");
+      }
+      const answer = await sendDocker("stack-adopt", { name, digest: plan.digest, public: accept ? plan.unaccepted.map(item => item.key) : [] });
+      keepNotice = true;  // The notice says it was adopted, on its page.
+      location.hash = `#containers/stack/${name}`;
+      return answer;
+    },
+  });
   wideDialog();
 }
 
@@ -4449,6 +4473,7 @@ const actions = {
   "docker-stack-check": () => checkStack(),
   "docker-stack-diff": ({ name, older, newer }) => stackDiffDialog(name, Number(older), Number(newer)),
   "docker-stack-rollback": ({ name, revision }) => stackRollbackDialog(name, Number(revision)),
+  "docker-stack-adopt": ({ name }) => stackAdoptDialog(name),
   "docker-stack-page-save": ({ then }) => saveStack(then),
   "stack-page-publish-locally": () => stackPagePublishLocally(),
   "stack-tab": ({ tab }) => { store.stackDraft.tab = tab; render(); view.querySelector("[data-stack-editor] textarea:not([hidden])")?.focus(); },

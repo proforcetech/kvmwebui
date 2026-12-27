@@ -248,16 +248,34 @@ class Stacks:
                               "(or docker-compose-plugin from Docker's own packages).")
         return found[0]
 
-    def argv(self, name, *arguments, directory=None, files=None, profiles=None):
-        """A Compose command for a stack: its project, directory, compose files and profiles, then the arguments."""
-        directory = directory or self.directory / name
+    def argv(self, name, *arguments, directory=None, files=None, profiles=None, env_file=None):
+        """A Compose command for a stack: its project, directory, compose files and profiles, then the arguments.
+        An adopted stack keeps the project directory it was started from, and its .env copy is named."""
+        own = self.directory / name
+        project = self.project_directory(name)
+        if directory is None:
+            directory = Path(project) if project else own
+            env_file = own / ENV_FILE if project else None
         if files is None:
-            files = [directory / COMPOSE_FILE] + ([directory / OVERRIDE_FILE] if (directory / OVERRIDE_FILE).is_file() else [])
+            files = [own / COMPOSE_FILE] + ([own / OVERRIDE_FILE] if (own / OVERRIDE_FILE).is_file() else [])
         if profiles is None:
             profiles = self.profiles(name)
         return [*self.need_compose(), "--ansi", "never", "--project-name", name, "--project-directory", str(directory),
+                *(["--env-file", str(env_file)] if env_file else []),
                 *[part for file in files for part in ("--file", str(file))],
                 *[part for profile in profiles for part in ("--profile", profile)], *arguments]
+
+    @staticmethod
+    def where(project, scratch):
+        """argv()'s directory for files in scratch: scratch itself, or a project directory of its own with scratch's .env."""
+        if project:
+            return {"directory": Path(project), "env_file": Path(scratch) / ENV_FILE}
+        return {"directory": Path(scratch)}
+
+    def project_directory(self, name):
+        """Where an adopted stack's relative paths and data are: the directory it was started from. None for others."""
+        found = self.settings(name).get("projectDirectory")
+        return found if isinstance(found, str) and found.startswith("/") else None
 
     # ---------- reading
 
@@ -361,15 +379,17 @@ class Stacks:
         usable = "it, once what it opens is accepted" if found["unaccepted"] else "it"
         return {**found, "message": f"Compose can use {usable}."}
 
-    def described(self, name, config, notes, directory, files):
+    def described(self, name, config, notes, directory, files, project=None):
         found = reading.describe(config) if config is not None else {"services": [], "levels": [], "warnings": [], "config": None}
         return {**found, "exposures": exposures(config) if config is not None else [], "notes": notes,
-                "available": self.available_profiles(name, directory, files)}
+                "available": self.available_profiles(name, directory, files, project)}
 
-    def available_profiles(self, name, directory, files):
+    def available_profiles(self, name, directory, files, project=None):
         """Every profile the compose files name, active or not; [] from a Compose that can't list them."""
+        project = project or self.project_directory(name)
+        where = self.where(project, directory)
         try:
-            done = self.run(self.argv(name, "config", "--profiles", directory=Path(directory), files=files, profiles=[]),
+            done = self.run(self.argv(name, "config", "--profiles", files=files, profiles=[], **where),
                             capture_output=True, text=True, timeout=60, env=self.environment(), cwd=directory)
         except subprocess.TimeoutExpired:
             return []
@@ -427,10 +447,8 @@ class Stacks:
         opened = sorted(item["key"] for item in found if item["kind"] in OPEN)
         settings = directory / SETTINGS_FILE
         if opened or profiles or settings.exists():
-            draft = directory / f".{SETTINGS_FILE}.new"
-            draft.write_text(json.dumps({"public": opened, **({"profiles": profiles} if profiles else {})}, indent=2) + "\n")
-            os.chmod(draft, 0o600)
-            os.replace(draft, settings)
+            kept = {key: value for key, value in self.settings(name).items() if key in ("projectDirectory", "adopted")}
+            self.write_settings(name, {"public": opened, **({"profiles": profiles} if profiles else {}), **kept})
         revision = self.history.record(name, {"compose": compose, "override": override, "env": env, "profiles": profiles},
                                        reason or ("Created" if create else "Saved"), self.actor())
         self.log(f"Docker stack {name}: {'created' if create else 'saved'} as revision {revision}")
@@ -443,6 +461,12 @@ class Stacks:
                 "message": f"{'Created' if create else 'Saved'} stack {name}."}
 
     # ---------- history
+
+    def write_settings(self, name, settings):
+        draft = self.directory / name / f".{SETTINGS_FILE}.new"
+        draft.write_text(json.dumps(settings, indent=2) + "\n")
+        os.chmod(draft, 0o600)
+        os.replace(draft, self.directory / name / SETTINGS_FILE)
 
     def actor(self):
         current = getattr(self.tasks.context, "current", None)
@@ -537,12 +561,16 @@ class Stacks:
                                                            "digests": digests.get(image_id, [])}
         return found
 
-    def read_config(self, name, scratch, files, directory, profiles=None):
+    def read_config(self, name, scratch, files, directory, profiles=None, project=None):
         """Compose's own reading of the files in scratch (a stack's drafts, or its directory with files None),
-        as JSON, or (None, notes) from a Compose too old to give it. DockerError if Compose can't use them."""
+        as JSON, or (None, notes) from a Compose too old to give it. DockerError if Compose can't use them.
+        A project directory of its own (an adopted stack's, or one being adopted) is kept, with scratch's .env."""
+        project = project or self.project_directory(name)
+
         def ask(*arguments):
+            where = self.where(project, scratch)
             try:
-                return self.run(self.argv(name, "config", *arguments, directory=Path(scratch), files=files, profiles=profiles),
+                return self.run(self.argv(name, "config", *arguments, files=files, profiles=profiles, **where),
                                 capture_output=True, text=True, timeout=60, env=self.environment(), cwd=scratch)
             except subprocess.TimeoutExpired as error:
                 raise DockerError("Compose took too long to read the file.") from error

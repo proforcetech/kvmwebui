@@ -514,7 +514,7 @@ Each shows what goes before anything does.
 - **Processes**, on a running container's page, lists what runs in it, as `ps` shows it.
 - **Shell options**, under the shell, choose the shell (bash or sh by default, or sh, ash, bash or zsh), the user (a name or number, with an optional `:group`) and the working directory, and open a new shell with them. Each window has its own shell. The link there opens another in a new window. The audit log records the choices.
 
-**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
+**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone unless you adopt them. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
 
 **A stack's page** (**Open** beside it) shows it as Compose reads it:
 - **Services:** each service's image or build, its containers' states, ports, what it waits for, and its mounts.
@@ -536,6 +536,12 @@ Each shows what goes before anything does.
 - **Changes** shows what each revision changed: the compose and override files line by line, the profiles, and which `.env` variables were added, removed or changed. Values aren't shown, and aren't kept as text: they're encrypted with a key only root can read, so a copy of the history doesn't hold the secrets.
 - **Deployments** list each start and update: who ran it, with which revision, how it ended, and the image each service ran, by ID.
 - **Roll back** saves an old revision's files again as a new revision, after showing what changes. With **Start it now**, the images it last ran with are put back under their tags if they're still on this host, and it's started without pulling: a broken update is undone even when the tag has moved on.
+
+**Adopting a project started elsewhere.** Compose projects started with `docker compose` outside KVM Edge are listed under Stacks, and left alone until you choose **Adopt**.
+- **What's read:** KVM Edge reads the compose files and `.env` the project's containers say they were started from, where they are. That works when the agent can read them: not in home directories or `/root`.
+- **What's checked:** every container agrees on where it came from, and Compose can read the files. Each container's service, image and mounts are compared with the files, and the dialog shows any difference before anything is taken in.
+- **Adopting** copies the files into a stack of its own. The project keeps its directory, so `./data` and the data in it stay where they are. The originals aren't changed, and changes made in KVM Edge don't change them. Files that changed after the review are refused, so review again.
+- **Removing it later** sets aside KVM Edge's copy only.
 
 The history is kept in the stack's directory (`.kvm-edge-history`), so it goes with the stack when it's removed and kept, or restored. The last 50 revisions and 100 deployments are kept. Without `openssl` (`apt install openssl`), only the `.env`'s variable names are kept.
 
