@@ -43,6 +43,8 @@ from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
 from . import audit as auditing
 from .audit import Audit, AuditError
 from .previews import PREVIEWED, Changed, Previews
+from . import checks
+from .volumes import POOL_NAME
 
 
 MAX_REQUEST = 16384  # A new VM's request carries its SSH public keys.
@@ -67,6 +69,9 @@ COMMANDS = {
     "task-cancel": ("id",),
     "audit-list": ("filters", "before", "limit"),
     "preview": ("action", "arguments"),
+    # Before an update or restart: refuse new tasks while what's under way finishes. And how the agent is.
+    "maintenance": ("on", "reason", "minutes"),
+    "health": (),
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
@@ -131,7 +136,10 @@ COMMANDS = {
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
 # Keys of every reply that the UI keeps to itself: the agent's status, and the tasks a request started.
-STATUS_KEYS = ("ok", "applied", "pending", "lastResult", "confirmSeconds", "taskIds")
+STATUS_KEYS = ("ok", "applied", "pending", "lastResult", "confirmSeconds", "maintenance", "taskIds")
+MAX_MAINTENANCE_MINUTES = 24 * 60
+VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
+FILE_POOLS = ("dir", "fs", "netfs")  # Pools whose target is a directory with a filesystem's free space.
 FD = "_fd"  # A reply's open file, sent alongside it over the socket rather than in the JSON.
 
 
@@ -304,6 +312,7 @@ class Agent:
             },
             "lastResult": data["lastResult"],
             "confirmSeconds": self.confirm_seconds,
+            "maintenance": self.tasks.paused(),
         }
 
     def docker_version(self):
@@ -332,6 +341,68 @@ class Agent:
         if not isinstance(arguments, dict) or set(arguments) != set(COMMANDS[action]):
             raise AgentError(f"{action} takes: {', '.join(COMMANDS[action])}.")
         return self.previews.preview(action, arguments)
+
+    def maintenance(self, on, reason, minutes):
+        """Start or end maintenance. While it lasts, new tasks and applies are refused, and scheduled
+        backups wait; it ends after minutes, or when the agent restarts, if nothing ends it before."""
+        if not isinstance(on, bool):
+            raise AgentError("on must be true or false.")
+        before = self.tasks.paused()
+        if on:
+            if not isinstance(reason, str) or not reason.strip() or len(reason) > 200:
+                raise AgentError("Say why, in up to 200 characters.")
+            if type(minutes) is not int or not 1 <= minutes <= MAX_MAINTENANCE_MINUTES:
+                raise AgentError(f"minutes must be a whole number from 1 to {MAX_MAINTENANCE_MINUTES}.")
+            state = self.tasks.pause(reason.strip(), minutes * 60)
+        else:
+            self.tasks.resume()
+            state = None
+        if bool(before) != bool(state):
+            context = getattr(self.tasks.context, "current", None)
+            self.audit.record("agent.maintenance", "ok", context[0] if context else None,
+                              {"type": "agent", "id": "agent", "name": "The agent"},
+                              request=context[1] if context else None,
+                              details={"on": on, **({"reason": state["reason"], "until": state["until"]} if state else {})})
+        return {"maintenance": state, "busy": self.tasks.busy()}
+
+    def health(self):
+        """How the agent and the disks KVM Edge writes to are doing, as checks.Check items."""
+        found = [checks.own_space("space-agent", "The agent's records", self.state.path.parent),
+                 checks.own_space("space-ui", "The web UI's records", self.state_dir)]
+        try:
+            pools = self.file_pools()
+        except (OSError, ET.ParseError) as error:
+            pools = {}
+            found.append(checks.check("space-pools", "Disk space", "Storage pools", "warning",
+                                      f"libvirt couldn't list them: {getattr(error, 'strerror', None) or error}."))
+        for name, path in pools.items():
+            found.append(checks.data_space(f"space-pool-{name}", f"Storage pool {name}", path))
+        work = self.backups.data.get("workDir")
+        places = {"Backup work directory": work} if work else {}
+        for destination in self.backups.data.get("destinations", {}).values():
+            if destination.get("kind") == "local" and destination.get("path"):
+                places[f"Backup destination {destination.get('name')}"] = destination["path"]
+        for label, path in places.items():
+            found.append(checks.data_space(f"space-{label.lower().replace(' ', '-')}", label, path))
+        try:
+            version = VERSION_FILE.read_text().strip() or None
+        except OSError:
+            version = None
+        return {"version": version, "maintenance": self.tasks.paused(), "busy": self.tasks.busy(), "checks": found}
+
+    def file_pools(self):
+        """{name: directory} of the running pools that are directories, whose free space means something."""
+        found = {}
+        names = self.storage.virsh("pool-list", "--name").stdout.splitlines()
+        for name in [line.strip() for line in names if line.strip()][:64]:
+            result = self.storage.virsh("pool-dumpxml", name) if POOL_NAME.fullmatch(name) else None
+            if result is None or result.returncode != 0:
+                continue
+            root = ET.fromstring(result.stdout)
+            path = root.findtext("target/path")
+            if root.get("type") in FILE_POOLS and path:
+                found[name] = path
+        return found
 
     def audit_list(self, filters, before, limit):
         """The agent's own audit events that match, newest first. The UI adds its own to these."""
@@ -586,6 +657,9 @@ class Agent:
         with self.lock:
             if self.state.data["pending"]:
                 raise AgentError("Keep or roll back the change you just applied before applying another.")
+            paused = self.tasks.paused()
+            if paused:
+                raise AgentError(f"{paused['reason']} Apply once that's done: a restart would roll the change back.")
             saved = read_saved(self.state_dir)
             if saved["revision"] != revision:
                 raise AgentError(f"Revision {revision} is no longer the latest (revision {saved['revision']} is). "

@@ -38,6 +38,10 @@ Controls:
 The review changed:
 - **Malformed values no longer crash the agent.** A list or an object where text was expected raised a Python error inside the agent instead of an error reply. That happened for the command name, a VM's power action, backup destination and schedule IDs, a webhook's format, an email server's security setting, an SFTP or FTP directory, and an S3 region and prefix. The connection was dropped and nothing changed, but those checks relied on the UI. Each now refuses the value.
 - **New test** [tests/test_hostile_requests.py](../tests/test_hostile_requests.py). It sends every command about 2,500 malformed requests, plus about 1,800 with the fields inside objects malformed one at a time: destinations, schedules, alerts, a new VM's disk and installer, audit filters and previews. Every one must get an error reply, or an ordinary answer, and nothing on the host may change.
+- **Since the review (12f):**
+  - **`health` only reports.** It reads free space for KVM Edge's directories, running pools and local backup destinations, and the release's version. It takes no arguments.
+  - **`maintenance` can hold new tasks and applies back for up to a day.** Anyone who can do that can do far more through the agent, so the risk is only to availability. It's in memory, so a restart ends it. Each change is in the audit log as `agent.maintenance`, with the actor, and the Overview shows it while it lasts. The UI doesn't offer it; only the `kvm-edge` command uses it.
+  - **`kvm-edge check` runs as root and reads every file KVM Edge keeps.** It only reads them. It opens them with `O_NOFOLLOW` and reads regular files of up to 64 MiB. It prints what's wrong with each file, and a summary such as the account's user name, but never a password, token or passphrase.
 
 ## 2. Browser access, sessions and console tickets
 

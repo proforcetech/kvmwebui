@@ -175,6 +175,22 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("Done", row)
         self.assertEqual(self.errors, [])
 
+    def test_maintenance_and_health_show_where_theyre_seen(self):
+        self.page.goto(f"{self.base}/#host")
+        self.wait_for_text("#view", "The agent")
+        self.assertIn("Answering.", self.text("#view"))
+        self.assertIn("The web UI's records", self.text("#view"))
+        reply = self.agent.handle({"command": "maintenance", "on": True, "reason": "KVM Edge is about to update.",
+                                   "minutes": 5})
+        self.assertTrue(reply["ok"], reply)
+        self.page.click('nav a[data-page="overview"]')
+        with self.page.expect_response(lambda response: "/api/status?refresh=1" in response.url):
+            self.page.click('[data-action="status-refresh"]')
+        self.wait_for_text("#view", "New tasks and applies wait until it's done")
+        self.page.click('nav a[data-page="tasks"]')
+        self.wait_for_text("#view", "KVM Edge is about to update. New tasks and applies wait")
+        self.assertEqual(self.errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

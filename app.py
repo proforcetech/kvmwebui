@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, audit as auditing, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
+from kvmedge import agent as agent_protocol, audit as auditing, checks, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
 from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
 from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
@@ -369,6 +369,7 @@ def public_status(status):
         "pending": status.get("pending"),
         "lastResult": status.get("lastResult"),
         "confirmSeconds": status.get("confirmSeconds"),
+        "maintenance": status.get("maintenance"),
     }
 
 
@@ -606,6 +607,42 @@ def capabilities_state(agent, refresh=False):
         return {"available": True, **agent.call("capabilities", refresh=refresh)["capabilities"]}
     except (AgentUnavailable, AgentRefused) as error:
         return {"available": False, "reason": str(error), "items": [], "features": {}}
+
+
+def installed_version():
+    try:
+        return (ROOT / "VERSION").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def health_state(server):
+    """How KVM Edge is: the agent, whether it runs the same release as the web UI, maintenance,
+    and room on the disks it writes to. Each check is as checks.check makes them."""
+    version = installed_version()
+    found = [checks.own_space("space-ui-own", "The web UI's records", server.store.directory)]
+    state = {"version": version, "agentVersion": None, "maintenance": None, "busy": [], "checks": found}
+    try:
+        reply = server.agent.call("health")
+    except AgentUnavailable as error:
+        found.insert(0, checks.check("agent", "KVM Edge", "The agent", "warning",
+                                     f"{error} Without it, changes can't be applied, and its checks can't run.",
+                                     "sudo kvm-edge start"))
+        return state
+    except AgentRefused:
+        found.insert(0, checks.check("agent", "KVM Edge", "The agent", "warning",
+                                     "The agent is from an older release, and can't report how it is.",
+                                     "sudo kvm-edge restart"))
+        return state
+    state.update(agentVersion=reply.get("version"), maintenance=reply.get("maintenance"), busy=reply.get("busy") or [])
+    found.insert(0, checks.check("agent", "KVM Edge", "The agent", "ok", "Answering."))
+    if version and reply.get("version") and reply["version"] != version:
+        found.insert(1, checks.check("versions", "KVM Edge", "Release", "problem",
+                                     f"The web UI runs {version} and the agent {reply['version']}, as after an update "
+                                     "that restarted only one of them.", "sudo kvm-edge restart"))
+    # The agent checks the UI's directory too, as root: the UI's own check is enough.
+    found += [item for item in reply.get("checks") or [] if item.get("id") != "space-ui"]
+    return state
 
 
 def tasks_state(agent):
@@ -987,6 +1024,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, firewall_state(self.server.agent))
             if path == "/api/router":
                 return self.send_json(HTTPStatus.OK, self.server.watcher.state())
+            if path == "/api/health":
+                return self.send_json(HTTPStatus.OK, health_state(self.server))
             if path == "/api/capabilities":
                 return self.send_json(HTTPStatus.OK, capabilities_state(self.server.agent, "refresh" in query))
             if path == "/api/tasks":

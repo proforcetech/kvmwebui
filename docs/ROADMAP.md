@@ -518,3 +518,44 @@ Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-founda
   - signed releases;
   - real-host integration runs (libvirt, Docker, nftables) in CI, which need self-hosted runners;
   - keyboard and accessibility checks in the browser tests.
+
+### 12f: Upgrade checks, health and task-aware maintenance (done)
+
+- **Checks before an update (`kvmedge/checks.py`, `kvm-edge check`).** Run by the installer before it changes anything, with the new release's own code. Read-only, and it doesn't follow links.
+  - **Reads every file KVM Edge keeps, as the new release will:**
+    - the configuration and its revisions (upgraded and validated, as `Store` does);
+    - `auth.json` and `dns-provider.json`;
+    - the agent's `state.json`, with its applied and pending revisions;
+    - `backups.json`: destination kinds, schedules and the passphrase;
+    - `tasks.json` and stacks.
+  - **Checks the host:** Python 3.10 or later, and room for the release, the state backup and KVM Edge's records.
+  - **Problems stop the install** with "Nothing was changed": a file this release can't read, too old a Python, or too little room. A file root alone can read is a warning when run without root.
+  - **Warnings don't stop it:** a pending change or unfinished tasks, which the restart interrupts, and old revisions that can't be restored.
+  - **Overrides:** `install.sh --check` runs the checks alone, and `--skip-checks` (`install.sh` or `kvm-edge update`) installs anyway.
+- **Maintenance in the agent (`Tasks.pause`, the agent's `maintenance` command).**
+  - **While it lasts:** new tasks and applies are refused, saying why, and scheduled backups wait, then run once it ends.
+  - **Ending:** it's in memory, ends by itself after the time given (at most a day), and a restart clears it.
+  - **Audit:** turning it on or off is recorded as `agent.maintenance`. The `kvm-edge` command now names itself as the actor ("kvm-edge command", via the command line).
+- **Task-aware stop, restart and update.** `--wait [MINUTES]` (default 60) and `--force` are mutually exclusive.
+  - **`--wait`:** holds new tasks back, polls the agent every 10 seconds, and lists what's left whenever that changes.
+  - **Timeout:** nothing changes, and new tasks may start again.
+  - **Older agents:** one without the command is waited for without holding new tasks back.
+  - **`update`:**
+    - refuses while work is under way, as `restart` does;
+    - with `--wait`, it downloads first so the wait is as short as possible, and checks for room before downloading;
+    - a failed install ends the maintenance it started.
+- **Health (the agent's `health` command, `GET /api/health`).**
+  - **What's checked:**
+    - the agent answers;
+    - the UI and agent run the same release;
+    - free space for KVM Edge's records, each running directory/fs/NFS storage pool, the backup work directory, and local backup destinations.
+  - **How free space is judged:**
+    - KVM Edge's records by amount: below 512 MiB is a warning and below 64 MiB a problem;
+    - pools and backups by share (below 10%/3%), except that 50 GiB free is always fine and under 1 GiB always a problem.
+  - **Where it shows:**
+    - the Host page, in a new KVM Edge section;
+    - the Overview's attention list, which also shows maintenance;
+    - the Tasks page (maintenance);
+    - `sudo kvm-edge status`, which lists only what needs a look.
+- **Tests:** `tests/test_checks.py` (the update checks, maintenance, health); service, updater and endpoint tests for waiting, refusals and health; a browser test for maintenance on the Overview and Tasks pages.
+- **Left for later:** maintenance that outlives a restart, health history and alerting on it (19b), and host-level maintenance and reboots (17g).

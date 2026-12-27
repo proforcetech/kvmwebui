@@ -373,6 +373,22 @@ function filterAudit(filters) {
   refreshAudit();
 }
 
+// How KVM Edge is: read with live status, and whenever the Host page opens. Problems show on the Overview.
+let loadingHealth = false;
+
+async function refreshHealth() {
+  if (loadingHealth) return;
+  loadingHealth = true;
+  try {
+    store.health = await getJSON("/api/health");
+  } catch {
+    store.health = null;
+  } finally {
+    loadingHealth = false;
+  }
+  if (["overview", "host"].includes(currentPage()) && safeToRender()) render();
+}
+
 // What this host can do. The pages it gates redraw once it's known, unless a form is being filled in.
 const GATED_PAGES = ["host", "guests", "storage", "backups"];
 let loadingCapabilities = false;
@@ -1610,6 +1626,7 @@ async function refreshStatus(force = false) {
   }
   checkingStatus = true;
   clearTimeout(statusTimer);
+  refreshHealth();
   try {
     store.status = await getJSON(`/api/status${force ? "?refresh=1" : ""}`);
   } catch {
@@ -2015,6 +2032,7 @@ function render() {
   if (page === "containers" && !dockerTimer && !loadingDocker) refreshDocker();
   if (page === "tasks" && !tasksTimer && !loadingTasks) refreshTasks();
   if (page === "audit" && !store.audit && !loadingAudit) refreshAudit();
+  if (page === "host" && !store.health && !loadingHealth) refreshHealth();
   if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
     listBackups(pageArgument());
   }
@@ -3619,7 +3637,7 @@ const actions = {
   "capabilities-refresh": async () => {
     store.capabilities = null;
     render();
-    await refreshCapabilities(true);
+    await Promise.allSettled([refreshCapabilities(true), refreshHealth()]);
   },
   "dns-refresh": async () => {
     try {
