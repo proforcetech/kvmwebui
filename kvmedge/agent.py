@@ -36,8 +36,12 @@ from .destinations import DestinationError
 from .docker import Docker, DockerError
 from .stacks import Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
+from .capabilities import Capabilities, gather as gather_capabilities
 from .origincerts import OriginCertificates, OriginError, wanted
 from .renderers import DEFAULT_UI_PORT
+from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
+from . import audit as auditing
+from .audit import Audit, AuditError
 
 
 MAX_REQUEST = 16384  # A new VM's request carries its SSH public keys.
@@ -56,6 +60,11 @@ COMMANDS = {
     "rollback": (),
     "certificates": ("names",),
     "firewall-counters": (),
+    "capabilities": ("refresh",),
+    # Background work of every kind: pulls, stack actions, downloads and uploads, backups and restores.
+    "task-list": (),
+    "task-cancel": ("id",),
+    "audit-list": ("filters", "before", "limit"),
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
@@ -119,7 +128,8 @@ COMMANDS = {
 }
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
-STATUS_KEYS = ("ok", "applied", "pending", "lastResult", "confirmSeconds")
+# Keys of every reply that the UI keeps to itself: the agent's status, and the tasks a request started.
+STATUS_KEYS = ("ok", "applied", "pending", "lastResult", "confirmSeconds", "taskIds")
 FD = "_fd"  # A reply's open file, sent alongside it over the socket rather than in the JSON.
 
 
@@ -186,9 +196,13 @@ class AgentState:
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
                  ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None,
-                 origin=None):
+                 origin=None, capabilities=None, tasks=None, audit=None):
         self.applier = applier
         self.origin = origin or OriginCertificates(applier.origin_dir)
+        self.audit = audit or Audit(Path(agent_state).parent / "audit.jsonl")
+        self.tasks = tasks or Tasks(Path(agent_state).parent / "tasks.json")
+        if self.tasks.audit is None:
+            self.tasks.audit = self.audit
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
@@ -198,6 +212,15 @@ class Agent:
         self.backups = backups or Backups(self.machines, self.storage, Path(agent_state).parent, start_threads=False)
         self.docker = docker or Docker()
         self.stacks = stacks or Stacks(Path(agent_state).parent / "stacks")
+        # One registry for every module's tasks, so they can't race each other.
+        for owner in (self.storage, self.backups, self.docker, self.stacks):
+            owner.tasks = self.tasks
+        for kind, recover in (("download", self.storage.recover), ("upload", self.storage.recover),
+                              ("backup", self.backups.recover), ("restore", self.backups.recover),
+                              ("pull", self.docker.recover), ("stack", self.stacks.recover)):
+            self.tasks.recovering(kind, recover)
+        self.capability_report = capabilities or Capabilities(lambda: gather_capabilities(
+            docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -209,10 +232,12 @@ class Agent:
     # ---------- lifecycle
 
     def start(self):
-        """An apply left unconfirmed by a restart or crash is rolled back."""
+        """An apply left unconfirmed by a restart or crash is rolled back, and what a restart
+        interrupted is cleaned up after."""
         with self.lock:
             if self.state.data["pending"]:
-                self.rollback("the agent restarted before the change was confirmed")
+                self.rollback("the agent restarted before the change was confirmed", by_agent=True)
+        self.tasks.recover()
 
     def stop(self):
         if self.timer:
@@ -222,18 +247,31 @@ class Agent:
     # ---------- protocol
 
     def handle(self, request):
+        """Answer one request. Its optional context says who asked, through the UI, and which of
+        the UI's requests this is: {"actor": {...}, "request": id}. Tasks it starts keep both,
+        and their IDs come back in taskIds."""
         try:
             if not isinstance(request, dict) or request.get("command") not in COMMANDS:
                 raise AgentError("Unknown command.")
             command = request["command"]
-            arguments = {key: value for key, value in request.items() if key != "command"}
+            context = request.get("context")
+            arguments = {key: value for key, value in request.items() if key not in ("command", "context")}
             if set(arguments) != set(COMMANDS[command]):
                 raise AgentError(f"{command} takes: {', '.join(COMMANDS[command]) or 'no arguments'}.")
             if "revision" in arguments and (type(arguments["revision"]) is not int or arguments["revision"] < 1):
                 raise AgentError("Revision must be a positive integer.")
-            return {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
+            if context is not None and not isinstance(context, dict):
+                raise AgentError("A request's context must be an object.")
+            context = context or {}
+            request_id = context.get("request")
+            request_id = request_id[:40] if isinstance(request_id, str) else None
+            with self.tasks.acting(auditing.actor(context.get("actor")), request_id) as started:
+                reply = {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
+            if started:
+                reply["taskIds"] = started
+            return reply
         except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError,
-                OriginError) as error:
+                OriginError, TaskError, AuditError) as error:
             return {"ok": False, "error": str(error), **self.status()}
         except ET.ParseError as error:
             return {"ok": False, "error": f"libvirt returned XML KVM Edge can't read: {error}", **self.status()}
@@ -255,6 +293,34 @@ class Agent:
             "lastResult": data["lastResult"],
             "confirmSeconds": self.confirm_seconds,
         }
+
+    def docker_version(self):
+        """Docker's /version answer, or None without a Docker socket."""
+        if not os.path.exists(self.docker.socket_path):
+            return None
+        return self.docker.request("GET", "/version", timeout=5)
+
+    def capabilities(self, refresh):
+        if not isinstance(refresh, bool):
+            raise AgentError("refresh must be true or false.")
+        return {"capabilities": self.capability_report.get(refresh=refresh)}
+
+    def task_list(self):
+        return self.tasks.list()
+
+    def task_cancel(self, id):
+        if not isinstance(id, str):
+            raise AgentError("Say which task to cancel.")
+        return {"task": self.tasks.cancel(id), **self.tasks.list()}
+
+    def audit_list(self, filters, before, limit):
+        """The agent's own audit events that match, newest first. The UI adds its own to these."""
+        if not isinstance(filters, dict):
+            raise AgentError("filters must be an object.")
+        if type(limit) is not int or not 1 <= limit <= auditing.MOST:
+            raise AgentError(f"limit must be a whole number from 1 to {auditing.MOST}.")
+        events = self.audit.search(auditing.check_filters(filters), auditing.check_cursor(before), limit)
+        return {"events": events}
 
     def firewall_counters(self):
         """Packets each of KVM Edge's firewall rules has matched since it was loaded: the host
@@ -281,36 +347,50 @@ class Agent:
         return {"certificates": certlog.reasons(self.applier.host.caddy_log(), names)}
 
     # VM actions don't take the apply lock: libvirt orders them itself, and a VM can
-    # be started or stopped while a network change waits for confirmation.
+    # be started or stopped while a network change waits for confirmation. They're
+    # refused while a task needs the VM as it is: a backup, which can't follow a VM's
+    # disks changing or the VM going, or a restore over it, which needs it shut off.
+
+    def need_vm(self, uuid, doing, mode=EXCLUSIVE):
+        self.tasks.check({f"vm:{uuid}": mode}, error=VmError, doing=doing)
 
     def vm_power(self, uuid, action):
+        self.need_vm(uuid, "start or stop the VM", SHARED)
         return self.machines.power(uuid, action)
 
     def vm_settings(self, uuid, name, vcpus, memoryMiB, autostart):
+        self.need_vm(uuid, "change the VM", SHARED)
         return self.machines.settings(uuid, name, vcpus, memoryMiB, autostart)
 
     def vm_delete(self, uuid, disks):
+        self.need_vm(uuid, "delete the VM")
         self.snapshots.check_delete_vm(uuid)
         result = self.machines.delete(uuid, disks)
         self.snapshots.forget_vm(uuid)
         return result
 
     def vm_snapshot_create(self, uuid, name, description):
+        self.need_vm(uuid, "take a snapshot")
         return self.snapshots.create(uuid, name, description)
 
     def vm_snapshot_revert(self, uuid, name):
+        self.need_vm(uuid, "revert to a snapshot")
         return self.snapshots.revert(uuid, name)
 
     def vm_snapshot_delete(self, uuid, name):
+        self.need_vm(uuid, "delete a snapshot")
         return self.snapshots.delete(uuid, name)
 
     def vm_disk_add(self, uuid, pool, name, sizeGiB):
+        self.need_vm(uuid, "add a disk")
         return self.machines.disk_add(uuid, pool, name, sizeGiB)
 
     def vm_disk_resize(self, uuid, target, sizeGiB):
+        self.need_vm(uuid, "resize a disk")
         return self.machines.disk_resize(uuid, target, sizeGiB)
 
     def vm_disk_detach(self, uuid, target):
+        self.need_vm(uuid, "detach a disk")
         return self.machines.disk_detach(uuid, target)
 
     def vm_cdrom(self, uuid, target, pool, name):
@@ -330,6 +410,8 @@ class Agent:
         return {"console": info, FD: fd}
 
     def vm_create(self, name, vcpus, memoryMiB, firmware, disk, install, network, mac, autostart, start):
+        if isinstance(name, str):
+            self.tasks.check({f"vm-name:{name}": EXCLUSIVE}, error=VmError, doing=f"create a VM called {name}")
         return self.creator.create(name, vcpus, memoryMiB, firmware, disk, install, network, mac, autostart, start)
 
     def storage_cloud_image(self, image):
@@ -577,7 +659,9 @@ class Agent:
     def origin_list(self):
         return {"certificates": self.origin.installed()}
 
-    def rollback(self, reason="you asked to roll back"):
+    def rollback(self, reason="you asked to roll back", by_agent=False):
+        """Put back what the unconfirmed apply changed. by_agent: the agent decided to,
+        rather than someone asking through the UI, which records that itself."""
         with self.lock:
             pending = self.state.data["pending"]
             if not pending:
@@ -590,6 +674,10 @@ class Agent:
             if errors:
                 message += " Some parts couldn't be restored: " + " ".join(errors)
             self.record("rolled-back", pending["revision"], message, errors)
+            if by_agent:
+                self.audit.record("config.rollback", "failed" if errors else "ok", auditing.AGENT,
+                                  {"type": "config", "id": pending["revision"], "name": f"Revision {pending['revision']}"},
+                                  error=" ".join(errors) or None, details={"reason": reason})
             return self.status()
 
     # ---------- helpers
@@ -614,7 +702,7 @@ class Agent:
         with self.lock:
             pending = self.state.data["pending"]
             if pending and pending["revision"] == revision:
-                self.rollback("it wasn't confirmed in time")
+                self.rollback("it wasn't confirmed in time", by_agent=True)
 
 
 class RequestHandler(socketserver.StreamRequestHandler):
@@ -738,8 +826,8 @@ def main():
         boot_firewall(args.firewall, host, applier, args.agent_state)
         return
     agent = Agent(applier, args.state_dir, args.agent_state, args.confirm_seconds, ui_port=args.ui_port)
+    agent.start()  # First, so what a restart interrupted is cleaned up before new backups begin.
     agent.backups.start()
-    agent.start()
     server = AgentServer(args.socket, agent, args.group)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     print(f"KVM Edge agent listening on {args.socket}", flush=True)

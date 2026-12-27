@@ -8,6 +8,8 @@ and once one does, every request needs a signed-in session.
 """
 
 import argparse
+import csv
+import io
 import os
 from copy import deepcopy
 from http import HTTPStatus
@@ -28,7 +30,8 @@ from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
+from kvmedge import agent as agent_protocol, audit as auditing, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
+from kvmedge.audit import Audit, AuditError
 from kvmedge.tickets import Busy, Tickets
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
@@ -129,6 +132,144 @@ AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
 OPEN_PATHS = {"/api/session", "/api/session/verify", "/api/session/end", "/api/account/begin", "/api/account"}
 COOKIE = "kvmedge_session"
 REPLIED = object()  # json_body already sent an error response.
+ACTING = threading.local()  # Who the request this thread answers is from, for the agent: {"actor", "request"}.
+
+
+def audited(action, kind=None, id=None, name=None, keep=(), reply=()):
+    """How the audit log records one kind of request: its action; the resource's type, and the
+    request fields that hold its ID and name (a tuple of fields is joined with /); the request
+    fields kept, by name or dotted path; and the reply fields kept."""
+    return {"action": action, "kind": kind, "id": id, "name": name, "keep": keep, "reply": reply}
+
+
+# What the audit log records of each request that changes something. None: a request that only
+# reads or checks, which isn't recorded. Every POST path is listed, so a new one isn't missed.
+# Fields that hold secrets (passwords, passphrases, tokens, keys, alerts, Compose files and
+# environments, the configuration with its site passwords) are never kept.
+AUDITED = {
+    "/api/config": audited("config.save", "config", reply=("revision",)),
+    "/api/validate": None,
+    "/api/apply": audited("config.apply", "config", "revision"),
+    "/api/confirm": audited("config.confirm", "config", "revision"),
+    "/api/rollback": audited("config.rollback", "config"),
+    "/api/session": audited("session.sign-in"),
+    "/api/session/verify": audited("session.second-factor", reply=("usedRecovery",)),
+    "/api/session/end": audited("session.sign-out"),
+    "/api/account/begin": None,
+    "/api/account": audited("account.create", reply=("username",)),
+    "/api/account/password": audited("account.password"),
+    "/api/account/totp/start": audited("account.authenticator-start"),
+    "/api/account/totp/finish": audited("account.authenticator"),
+    "/api/account/recovery": audited("account.recovery-codes"),
+    "/api/account/delete": audited("account.delete"),
+    "/api/dns/provider": audited("dns.connect"),
+    "/api/dns/provider/disconnect": audited("dns.disconnect"),
+    "/api/dns/provider/follow": audited("dns.follow", keep=("follow",)),
+    "/api/dns/public": audited("dns.update", keep=("changes",)),
+    "/api/dns/origin/renew": audited("certificate.renew", "hostname", "name", "name"),
+    "/api/router/detect": audited("router.detect"),
+    "/api/router/check": audited("router.check"),
+    "/api/storage/pools": audited("pool.create", "pool", "name", "name", ("kind", "path", "host", "export")),
+    "/api/storage/pools/start": audited("pool.start", "pool", "name", "name"),
+    "/api/storage/pools/remove": audited("pool.remove", "pool", "name", "name"),
+    "/api/storage/volumes": audited("volume.create", "volume", ("pool", "name"), "name", ("sizeGiB", "format")),
+    "/api/storage/volumes/delete": audited("volume.delete", "volume", ("pool", "name"), "name"),
+    "/api/storage/download": audited("volume.download", "volume", ("pool", "name"), "name", ("url", "sha256")),
+    "/api/storage/upload": audited("volume.upload", "volume", ("pool", "name"), "name", ("size",)),
+    "/api/storage/jobs/cancel": audited("volume.cancel", "task", "job"),
+    "/api/storage/cloud-image": audited("volume.cloud-image", "image", "image", "image"),
+    "/api/backups/passphrase": audited("backup.passphrase"),
+    "/api/backups/settings": audited("backup.settings", keep=("workDir",)),
+    "/api/backups/alerts": audited("backup.alerts"),
+    "/api/backups/alerts/test": audited("backup.alerts-test"),
+    "/api/backups/destinations": audited("backup.destination-save", "destination", "destination.id", "destination.name",
+                                         ("destination.kind", "destination.host"), ("id",)),
+    "/api/backups/destinations/remove": audited("backup.destination-remove", "destination", "id"),
+    "/api/backups/destinations/test": None,
+    "/api/backups/host-keys": None,
+    "/api/backups/schedules": audited("backup.schedule-save", "schedule", "schedule.id", "schedule.name",
+                                      ("schedule.destination", "schedule.all", "schedule.vms", "schedule.frequency",
+                                       "schedule.time", "schedule.keep")),
+    "/api/backups/schedules/remove": audited("backup.schedule-remove", "schedule", "id"),
+    "/api/backups/run": audited("backup.run", "destination", "destination", keep=("uuids",)),
+    "/api/backups/cancel": audited("backup.cancel", "task", "job"),
+    "/api/backups/list": None,
+    "/api/backups/info": None,
+    "/api/backups/delete": audited("backup.delete", "backup", "name", "name", ("destination",)),
+    "/api/backups/restore": audited("backup.restore", "backup", "name", "name", ("destination", "vmName", "pool", "replace")),
+    "/api/docker/container": audited("container.action", "container", "id", keep=("action",)),
+    "/api/docker/logs": None,
+    "/api/docker/pull": audited("image.pull", "image", "reference", "reference"),
+    "/api/docker/image-remove": audited("image.remove", "image", "image", "image"),
+    "/api/docker/prune": audited("docker.prune", keep=("what",)),
+    "/api/docker/shell-resize": None,
+    "/api/docker/stack": None,
+    "/api/docker/stack-save": audited("stack.save", "stack", "name", "name", ("create",)),
+    "/api/docker/stack-action": audited("stack.action", "stack", "name", "name", ("action",)),
+    "/api/docker/stack-remove": audited("stack.remove", "stack", "name", "name", ("volumes",)),
+    "/api/vms/create": audited("vm.create", "vm", "name", "name",
+                               ("vcpus", "memoryMiB", "firmware", "network", "autostart", "start")),
+    "/api/tasks/cancel": audited("task.cancel", "task", "id"),
+    "restore": audited("config.restore", "config", reply=("revision",)),  # /api/revisions/<n>/restore
+    "shell": audited("container.shell", "container"),  # /api/docker/containers/<id>/shell
+    "/api/bundle": audited("config.export", "config"),  # GET
+    "/api/audit": audited("audit.export", keep=("format",) + auditing.FILTERS),  # GET, as a download
+}
+# Requests about one VM, by the path's ending: /api/vms/<uuid>/<ending>.
+VM_AUDITED = {
+    "power": ("action",), "settings": ("name", "vcpus", "memoryMiB", "autostart"), "delete": ("disks",),
+    "disk-add": ("pool", "name", "sizeGiB"), "disk-resize": ("target", "sizeGiB"), "disk-detach": ("target",),
+    "cdrom": ("target", "pool", "name"), "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
+    "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
+}
+AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
+
+
+def field(payload, path):
+    """payload's value at a dotted path, or None."""
+    value = payload
+    for part in path.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def audit_events(server, filters, before, limit):
+    """The newest events from the UI's log and the agent's that match, and the cursor of the next page."""
+    events = server.audit.search(filters, before, limit + 1)
+    agent = {"available": True}
+    try:
+        events += server.agent.call("audit-list", filters=filters, before=before, limit=limit + 1)["events"]
+    except AgentUnavailable as error:
+        agent = {"available": False, "reason": str(error)}
+    except AgentRefused as error:
+        agent = {"available": False, "reason": f"The agent couldn't list its events: {error}"}
+    events = auditing.newest(events, limit + 1)
+    more = len(events) > limit
+    events = events[:limit]
+    return {"events": events, "next": auditing.cursor(events[-1]) if more else None, "agent": agent}
+
+
+def spreadsheet_safe(value):
+    """A cell a spreadsheet won't run as a formula."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+def audit_csv(events):
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["at", "host", "actor", "actor name", "via", "address", "session", "action", "resource type",
+                     "resource id", "resource name", "outcome", "status", "error", "request", "task", "details"])
+    for event in events:
+        who, where = event.get("actor") or {}, event.get("resource") or {}
+        writer.writerow([spreadsheet_safe(value) for value in (
+            event.get("at"), event.get("host"), who.get("kind"), who.get("name"), who.get("via"), who.get("address"),
+            who.get("session"), event.get("action"), where.get("type"), where.get("id"), where.get("name"),
+            event.get("outcome"), event.get("status"), event.get("error"), event.get("request"), event.get("task"),
+            json.dumps(event.get("details") or {}, sort_keys=True))])
+    return out.getvalue().encode()
 STATUS_SECONDS = 20
 REMOTE_HOSTS_SECONDS = 5
 
@@ -149,9 +290,17 @@ class AgentClient:
     def __init__(self, path):
         self.path = Path(path)
 
+    @staticmethod
+    def request(command, arguments):
+        context = getattr(ACTING, "context", None)
+        return {"command": command, **arguments, **({"context": context} if context else {})}
+
     def call(self, command, **arguments):
         try:
-            reply = agent_protocol.call(self.path, {"command": command, **arguments})
+            reply = agent_protocol.call(self.path, self.request(command, arguments))
+            if not reply.get("ok") and str(reply.get("error", "")).startswith(f"{command} takes:"):
+                # An agent from before requests said who's asking.
+                reply = agent_protocol.call(self.path, {"command": command, **arguments})
         except FileNotFoundError as error:
             raise AgentUnavailable("The apply agent isn't installed or isn't running.") from error
         except PermissionError as error:
@@ -165,7 +314,9 @@ class AgentClient:
     def open_console(self, command, **arguments):
         """The agent's reply and the console's open file, which the caller closes."""
         try:
-            reply, fd = agent_protocol.call(self.path, {"command": command, **arguments}, timeout=30, with_fd=True)
+            reply, fd = agent_protocol.call(self.path, self.request(command, arguments), timeout=30, with_fd=True)
+            if fd is None and not reply.get("ok") and str(reply.get("error", "")).startswith(f"{command} takes:"):
+                reply, fd = agent_protocol.call(self.path, {"command": command, **arguments}, timeout=30, with_fd=True)
         except FileNotFoundError as error:
             raise AgentUnavailable("The apply agent isn't installed or isn't running.") from error
         except PermissionError as error:
@@ -418,6 +569,22 @@ def firewall_lockout(payload, sessions=None):
         return None
 
 
+def capabilities_state(agent, refresh=False):
+    """What this host can do, from the agent. Without it, nothing is known, and nothing is held back."""
+    try:
+        return {"available": True, **agent.call("capabilities", refresh=refresh)["capabilities"]}
+    except (AgentUnavailable, AgentRefused) as error:
+        return {"available": False, "reason": str(error), "items": [], "features": {}}
+
+
+def tasks_state(agent):
+    """Background work, running and finished, from the agent, which does it."""
+    try:
+        return {"available": True, "tasks": agent.call("task-list")["tasks"]}
+    except (AgentUnavailable, AgentRefused) as error:
+        return {"available": False, "reason": str(error), "tasks": []}
+
+
 def firewall_state(agent):
     """What the Firewall page shows beside the configuration: SSH, and each rule's counter."""
     ports, peers = ssh_sessions()
@@ -440,6 +607,7 @@ def setup(server, state_dir, agent_socket):
     server.uploads = Path(state_dir) / "uploads"
     clear_uploads(server.uploads)
     server.accounts = Accounts(Path(state_dir) / "auth.json")
+    server.audit = Audit(Path(state_dir) / "audit.jsonl")
     server.sessions = Sessions()
     server.tickets = Tickets()
     server.throttle = Throttle()
@@ -490,8 +658,12 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- responses
 
     def respond(self, status, body, content_type, filename=None):
+        self.replied = int(status)
+        self.audit_end()  # Before the reply, so the event is there for whoever reads the log next.
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if getattr(self, "request_id", None):
+            self.send_header("X-Request-Id", self.request_id)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -510,6 +682,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_json(self, status, data):
+        event = getattr(self, "audit_event", None)
+        if event is not None and isinstance(data, dict):
+            if isinstance(data.get("error"), str):
+                event["error"] = data["error"]
+            for key in event["spec"]["reply"]:
+                if status < 400 and data.get(key) is not None:
+                    event["details"][key] = data[key]
         self.respond(status, json.dumps(data).encode(), "application/json; charset=utf-8")
 
     # ---------- who is asking
@@ -518,6 +697,11 @@ class Handler(BaseHTTPRequestHandler):
         """Check the Host header, and the session where one is needed. False after an error reply."""
         self.set_cookies = []
         self.remote = False
+        self.request_id = secrets.token_hex(8)
+        self.audit_event = None
+        self.replied = None
+        self.fresh_token = None
+        ACTING.context = None
         hosts = self.headers.get_all("Host", [])
         if len(hosts) != 1:
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Use the local server address."})
@@ -598,11 +782,135 @@ class Handler(BaseHTTPRequestHandler):
         return session if session and (stage is None or session["stage"] == stage) else None
 
     def set_session(self, token):
+        self.fresh_token = token or ""
         secure = "; Secure" if self.remote else ""
         if token:
             self.set_cookies.append(f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict{secure}")
         else:
             self.set_cookies.append(f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure}")
+
+    # ---------- the audit log
+
+    def actor(self):
+        """Who's asking, for the audit log. Without an account, only the local address is
+        answered, which is the SSH tunnel or someone on the host itself."""
+        via = "remote" if self.remote else "local"
+        address = self.client() if self.remote else None
+        account = self.server.accounts.summary()
+        if account is None:
+            return {"kind": "local", "name": None, "via": via, "address": address, "session": None}
+        # A session this request began counts: signing in, or making the account.
+        token = self.fresh_token if self.fresh_token is not None else self.token()
+        session = self.server.sessions.get(token)
+        if session and session["stage"] == "full":
+            return {"kind": "user", "name": account["username"], "via": via, "address": address,
+                    "session": Sessions.key(token)[:12]}
+        return {"kind": "visitor", "name": None, "via": via, "address": address, "session": None}
+
+    def audit_begin(self, key, resource_id=None):
+        """Start recording this request, if it's one the log keeps. The agent hears who's asking."""
+        spec = AUDITED.get(key)
+        if spec is None:
+            return
+        who = self.actor()
+        self.audit_event = {"spec": spec, "actor": who, "resource": None, "details": {}, "tasks": [], "error": None,
+                            "id": resource_id}
+        if spec["kind"]:
+            self.audit_event["resource"] = {"type": spec["kind"], "id": resource_id, "name": None}
+        ACTING.context = {"actor": who, "request": self.request_id}
+
+    def audit_vm(self, uuid, ending):
+        known = (getattr(self.server.vms, "cached", None) or {}).get("vms") or []
+        name = next((vm.get("name") for vm in known if isinstance(vm, dict) and vm.get("uuid") == uuid), None)
+        who = self.actor()
+        self.audit_event = {"spec": audited(f"vm.{ending}", "vm", keep=VM_AUDITED.get(ending, ())), "actor": who,
+                            "resource": {"type": "vm", "id": uuid, "name": name}, "details": {}, "tasks": [],
+                            "error": None, "id": uuid}
+        ACTING.context = {"actor": who, "request": self.request_id}
+
+    def audit_payload(self, payload):
+        """Note the resource and the fields kept from the request's payload."""
+        event = self.audit_event
+        if event is None or not isinstance(payload, dict):
+            return
+        spec = event["spec"]
+
+        def value(fields):
+            if fields is None:
+                return None
+            parts = [field(payload, name) for name in (fields if isinstance(fields, tuple) else (fields,))]
+            return "/".join(str(part) for part in parts) if all(part is not None for part in parts) else None
+
+        if event["resource"] is not None:
+            if event["resource"]["id"] is None:
+                event["resource"]["id"] = value(spec["id"])
+            if event["resource"]["name"] is None:
+                event["resource"]["name"] = value(spec["name"])
+        for name in spec["keep"]:
+            found = field(payload, name)
+            if found is not None:
+                event["details"][name] = found
+
+    def audit_end(self):
+        """Record the request, now it's answered."""
+        event, self.audit_event = getattr(self, "audit_event", None), None
+        ACTING.context = None
+        if event is None:
+            return
+        status = self.replied or 500  # No reply: the handler failed.
+        if status < 400:
+            outcome = "ok"
+        elif status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+            outcome = "denied"
+        elif status < 500:
+            outcome = "refused"
+        else:
+            outcome = "failed"
+        # Signing in, or making the account, makes the visitor a user; signing out, the other way round.
+        after = self.actor()
+        who = after if after["kind"] == "user" else event["actor"]
+        tasks = event["tasks"]
+        details = event["details"]
+        where = event["resource"]
+        if where and where["type"] == "config" and where["id"] is None and type(details.get("revision")) is int:
+            where["id"] = details.pop("revision")  # The revision a save or restore made.
+        if len(tasks) > 1:
+            details["tasks"] = tasks
+        self.server.audit.record(event["spec"]["action"], outcome, who, event["resource"],
+                                 error=event["error"] if outcome != "ok" else None, request=self.request_id,
+                                 task=tasks[0] if tasks else None, details=details, status=status)
+
+    def audit_query(self, query):
+        """Filters, page and size from GET /api/audit's query."""
+        filters = auditing.check_filters({name: query.get(name, [""])[0] for name in auditing.FILTERS})
+        before = auditing.check_cursor(query.get("before", [""])[0])
+        limit = query.get("limit", [""])[0]
+        if limit and (not limit.isdigit() or not 1 <= int(limit) <= AUDIT_PAGE):
+            raise AuditError(f"limit must be a whole number from 1 to {AUDIT_PAGE}.")
+        return filters, before, int(limit) if limit else auditing.SHOWN
+
+    def audit_page(self, query):
+        try:
+            filters, before, limit = self.audit_query(query)
+        except AuditError as error:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error)})
+        kind = query.get("format", [""])[0]
+        if not kind:
+            return self.send_json(HTTPStatus.OK, audit_events(self.server, filters, before, limit))
+        if kind not in ("csv", "jsonl"):
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Export as csv or jsonl."})
+        self.audit_begin("/api/audit")
+        self.audit_payload({"format": kind, **filters})
+        try:
+            events = audit_events(self.server, filters, None, auditing.MOST)["events"]
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+            if kind == "csv":
+                return self.respond(HTTPStatus.OK, audit_csv(events), "text/csv; charset=utf-8",
+                                    f"kvm-edge-audit-{stamp}.csv")
+            body = "".join(json.dumps(event, sort_keys=True) + "\n" for event in events).encode()
+            return self.respond(HTTPStatus.OK, body, "application/x-ndjson", f"kvm-edge-audit-{stamp}.jsonl")
+        finally:
+            self.audit_end()
 
     # ---------- reading
 
@@ -645,6 +953,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, firewall_state(self.server.agent))
             if path == "/api/router":
                 return self.send_json(HTTPStatus.OK, self.server.watcher.state())
+            if path == "/api/capabilities":
+                return self.send_json(HTTPStatus.OK, capabilities_state(self.server.agent, "refresh" in query))
+            if path == "/api/tasks":
+                return self.send_json(HTTPStatus.OK, tasks_state(self.server.agent))
+            if path == "/api/audit":
+                return self.audit_page(query)
             if path == "/api/status":
                 saved = self.server.store.get()
                 return self.send_json(HTTPStatus.OK, self.server.status.get(saved["revision"], "refresh" in query))
@@ -675,13 +989,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/revisions":
                 return self.send_json(HTTPStatus.OK, {"revisions": self.server.store.history()})
             if path == "/api/bundle":
-                saved = self.server.store.get()
-                bundle = BytesIO()
-                with ZipFile(bundle, "w", compression=ZIP_DEFLATED) as archive:
-                    for name in artifacts(saved["config"]):
-                        archive.writestr(name, render(saved["config"], name, self.server.server_port))
-                return self.respond(HTTPStatus.OK, bundle.getvalue(), "application/zip",
-                                    f"kvm-edge-r{saved['revision']}.zip")
+                self.audit_begin("/api/bundle")
+                try:
+                    saved = self.server.store.get()
+                    self.audit_event["resource"]["id"] = saved["revision"]
+                    bundle = BytesIO()
+                    with ZipFile(bundle, "w", compression=ZIP_DEFLATED) as archive:
+                        for name in artifacts(saved["config"]):
+                            archive.writestr(name, render(saved["config"], name, self.server.server_port))
+                    return self.respond(HTTPStatus.OK, bundle.getvalue(), "application/zip",
+                                        f"kvm-edge-r{saved['revision']}.zip")
+                finally:
+                    self.audit_end()
             prefix = "/api/artifacts/"
             if path.startswith(prefix):
                 name = path.removeprefix(prefix)
@@ -779,9 +1098,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path != "/api/config":
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+        self.audit_begin(path)
+        try:
+            self.put()
+        finally:
+            self.audit_end()
+
+    def put(self):
         payload = self.json_body()
         if payload is REPLIED:
             return
+        if isinstance(payload, dict) and type(payload.get("revision")) is int:
+            self.audit_event["details"]["base"] = payload["revision"]
         try:
             remote_wanted = payload["config"]["access"]["mode"] != "off"
         except (KeyError, TypeError):
@@ -813,14 +1141,31 @@ class Handler(BaseHTTPRequestHandler):
         vm = vm if vm and (vm.group(2) in VM_ACTIONS or vm.group(2) == "console") else None
         shell = SHELL_PATH.fullmatch(path)
         known = shell or (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
-                 or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS or path in ("/api/validate", "/api/vms/create") or restore or vm)
-        if path == "/api/storage/upload":
-            return self.upload()
+                 or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS
+                 or path in ("/api/validate", "/api/vms/create", "/api/tasks/cancel", "/api/storage/upload")
+                 or restore or vm)
         if not known:
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+        if vm:
+            self.audit_vm(vm.group(1), vm.group(2))
+        elif restore:
+            self.audit_begin("restore", int(restore.group(1)))
+        elif shell:
+            self.audit_begin("shell", shell.group(1))
+        else:
+            self.audit_begin(path)
+        try:
+            self.post(path, restore, vm, shell)
+        finally:
+            self.audit_end()
+
+    def post(self, path, restore, vm, shell):
+        if path == "/api/storage/upload":
+            return self.upload()
         payload = self.json_body()
         if payload is REPLIED:
             return
+        self.audit_payload(payload)
         if path in AGENT_ACTIONS:
             return self.agent_action(path, payload)
         if vm and vm.group(2) == "console":
@@ -837,6 +1182,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.docker_action(*DOCKER_ACTIONS[path], payload)
         if path == "/api/vms/create":
             return self.vm_create(payload)
+        if path == "/api/tasks/cancel":
+            reply = self.call_agent("task-cancel", {"id": None}, payload)
+            if reply is not None:
+                self.send_json(HTTPStatus.OK, {"available": True, "task": reply["task"], "tasks": reply["tasks"]})
+            return
         if path in ROUTER_ACTIONS:
             try:
                 return self.send_json(HTTPStatus.OK, getattr(self.server.watcher, ROUTER_ACTIONS[path])())
@@ -899,12 +1249,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": f"Send a JSON object with: {', '.join(defaults)}."})
             return None
         try:
-            return self.server.agent.call(command, **fixed, **{**defaults, **payload})
+            reply = self.server.agent.call(command, **fixed, **{**defaults, **payload})
         except AgentUnavailable as error:
             self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
+            return None
         except AgentRefused as error:
             self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
-        return None
+            return None
+        if self.audit_event is not None and isinstance(reply.get("taskIds"), list):
+            self.audit_event["tasks"] += [item for item in reply["taskIds"] if isinstance(item, str)]
+        return reply
 
     def docker_action(self, command, defaults, payload):
         """A Docker request; changes are answered with Docker's state afterwards."""
@@ -1040,6 +1394,7 @@ class Handler(BaseHTTPRequestHandler):
         ask the agent to take it into a storage pool."""
         query = parse_qs(urlsplit(self.path).query)
         pool, name = query.get("pool", [""])[0], query.get("name", [""])[0]
+        self.audit_payload({"pool": pool, "name": name})
         # The same checks as JSON writes: another site can't make a browser send this,
         # and octet-stream isn't a type a cross-site form can post without asking first.
         if self.headers.get_all("Origin") != [self.origin()]:
@@ -1053,6 +1408,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self.send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "Send the file's length."})
         length = int(lengths[0])
+        self.audit_event["details"]["size"] = length
         if not 0 < length <= MAX_UPLOAD:
             self.close_connection = True
             return self.send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -1161,6 +1517,8 @@ class Handler(BaseHTTPRequestHandler):
     def throttled(self):
         wait = self.server.throttle.wait(self.client())
         if wait:
+            # Not recorded: anyone could send these by the thousand, and push older events out of the log.
+            self.audit_event = None
             minutes = max(1, round(wait / 60))
             self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {
                 "error": f"Too many attempts. Try again in {minutes} minute{'s' if minutes != 1 else ''}."})

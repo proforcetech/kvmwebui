@@ -1,0 +1,65 @@
+<!-- What virsh domcapabilities reports for the q35 machine type (asked with virttype qemu), from
+     libvirt 12.0.0 with QEMU 10.2.1 and the ovmf and swtpm packages (Ubuntu 26.04), trimmed to what
+     tests/test_capabilities.py reads. -->
+<domainCapabilities>
+  <path>/usr/bin/qemu-system-x86_64</path>
+  <domain>qemu</domain>
+  <machine>pc-q35-10.2</machine>
+  <arch>x86_64</arch>
+  <vcpu max="4096" />
+  <os supported="yes">
+    <enum name="firmware">
+      <value>efi</value>
+    </enum>
+    <loader supported="yes">
+      <value>/usr/share/OVMF/OVMF_CODE_4M.ms.fd</value>
+      <value>/usr/share/OVMF/OVMF_CODE_4M.secboot.fd</value>
+      <value>/usr/share/OVMF/OVMF_CODE_4M.fd</value>
+      <value>/usr/share/ovmf/OVMF.amdsev.fd</value>
+      <value>/usr/share/ovmf/OVMF.inteltdx.ms.fd</value>
+      <enum name="type">
+        <value>rom</value>
+        <value>pflash</value>
+      </enum>
+      <enum name="readonly">
+        <value>yes</value>
+        <value>no</value>
+      </enum>
+      <enum name="secure">
+        <value>yes</value>
+        <value>no</value>
+      </enum>
+    </loader>
+  </os>
+  <devices>
+    <tpm supported="yes">
+      <enum name="model">
+        <value>tpm-tis</value>
+        <value>tpm-crb</value>
+      </enum>
+      <enum name="backendModel">
+        <value>passthrough</value>
+        <value>emulator</value>
+        <value>external</value>
+      </enum>
+      <enum name="backendVersion">
+        <value>1.2</value>
+        <value>2.0</value>
+      </enum>
+    </tpm>
+  </devices>
+  <features>
+    <gic supported="no" />
+    <vmcoreinfo supported="yes" />
+    <genid supported="yes" />
+    <backingStoreInput supported="yes" />
+    <backup supported="yes" />
+    <async-teardown supported="yes" />
+    <s390-pv supported="no" />
+    <ps2 supported="yes" />
+    <tdx supported="no" />
+    <sev supported="no" />
+    <sgx supported="no" />
+    <launchSecurity supported="no" />
+  </features>
+</domainCapabilities>

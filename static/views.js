@@ -10,12 +10,15 @@ export const pages = {
   storage: "Storage",
   backups: "Backups",
   containers: "Containers",
+  tasks: "Tasks",
   forwards: "Port forwarding",
   routes: "Domain routes",
   dns: "DNS",
   network: "Network settings",
   firewall: "Firewall",
   access: "Remote access",
+  host: "Host",
+  audit: "Audit log",
   deploy: "Deployments",
 };
 

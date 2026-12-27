@@ -17,13 +17,27 @@ export const store = {
   firewall: null,   // SSH ports and sessions, and each host firewall rule's packet counter
   snapshots: {},    // uuid -> the VM's snapshots, read when its page opens
   storage: null,    // storage pools, their volumes, and downloads and uploads under way
+  tasks: null,      // background work from the agent: {available, tasks: running first, then finished}
+  audit: null,      // a page of the audit log: {events, next, agent, error, loading}
+  auditFilters: {}, // the Audit page's filters: q, outcome, actor, since, until
   backups: null,    // backup settings (no secrets), schedules, jobs, and history, from the agent
   docker: null,     // Docker's containers, images, and image pulls, from the agent
   dockerStats: null, // container ID -> { cpu, memory, memoryLimit } of running containers
   backupList: null, // one destination's backups: { destination, backups } or { destination, error }
+  capabilities: null, // what this host can do, from the agent: { available, items, features }
   pendingDeadline: 0,
   applying: false,
 };
+
+// Whether this host offers a feature: { available: true, false or null, reason }. Only a feature
+// known to be missing (false) is held back; unknown (null) is offered as it always was.
+export function feature(id) {
+  return store.capabilities?.features?.[id] || { available: null, reason: null };
+}
+
+export function lacks(id) {
+  return feature(id).available === false;
+}
 
 export function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, char => ({

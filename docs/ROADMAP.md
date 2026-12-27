@@ -2,6 +2,8 @@
 
 The goal is the most user-friendly way to manage a KVM host's guest networking, with port forwarding and a shared reverse proxy, while downloading, exporting, and uploading as few configuration files as possible.
 
+Phases 0–11 are the history so far. [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md) plans what comes next, from Phase 12; each part is recorded here once it's done.
+
 ## Decisions
 
 - **Apply changes directly.** A small root agent will apply configuration on the host, so routine changes need no exported files. The export bundle stays available as an advanced fallback.
@@ -344,3 +346,104 @@ Let's Encrypt often can't reach Caddy through Cloudflare's proxy: TLS-ALPN never
   - The installer installs Caddy from Caddy's own source everywhere, and upgrades a Caddy package older than 2.10 (`--only-upgrade`, keeping the Caddyfile). If the source can't be added, the system's Caddy is installed instead, with a warning.
   - Host facts include `caddy version`. Below 2.10, with a website or remote access behind the proxy, the configuration warns once, the Deployments plan carries the warning, and proxied websites' badges say **Caddy too old** instead of **HTTPS ready**.
 - **Tests:** `tests/test_origin_certs.py` signs requests with a fake Origin CA through openssl, and has a real Caddy 2.6 serve the result while the health probe checks it.
+
+## Phase 12: Platform foundation
+
+Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-foundation-and-safe-operations-p0-l).
+
+### 12a: Capabilities (done)
+
+- **`kvmedge/capabilities.py`**, run by the agent as root (`capabilities` command, kept for five minutes). It reads:
+  - `/dev/kvm` and the CPU's flags;
+  - `virsh version --daemon`;
+  - `virsh domcapabilities --machine q35`: KVM first, then QEMU's emulation if KVM fails;
+  - `virsh pool-capabilities` and the NFS client;
+  - `swtpm`, the backup tools, `nft --version` and `iptables --version`;
+  - `caddy version`, Docker's `/version`, Compose's version, and `/sys/kernel/iommu_groups`.
+- **What it reports:**
+  - items, each with a status (ok, limited, missing, unknown or info), a version, details and a fix;
+  - features (`vm.create`, `vm.uefi`, `vm.secureBoot`, `vm.tpm`, `backups.live`, `storage.nfs`, `docker`, `compose`, `websites` and `cloudflareProxy`), each available, unavailable or unknown, with a reason.
+- **`GET /api/capabilities`** (`?refresh=1` reads the host again). Without the agent it answers `available: false` with no features.
+- **The Host page** shows the items by area.
+- **Gating:** `lacks(id)` in `static/api.js` is true only for a feature known to be missing, so unknown never hides anything. It's used for:
+  - UEFI, Secure Boot and the TPM on the New VM page;
+  - NFS pools in the new pool dialog;
+  - live backups on the Backups page.
+- **Tests:** real `domcapabilities` and `pool-capabilities` output from libvirt 12.0 with QEMU 10.2. The older host (Ubuntu 22.04's libvirt 8.0 and QEMU 6.2) is derived from it, without OVMF, swtpm, or a backup feature. Also covered: a bare host, Docker not answering, KVM failing, and the endpoint with and without the agent.
+- **Left for later parts of Phase 12:**
+  - checking the agent's own commands against these features (for example refusing UEFI where there's none, rather than letting libvirt fail);
+  - more features as later phases need them, such as passthrough and Docker networks.
+
+### 12b: Tasks (done)
+
+- **`kvmedge/tasks.py`:** a `Task` base class and the agent's one `Tasks` registry.
+  - Image pulls, stack actions, downloads and uploads, and backups and restores are `Task`s. Each module still runs its own: Backups keeps its queue and single worker, Storage its limit of four transfers, and each page its own view.
+  - States: queued, running, done, failed, cancelled and interrupted.
+  - Every task that hasn't finished, and the last 200 that have, are kept in the agent's `tasks.json`. It's written when a task starts, finishes, or records recovery data, and not for progress.
+- **Locks:** a task holds resource keys, shared or exclusive: `vm:<uuid>`, `vm-name:<name>`, `pool:<name>`, `file:<pool>/<name>`, `destination:<id>`, `image:<reference>` and `stack:<name>`.
+  - A task that would clash is refused, with the module's own message.
+  - So is an operation that would clash, through `Tasks.check()`. The agent checks it for VM deletion, snapshots, disk changes, power and settings (shared, so it only meets restores over the VM), VM creation by name, and pool removal.
+  - The checks for one pull per image and one action per stack, and the backup/restore check, now go through the locks.
+- **Cancelling:** `Task.canceller` is set by the owner.
+  - Pulls are newly cancellable: their Unix socket is shut down, and Docker stops pulling when its client goes.
+  - Stack actions are newly cancellable: Compose gets SIGTERM.
+  - Transfers, backups and restores keep their existing cancellation.
+  - `task-cancel` reaches any of them.
+- **Recovery:** each module records what it would need to clean up (`Tasks.remember`), and registers a handler for its kinds. `Agent.start()` runs them, now before the backup threads start. Each handler returns a sentence for the task's notes.
+  - **Downloads and uploads:** the partial file.
+  - **Backups:**
+    - libvirt's backup job, if `domjobinfo` still shows one;
+    - the work directory;
+    - the new checkpoint, unless a chain uses it;
+    - a Backups history entry, and the alert for a scheduled backup.
+  - **Restores:** the disk files it was writing, unless a VM uses them, and a warning if it had begun swapping disks in.
+  - **Pulls and stack actions:** advice only.
+- **Commands and endpoints:** `task-list` and `task-cancel`, `GET /api/tasks` and `POST /api/tasks/cancel`.
+- **CLI:** `kvm-edge stop`, `restart` and `status` list tasks from `task-list`. They fall back to the per-module commands for an older agent, as during an update.
+- **The Tasks page:** running and waiting tasks with progress and Cancel; finished tasks with their result and notes; a callout for tasks interrupted in the last day. The Backups and Containers pages show the new interrupted and cancelled states.
+- **Tests (`tests/test_tasks.py`):**
+  - the registry, persistence and its bounds, locks, cancelling, and recovery;
+  - a download holding its file and pool;
+  - real backup and restore runs stopped part-way, with the task file left as a crash leaves it, then recovered;
+  - cancelling a real Compose process, and a pull against the fake engine, which sees the client go;
+  - the agent's commands and VM guards, and the endpoints with and without the agent.
+- **Left for later:**
+  - Backups still keeps its own history in `backups.json` for the Backups page, beside the task history.
+  - VM creation and snapshots still run in the request rather than as tasks.
+  - Audit events (12c) will record who started or cancelled a task. (Done in 12c.)
+
+### 12c: Audit log (done)
+
+- **`kvmedge/audit.py`:** `Audit`, a bounded JSON-lines log. It's appended to with mode 0600 and moved to `.1` at 2 MiB. It also holds the shared filters, paging cursor, and redaction.
+  - **An event:** `id`, `at` (UTC, microseconds), `host`, `actor` {kind, name, via, address, session}, `action`, `resource` {type, id, name}, `outcome`, `status`, `error`, `request`, `task` and `details`.
+  - **Actors:** `user`, `local` (the local address without an account: the SSH tunnel or the host itself), `visitor` (not signed in), `schedule` and `agent`. `session` is the first 12 hex digits of the session's SHA-256, never the cookie.
+  - **Outcomes:** `ok`, `refused` (4xx), `denied` (401/403), `failed` (5xx), and a task's own `done`, `failed`, `cancelled` and `interrupted`.
+  - **Redaction:** the UI keeps only the fields `app.AUDITED` lists for each path. `clean()` then redacts secret-looking keys anywhere, and `scrub()` removes PEM blocks, URL credentials and queries, and bounds lengths.
+- **The UI (`app.py`):**
+  - `AUDITED` lists every POST path, and the PUT, either with what to record or as `None` for reads and checks. A test fails if a new path is missing from it.
+  - The event is written just before the reply, so it's there for whoever reads next.
+  - The request ID goes out as `X-Request-Id`, and to the agent as the request's `context`, with the actor. An agent from before then refuses an unknown key, so the UI asks again without it.
+- **The agent:**
+  - `Agent.handle` passes the context to `Tasks.acting()`. Tasks keep `actor` and `request`, and replies list the IDs of the tasks a request started in `taskIds`, which the UI records and doesn't pass on.
+  - Scheduled backups act as their schedule.
+  - `Tasks.finish` and `Tasks.recover` record each task's end. Rollbacks after a restart or an expired confirmation are recorded as the agent's.
+  - The new command is `audit-list` (filters, before, limit).
+- **Endpoint:** `GET /api/audit` with `q`, `outcome`, `actor`, `since`, `until`, `before`, `limit` (≤ 1000).
+  - It merges both logs newest first, and says if the agent couldn't be asked.
+  - `format=csv|jsonl` downloads up to 10,000 events, and is itself recorded. CSV cells that a spreadsheet would run as a formula are prefixed with `'`.
+- **Not recorded:**
+  - reads;
+  - requests without a session, apart from sign-in attempts, or ones throttled away (both would let anyone flood the log);
+  - snapshot descriptions and other free text.
+- **UI:**
+  - the **Audit log** page: filters, paging, export links, and **Related** to follow a request to its task;
+  - the Tasks page shows who started each task.
+- **Tests (`tests/test_audit.py`):**
+  - redaction, rotation, damaged lines, filters and paging;
+  - task actors and end events, including after a restart, and agent rollbacks;
+  - context and `taskIds` through the real agent socket;
+  - a test that sends secrets to every secret-bearing endpoint and finds none in either file;
+  - sign-in and session actors, and throttled and unauthenticated requests left out;
+  - export, and CSV formula escaping.
+- **Left for later:** per-user identities come with RBAC (Phase 19), and the actor already carries a name and session for them. Denied requests from roles, and a retention setting, come then too.
+

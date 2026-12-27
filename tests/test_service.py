@@ -38,7 +38,8 @@ class FakeSystemd:
 
 class FakeAgent:
     def __init__(self):
-        self.replies = {"status": {"ok": True, "pending": None}, "backup-state": {"backups": {"jobs": []}},
+        self.replies = {"status": {"ok": True, "pending": None}, "task-list": {"ok": True, "tasks": []},
+                        "backup-state": {"backups": {"jobs": []}},
                         "storage-jobs": {"jobs": []}, "docker-state": {"docker": {"jobs": [], "stackJobs": []}}}
         self.reachable = True
 
@@ -101,8 +102,27 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.make().restart(), 0)
         self.assertEqual(self.systemd.calls, [("restart", AGENT, UI)])
 
-    def test_stopping_mid_job_is_refused_unless_forced(self):
+    def test_stopping_mid_task_is_refused_unless_forced(self):
         self.agent.replies.update({
+            "status": {"ok": True, "pending": {"revision": 7, "secondsLeft": 80}},
+            "task-list": {"ok": True, "tasks": [
+                {"title": "Back up web1 to NAS", "state": "running"}, {"title": "Restore db over it from NAS", "state": "queued"},
+                {"title": "Pull nginx:1.27", "state": "done"}]},
+        })
+        for verb in ("stop", "restart"):
+            with self.subTest(verb=verb), self.assertRaises(ServiceError) as caught:
+                getattr(self.make(), verb)()
+            message = str(caught.exception)
+            for expected in ("change 7, waiting to be confirmed (80s left)", "Back up web1 to NAS (running)",
+                             "Restore db over it from NAS (waiting)", f"{verb} anyway with --force"):
+                self.assertIn(expected, message)
+            self.assertNotIn("nginx", message)
+        self.assertEqual(self.make().stop(force=True), 0)
+        self.assertIn("Interrupting: Back up web1 to NAS (running)", self.out.getvalue())
+
+    def test_an_older_agent_is_asked_for_each_kind_of_job(self):
+        self.agent.replies.update({
+            "task-list": {"ok": False, "error": "Unknown command."},
             "status": {"ok": True, "pending": {"revision": 7, "secondsLeft": 80}},
             "backup-state": {"backups": {"jobs": [{"kind": "backup", "vm": "web1", "state": "running"},
                                                   {"kind": "restore", "vm": "db", "state": "queued"},
@@ -139,13 +159,13 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.systemd.calls, [])
 
     def test_status(self):
-        self.agent.replies["backup-state"] = {"backups": {"jobs": [{"kind": "backup", "vm": "web1", "state": "running"}]}}
+        self.agent.replies["task-list"] = {"ok": True, "tasks": [{"title": "Back up web1 to NAS", "state": "running"}]}
         self.assertEqual(self.make().status(), 0)
         self.assertEqual(self.out.getvalue(), "KVM Edge 1.2.0\n"
                                               "  Web UI:    running, answering on 127.0.0.1:9090\n"
                                               "  Agent:     running\n"
                                               "  Firewall:  KVM Edge rules loaded\n"
-                                              "  Working:   backup of web1 (running)\n")
+                                              "  Working:   Back up web1 to NAS (running)\n")
         # Without root, the agent's socket can't be opened; the rest still shows.
         self.out.truncate(0), self.out.seek(0)
         self.agent.reachable = False

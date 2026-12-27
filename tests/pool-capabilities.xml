@@ -1,0 +1,31 @@
+<!-- `virsh pool-capabilities` from libvirt 12.0.0 (Ubuntu 26.04), without each type's details. -->
+<storagepoolCapabilities>
+  <pool type="dir" supported="yes">
+    </pool>
+  <pool type="fs" supported="yes">
+    </pool>
+  <pool type="netfs" supported="yes">
+    </pool>
+  <pool type="logical" supported="no">
+    </pool>
+  <pool type="disk" supported="no">
+    </pool>
+  <pool type="iscsi" supported="no">
+  </pool>
+  <pool type="iscsi-direct" supported="no">
+  </pool>
+  <pool type="scsi" supported="no">
+  </pool>
+  <pool type="mpath" supported="no">
+  </pool>
+  <pool type="rbd" supported="no">
+    </pool>
+  <pool type="sheepdog" supported="no">
+  </pool>
+  <pool type="gluster" supported="no">
+    </pool>
+  <pool type="zfs" supported="no">
+  </pool>
+  <pool type="vstorage" supported="no">
+    </pool>
+</storagepoolCapabilities>

@@ -16,6 +16,9 @@ import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.j
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
+import { hostPage } from "./host.js";
+import { tasksActive, tasksPage } from "./tasks.js";
+import { auditPage, auditQuery } from "./audit.js";
 import {
   containerById, containersPage, logsBody, pullsRunning, shellHeading, shellKey, shellTarget, stackBody,
   openOutputs,
@@ -302,6 +305,75 @@ let dockerTimer = null;
 let statsTimer = null;
 let loadingDocker = false;
 let shownDocker = "";
+
+// Background tasks, followed closely on the Tasks page while any run.
+let tasksTimer = null;
+let loadingTasks = false;
+
+async function refreshTasks() {
+  if (loadingTasks) return;
+  loadingTasks = true;
+  clearTimeout(tasksTimer);
+  try {
+    store.tasks = await getJSON("/api/tasks");
+  } catch (error) {
+    store.tasks = { available: false, reason: error.message, tasks: [] };
+  } finally {
+    loadingTasks = false;
+  }
+  scheduleTasks();
+  if (currentPage() === "tasks" && safeToRender()) render();
+}
+
+function scheduleTasks() {
+  clearTimeout(tasksTimer);
+  tasksTimer = currentPage() === "tasks" && !document.hidden
+    ? setTimeout(() => { tasksTimer = null; refreshTasks(); }, tasksActive().length ? 2000 : 15_000) : null;
+}
+
+// The audit log, read when its page opens and when asked; it isn't polled.
+let loadingAudit = false;
+
+async function refreshAudit(more = false) {
+  if (loadingAudit) return;
+  loadingAudit = true;
+  const before = more ? store.audit?.next : null;
+  if (store.audit) store.audit.loading = true;
+  try {
+    const page = await getJSON(`/api/audit?${auditQuery(store.auditFilters, { before })}`);
+    store.audit = { ...page, events: more ? [...(store.audit?.events || []), ...page.events] : page.events };
+  } catch (error) {
+    store.audit = { events: more ? store.audit?.events || [] : [], next: null, agent: null, error: error.message };
+  } finally {
+    loadingAudit = false;
+    if (store.audit) store.audit.loading = false;
+  }
+  if (currentPage() === "audit") render();
+}
+
+function filterAudit(filters) {
+  store.auditFilters = filters;
+  store.audit = null;
+  render();
+  refreshAudit();
+}
+
+// What this host can do. The pages it gates redraw once it's known, unless a form is being filled in.
+const GATED_PAGES = ["host", "guests", "storage", "backups"];
+let loadingCapabilities = false;
+
+async function refreshCapabilities(force = false) {
+  if (loadingCapabilities) return;
+  loadingCapabilities = true;
+  try {
+    store.capabilities = await getJSON(`/api/capabilities${force ? "?refresh=1" : ""}`);
+  } catch (error) {
+    store.capabilities = { available: false, reason: error.message, items: [], features: {} };
+  } finally {
+    loadingCapabilities = false;
+  }
+  if (GATED_PAGES.includes(currentPage()) && (currentPage() === "host" || safeToRender())) render();
+}
 
 async function refreshDocker() {
   if (loadingDocker) return;
@@ -1649,6 +1721,7 @@ async function load() {
     render();
     refreshContext();
     refreshStatus();
+    refreshCapabilities();
   } catch (error) {
     view.innerHTML = '<button class="button" type="button" data-action="reload">Retry connection</button>';
     setNotice(error.message, true);
@@ -1877,6 +1950,9 @@ function render() {
     guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
       : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
+    host: hostPage,
+    tasks: tasksPage,
+    audit: auditPage,
     backups: () => backupsPage(pageArgument()),
     containers: () => containersPage(pageArgument()),
   };
@@ -1908,6 +1984,8 @@ function render() {
   }
   if (page === "backups" && !store.vms && !loadingVms) refreshVms();
   if (page === "containers" && !dockerTimer && !loadingDocker) refreshDocker();
+  if (page === "tasks" && !tasksTimer && !loadingTasks) refreshTasks();
+  if (page === "audit" && !store.audit && !loadingAudit) refreshAudit();
   if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
     listBackups(pageArgument());
   }
@@ -3332,6 +3410,20 @@ const actions = {
     .then(answer => { setNotice(["Removed the schedule.", ...answer.notes].join(" ")); render(); })
     .catch(error => setNotice(error.message, true)),
   "backup-run": ({ uuid }) => runBackupDialog(uuid || null),
+  "audit-refresh": () => refreshAudit(),
+  "audit-more": () => refreshAudit(true),
+  "audit-clear": () => filterAudit({}),
+  "audit-related": ({ id }) => filterAudit({ q: id }),
+  "task-cancel": async ({ task }) => {
+    try {
+      store.tasks = await sendJSON("/api/tasks/cancel", "POST", { id: task });
+      setNotice("Cancelling.");
+    } catch (error) {
+      setNotice(error.message, true);
+    }
+    render();
+    scheduleTasks();
+  },
   "backup-cancel": ({ job }) => sendBackups("cancel", { job })
     .then(() => { setNotice("Cancelling."); render(); })
     .catch(error => setNotice(error.message, true)),
@@ -3446,6 +3538,11 @@ const actions = {
   "status-refresh": async () => {
     await Promise.allSettled([refreshDns(true), refreshStatus(true)]);
     if (safeToRender()) render();
+  },
+  "capabilities-refresh": async () => {
+    store.capabilities = null;
+    render();
+    await refreshCapabilities(true);
   },
   "dns-refresh": async () => {
     try {
@@ -3633,6 +3730,11 @@ view.addEventListener("input", event => {
 });
 
 view.addEventListener("submit", async event => {
+  if (event.target.id === "audit-filters") {
+    event.preventDefault();
+    filterAudit(Object.fromEntries(new FormData(event.target)));
+    return;
+  }
   if (event.target.id === "sign-in-form") {
     event.preventDefault();
     submitSignIn(event.target);
@@ -3713,6 +3815,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && store.saved && currentPage() === "storage") refreshStorage();
   if (!document.hidden && store.saved && currentPage() === "backups") refreshBackups();
   if (!document.hidden && store.saved && currentPage() === "containers") refreshDocker();
+  if (!document.hidden && store.saved && currentPage() === "tasks") refreshTasks();
   if (!document.hidden && store.saved && Date.now() - Date.parse(store.status?.checkedAt || 0) > STATUS_EVERY) {
     refreshStatus();
   }

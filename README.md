@@ -76,7 +76,7 @@ If they don't, the previous version and its configuration are put back, and the 
 
 The restart interrupts anything the agent is doing, so update when nothing is in progress:
 
-- a backup, restore or stack job that's running fails, and a scheduled backup runs again next time;
+- a task that's running or waiting is interrupted, and cleaned up after when the agent starts again (see [Tasks](#tasks)); a scheduled backup runs again next time;
 - an apply waiting for confirmation rolls back;
 - consoles and shells disconnect.
 
@@ -95,9 +95,7 @@ These start and stop the agent and the web UI only. VMs, containers and websites
 
 Stopping or restarting interrupts the agent, as an update does. So `stop` and `restart` first ask the agent what it's doing, and refuse while any of these are under way, listing them:
 
-- a backup or restore;
-- a download into a storage pool;
-- an image pull or a stack job;
+- a [task](#tasks) running or waiting: a backup or restore, a download or upload into a storage pool, an image pull or a stack action;
 - a change waiting to be confirmed, which would roll back.
 
 Add `--force` to go ahead anyway. Consoles and shells disconnect either way. `start` and `restart` wait up to 30 seconds for the UI to answer, and say where to look if it doesn't. `status` exits 0 when KVM Edge is running and answering, and 3 when it isn't. Without root it can't open the agent's socket, so it doesn't show what the agent is doing.
@@ -165,9 +163,73 @@ While you use KVM Edge, it checks every minute (or when you choose **Check now**
 
 Problems show beside each VM, port forward, and website, and on the Overview under **Needs attention**. These checks run as the UI's unprivileged user and only open connections; they change nothing.
 
+## Tasks
+
+The agent does slow work in the background, so it carries on when you close the browser: image pulls, stack actions, downloads and uploads into storage pools, and backups and restores. The **Tasks** page lists them all, running and waiting first, then the last 200 finished, with their progress and how they ended. Each can be cancelled there, as on its own page:
+- **A pull:** Docker stops pulling.
+- **A stack action:** Docker Compose is stopped, leaving the stack as far as it got.
+- **A download or upload:** the part written is removed.
+- **A backup or restore:** a waiting one never starts, and a running one is stopped, with what it wrote removed.
+
+The list is kept in `/var/lib/kvm-edge-agent/tasks.json`, readable by root only. When the agent starts after a restart, crash or update, the tasks it was doing are marked **Interrupted**, and it cleans up after them:
+- **Download or upload:** the part written is removed.
+- **Running VM's backup:** libvirt's copy of its disks is stopped. The agent then deletes that copy, and the checkpoint it set if no backup holds it.
+- **Restore:** the disk files it had begun writing are removed, unless a VM uses them.
+- **Stack action:** says to check the stack.
+
+Each interrupted task says what was done and what to do next. An interrupted backup also shows in the Backups page's history, and a scheduled one sends a failure alert, if alerts are set up.
+
+A task also holds what it works on, so nothing can change it underneath:
+- **While a backup or restore of a VM is waiting or running:** the VM can't be deleted, its snapshots can't be taken, reverted or deleted, and its disks can't be added, resized or detached. Starting or stopping it is allowed; a backup cut short that way fails and says why.
+- **While a restore replaces a VM's disks:** the VM can't be started, changed or backed up.
+- **While anything is downloaded, uploaded or restored into a storage pool:** the pool can't be removed.
+- **The same file, image or stack:** only one task at a time works on it.
+
+What's refused says which task is in the way. Each task also shows who started it: you, or a backup schedule.
+
+## Audit log
+
+The **Audit log** page lists who changed what on this host, and how it went, newest first. You can filter it by words, by who, by result and by date, and export it as CSV or JSON lines. It records:
+- **Every change asked of KVM Edge:** saving, applying and rolling back the configuration; VMs, storage, backups, containers, DNS and the router; and opening a console or shell.
+- **Sign-ins:** each attempt, and changes to the account.
+- **Downloads:** of the configuration bundle, and of the log itself.
+- **Each background task's end,** including the ones a restart interrupted, and rollbacks the agent does itself, after a restart or when nobody confirmed in time.
+
+Each event says:
+- **Who:** your username, with remote access's address, or the **local address** before an account exists. The local address is the SSH tunnel, or someone on the host itself.
+- **What, on which resource, and the result:** done, refused, denied or failed, with KVM Edge's reason.
+- **A request ID:** the UI's replies carry it as `X-Request-Id`. A change that started a task names the task, and the task's own event names the request. **Related** shows both.
+
+Events keep names, IDs and a few chosen settings. They never keep passwords, passphrases, private keys, tokens, alert settings, Compose files or environment values. A download URL is kept without its user name, password or query.
+
+Reads aren't recorded. Neither are requests without a signed-in session, apart from sign-in attempts, or attempts refused for being too many: anyone could send those by the thousand, and push older events out of the log.
+
+The UI keeps its events in `audit.jsonl` in its state directory, and the agent its own in `/var/lib/kvm-edge-agent/audit.jsonl`, both readable only by their owner. Each file is moved aside to `audit.jsonl.1` at 2 MiB, replacing the one before, so each log stays under 4 MiB.
+
+## What this host can do
+
+The **Host** page lists what KVM Edge relies on, with each version and, for anything missing, the command that installs it:
+
+- **Virtualization:**
+  - KVM acceleration, libvirt and QEMU;
+  - UEFI firmware, Secure Boot and an emulated TPM, which Windows 11 wants;
+  - IOMMU device groups, for passing devices through to VMs later.
+- **Storage:** NFS pools, which need libvirt's support and an NFS client, and the pool types libvirt here supports.
+- **Backups:** whether libvirt can back up a running VM (otherwise it has to be shut off, and every backup is full), and the tools backups use.
+- **Containers:** Docker Engine and its API version, and Docker Compose.
+- **Networking:** nftables, and whether Docker's port rules use iptables through nftables or legacy iptables.
+- **Websites:** Caddy, and whether it's new enough for websites [behind Cloudflare's proxy](#behind-cloudflares-proxy).
+
+The agent gathers this as root, mostly from libvirt itself (`virsh domcapabilities` for the q35 machine type, and `virsh pool-capabilities`), and keeps it for five minutes; **Check again** reads the host afresh. Other pages use it:
+- **New VM page:** UEFI is only offered where there's UEFI firmware, and the Windows choice says if Secure Boot or a TPM is missing.
+- **Storage page:** a new pool can only be an NFS share where the host can mount one.
+- **Backups page:** says when running VMs can't be backed up.
+
+Anything that can't be told, for example without the agent, is offered as before: only something known to be missing is held back.
+
 ## What KVM Edge reads from the host
 
-To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, storage pools and their volumes, through libvirt's read-only socket, which Ubuntu and Debian open to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
+To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, `caddy version`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, storage pools and their volumes, through libvirt's read-only socket, which Ubuntu and Debian open to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
 
 ## Set up your network and VMs
 
