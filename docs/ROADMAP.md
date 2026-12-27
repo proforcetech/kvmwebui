@@ -807,3 +807,42 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
     - the API path, the reveal split and the audit entries.
   - **Browser:** detail, reveal and hide, and creating with the exposure question and the local rewrite, plus a parse error.
 - **Left for later:** more than one network at creation (14e connects them), a user and working directory, labels of your own, and an env file upload.
+
+## Phase 14c: Edit, update, roll back, clone and rename containers (done)
+
+- **Settings back out (`docker-container-spec`):** `containers.spec_of` turns a container's inspect into the create dialog's spec.
+  - **What's copied:** the command and environment only where they differ from the image's own, so a newer image's defaults apply.
+  - **Ports:** from the host config.
+  - **Mounts:** volumes (anonymous ones by name, so their data carries over) and binds from `Mounts`, tmpfs from the host config.
+  - **The rest:** limits, restart policy, and a health check unless it's the image's.
+  - **Settings it has no field for:** privileged mode, capabilities, devices and GPUs, extra hosts, DNS, sysctls, security options, PID/IPC modes, a changed entry point, user or working directory, extra networks, and labels of its own. They're listed as `lost`.
+  - **Audit:** the environment's values go to the browser, so the path is recorded (`container.spec`).
+- **Recreating (`docker-container-recreate`)** is a background task (`recreate`) in the Docker jobs list, as pulls are. It's needed because pulling and health checks can outlast the agent call's 180 seconds.
+  - **Before it starts:** the spec is checked as for create. Exposure needs accepting. Lost settings and Compose containers are refused, and so are names that are taken or end in `.previous`. An unchanged spec without a pull is refused ("Nothing changed").
+  - **Steps:**
+    1. pull, if asked;
+    2. if the spec is unchanged and the tag still points at the same image, stop: "Already up to date";
+    3. remove an older `NAME.previous`;
+    4. stop with the chosen timeout (1–300 s), and rename the old container to `NAME.previous`;
+    5. create and start the new one;
+    6. wait for healthy (up to 300 s) if it has a health check, its own or the image's, or for it to keep running for 5 s if not.
+  - **If any step fails** after the rename: the new container is removed, the old one renamed back and started if it was running, and the error says so.
+  - **If the agent stops mid-way:** recovery puts the old container back when nothing took its name.
+- **Image pinning:** the kept `NAME.previous` holds the old image, so pruning leaves it and a rollback has it.
+- **Rolling back (`docker-container-rollback`):** stops the current container and swaps names with `NAME.previous` (through a temporary name), then starts the previous one. The newer one is kept as `NAME.previous`.
+- **Rename (`docker-container-rename`)** takes `NAME.previous` along. Compose containers are refused, as Compose would name them back.
+- **The UI:**
+  - **The container's page:** Edit, Update image, Clone, Rename and (with a `NAME.previous`) Roll back, and the container's recreate jobs.
+  - **Edit:** the create dialog prefilled, with a stop time and "Pull the image again". It shows what changes (`specChanges`, without repeating environment values) and needs a second Recreate.
+  - **Clone:** the create dialog prefilled, with ports cleared and a note about shared volumes.
+  - **Compose containers** point to their stack.
+- **Tests:**
+  - **The spec round trip:** the image's command and environment aren't copied.
+  - **Recreate:**
+    - a recreate with `NAME.previous` kept, then roll back, rename, and a second recreate replacing the older kept one;
+    - a crashing or unhealthy new container, with the old one put back;
+    - image updates, both "already up to date" and a moved tag, with the old image pinned;
+    - every refusal;
+    - recovery after an interrupted recreate.
+  - **Browser:** edit with the diff, recreate, roll back and rename.
+- **Left for later:** building from a Dockerfile (14i), and keeping more than one previous version.

@@ -4,6 +4,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
+import re
 import socket
 import socketserver
 import struct
@@ -82,9 +83,11 @@ class Engine(BaseHTTPRequestHandler):
         if path == "/containers/json":
             filters = json.loads(query["filters"][0]) if "filters" in query else {}
             labels = dict(item.split("=", 1) for item in filters.get("label", []))
+            names = [re.compile(pattern) for pattern in filters.get("name", [])]
             return self.reply(200, [c["summary"] for c in containers.values()
                                     if ("status" not in filters or c["summary"]["State"] in filters["status"])
-                                    and all((c["summary"].get("Labels") or {}).get(k) == v for k, v in labels.items())])
+                                    and all((c["summary"].get("Labels") or {}).get(k) == v for k, v in labels.items())
+                                    and all(any(n.search(name) for name in c["summary"]["Names"]) for n in names)])
         if path == "/volumes":
             return self.reply(200, {"Volumes": self.state.get("volumes", [])})
         if path == "/images/json":
@@ -98,14 +101,16 @@ class Engine(BaseHTTPRequestHandler):
             if image is None:
                 return self.reply(404, {"message": f"No such image: {wanted}"})
             return self.reply(200, {"Id": image["Id"], "RepoTags": image["RepoTags"], "RepoDigests": image.get("RepoDigests", []),
-                                    "Os": "linux", "Architecture": "amd64"})
+                                    "Os": "linux", "Architecture": "amd64", "Config": image.get("Config", {})})
         container = self.find(path)
         if container is None:
             return self.reply(404, {"message": "No such container"})
         if path.endswith("/json"):
             return self.reply(200, {"Id": container["summary"]["Id"], "Name": "/" + container["summary"]["Names"][0].lstrip("/"),
                                     "Image": container["summary"]["ImageID"],
-                                    "State": {"Running": container["summary"]["State"] == "running"},
+                                    "State": {"Running": container["summary"]["State"] == "running",
+                                              "Status": container["summary"]["State"], "ExitCode": container.get("exit", 0),
+                                              **({"Health": {"Status": container["health"]}} if "health" in container else {})},
                                     "Config": {"Tty": container.get("tty", False)}} | container.get("inspect", {}))
         if path.endswith("/logs"):
             lines = [f"2026-12-20T10:00:0{i}Z line {i}\n".encode() for i in range(5)][-int(query["tail"][0]):]
@@ -136,6 +141,8 @@ class Engine(BaseHTTPRequestHandler):
                       {"status": "Downloading", "id": "l1", "progressDetail": {"current": 50, "total": 100}},
                       {"status": "Pull complete", "id": "l1", "progressDetail": {}}]
             self.state["pulled"].append(reference)
+            if "after_pull" in self.state:
+                self.state.pop("after_pull")()
             return self.reply(200, chunks=[json.dumps(event).encode() + b"\r\n" for event in events])
         if path == "/images/prune":
             return self.reply(200, {"ImagesDeleted": [{"Deleted": OLD}], "SpaceReclaimed": 50 * 2 ** 20})
@@ -147,6 +154,14 @@ class Engine(BaseHTTPRequestHandler):
         if container is None:
             return self.reply(404, {"message": "No such container"})
         action = path.rsplit("/", 1)[1]
+        if action == "rename":
+            container["summary"]["Names"] = ["/" + query["name"][0]]
+            self.state["actions"].append((path.split("/")[2], f"rename {query['name'][0]}"))
+            return self.reply(204)
+        if action == "start" and container["summary"]["Names"][0][1:] in self.state.get("crash", ()):
+            container["summary"]["State"], container["exit"] = "exited", 1
+            self.state["actions"].append((path.split("/")[2], action))
+            return self.reply(204)
         if action == "exec":
             exec_id = f"{len(self.state['execs']) + 1:064x}"
             self.state["execs"][exec_id] = {"config": json.loads(body), "container": path.split("/")[2], "sizes": []}
@@ -159,13 +174,19 @@ class Engine(BaseHTTPRequestHandler):
     def create(self, name, body):
         if any(item["summary"]["Names"] == ["/" + name] for item in self.state["containers"].values()):
             return self.reply(409, {"message": f'Conflict. The container name "/{name}" is already in use by container.'})
-        new = hashlib.sha256(name.encode()).hexdigest()
+        new = hashlib.sha256(f"{name} {len(self.state['created'])}".encode()).hexdigest()
         image = next(item["Id"] for item in self.state["images"] if body["Image"] in [item["Id"], *item["RepoTags"]])
         self.state["containers"][new] = {
             "summary": {"Id": new, "Names": ["/" + name], "Image": body["Image"], "ImageID": image, "State": "created",
                         "Status": "Created", "Created": 3, "Labels": body.get("Labels") or {}, "Ports": []},
             "inspect": {"Config": {key: body.get(key) for key in ("Image", "Cmd", "Env", "Labels", "Healthcheck")},
-                        "HostConfig": body["HostConfig"]}}
+                        "HostConfig": body["HostConfig"],
+                        "Mounts": [{"Type": mount["Type"], "Name": mount["Source"] if mount["Type"] == "volume" else None,
+                                    "Source": mount["Source"], "Destination": mount["Target"], "RW": not mount["ReadOnly"]}
+                                   for mount in body["HostConfig"]["Mounts"] if mount["Type"] != "tmpfs"],
+                        "NetworkSettings": {"Networks": {body["HostConfig"]["NetworkMode"]: {}}}}}
+        if body.get("Healthcheck") and "health" in self.state:
+            self.state["containers"][new]["health"] = self.state["health"]
         self.state["created"].append((name, body))
         return self.reply(201, {"Id": new, "Warnings": []})
 
@@ -237,7 +258,8 @@ class EngineCase(unittest.TestCase):
                 DB: {"summary": {"Id": DB, "Names": ["/db"], "Image": "postgres:17", "ImageID": OLD, "State": "exited",
                                  "Status": "Exited (0) 3 days ago", "Created": 2, "Labels": {}, "Ports": []}, "tty": True},
             },
-            "images": [{"Id": NGINX, "RepoTags": ["nginx:1.27"], "Size": 190 * 2 ** 20, "Created": 1},
+            "images": [{"Id": NGINX, "RepoTags": ["nginx:1.27"], "Size": 190 * 2 ** 20, "Created": 1,
+                        "Config": {"Cmd": ["nginx", "-g", "daemon off;"], "Env": ["PATH=/usr/local/sbin:/usr/bin"]}},
                        {"Id": OLD, "RepoTags": ["<none>:<none>"], "Size": 400 * 2 ** 20, "Created": 1}],
             "actions": [], "pulled": [], "execs": {}, "created": [], "api": "1.49", "minimum": "1.24", "versions": [],
         }
@@ -399,8 +421,8 @@ INSPECT = {
 }
 
 
-class ContainerTests(EngineCase):
-    """One container in detail, and new ones from a checked spec."""
+class ContainerCase(EngineCase):
+    """The engine with a detailed container, a directory to mount, and a spec to create from."""
 
     def setUp(self):
         super().setUp()
@@ -415,6 +437,19 @@ class ContainerTests(EngineCase):
                                                                              if tree != "/tmp"))
         patch.start()
         self.addCleanup(patch.stop)
+
+    def spec(self, **changes):
+        return {"name": "app", "image": "nginx:1.27", "command": "nginx -g 'daemon off;'", "env": "# Settings\nA=1\nB=two words\n",
+                "ports": [{"container": 80, "host": 8081}, {"address": "::1", "container": 53, "protocol": "udp"}],
+                "mounts": [{"type": "volume", "source": "app_data", "target": "/data"},
+                           {"type": "bind", "source": self.data, "target": "/conf", "readonly": True},
+                           {"type": "tmpfs", "target": "/run/cache", "sizeMiB": 64}],
+                "network": "site_default", "memoryMiB": 256, "cpus": 0.5, "restart": "on-failure",
+                "health": {"command": "curl -f http://localhost/", "interval": 15}, **changes}
+
+
+class ContainerTests(ContainerCase):
+    """One container in detail, and new ones from a checked spec."""
 
     def test_the_detail_hides_secrets_until_asked(self):
         shown = containers.inspect(self.docker, WEB)["container"]
@@ -449,15 +484,6 @@ class ContainerTests(EngineCase):
         self.assertEqual(containers.inspect(self.docker, WEB)["container"]["digests"], [])
         with self.assertRaisesRegex(DockerError, "Say whether"):
             containers.inspect(self.docker, WEB, reveal="yes")
-
-    def spec(self, **changes):
-        return {"name": "app", "image": "nginx:1.27", "command": "nginx -g 'daemon off;'", "env": "# Settings\nA=1\nB=two words\n",
-                "ports": [{"container": 80, "host": 8081}, {"address": "::1", "container": 53, "protocol": "udp"}],
-                "mounts": [{"type": "volume", "source": "app_data", "target": "/data"},
-                           {"type": "bind", "source": self.data, "target": "/conf", "readonly": True},
-                           {"type": "tmpfs", "target": "/run/cache", "sizeMiB": 64}],
-                "network": "site_default", "memoryMiB": 256, "cpus": 0.5, "restart": "on-failure",
-                "health": {"command": "curl -f http://localhost/", "interval": 15}, **changes}
 
     def test_a_container_is_created_from_a_checked_spec_and_started(self):
         answer = containers.create(self.docker, self.spec(), [])
@@ -522,6 +548,142 @@ class ContainerTests(EngineCase):
             with self.subTest(changes), self.assertRaisesRegex(DockerError, message):
                 containers.create(self.docker, self.spec(**changes), [])
         self.assertEqual(Engine.state["created"], [])
+
+
+class RecreateTests(ContainerCase):
+    """Containers changed by making them again, with the old one kept to roll back to."""
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (("SETTLE", 0), ("MAX_HEALTH_WAIT", 1)):
+            patch = unittest.mock.patch.object(containers, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.app = containers.create(self.docker, self.spec(), [])["id"]
+
+    def wait(self, answer):
+        job = next(item for item in self.docker.jobs if item.id == answer["job"]["id"])
+        for _ in range(100):
+            if job.state != "running":
+                return job
+            time.sleep(0.05)
+        self.fail("The recreate didn't finish.")
+
+    def named(self, name):
+        return next((key for key, item in Engine.state["containers"].items() if item["summary"]["Names"] == ["/" + name]), None)
+
+    def test_the_spec_of_a_container_makes_it_again(self):
+        answer = containers.read_spec(self.docker, self.app)
+        spec = answer["spec"]
+        self.assertEqual((answer["lost"], answer["previous"], answer["project"]), ([], False, None))
+        expected = self.spec()
+        self.assertEqual(spec["command"], "")  # The image's own, so a newer image's applies.
+        self.assertEqual(spec["env"], "A=1\nB=two words\n")
+        self.assertEqual(spec["ports"], [{"address": "::1", "host": 0, "container": 53, "protocol": "udp"},
+                                         {"address": "127.0.0.1", "host": 8081, "container": 80, "protocol": "tcp"}])
+        self.assertEqual(spec["mounts"], [{"type": "volume", "source": "app_data", "target": "/data", "readonly": False},
+                                          {"type": "bind", "source": self.data, "target": "/conf", "readonly": True},
+                                          {"type": "tmpfs", "target": "/run/cache", "sizeMiB": 64}])
+        self.assertEqual({key: spec[key] for key in ("name", "image", "network", "memoryMiB", "cpus", "restart")},
+                         {key: expected[key] for key in ("name", "image", "network", "memoryMiB", "cpus", "restart")})
+        self.assertEqual(spec["health"], {"command": "curl -f http://localhost/", "interval": 15, "timeout": 10, "retries": 3,
+                                          "startPeriod": 0})
+        # A command of its own is kept; the image's environment isn't copied, for the same reason.
+        Engine.state["containers"][self.app]["inspect"]["Config"]["Cmd"] = ["nginx", "-T", "two words"]
+        Engine.state["containers"][self.app]["inspect"]["Config"]["Env"] = ["PATH=/usr/local/sbin:/usr/bin", "A=1"]
+        spec = containers.read_spec(self.docker, self.app)["spec"]
+        self.assertEqual((spec["command"], spec["env"]), ("nginx -T 'two words'", "A=1\n"))
+
+    def test_a_recreated_container_keeps_the_old_one_to_roll_back_to(self):
+        Engine.state["health"] = "healthy"
+        answer = containers.recreate(self.docker, self.app, self.spec(memoryMiB=512), [], False, 5)
+        self.assertEqual(answer["message"], "Recreating app. Its progress shows under the containers.")
+        job = self.wait(answer)
+        self.assertEqual((job.state, job.error, job.status), ("done", None, "Recreated"), job.error)
+        self.assertIn("kept, stopped, as app.previous", job.notes[0])
+        new = self.named("app")
+        self.assertNotEqual(new, self.app)
+        self.assertEqual(self.named("app.previous"), self.app)
+        self.assertEqual(Engine.state["containers"][self.app]["summary"]["State"], "exited")
+        self.assertEqual(Engine.state["containers"][new]["summary"]["State"], "running")
+        self.assertEqual(Engine.state["created"][-1][1]["HostConfig"]["Memory"], 512 * 2 ** 20)
+        self.assertTrue(containers.read_spec(self.docker, new)["previous"])
+        # Rolled back: the old one runs again as app, and the newer one is kept as app.previous.
+        answer = containers.roll_back(self.docker, new, 5)
+        self.assertEqual((answer["id"], self.named("app"), self.named("app.previous")), (self.app, self.app, new))
+        self.assertEqual(Engine.state["containers"][self.app]["summary"]["State"], "running")
+        # Renaming takes the rollback along.
+        containers.rename(self.docker, self.app, "site")
+        self.assertEqual((self.named("site"), self.named("site.previous")), (self.app, new))
+        # A second recreate replaces the older kept one.
+        job = self.wait(containers.recreate(self.docker, self.app, self.spec(name="site", memoryMiB=128), [], False, 5))
+        self.assertEqual(job.state, "done", job.error)
+        self.assertNotIn(new, Engine.state["containers"])
+        self.assertEqual(self.named("site.previous"), self.app)
+
+    def test_a_container_that_doesnt_come_up_is_replaced_by_the_old_one(self):
+        Engine.state["crash"] = {"app"}
+        job = self.wait(containers.recreate(self.docker, self.app, self.spec(cpus=1), [], False, 5))
+        self.assertEqual(job.state, "failed")
+        self.assertIn("app didn't come up: it stopped (exit code 1)", job.error)
+        self.assertIn("The old app is back and running.", job.error)
+        self.assertEqual(self.named("app"), self.app)
+        self.assertIsNone(self.named("app.previous"))
+        self.assertEqual(len(Engine.state["containers"]), 3)  # web, db and app: the new one went.
+        Engine.state.pop("crash")
+        Engine.state["health"] = "unhealthy"
+        job = self.wait(containers.recreate(self.docker, self.app, self.spec(cpus=1), [], False, 5))
+        self.assertIn("its health check failed", job.error)
+        self.assertEqual(self.named("app"), self.app)
+
+    def test_an_image_update_recreates_only_when_theres_a_newer_image(self):
+        Engine.state["health"] = "healthy"
+        with self.assertRaisesRegex(DockerError, "Nothing changed"):
+            containers.recreate(self.docker, self.app, self.spec(), [], False, 5)
+        job = self.wait(containers.recreate(self.docker, self.app, self.spec(), [], True, 5))
+        self.assertEqual((job.state, job.status), ("done", "Already up to date"))
+        self.assertEqual(self.named("app"), self.app)
+        newer = "sha256:" + "3" * 64
+
+        def moved():
+            Engine.state["images"][0]["RepoTags"] = []
+            Engine.state["images"].append({"Id": newer, "RepoTags": ["nginx:1.27"], "Size": 1, "Created": 2})
+        Engine.state["after_pull"] = moved
+        job = self.wait(containers.recreate(self.docker, self.app, self.spec(), [], True, 5))
+        self.assertEqual((job.state, job.status), ("done", "Recreated"), job.error)
+        self.assertEqual(Engine.state["containers"][self.named("app")]["summary"]["ImageID"], newer)
+        # The old container keeps the old image, pinned, to roll back to.
+        self.assertEqual(Engine.state["containers"][self.named("app.previous")]["summary"]["ImageID"], NGINX)
+
+    def test_what_isnt_recreated(self):
+        Engine.state["containers"][WEB]["inspect"] = INSPECT
+        for call in (lambda: containers.recreate(self.docker, WEB, self.spec(name="web"), [], False, 5),
+                     lambda: containers.rename(self.docker, WEB, "www")):
+            with self.subTest(call), self.assertRaisesRegex(DockerError, "Compose project site: change it in its compose file"):
+                call()
+        Engine.state["containers"][self.app]["inspect"]["HostConfig"]["Privileged"] = True
+        with self.assertRaisesRegex(DockerError, "would lose settings KVM Edge doesn't edit: privileged mode"):
+            containers.recreate(self.docker, self.app, self.spec(memoryMiB=64), [], False, 5)
+        self.assertEqual(containers.read_spec(self.docker, self.app)["lost"], ["privileged mode"])
+        del Engine.state["containers"][self.app]["inspect"]["HostConfig"]["Privileged"]
+        for spec, message in [(self.spec(name="db"), "There's a container called db already"),
+                              (self.spec(name="app.previous"), "kept for the container a recreate replaces"),
+                              (self.spec(ports=[{"address": "0.0.0.0", "container": 80}]), "would be reachable")]:
+            with self.subTest(spec["name"]), self.assertRaisesRegex(DockerError, message):
+                containers.recreate(self.docker, self.app, spec, [], False, 5)
+        for timeout in (0, 301, "10"):
+            with self.subTest(timeout), self.assertRaisesRegex(DockerError, "seconds it has to stop"):
+                containers.recreate(self.docker, self.app, self.spec(cpus=2), [], False, timeout)
+        with self.assertRaisesRegex(DockerError, "no earlier app to roll back to"):
+            containers.roll_back(self.docker, self.app, 5)
+        with self.assertRaisesRegex(DockerError, "Name the container"):
+            containers.rename(self.docker, self.app, "x.previous")
+
+    def test_an_interrupted_recreate_puts_the_old_container_back(self):
+        self.docker.request("POST", f"/containers/{self.app}/rename", {"name": "app.previous"})
+        note = containers.recover(self.docker, {"recovery": {"name": "app", "renamed": "app", "running": True}})
+        self.assertIn("the old container was put back", note)
+        self.assertEqual(self.named("app"), self.app)
 
 
 class ShellTests(EngineCase):

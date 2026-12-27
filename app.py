@@ -126,6 +126,11 @@ DOCKER_ACTIONS = {
     "/api/docker/inspect": ("docker-inspect", {"id": None}),
     "/api/docker/inspect-reveal": ("docker-inspect-reveal", {"id": None}),
     "/api/docker/container-create": ("docker-container-create", {"spec": None, "public": []}),
+    "/api/docker/container-spec": ("docker-container-spec", {"id": None}),
+    "/api/docker/container-rename": ("docker-container-rename", {"id": None, "name": None}),
+    "/api/docker/container-recreate": ("docker-container-recreate", {"id": None, "spec": None, "public": [], "pull": False,
+                                                                      "stopTimeout": 10}),
+    "/api/docker/container-rollback": ("docker-container-rollback", {"id": None, "stopTimeout": 10}),
     "/api/docker/pull": ("docker-pull", {"reference": None}),
     "/api/docker/image-remove": ("docker-image-remove", {"image": None}),
     "/api/docker/prune": ("docker-prune", {"what": None}),
@@ -224,6 +229,12 @@ AUDITED = {
     "/api/docker/container-create": audited("container.create", "container", "spec.name", "spec.name",
                                             ("spec.image", "spec.ports", "spec.mounts", "spec.network", "spec.restart",
                                              "spec.memoryMiB", "spec.cpus", "public"), reply=("id",)),
+    "/api/docker/container-spec": audited("container.spec", "container", "id"),
+    "/api/docker/container-rename": audited("container.rename", "container", "id", "name"),
+    "/api/docker/container-recreate": audited("container.recreate", "container", "id", "spec.name",
+                                              ("spec.image", "spec.ports", "spec.mounts", "spec.network", "spec.restart",
+                                               "spec.memoryMiB", "spec.cpus", "public", "pull", "stopTimeout")),
+    "/api/docker/container-rollback": audited("container.rollback", "container", "id", keep=("stopTimeout",)),
     "/api/docker/pull": audited("image.pull", "image", "reference", "reference"),
     "/api/docker/image-remove": audited("image.remove", "image", "image", "image"),
     "/api/docker/prune": audited("docker.prune", keep=("what",)),
@@ -267,9 +278,9 @@ FIELD_TYPES = {
     "name": TEXT, "network": TEXT, "passphrase": TEXT, "path": TEXT, "pool": TEXT, "reference": TEXT, "sha256": TEXT,
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
-    "iops": NUMBER, "bytesPerSec": NUMBER, "inboundMbps": NUMBER, "outboundMbps": NUMBER, "mtu": NUMBER,
+    "iops": NUMBER, "bytesPerSec": NUMBER, "inboundMbps": NUMBER, "outboundMbps": NUMBER, "mtu": NUMBER, "stopTimeout": NUMBER,
     "autostart": BOOL, "create": BOOL, "enabled": BOOL, "readonly": BOOL, "secureBoot": BOOL, "files": BOOL, "replace": BOOL,
-    "start": BOOL, "volumes": BOOL,
+    "start": BOOL, "volumes": BOOL, "pull": BOOL,
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
@@ -1451,7 +1462,8 @@ class Handler(BaseHTTPRequestHandler):
         if reply is None:
             return
         answer = {key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS}
-        if command in ("docker-container", "docker-container-create", "docker-pull", "docker-image-remove", "docker-prune",
+        if command in ("docker-container", "docker-container-create", "docker-container-rename", "docker-container-recreate",
+                       "docker-container-rollback", "docker-pull", "docker-image-remove", "docker-prune",
                        "docker-stack-save", "docker-stack-action", "docker-stack-remove", "docker-stack-restore",
                        "docker-stack-delete-kept"):
             try:

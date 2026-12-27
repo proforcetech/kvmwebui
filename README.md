@@ -458,6 +458,21 @@ When Docker is installed (Ubuntu's or Debian's `docker.io`, or Docker's own `doc
 
 KVM Edge labels the containers it creates `kvm-edge.managed=1`.
 
+**Changing a container.** Docker can't change most settings of a container that exists, so KVM Edge makes it again. On a standalone container's page:
+- **Edit** opens its settings, environment values included. Reading them is noted in the audit log. You see what changes before **Recreate**. Recreating:
+  1. stops the container, giving it the time you set;
+  2. keeps it, stopped, as `NAME.previous`;
+  3. makes the new one and starts it;
+  4. checks it comes up: healthy if it has a health check (its own or its image's), still running after a few seconds if not.
+
+  If it doesn't come up, the new one goes and the old one is back as it was. Volumes and host paths keep their data; anything else written inside the container is lost. Containers with settings KVM Edge doesn't edit, such as privileged mode, capabilities, devices or several networks, aren't recreated, and their page says which.
+- **Update image** pulls the image's tag again. If there's a newer image, it recreates the container with the same settings. The old container keeps the old image, so it isn't cleaned up while you might roll back.
+- **Roll back** swaps the container with the one it replaced. The newer one is kept as `NAME.previous` in turn. Remove `NAME.previous` from the containers list once you're happy.
+- **Clone** creates a new container with the same settings, except published ports, which would clash. It shares the named volumes and host paths.
+- **Rename** renames it, and its `NAME.previous` with it.
+
+Containers of a Compose project are changed in their stack instead; they can be cloned.
+
 **Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
 
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
