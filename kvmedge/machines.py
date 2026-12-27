@@ -11,10 +11,12 @@ import io
 import os
 import re
 import secrets
+import stat
 import tempfile
+import time
 from xml.etree import ElementTree as ET
 
-from .vms import UUID, disk_tuning, host_capacity, owned, parse_domain, to_bytes
+from .vms import UUID, boot_keys, disk_tuning, host_capacity, owned, parse_domain, to_bytes
 
 
 LIBVIRT_URI = "qemu:///system"
@@ -33,6 +35,7 @@ DISK_IO = ("default", "native", "threads", "io_uring")
 DISK_DISCARD = ("default", "unmap", "ignore")
 DISK_SERIAL = re.compile(r"[A-Za-z0-9._-]{1,20}")
 NIC_MODELS = ("virtio", "e1000e", "e1000", "rtl8139")
+NVRAM_DIR = "/var/lib/libvirt/qemu/nvram"
 CLIPBOARD_CHANNEL = ("<channel type='qemu-vdagent'><source><clipboard copypaste='yes'/><mouse mode='client'/></source>"
                      "<target type='virtio' name='com.redhat.spice.0'/></channel>")
 POWER = {
@@ -96,10 +99,11 @@ def set_memory(root, mib):
 
 
 class Machines:
-    def __init__(self, run, capacity=host_capacity, log=print):
+    def __init__(self, run, capacity=host_capacity, log=print, nvram_dir=NVRAM_DIR):
         self.run = run  # Host.run: (*command, check=False) -> CompletedProcess
         self.capacity = capacity
         self.log = log
+        self.nvram_dir = nvram_dir
 
     # ---------- plumbing
 
@@ -705,6 +709,103 @@ class Machines:
                          "desktops, or the SPICE guest tools on Windows.")
         self.log(f"VM {vm['name']} ({uuid}): clipboard agent {'added' if enabled else 'removed'}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def boot_once(self, uuid, key):
+        """Start a shut-off VM from one disk, drive or interface this time only: the boot order is
+        set with it first, the VM started, and the order put back as it was for later starts."""
+        vm = self.editable(uuid)
+        if vm["state"] not in INACTIVE:
+            raise VmError(f"{vm['name']} is running. Shut it down to start it from another device.")
+        original = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        saved = parse_domain(original)
+        order = boot_keys(saved)
+        if not isinstance(key, str) or key not in [f"disk:{disk['target']}" for disk in saved["disks"]] + \
+                [f"nic:{nic['mac']}" for nic in saved["interfaces"]]:
+            raise VmError(f"{vm['name']} has no disk, drive or interface {key}.")
+        self.boot(uuid, ([key] + [item for item in order if item != key])[:8])
+        try:
+            self.power(uuid, "start")
+        finally:
+            # A running VM keeps the order it started with; the saved one goes back for next time.
+            preserve_namespaces(original)
+            self.define(vm, original)
+        self.log(f"VM {vm['name']} ({uuid}): started once from {key}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]},
+                "notes": [f"Its next start uses its usual boot order again{f', from {order[0][5:]}' if order else ''}."]}
+
+    def firmware(self, uuid, firmware, secureBoot, machine):
+        """Change a shut-off VM's firmware (BIOS or UEFI), Secure Boot, and machine type version.
+        New firmware gets fresh firmware variables: the old file is kept beside it, renamed."""
+        vm = self.editable(uuid)
+        if vm["state"] not in INACTIVE:
+            raise VmError(f"Shut down {vm['name']} to change its firmware or machine type.")
+        if firmware not in ("bios", "uefi"):
+            raise VmError("Choose BIOS or UEFI firmware.")
+        if type(secureBoot) is not bool or (secureBoot and firmware != "uefi"):
+            raise VmError("Secure Boot is a choice for UEFI firmware only.")
+        if machine not in ("keep", "latest"):
+            raise VmError("Keep the machine type, or update it to the newest version.")
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        saved = parse_domain(text)
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        os_element = root.find("os")
+        kind = os_element.find("type")
+        family = "q35" if "q35" in (kind.get("machine") or "") else "pc"
+        if secureBoot and family != "q35":
+            raise VmError("Secure Boot needs a q35 machine type, and this VM has an older i440fx (pc) one.")
+        notes = []
+        before = (saved["firmware"].lower(), saved["secureBoot"])
+        if before != (firmware, secureBoot):
+            for child in [item for item in os_element if item.tag in ("loader", "nvram", "firmware")]:
+                os_element.remove(child)
+            os_element.attrib.pop("firmware", None)
+            if firmware == "uefi":
+                os_element.set("firmware", "efi")
+                chosen = ET.Element("firmware")
+                ET.SubElement(chosen, "feature", enabled="yes" if secureBoot else "no", name="secure-boot")
+                ET.SubElement(chosen, "feature", enabled="yes" if secureBoot else "no", name="enrolled-keys")
+                # <firmware> goes straight after <type>, where libvirt expects it.
+                os_element.insert(list(os_element).index(kind) + 1, chosen)
+                features = root.find("features")
+                if features is None:
+                    features = ET.SubElement(root, "features")
+                if secureBoot and features.find("smm") is None:
+                    ET.SubElement(features, "smm", state="on")
+            kept = self.set_aside_nvram(saved["nvram"])
+            if kept:
+                notes.append(f"Its old firmware variables are kept at {kept}; the new firmware starts with fresh ones.")
+            if before[0] != firmware:
+                notes.append(f"A system installed with {before[0].upper()} won't start with {firmware.upper()}: it boots "
+                             "the way it was installed. Switch back to start it again.")
+            if saved["tpm"]:
+                notes.append("BitLocker and other disk encryption tied to the TPM may ask for its recovery key at the "
+                             "next start, as the firmware changed.")
+        if machine == "latest":
+            kind.set("machine", family)  # libvirt picks the newest version of the family.
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        if machine == "latest":
+            now = (parse_domain(self.must("Couldn't read the VM", "dumpxml", "--inactive", uuid)) or {}).get("machine")
+            if now and now != saved["machine"]:
+                notes.append(f"Its machine type is now {now} (was {saved['machine']}). Windows may ask to be activated "
+                             "again, as it sees new hardware.")
+        self.log(f"VM {vm['name']} ({uuid}): firmware={firmware} secureBoot={secureBoot} machine={machine}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def set_aside_nvram(self, path):
+        """Rename a VM's firmware variables file, so libvirt makes fresh ones from the new firmware's template.
+        Only a plain file in libvirt's own directory; returns the new path, or None."""
+        if not path or os.path.dirname(os.path.normpath(path)) != self.nvram_dir or os.path.normpath(path) != path:
+            return None
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        kept = f"{path}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.old"
+        os.rename(path, kept)
+        return kept
 
     def network(self, name):
         if not isinstance(name, str) or not NETWORK.fullmatch(name):

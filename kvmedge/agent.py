@@ -80,6 +80,8 @@ COMMANDS = {
     "vm-disk-resize": ("uuid", "target", "sizeGiB"),
     "vm-disk-detach": ("uuid", "target"),
     "vm-clipboard": ("uuid", "enabled"),
+    "vm-boot-once": ("uuid", "key"),
+    "vm-firmware": ("uuid", "firmware", "secureBoot", "machine"),
     "vm-nic-settings": ("uuid", "mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"),
     "vm-disk-settings": ("uuid", "target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
     "vm-cdrom": ("uuid", "target", "pool", "name"),
@@ -504,6 +506,14 @@ class Agent:
     def vm_nic_settings(self, uuid, mac, model, link, newMac, inboundMbps, outboundMbps, mtu):
         self.need_vm(uuid, "change an interface's settings")
         return self.machines.nic_settings(uuid, mac, model, link, newMac, inboundMbps, outboundMbps, mtu)
+
+    def vm_boot_once(self, uuid, key):
+        self.need_vm(uuid, "start the VM", SHARED)
+        return self.machines.boot_once(uuid, key)
+
+    def vm_firmware(self, uuid, firmware, secureBoot, machine):
+        self.need_vm(uuid, "change the VM's firmware")
+        return self.machines.firmware(uuid, firmware, secureBoot, machine)
 
     def vm_clipboard(self, uuid, enabled):
         self.need_vm(uuid, "change the VM's clipboard sharing", SHARED)

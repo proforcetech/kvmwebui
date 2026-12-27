@@ -317,7 +317,10 @@ class HardwareTests(unittest.TestCase):
         self.libvirt.add_volume("/isos/debian.iso", pool="isos", format="iso")
         self.libvirt.add("web", WEB, disks=[("vda", "/images/web.qcow2", "disk", "qcow2")],
                          interfaces=[("52:54:00:00:00:01", "default")])
-        self.machines = Machines(self.libvirt.run, capacity=lambda: {"cpus": 8, "memoryMiB": 16384}, log=lambda _: None)
+        self.nvram = tempfile.TemporaryDirectory()
+        self.addCleanup(self.nvram.cleanup)
+        self.machines = Machines(self.libvirt.run, capacity=lambda: {"cpus": 8, "memoryMiB": 16384}, log=lambda _: None,
+                                 nvram_dir=self.nvram.name)
 
     def saved(self):
         return vms.parse_domain(self.libvirt.domains[WEB]["xml"])
@@ -540,6 +543,64 @@ class HardwareTests(unittest.TestCase):
         self.assertIsNone(ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("devices/channel"))
         with self.assertRaisesRegex(VmError, "share the clipboard"):
             self.machines.clipboard(WEB, "yes")
+
+    def test_a_vm_starts_once_from_another_device_and_keeps_its_boot_order(self):
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        self.machines.boot(WEB, ["disk:vda", "disk:sda"])
+        result = self.machines.boot_once(WEB, "disk:sda")
+        self.assertIn("usual boot order again, from vda", result["notes"][0])
+        self.assertEqual(self.libvirt.domains[WEB]["state"], "running")
+        root = lambda key: ET.fromstring(self.libvirt.domains[WEB][key])  # noqa: E731
+        self.assertEqual(vms.boot_order(root("live")), ["disk:sda", "disk:vda"])  # Started from the installer...
+        self.assertEqual(vms.boot_order(root("xml")), ["disk:vda", "disk:sda"])  # ...and saved as before.
+        with self.assertRaisesRegex(VmError, "is running"):
+            self.machines.boot_once(WEB, "disk:sda")
+
+    def test_a_failed_start_still_puts_the_boot_order_back(self):
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        before = self.libvirt.domains[WEB]["xml"]
+        self.libvirt.refuse["start"] = "not enough memory"
+        with self.assertRaisesRegex(VmError, "not enough memory"):
+            self.machines.boot_once(WEB, "disk:sda")
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])),
+                         vms.boot_order(ET.fromstring(before)))
+        with self.assertRaisesRegex(VmError, "no disk, drive or interface disk:vdz"):
+            self.machines.boot_once(WEB, "disk:vdz")
+
+    def test_firmware_secure_boot_and_machine_type(self):
+        nvram = Path(self.nvram.name) / "web_VARS.fd"
+        nvram.write_bytes(b"vars")
+        self.libvirt.domains[WEB]["xml"] = self.libvirt.domains[WEB]["xml"].replace(
+            "</os>", f"<loader readonly='yes' type='pflash'>/usr/share/OVMF/OVMF_CODE_4M.fd</loader><nvram>{nvram}</nvram></os>")
+        self.assertEqual((self.saved()["firmware"], self.saved()["secureBoot"], self.saved()["nvram"]), ("UEFI", False, str(nvram)))
+        result = self.machines.firmware(WEB, "uefi", True, "keep")
+        saved = self.saved()
+        self.assertEqual((saved["firmware"], saved["secureBoot"], saved["nvram"]), ("UEFI", True, None))
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        self.assertIsNone(root.find("os/loader"))
+        self.assertIsNotNone(root.find("features/smm"))
+        self.assertFalse(nvram.exists())
+        self.assertTrue(any(path.name.startswith("web_VARS.fd.") for path in nvram.parent.iterdir()))
+        self.assertIn("old firmware variables are kept", result["notes"][0])
+        # To BIOS: a warning that an installed system won't start.
+        notes = self.machines.firmware(WEB, "bios", False, "latest")["notes"]
+        self.assertIn("won't start with BIOS", " ".join(notes))
+        self.assertIn("machine type is now q35 (was pc-q35-9.2)", " ".join(notes))
+        self.assertEqual((self.saved()["firmware"], self.saved()["secureBoot"]), ("BIOS", False))
+        for arguments, message in [(("uefi", "yes", "keep"), "Secure Boot is a choice"), (("bios", True, "keep"), "UEFI firmware only"),
+                                   (("efi", False, "keep"), "BIOS or UEFI"), (("bios", False, "newest"), "newest version")]:
+            with self.subTest(arguments), self.assertRaisesRegex(VmError, message):
+                self.machines.firmware(WEB, *arguments)
+        self.libvirt.domains[WEB]["state"] = "running"
+        with self.assertRaisesRegex(VmError, "Shut down web"):
+            self.machines.firmware(WEB, "uefi", False, "keep")
+
+    def test_secure_boot_needs_q35_and_nvram_outside_libvirts_directory_stays(self):
+        self.libvirt.domains[WEB]["xml"] = self.libvirt.domains[WEB]["xml"].replace("pc-q35-9.2", "pc-i440fx-9.2")
+        with self.assertRaisesRegex(VmError, "needs a q35 machine"):
+            self.machines.firmware(WEB, "uefi", True, "keep")
+        self.assertIsNone(self.machines.set_aside_nvram("/etc/shadow"))
+        self.assertIsNone(self.machines.set_aside_nvram(f"{self.nvram.name}/../escape"))
 
     def test_interfaces_are_added_moved_and_removed(self):
         mac = self.machines.nic_add(WEB, "kvm-edge")["mac"]

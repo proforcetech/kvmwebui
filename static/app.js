@@ -12,7 +12,7 @@ import {
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import {
-  VM_TABS, bootKeys, deleteBody, diskSettingsBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, firmwareBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
 } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
@@ -1579,6 +1579,67 @@ function nicDialog(uuid, mac = null) {
       return mac ? `Moved ${mac} to ${answer.network}.` : `Added interface ${answer.mac} on ${answer.network}.`;
     },
   });
+}
+
+function bootOrderDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  hardwareDialog({
+    uuid, title: `${vm.name}'s boot order`, submitLabel: "Save",
+    body: bootOrderBody(vm),
+    request: () => {
+      const order = [...dialogFields.querySelectorAll("[data-boot-key]:checked")].map(input => input.dataset.bootKey);
+      if (!order.length || order.length > 8) {
+        failure(dialogError, { message: "Tick between one and eight devices to boot from." });
+        return [null];
+      }
+      return ["boot", { order }];
+    },
+    done: () => "Saved the boot order.",
+  });
+}
+
+function bootOnceDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  const devices = bootDevices(vm).filter(item => !item.key.startsWith("disk:") || item.detail !== "empty");
+  const installer = devices.find(item => item.label.startsWith("CD-ROM"));
+  hardwareDialog({
+    uuid, title: `Start ${vm.name} once from…`, submitLabel: "Start",
+    body: `${selectField({ scope: "bo", name: "key", label: "Device", wide: true, value: (installer || devices[0])?.key,
+        options: devices.map(item => [item.key, `${item.label}${item.detail ? ` · ${item.detail}` : ""}`]) })}
+      <p class="wide dialog-note">${esc(vm.name)} starts from it this time only, as with a boot menu; its boot order stays as it is.
+        Use it to start an installer or a rescue disc.</p>`,
+    request: () => ["boot-once", { key: value(dialogFields, "key") }],
+    done: () => `Started ${vm.name}.`,
+  });
+}
+
+function firmwareDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  hardwareDialog({
+    uuid, title: `${vm.name}'s firmware`, submitLabel: "Save",
+    body: firmwareBody(vm),
+    request: () => {
+      const firmware = value(dialogFields, "firmware");
+      return ["firmware", { firmware, secureBoot: firmware === "uefi" && checked(dialogFields, "secureBoot"),
+        machine: checked(dialogFields, "machine") ? "latest" : "keep" }];
+    },
+    done: () => `Saved ${vm.name}'s firmware.`,
+  });
+  syncFirmware(vm);
+}
+
+// The firmware dialog's warning shows once the firmware differs from what the system was installed with.
+function syncFirmware(vm) {
+  const firmware = dialogFields.querySelector('[name="firmware"]');
+  if (!firmware) return;
+  const uefi = firmware.value === "uefi";
+  dialogFields.querySelector("[data-firmware-warning]").hidden = firmware.value === vm.firmware.toLowerCase();
+  const secure = dialogFields.querySelector('[name="secureBoot"]');
+  if (!uefi) secure.checked = false;
+  secure.closest(".field").hidden = !uefi;
 }
 
 function nicSettingsDialog(uuid, mac) {
@@ -3648,6 +3709,17 @@ const actions = {
   "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
   "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
   "vm-nic-settings": ({ uuid, mac }) => nicSettingsDialog(uuid, mac),
+  "vm-boot-order": ({ uuid }) => bootOrderDialog(uuid),
+  "vm-boot-once": ({ uuid }) => bootOnceDialog(uuid),
+  "vm-firmware": ({ uuid }) => firmwareDialog(uuid),
+  "boot-move": ({ key, by }) => {
+    const item = dialogFields.querySelector(`[data-boot-item="${CSS.escape(key)}"]`);
+    const other = Number(by) < 0 ? item?.previousElementSibling : item?.nextElementSibling;
+    if (!item || !other) return;
+    if (Number(by) < 0) other.before(item);
+    else other.after(item);
+    item.querySelector(`[data-by="${by}"]`).focus();
+  },
   "vm-clipboard": ({ uuid, enabled }) => sendVm(uuid, "clipboard", { enabled: enabled !== "false" })
     .then(answer => {
       setNotice([enabled === "false" ? "Removed the clipboard agent." : "Added the clipboard agent.", ...answer.notes].join(" "));
@@ -3927,6 +3999,14 @@ const actions = {
 document.addEventListener("click", event => {
   const target = event.target.closest("[data-action]");
   if (target && Object.hasOwn(actions, target.dataset.action)) actions[target.dataset.action](target.dataset);
+});
+
+dialogFields.addEventListener("change", event => {
+  if (event.target.name === "firmware") {
+    const uuid = currentPage() === "guests" ? pageArgument().split("/")[0] : null;
+    const vm = uuid && vmByUuid(uuid);
+    if (vm) syncFirmware(vm);
+  }
 });
 
 dialogFields.addEventListener("input", event => {

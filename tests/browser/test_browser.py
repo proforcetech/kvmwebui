@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from xml.etree import ElementTree as ET
 from unittest import mock
 
 import app
@@ -507,6 +508,41 @@ class BrowserTests(unittest.TestCase):
         self.assertFalse(popup.locator(".sidebar").is_visible())
         self.page.wait_for_function(f"() => location.hash === '#guests/{WEB}'")
         popup.close()
+        self.assertEqual(self.errors, [])
+
+    def test_boot_order_start_once_and_firmware(self):
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        # The boot order: data first, then the system disk.
+        self.page.click('[data-action="vm-boot-order"]')
+        self.page.check('[data-boot-key="disk:vda"]')
+        self.page.check('[data-boot-key="disk:vdb"]')
+        self.page.click('[data-action="boot-move"][data-key="disk:vdb"][data-by="-1"]')
+        self.assertEqual(self.page.eval_on_selector_all("[data-boot-item]", "items => items.map(i => i.dataset.bootItem)"),
+                         ["disk:vdb", "disk:vda"])
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Saved the boot order.")
+        self.page.wait_for_function("() => document.querySelector('#view').innerText.includes('Boots 1st')")
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])), ["disk:vdb", "disk:vda"])
+        # Started once from the system disk: it runs from it, and the saved order stays.
+        self.page.click('[data-action="vm-boot-once"]')
+        self.page.select_option("#f-bo-key", "disk:vda")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Started web. Its next start uses its usual boot order again, from vdb.")
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["live"])), ["disk:vda", "disk:vdb"])
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])), ["disk:vdb", "disk:vda"])
+        # Firmware: shut off, the dialog warns before a BIOS system is moved to UEFI.
+        self.libvirt.domains[WEB]["state"] = "shut off"
+        self.libvirt.domains[WEB]["live"] = self.libvirt.domains[WEB]["xml"]
+        self.page.reload()
+        self.page.click('[data-action="vm-firmware"]')
+        self.assertTrue(self.page.locator("[data-firmware-warning]").is_hidden())
+        self.assertTrue(self.page.locator('[name="secureBoot"]').is_hidden())
+        self.page.select_option("#f-fw-firmware", "uefi")
+        self.assertTrue(self.page.locator("[data-firmware-warning]").is_visible())
+        self.page.check("#f-fw-secure")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "won't start with UEFI")
+        self.wait_for_text("#view", "UEFI, Secure Boot on")
         self.assertEqual(self.errors, [])
 
 

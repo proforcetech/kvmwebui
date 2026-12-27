@@ -315,6 +315,14 @@ The page has:
   - **Limits:** total IOPS and throughput.
 
   A running VM gets new limits at once, and the rest at its next start. KVM Edge edits total limits only; a disk with read, write or burst limits set elsewhere keeps them, and its limits are changed with `virsh`.
+- **Boot order:** **Boot order** on the Hardware tab lists every disk, drive and network interface. Tick the ones to boot from and move them up or down; an interface boots over PXE when its network offers it. A running VM gets the new order at its next start.
+- **Start once from…** starts a shut-off VM from one device this time only, as a boot menu would, to run an installer or a rescue disc. Its boot order stays as it was.
+- **Firmware and machine**, on the Hardware tab, shows the firmware (BIOS or UEFI, and Secure Boot), the machine type, the firmware variables file, and whether the VM has a TPM. **Change**, on a shut-off VM, changes:
+  - **The firmware:** a system installed with BIOS won't start with UEFI, or the reverse, and the dialog warns before you switch.
+  - **Secure Boot:** this needs UEFI and a q35 machine type.
+  - **The machine type:** it can be updated to the newest version of its kind (q35 or the older i440fx). Windows may ask to be activated again.
+
+  New firmware, or Secure Boot turned on or off, starts with fresh firmware variables. The old file is kept beside it, renamed. With a TPM, disk encryption tied to it, such as BitLocker, may ask for its recovery key afterwards. Deleting a VM deletes its TPM and the keys in it, and the delete dialog says so.
 - **Booting from an installer.** **Boot from it** on a drive with a disc puts it first in the boot order, with the VM's other disks after it.
   - **While the installer is first:** the page says the VM starts from the installer, and offers **Boot from the disk first** for when the system is installed.
   - **For a VM that only falls back to its disc** (the way new VMs are made): the Hardware tab says so.
