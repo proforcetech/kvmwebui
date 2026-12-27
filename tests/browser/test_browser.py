@@ -455,6 +455,31 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("[data-console-status]", "Connected")
         self.assertEqual(self.errors, [])
 
+    def test_images_in_detail_tagged_checked_and_cleaned_up(self):
+        from tests.test_docker_engine import Engine
+        self.with_docker()
+        Engine.state["images"][0]["RepoDigests"] = ["nginx@sha256:" + "9" * 64]
+        Engine.state["remote"] = {"nginx:1.27": "sha256:" + "8" * 64}
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-image-detail"][data-image="nginx:1.27"]')
+        self.wait_for_text("#editor", "apt-get install nginx")
+        self.assertIn("linux/amd64", self.page.inner_text("#editor"))
+        self.page.click("#editor button[type=submit]")
+        self.page.click('[data-action="docker-image-tag"][data-image="nginx:1.27"]')
+        self.page.fill("#f-it-reference", "registry.example.com/web:stable")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Tagged it registry.example.com/web:stable.")
+        self.assertIn("registry.example.com/web:stable", Engine.state["images"][0]["RepoTags"])
+        self.page.click('[data-action="docker-image-updates"]')
+        self.wait_for_text("#notice", "1 tag has a newer image")
+        self.page.click('[data-action="docker-pull-update"][data-reference="nginx:1.27"]')
+        self.wait_for_text("#notice", "Pulling nginx:1.27.")
+        self.page.click('[data-action="docker-prune"][data-what="build-cache"]')
+        self.wait_for_text("[data-impact]", "1 build cache entry, about 300 MiB")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Removed 2 build cache entries, freeing 300 MiB.")
+        self.assertEqual(self.errors, [])
+
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()
         self.page.goto(f"{self.base}/#containers")

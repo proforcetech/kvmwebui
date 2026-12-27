@@ -14,9 +14,10 @@ import threading
 import time
 import unittest
 import unittest.mock
+import urllib.parse
 from urllib.parse import parse_qs, urlsplit
 
-from kvmedge import containers, docker, dockerobjects
+from kvmedge import containers, docker, dockerobjects, images
 from kvmedge.docker import Docker, DockerError, cpu_percent, demultiplex, memory_used, split_reference
 
 
@@ -139,7 +140,17 @@ class Engine(BaseHTTPRequestHandler):
             return self.reply(200, [{"Id": f"net-{item['Name']}", **item} for item in self.networks()])
         if path == "/system/df":
             return self.reply(200, {"Volumes": [{"Name": item["Name"], "UsageData": {"Size": 2 ** 20, "RefCount": 0}}
-                                                for item in self.state.get("volumes", [])]})
+                                                for item in self.state.get("volumes", [])],
+                                    "BuildCache": [{"Size": 300 * 2 ** 20, "InUse": False}, {"Size": 2 ** 20, "InUse": True}]})
+        if path.startswith("/images/") and path.endswith("/history"):
+            return self.reply(200, [{"Created": 2, "CreatedBy": "/bin/sh -c #(nop)  CMD [\"nginx\"]", "Size": 0},
+                                    {"Created": 1, "CreatedBy": "/bin/sh -c apt-get install nginx", "Size": 50 * 2 ** 20}])
+        if path.startswith("/distribution/"):
+            reference = urllib.parse.unquote(path[len("/distribution/"):-len("/json")])
+            self.state.setdefault("auths", []).append(self.headers.get("X-Registry-Auth"))
+            if reference in self.state.get("remote", {}):
+                return self.reply(200, {"Descriptor": {"digest": self.state["remote"][reference]}})
+            return self.reply(401, {"message": "unauthorized: authentication required"})
         if path.startswith("/images/") and path.endswith("/json"):
             wanted = path[len("/images/"):-len("/json")]
             image = next((item for item in self.state["images"] if wanted == item["Id"] or wanted in item["RepoTags"]), None)
@@ -198,7 +209,16 @@ class Engine(BaseHTTPRequestHandler):
                 self.state.pop("after_pull")()
             return self.reply(200, chunks=[json.dumps(event).encode() + b"\r\n" for event in events])
         if path == "/images/prune":
+            self.state["actions"].append(("images", f"prune {query['filters'][0]}"))
             return self.reply(200, {"ImagesDeleted": [{"Deleted": OLD}], "SpaceReclaimed": 50 * 2 ** 20})
+        if path == "/build/prune":
+            self.state["actions"].append(("build", "prune"))
+            return self.reply(200, {"CachesDeleted": ["c1", "c2"], "SpaceReclaimed": 300 * 2 ** 20})
+        if path.startswith("/images/") and path.endswith("/tag"):
+            image = urllib.parse.unquote(path[len("/images/"):-len("/tag")])
+            found = next(item for item in self.state["images"] if image in [item["Id"], *item["RepoTags"]])
+            found["RepoTags"] = [tag for tag in found["RepoTags"] if tag != "<none>:<none>"] + [f"{query['repo'][0]}:{query['tag'][0]}"]
+            return self.reply(201)
         if path == "/containers/create":
             return self.create(query["name"][0], json.loads(body))
         if path == "/containers/prune":
@@ -469,7 +489,7 @@ class DockerTests(EngineCase):
         self.assertEqual(self.docker.remove_image(OLD)["message"], "Removed 222222222222.")
         self.assertEqual(self.docker.prune("images")["message"], "Removed 1 unnamed image layer, freeing 50 MiB.")
         self.assertIn("1 stopped container", self.docker.prune("containers")["message"])
-        with self.assertRaisesRegex(DockerError, "Choose images or containers"):
+        with self.assertRaisesRegex(DockerError, "Choose what to clean up"):
             self.docker.prune("volumes")
 
 
@@ -853,6 +873,61 @@ class ObjectTests(ContainerCase):
         self.assertEqual(dockerobjects.remove_volume(self.docker, "old")["message"], "Deleted the volume old and its data.")
         with self.assertRaisesRegex(DockerError, "no volume old"):
             dockerobjects.remove_volume(self.docker, "old")
+
+
+class ImageTests(EngineCase):
+    """Images in detail, new names, updates and cleaning up."""
+
+    def test_an_image_in_detail(self):
+        Engine.state["images"][0]["RepoDigests"] = ["nginx@sha256:" + "9" * 64]
+        found = images.detail(self.docker, "nginx:1.27")["image"]
+        self.assertEqual((found["tags"], found["platform"], found["usedBy"]), (["nginx:1.27"], "linux/amd64", ["web"]))
+        self.assertEqual([layer["step"] for layer in found["layers"]], ['CMD ["nginx"]', "/bin/sh -c apt-get install nginx"])
+        with self.assertRaisesRegex(DockerError, "No such image"):
+            images.detail(self.docker, "redis:7")
+
+    def test_an_image_gets_another_name(self):
+        self.assertEqual(images.tag(self.docker, OLD, "registry.example.com/team/db:17")["message"],
+                         "Tagged it registry.example.com/team/db:17.")
+        self.assertIn("registry.example.com/team/db:17", Engine.state["images"][1]["RepoTags"])
+        images.tag(self.docker, "nginx:1.27", "localhost:5000/nginx")
+        self.assertIn("localhost:5000/nginx:latest", Engine.state["images"][0]["RepoTags"])
+        for reference in ("Bad Name", "sha256:" + "1" * 64, ""):
+            with self.subTest(reference), self.assertRaisesRegex(DockerError, "repository:tag"):
+                images.tag(self.docker, "nginx:1.27", reference)
+
+    def test_tags_are_checked_against_their_registry(self):
+        Engine.state["images"][0]["RepoDigests"] = ["nginx@sha256:" + "9" * 64]
+        Engine.state["images"].append({"Id": "sha256:" + "4" * 64, "RepoTags": ["redis:7", "local/app:1"],
+                                       "RepoDigests": ["redis@sha256:" + "5" * 64], "Size": 1, "Created": 1})
+        Engine.state["remote"] = {"nginx:1.27": "sha256:" + "9" * 64, "redis:7": "sha256:" + "6" * 64}
+        updates = images.check_updates(self.docker)["updates"]
+        self.assertEqual(updates["nginx:1.27"]["status"], "current")
+        self.assertEqual(updates["redis:7"], {"status": "newer", "digest": "sha256:" + "6" * 64})
+        self.assertEqual(updates["local/app:1"]["status"], "unknown")
+        self.assertIn("authentication required", updates["local/app:1"]["error"])
+        self.assertEqual(images.registry_of("nginx:1.27"), "docker.io")
+        self.assertEqual(images.registry_of("ghcr.io/owner/app:2"), "ghcr.io")
+        self.assertEqual(images.registry_of("localhost:5000/app"), "localhost:5000")
+        self.assertEqual(images.registry_of("library/nginx"), "docker.io")
+
+    def test_unused_images_and_the_build_cache_are_cleaned_up(self):
+        self.assertEqual(images.build_cache(self.docker)["buildCache"], {"size": 301 * 2 ** 20, "inUse": 2 ** 20, "items": 2})
+        self.assertEqual(self.docker.prune("unused-images")["message"], "Removed 1 image layer, freeing 50 MiB.")
+        self.assertIn(("images", 'prune {"dangling": ["false"]}'), Engine.state["actions"])
+        self.assertEqual(self.docker.prune("build-cache")["message"], "Removed 2 build cache entries, freeing 300 MiB.")
+
+    def test_what_cleaning_up_would_remove_is_previewed(self):
+        from types import SimpleNamespace
+        from kvmedge.previews import Previews
+        previews = Previews(SimpleNamespace(docker=self.docker))
+        Engine.state["images"].append({"Id": "sha256:" + "4" * 64, "RepoTags": ["redis:7"], "Size": 2 ** 20, "Created": 1})
+        unused = previews.docker_prune("unused-images")
+        # Only redis goes: web uses nginx, and the stopped db the old image.
+        self.assertEqual([change["text"] for change in unused["changes"]],
+                         ["Image redis:7", "Every image a container uses, even a stopped one"])
+        cache = previews.docker_prune("build-cache")
+        self.assertEqual(cache["changes"][0]["text"], "1 build cache entry, about 300 MiB")
 
 
 class ShellTests(EngineCase):

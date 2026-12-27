@@ -485,6 +485,17 @@ Containers of a Compose project are changed in their stack instead; they can be 
 
 KVM Edge doesn't browse a volume's files: reach them through a container that mounts it, with its **Shell**.
 
+**Images.** Beside each image:
+- **Details** shows its tags and digests, platform, size, command, ports and volumes, the environment it sets, the containers using it, and its layers with the step that made each.
+- **Tag** gives it another name: to push it to a registry, or keep this version under a name of its own.
+
+**Check for updates** asks each tag's registry which image the tag names now. A tag with a newer image gets **Pull it**. Containers using the image change once they're recreated (**Update image** on a container's page does both). Below the list:
+- **Remove unnamed** removes old versions left behind by pulls and builds.
+- **Remove unused** removes every image no container uses, even a stopped one, named or not.
+- **Clear build cache** deletes Docker's cache of build steps.
+
+Each shows what goes before anything does.
+
 **Logs, processes and shells.**
 - **Logs** shows a container's last 100 to 2000 lines:
   - errors (stderr) are marked in red, and can be shown alone, or only the output (stdout);
