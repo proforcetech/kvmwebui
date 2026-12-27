@@ -164,7 +164,9 @@ COMMANDS = {
     "docker-shell": ("id", "cols", "rows", "shell", "user", "workDir"),
     "docker-shell-resize": ("exec", "cols", "rows"),
     "docker-stack-get": ("name",),
-    "docker-stack-save": ("name", "compose", "env", "create", "public"),
+    "docker-stack-save": ("name", "compose", "env", "create", "public", "override", "profiles"),
+    "docker-stack-inspect": ("name",),
+    "docker-stack-check": ("name", "compose", "env", "override", "profiles", "create"),
     "docker-stack-action": ("name", "action"),
     "docker-stack-remove": ("name", "volumes", "files"),
     "docker-stack-restore": ("id",),
@@ -728,10 +730,18 @@ class Agent:
         """Compose projects with containers on this host, KVM Edge's or not."""
         return {item["project"] for item in self.docker.state()["containers"] if item.get("project")}
 
-    def docker_stack_save(self, name, compose, env, create, public):
+    def docker_stack_save(self, name, compose, env, create, public, override, profiles):
         if not isinstance(public, list):
             raise DockerError("Say which public ports to accept, as a list of their keys.")
-        return self.stacks.save(name, compose, env, create, self.projects() if create else (), public)
+        return self.stacks.save(name, compose, env, create, self.projects() if create else (), public, override, profiles)
+
+    def docker_stack_inspect(self, name):
+        return self.stacks.inspect(name)
+
+    def docker_stack_check(self, name, compose, env, override, profiles, create):
+        if type(create) is not bool:
+            raise DockerError("Say whether this is a new stack.")
+        return self.stacks.check(name, compose, env, override, profiles, create, self.projects() if create else ())
 
     def docker_stack_action(self, name, action):
         return self.stacks.act(name, action)

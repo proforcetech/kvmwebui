@@ -520,6 +520,42 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#notice", "Signed out of registry.example.com")
         self.assertEqual([error for error in self.errors if "409" not in error], [])
 
+    def test_a_stack_page_with_its_services_start_order_and_files(self):
+        import json
+        from tests.test_stacks import THREE
+        engine = self.with_docker()
+        compose = f"services:\n  web:\n    image: nginx\n# config: {json.dumps(THREE)}\n# profiles: debug\n"
+        self.agent.stacks.save("shop", compose, "TOKEN=abc", True)
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('a.row-link[href="#containers/stack/shop"]')
+        self.wait_for_text("#view", "Start order")
+        view = self.page.inner_text("#view").lower()  # Headings are shown in capitals.
+        for text in ("db runs privileged", "built from ./app", "after app is healthy", "starts first"):
+            self.assertIn(text, view)
+        self.assertEqual(self.page.inner_text("#breadcrumb"), "Containers / Stacks / shop")
+        self.page.click(".compose-reading summary")
+        self.assertNotIn("hunter2", self.page.inner_text(".compose-reading"))
+        self.page.click('[data-action="docker-stack-edit"]')
+        self.page.fill('[data-stack-editor] textarea[name="compose"]', compose + "# edited\n")
+        self.page.click('[data-action="stack-tab"][data-tab="env"]')
+        self.page.fill('[data-stack-editor] textarea[name="env"]', "TOKEN=xyz")
+        self.page.click('[data-action="stack-tab"][data-tab="override"]')
+        self.page.fill('[data-stack-editor] textarea[name="override"]', "services:\n  web:\n    restart: always\n")
+        self.page.check('[data-stack-editor] [name="profile"][value="debug"]')
+        self.page.click('[data-action="docker-stack-check"]')
+        self.wait_for_text("[data-stack-result]", "Compose can use it. 4 services, starting in 3 steps.")
+        # The draft survived the redraw.
+        self.assertIn("# edited", self.page.input_value('[data-stack-editor] textarea[name="compose"]'))
+        self.page.click('[data-action="docker-stack-page-save"][data-then="update"]')
+        self.wait_for_text("#notice", "Saved stack shop. Updating it")
+        directory = engine.path.parent / "stacks" / "shop"
+        self.assertEqual(((directory / ".env").read_text(), json.loads((directory / ".kvm-edge.json").read_text())["profiles"]),
+                         ("TOKEN=xyz\n", ["debug"]))
+        self.assertTrue((directory / "compose.override.yaml").is_file())
+        self.page.wait_for_selector("[data-stack-editor]", state="detached")
+        self.page.wait_for_selector('[data-action="docker-stack-edit"]')
+        self.assertEqual(self.errors, [])
+
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()
         self.page.goto(f"{self.base}/#containers")

@@ -54,9 +54,10 @@ function stackRow(stack, busy) {
       <td><span class="badge ${tone}">${esc(counts)}</span></td>
       <td class="row-actions"><small class="muted">Manage it where it was started</small></td></tr>`;
   }
-  return `<tr><td><strong>${esc(stack.name)}</strong><br><small class="muted"><code>${esc(stack.directory)}</code></small></td>
+  return `<tr><td><a class="row-link" href="#containers/stack/${esc(stack.name)}"><strong>${esc(stack.name)}</strong></a>
+      <br><small class="muted"><code>${esc(stack.directory)}</code></small></td>
     <td><span class="badge ${tone}">${esc(counts)}</span>${busy ? ' <span class="badge neutral">Working…</span>' : ""}</td>
-    <td class="row-actions">${button("Edit", "docker-stack-edit", { name: stack.name }, "small")}
+    <td class="row-actions"><a class="button small" href="#containers/stack/${esc(stack.name)}">Open</a>
       ${stack.running ? `${act("Update", "update")}${act("Restart", "restart")}${act("Stop", "stop")}` : act("Start", "up")}
       <button class="text-button remove" type="button" data-action="docker-stack-remove" data-name="${esc(stack.name)}"${busy ? " disabled" : ""}>Remove</button></td></tr>`;
 }
@@ -446,6 +447,7 @@ export function containersPage(argument = "") {
   const docker = store.docker;
   if (!docker) return `${heading("Containers", intro)}<p>Loading…</p>`;
   const [id, sub] = argument.split("/");
+  if (id === "stack" && sub && docker.available) return stackPage(sub);
   if (id && sub === "shell" && docker.available) return shellPage(id);
   if (id && !sub && docker.available) return detailPage(id);
   if (!docker.available) {
@@ -931,4 +933,118 @@ export function registryTagList(found) {
   return `<p class="muted">${found.tags.length} tag${found.tags.length === 1 ? "" : "s"} of <code>${esc(found.reference)}</code>, by name, highest first.</p>
     <ul class="registry-tags">${found.tags.map(tag => `<li><code>${esc(tag)}</code>
       <button class="text-button" type="button" data-registry-pull="${esc(`${found.reference}:${tag}`)}">Pull</button></li>`).join("")}</ul>`;
+}
+
+// ---------- a stack's page: its services as Compose reads them, how they depend on each other, and its files
+
+const CONDITIONS = { service_started: "started", service_healthy: "healthy", service_completed_successfully: "finished" };
+const STACK_TABS = { compose: "compose.yaml", override: "compose.override.yaml", env: ".env" };
+
+function serviceState(members) {
+  if (!members.length) return '<span class="badge neutral">Not created</span>';
+  const running = members.filter(item => item.state === "running").length;
+  const tone = running === members.length ? "good" : running ? "warning" : "neutral";
+  const health = members.map(item => item.health).filter(Boolean);
+  return `<span class="badge ${tone}">${members.length === 1 ? esc(STATES[members[0].state]?.[1] || members[0].state)
+    : `${running} of ${members.length} running`}</span>${health.length ? ` <small class="muted">${esc([...new Set(health)].join(", "))}</small>` : ""}`;
+}
+
+function servicePorts(service) {
+  if (service.networkMode === "host") return '<span class="badge warning">Host network</span>';
+  return service.ports.map(port => `<code>${esc(port.published ? `${port.address ? `${port.address}:` : ""}${port.published}` : "random")}</code>
+    → ${esc(String(port.target))}/${esc(port.protocol)}`).join("<br>") || '<span class="muted">None</span>';
+}
+
+function servicesTable(detail, members) {
+  const rows = detail.services.map(service => {
+    const mine = members.filter(item => item.service === service.name);
+    return `<tr><td><strong>${esc(service.name)}</strong>${service.profiles.length
+        ? ` ${service.profiles.map(profile => `<span class="badge neutral">${esc(profile)}</span>`).join(" ")}` : ""}
+        <br><small class="muted">${service.image ? `<code>${esc(service.image)}</code>` : ""}${service.build ? `${service.image ? " · " : ""}built from <code>${esc(service.build)}</code>` : ""}</small></td>
+      <td>${serviceState(mine)}${mine.map(item => `<br><a class="muted" href="#containers/${esc(item.id)}"><small>${esc(item.name)}</small></a>`).join("")}</td>
+      <td>${servicePorts(service)}</td>
+      <td>${service.dependsOn.map(item => `${esc(item.service)} <small class="muted">${esc(CONDITIONS[item.condition] || item.condition)}</small>`).join("<br>")
+        || '<span class="muted">Nothing</span>'}</td>
+      <td>${service.mounts.map(mount => `<small><code>${esc(mount.source || "anonymous")}</code> → <code>${esc(mount.target)}</code>${mount.readOnly ? " (read-only)" : ""}</small>`).join("<br>")
+        || '<span class="muted">None</span>'}</td></tr>`;
+  }).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Services</h2>
+      <p>As Compose reads the files${detail.stack.profiles.length ? `, with profile${detail.stack.profiles.length === 1 ? "" : "s"} ${detail.stack.profiles.map(esc).join(", ")}` : ""}.
+        A service in a profile that isn't chosen isn't listed.</p></div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">State</th><th scope="col">Ports</th>
+      <th scope="col">Waits for</th><th scope="col">Mounts</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="5">No services.</td></tr>'}</tbody></table></div></section>`;
+}
+
+// Services in columns by how far down the chain of dependencies they are, each naming what it waits for.
+export function dependencyMap(detail) {
+  if (!detail.services.some(service => service.dependsOn.length)) return "";
+  const byName = Object.fromEntries(detail.services.map(service => [service.name, service]));
+  const columns = detail.levels.map((names, step) => `<div class="map-column"><h3>${step ? `Then, step ${step + 1}` : "Starts first"}</h3>
+      ${names.map(name => `<div class="map-node"><strong>${esc(name)}</strong>${byName[name].dependsOn.length
+        ? `<small>after ${byName[name].dependsOn.map(item => `${esc(item.service)}${item.condition === "service_started" ? "" : ` is ${esc(CONDITIONS[item.condition] || item.condition)}`}`).join(", ")}</small>` : ""}</div>`).join("")}</div>`).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Start order</h2>
+      <p>What each service waits for, from <code>depends_on</code>. Compose starts each column once the one before is ready.</p></div></div>
+    <div class="dependency-map">${columns}</div></section>`;
+}
+
+function checkResult(result) {
+  if (!result) return "";
+  if (result.error) return `<div class="callout bad">${esc(result.error)}</div>`;
+  return `${result.message ? `<div class="callout">${esc(result.message)}${result.services ? ` ${result.services.length} service${result.services.length === 1 ? "" : "s"}${result.levels?.length > 1 ? `, starting in ${result.levels.length} steps` : ""}.` : ""}</div>` : ""}
+    ${(result.warnings || []).length ? `<div class="callout warn"><p><strong>Worth a second look:</strong></p><ul>${result.warnings.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
+    ${(result.notes || []).map(note => `<p class="muted">${esc(note)}</p>`).join("")}
+    ${(result.unaccepted || []).length ? exposedBody(result.unaccepted, "This stack", "stack-page-publish-locally") : ""}`;
+}
+
+function stackEditor(draft, detail) {
+  const profiles = [...new Set([...(draft.available || detail.available || []), ...draft.profiles])].sort();
+  return `<section class="panel stack-editor" data-stack-editor="${esc(draft.name)}"><div class="panel-head"><div><h2>Edit the files</h2>
+      <p><strong>Check</strong> asks Compose what it makes of them, without saving. Saving checks them again; the running
+        containers change once the stack is updated.</p></div></div>
+    <div class="console-tabs stack-tabs" role="tablist" aria-label="Files">${Object.entries(STACK_TABS).map(([tab, label]) => `<button type="button" role="tab"
+      aria-selected="${draft.tab === tab}" data-action="stack-tab" data-tab="${tab}">${esc(label)}</button>`).join("")}</div>
+    ${Object.keys(STACK_TABS).map(tab => `<textarea class="code-editor" name="${tab}" rows="18" spellcheck="false" aria-label="${esc(STACK_TABS[tab])}"
+      ${draft.tab === tab ? "" : "hidden"} placeholder="${tab === "override" ? "Optional: changes read after compose.yaml, such as services:&#10;  web:&#10;    restart: always" : tab === "env" ? "NAME=value, one a line" : ""}">${esc(draft[tab])}</textarea>`).join("")}
+    <fieldset class="stack-profiles"><legend>Profiles</legend>${profiles.length ? profiles.map(profile => `<label class="check-inline">
+        <input type="checkbox" name="profile" value="${esc(profile)}"${draft.profiles.includes(profile) ? " checked" : ""}> ${esc(profile)}</label>`).join("")
+      : '<small class="muted">The files name none. A service with <code>profiles:</code> runs only when one of its profiles is chosen here; Check to list new ones.</small>'}</fieldset>
+    <div data-stack-result>${checkResult(draft.result)}</div>
+    <div class="power-actions stack-editor-actions">${button("Cancel", "docker-stack-edit-cancel", {}, "small")}
+      ${button("Check", "docker-stack-check", {}, "small")}${button("Save", "docker-stack-page-save", {}, "small")}
+      ${button("Save and update", "docker-stack-page-save", { then: "update" }, "small primary")}</div></section>`;
+}
+
+function stackPage(name) {
+  const back = '<a class="back-link" href="#containers"><span aria-hidden="true">←</span> Containers</a>';
+  const docker = store.docker;
+  const summary = docker.stacks.find(stack => stack.name === name && stack.managed);
+  const loaded = store.stackDetail?.name === name ? store.stackDetail : null;
+  if (!summary) return `${back}${heading("Stack not found", `KVM Edge has no stack named ${esc(name)}. It may have been removed, or started elsewhere.`)}`;
+  if (!loaded || loaded.loading && !loaded.detail) return `${back}<p>Reading the stack…</p>`;
+  const busy = (docker.stackJobs || []).some(job => job.stack === name && job.state === "running");
+  const jobs = (docker.stackJobs || []).filter(job => job.stack === name).filter(recent);
+  const act = (label, action, kind = "small") => `<button class="button ${kind}" type="button" data-action="docker-stack-action"
+    data-name="${esc(name)}" data-do="${action}"${busy ? " disabled" : ""}>${label}</button>`;
+  const counts = summary.containers ? `${summary.running} of ${summary.containers} running` : "Not started";
+  const tone = !summary.containers ? "neutral" : summary.running === summary.containers ? "good" : summary.running ? "warning" : "neutral";
+  const draft = store.stackDraft?.name === name ? store.stackDraft : null;
+  const detail = loaded.detail;
+  const top = `${back}<div class="page-heading"><div><h1>${esc(name)} <span class="badge ${tone}">${esc(counts)}</span></h1>
+      <p><code>${esc(summary.directory)}</code>${detail?.stack.override ? " · with an override file" : ""}</p></div>
+      <div class="heading-actions power-actions">${draft || !detail ? "" : button("Edit", "docker-stack-edit", { name }, "small primary")}
+        ${summary.running ? `${act("Update", "update")}${act("Restart", "restart")}${act("Stop", "stop")}` : act("Start", "up")}
+        <button class="text-button remove" type="button" data-action="docker-stack-remove" data-name="${esc(name)}"${busy ? " disabled" : ""}>Remove</button></div></div>
+    ${jobs.length ? `<ul class="docker-jobs stack-jobs">${jobs.map(stackJob).join("")}</ul>` : ""}`;
+  if (loaded.error) {
+    return `${top}<div class="callout bad">${esc(loaded.error)}</div>${draft ? stackEditor(draft, { available: [] }) : ""}`;
+  }
+  const members = docker.containers.filter(item => item.project === name);
+  return `${top}
+    ${detail.warnings.length ? `<div class="callout warn"><p><strong>Worth a second look:</strong></p><ul>${detail.warnings.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
+    ${detail.notes.map(note => `<p class="muted">${esc(note)}</p>`).join("")}
+    <div class="page-panels">${draft ? stackEditor(draft, detail) : ""}${servicesTable(detail, members)}${dependencyMap(detail)}
+      ${detail.config ? `<section class="panel"><details class="compose-reading"><summary><strong>Compose's reading</strong>
+        <small class="muted">the files merged, with .env filled in; environment values, build arguments and secret-looking labels hidden</small></summary>
+        <pre class="container-logs">${esc(JSON.stringify(detail.config, null, 2))}</pre></details></section>` : ""}</div>`;
 }

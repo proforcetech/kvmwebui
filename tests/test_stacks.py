@@ -23,17 +23,30 @@ with open(os.environ["HOME"] + "/calls.jsonl", "a") as log:
     log.write(json.dumps({{"argv": argv, "config": os.environ.get("DOCKER_CONFIG"), "cwd": os.getcwd()}}) + "\\n")
 if argv[:3] == ["compose", "version", "--short"]:
     print("2.29.7"); sys.exit(0)
-options = dict(zip(argv[1::2], argv[2::2]))
-text = Path(options["--file"]).read_text()
-command = argv[1 + 8:]
+# compose, then pairs of global flags (--file and --profile may come more than once), then the subcommand.
+options, files, profiles, at = {{}}, [], [], 1
+while at < len(argv) and argv[at].startswith("--"):
+    options[argv[at]] = argv[at + 1]
+    files += [argv[at + 1]] if argv[at] == "--file" else []
+    profiles += [argv[at + 1]] if argv[at] == "--profile" else []
+    at += 2
+text = "".join(Path(file).read_text() for file in files)
+command = argv[at:]
+if command[:2] == ["config", "--profiles"]:
+    if "# old compose" in text:
+        print("unknown flag: --profiles", file=sys.stderr); sys.exit(1)
+    # The profiles the files name: given after "# profiles: ".
+    for line in text.split("# profiles: ")[1:]:
+        print("\\n".join(line.splitlines()[0].split()))
+    sys.exit(0)
 if command[0] == "config":
     if "bad:" in text:
         print("yaml: line 2: mapping values are not allowed in this context", file=sys.stderr); sys.exit(15)
     if "--format" in command:
         if "# old compose" in text:
             print("unknown flag: --format", file=sys.stderr); sys.exit(1)
-        # What Compose would make of the file: given in the file, after "# config: ".
-        print(text.split("# config: ", 1)[1].splitlines()[0] if "# config: " in text else '{{"services": {{}}}}')
+        # What Compose would make of the files: given in the last one that says, after "# config: ".
+        print(text.split("# config: ")[-1].splitlines()[0] if "# config: " in text else '{{"services": {{}}}}')
     sys.exit(0)
 for line in ("Network demo_default  Creating", "Container demo-web-1  Started"):
     print(line, flush=True)
@@ -49,7 +62,9 @@ def compose_with(services, networks=None):
     return f"services:\n  web:\n    image: nginx:1.27\n# config: {json.dumps(config)}\n"
 
 
-class StackTests(unittest.TestCase):
+class StackCase(unittest.TestCase):
+    """Stacks in a scratch directory, with the stand-in Compose."""
+
     def setUp(self):
         handle = tempfile.TemporaryDirectory()
         self.addCleanup(handle.cleanup)
@@ -70,6 +85,9 @@ class StackTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("The job didn't finish.")
 
+
+
+class StackTests(StackCase):
     def test_a_stack_is_checked_by_compose_then_saved(self):
         self.assertEqual(self.stacks.save("demo", GOOD, "TOKEN=abc", True)["message"], "Created stack demo.")
         directory = self.root / "stacks" / "demo"
@@ -84,7 +102,7 @@ class StackTests(unittest.TestCase):
         self.assertEqual((draft.parent.parent, draft.name), (self.root / "stacks", "compose.yaml"))
         self.assertEqual(check["config"], str(self.root / "docker-config"))  # Not /root, which the agent can't read.
         self.assertEqual(self.stacks.get("demo"), {"name": "demo", "directory": str(directory), "compose": GOOD,
-                                                   "env": "TOKEN=abc\n"})
+                                                   "override": "", "env": "TOKEN=abc\n", "profiles": []})
         # A file Compose refuses is reported, and the saved one is kept.
         with self.assertRaisesRegex(DockerError, "Compose can't use this file: yaml: line 2"):
             self.stacks.save("demo", "services:\n  bad: [\n", "", False)
@@ -244,6 +262,95 @@ class StackTests(unittest.TestCase):
         self.assertIsNone(stacks.state([])["compose"])
         with self.assertRaisesRegex(DockerError, "Docker Compose isn't installed"):
             stacks.save("demo", GOOD, "", True)
+
+
+THREE = {
+    "services": {
+        "web": {"image": "nginx:1.27", "depends_on": {"app": {"condition": "service_healthy"}},
+                "ports": [{"host_ip": "127.0.0.1", "published": "8080", "target": 80, "protocol": "tcp"}]},
+        "app": {"build": {"context": "./app", "args": {"VERSION": "1"}}, "depends_on": {"db": {"condition": "service_started"}},
+                "environment": {"DATABASE_URL": "postgres://app:hunter2@db/app", "DEBUG": ""},
+                "labels": {"backup.password": "hunter2", "team": "web"}, "healthcheck": {"test": ["CMD", "true"]}},
+        "db": {"image": "postgres", "volumes": [{"type": "volume", "source": "data", "target": "/var/lib/postgresql/data"},
+                                                {"type": "bind", "source": "/etc", "target": "/host-etc", "read_only": True}],
+               "privileged": True},
+        "tools": {"image": "busybox:1.36", "profiles": ["debug"],
+                  "volumes": [{"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock"}]},
+    },
+    "secrets": {"token": {"environment": "TOKEN"}},
+}
+
+
+class StackFileTests(StackCase):
+    """An override file and profiles, and what Compose makes of a stack, before and after it's saved."""
+
+    def test_an_override_file_and_profiles_go_to_every_command(self):
+        override = "services:\n  web:\n    restart: always\n# profiles: debug\n"
+        self.stacks.save("demo", GOOD, "", True, override=override, profiles=["debug"])
+        directory = self.root / "stacks" / "demo"
+        self.assertEqual((directory / "compose.override.yaml").read_text(), override)
+        self.assertEqual(stat.S_IMODE((directory / "compose.override.yaml").stat().st_mode), 0o600)
+        self.assertEqual(self.stacks.get("demo")["profiles"], ["debug"])
+        self.wait(self.stacks.act("demo", "up")["job"]["id"])
+        argv = self.calls()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--project-directory"):], [
+            "--project-directory", str(directory), "--file", str(directory / "compose.yaml"),
+            "--file", str(directory / "compose.override.yaml"), "--profile", "debug", "up", "--detach", "--remove-orphans"])
+        # Saved again without profiles named, they're kept; saved with no override, the file goes.
+        self.stacks.save("demo", GOOD, "", False)
+        self.assertEqual(self.stacks.get("demo")["profiles"], ["debug"])
+        self.assertFalse((directory / "compose.override.yaml").exists())
+        self.stacks.save("demo", GOOD, "", False, profiles=[])
+        self.assertEqual(self.stacks.get("demo")["profiles"], [])
+        for profiles in (["bad profile"], "debug", ["x"] * 21):
+            with self.subTest(profiles), self.assertRaisesRegex(DockerError, "profiles"):
+                self.stacks.save("demo", GOOD, "", False, profiles=profiles)
+
+    def test_a_draft_is_checked_without_saving_it(self):
+        compose = f"services:\n  web:\n    image: nginx\n# config: {json.dumps(THREE)}\n# profiles: debug\n"
+        found = self.stacks.check("demo", compose, "", "", ["debug"], True)
+        self.assertFalse((self.root / "stacks" / "demo").exists())
+        self.assertEqual(found["levels"], [["db", "tools"], ["app"], ["web"]])
+        self.assertEqual(found["available"], ["debug"])
+        app = next(service for service in found["services"] if service["name"] == "app")
+        self.assertEqual((app["build"], app["dependsOn"], app["healthcheck"]),
+                         ("./app", [{"service": "db", "condition": "service_started"}], True))
+        self.assertEqual(found["warnings"], [
+            "db runs privileged: it has the host's devices and can take the host over.",
+            "db mounts /etc from the host.",
+            "db uses postgres, without a fixed version: an update can bring anything. Name a version, such as :1.27.",
+            "tools mounts Docker's socket: it can control Docker, and so the host."])
+        shown = json.dumps(found["config"])
+        self.assertNotIn("hunter2", shown)
+        self.assertEqual(found["config"]["services"]["app"]["environment"], {"DATABASE_URL": "•••", "DEBUG": ""})
+        self.assertEqual(found["config"]["services"]["app"]["labels"], {"backup.password": "•••", "team": "web"})
+        self.assertEqual(found["config"]["services"]["app"]["build"]["args"], {"VERSION": "•••"})
+        self.assertEqual(found["config"]["secrets"]["token"], {"environment": "•••"})
+        self.assertEqual((found["unaccepted"], found["message"]), ([], "Compose can use it."))
+        with self.assertRaisesRegex(DockerError, "mapping values are not allowed"):
+            self.stacks.check("demo", "bad: [\n", "", "", [], True)
+        with self.assertRaisesRegex(DockerError, "no stack named other"):
+            self.stacks.check("other", GOOD, "", "", [], False)
+
+    def test_open_ports_in_a_draft_are_flagged_before_saving(self):
+        compose = compose_with({"web": {"ports": [{"host_ip": "", "published": "80", "target": 80, "protocol": "tcp"}]}})
+        found = self.stacks.check("demo", compose, "", "", [], True)
+        self.assertEqual([item["key"] for item in found["unaccepted"]], ["web *:80->80/tcp"])
+        self.assertIn("once what it opens is accepted", found["message"])
+
+    def test_a_saved_stack_in_detail(self):
+        compose = f"services:\n  web:\n    image: nginx\n# config: {json.dumps(THREE)}\n"
+        self.stacks.save("demo", compose, "TOKEN=abc", True, public=[])
+        found = self.stacks.inspect("demo")
+        self.assertEqual((found["stack"]["env"], found["levels"][-1], found["available"]), ("TOKEN=abc\n", ["web"], []))
+        self.assertNotIn("hunter2", json.dumps(found["config"]))
+        argv = self.calls()[-2]["argv"]
+        self.assertEqual(argv[argv.index("--file") + 1], str(self.root / "stacks" / "demo" / "compose.yaml"))
+
+    def test_a_compose_that_cant_list_profiles(self):
+        found = self.stacks.check("demo", "services: {}\n# old compose\n", "", "", [], True)
+        self.assertEqual((found["available"], found["services"]), ([], []))
+        self.assertIn("can't say which ports", found["notes"][0])
 
 
 if __name__ == "__main__":
