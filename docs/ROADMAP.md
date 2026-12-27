@@ -410,5 +410,40 @@ Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-founda
 - **Left for later:**
   - Backups still keeps its own history in `backups.json` for the Backups page, beside the task history.
   - VM creation and snapshots still run in the request rather than as tasks.
-  - Audit events (12c) will record who started or cancelled a task.
+  - Audit events (12c) will record who started or cancelled a task. (Done in 12c.)
+
+### 12c: Audit log (done)
+
+- **`kvmedge/audit.py`:** `Audit`, a bounded JSON-lines log. It's appended to with mode 0600 and moved to `.1` at 2 MiB. It also holds the shared filters, paging cursor, and redaction.
+  - **An event:** `id`, `at` (UTC, microseconds), `host`, `actor` {kind, name, via, address, session}, `action`, `resource` {type, id, name}, `outcome`, `status`, `error`, `request`, `task` and `details`.
+  - **Actors:** `user`, `local` (the local address without an account: the SSH tunnel or the host itself), `visitor` (not signed in), `schedule` and `agent`. `session` is the first 12 hex digits of the session's SHA-256, never the cookie.
+  - **Outcomes:** `ok`, `refused` (4xx), `denied` (401/403), `failed` (5xx), and a task's own `done`, `failed`, `cancelled` and `interrupted`.
+  - **Redaction:** the UI keeps only the fields `app.AUDITED` lists for each path. `clean()` then redacts secret-looking keys anywhere, and `scrub()` removes PEM blocks, URL credentials and queries, and bounds lengths.
+- **The UI (`app.py`):**
+  - `AUDITED` lists every POST path, and the PUT, either with what to record or as `None` for reads and checks. A test fails if a new path is missing from it.
+  - The event is written just before the reply, so it's there for whoever reads next.
+  - The request ID goes out as `X-Request-Id`, and to the agent as the request's `context`, with the actor. An agent from before then refuses an unknown key, so the UI asks again without it.
+- **The agent:**
+  - `Agent.handle` passes the context to `Tasks.acting()`. Tasks keep `actor` and `request`, and replies list the IDs of the tasks a request started in `taskIds`, which the UI records and doesn't pass on.
+  - Scheduled backups act as their schedule.
+  - `Tasks.finish` and `Tasks.recover` record each task's end. Rollbacks after a restart or an expired confirmation are recorded as the agent's.
+  - The new command is `audit-list` (filters, before, limit).
+- **Endpoint:** `GET /api/audit` with `q`, `outcome`, `actor`, `since`, `until`, `before`, `limit` (≤ 1000).
+  - It merges both logs newest first, and says if the agent couldn't be asked.
+  - `format=csv|jsonl` downloads up to 10,000 events, and is itself recorded. CSV cells that a spreadsheet would run as a formula are prefixed with `'`.
+- **Not recorded:**
+  - reads;
+  - requests without a session, apart from sign-in attempts, or ones throttled away (both would let anyone flood the log);
+  - snapshot descriptions and other free text.
+- **UI:**
+  - the **Audit log** page: filters, paging, export links, and **Related** to follow a request to its task;
+  - the Tasks page shows who started each task.
+- **Tests (`tests/test_audit.py`):**
+  - redaction, rotation, damaged lines, filters and paging;
+  - task actors and end events, including after a restart, and agent rollbacks;
+  - context and `taskIds` through the real agent socket;
+  - a test that sends secrets to every secret-bearing endpoint and finds none in either file;
+  - sign-in and session actors, and throttled and unauthenticated requests left out;
+  - export, and CSV formula escaping.
+- **Left for later:** per-user identities come with RBAC (Phase 19), and the actor already carries a name and session for them. Denied requests from roles, and a retention setting, come then too.
 

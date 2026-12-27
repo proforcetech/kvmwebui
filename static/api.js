@@ -18,6 +18,8 @@ export const store = {
   snapshots: {},    // uuid -> the VM's snapshots, read when its page opens
   storage: null,    // storage pools, their volumes, and downloads and uploads under way
   tasks: null,      // background work from the agent: {available, tasks: running first, then finished}
+  audit: null,      // a page of the audit log: {events, next, agent, error, loading}
+  auditFilters: {}, // the Audit page's filters: q, outcome, actor, since, until
   backups: null,    // backup settings (no secrets), schedules, jobs, and history, from the agent
   docker: null,     // Docker's containers, images, and image pulls, from the agent
   dockerStats: null, // container ID -> { cpu, memory, memoryLimit } of running containers

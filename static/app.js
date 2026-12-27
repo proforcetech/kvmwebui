@@ -18,6 +18,7 @@ import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, rest
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import { hostPage } from "./host.js";
 import { tasksActive, tasksPage } from "./tasks.js";
+import { auditPage, auditQuery } from "./audit.js";
 import {
   containerById, containersPage, logsBody, pullsRunning, shellHeading, shellKey, shellTarget, stackBody,
   openOutputs,
@@ -328,6 +329,33 @@ function scheduleTasks() {
   clearTimeout(tasksTimer);
   tasksTimer = currentPage() === "tasks" && !document.hidden
     ? setTimeout(() => { tasksTimer = null; refreshTasks(); }, tasksActive().length ? 2000 : 15_000) : null;
+}
+
+// The audit log, read when its page opens and when asked; it isn't polled.
+let loadingAudit = false;
+
+async function refreshAudit(more = false) {
+  if (loadingAudit) return;
+  loadingAudit = true;
+  const before = more ? store.audit?.next : null;
+  if (store.audit) store.audit.loading = true;
+  try {
+    const page = await getJSON(`/api/audit?${auditQuery(store.auditFilters, { before })}`);
+    store.audit = { ...page, events: more ? [...(store.audit?.events || []), ...page.events] : page.events };
+  } catch (error) {
+    store.audit = { events: more ? store.audit?.events || [] : [], next: null, agent: null, error: error.message };
+  } finally {
+    loadingAudit = false;
+    if (store.audit) store.audit.loading = false;
+  }
+  if (currentPage() === "audit") render();
+}
+
+function filterAudit(filters) {
+  store.auditFilters = filters;
+  store.audit = null;
+  render();
+  refreshAudit();
 }
 
 // What this host can do. The pages it gates redraw once it's known, unless a form is being filled in.
@@ -1924,6 +1952,7 @@ function render() {
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
     host: hostPage,
     tasks: tasksPage,
+    audit: auditPage,
     backups: () => backupsPage(pageArgument()),
     containers: () => containersPage(pageArgument()),
   };
@@ -1956,6 +1985,7 @@ function render() {
   if (page === "backups" && !store.vms && !loadingVms) refreshVms();
   if (page === "containers" && !dockerTimer && !loadingDocker) refreshDocker();
   if (page === "tasks" && !tasksTimer && !loadingTasks) refreshTasks();
+  if (page === "audit" && !store.audit && !loadingAudit) refreshAudit();
   if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
     listBackups(pageArgument());
   }
@@ -3380,6 +3410,10 @@ const actions = {
     .then(answer => { setNotice(["Removed the schedule.", ...answer.notes].join(" ")); render(); })
     .catch(error => setNotice(error.message, true)),
   "backup-run": ({ uuid }) => runBackupDialog(uuid || null),
+  "audit-refresh": () => refreshAudit(),
+  "audit-more": () => refreshAudit(true),
+  "audit-clear": () => filterAudit({}),
+  "audit-related": ({ id }) => filterAudit({ q: id }),
   "task-cancel": async ({ task }) => {
     try {
       store.tasks = await sendJSON("/api/tasks/cancel", "POST", { id: task });
@@ -3696,6 +3730,11 @@ view.addEventListener("input", event => {
 });
 
 view.addEventListener("submit", async event => {
+  if (event.target.id === "audit-filters") {
+    event.preventDefault();
+    filterAudit(Object.fromEntries(new FormData(event.target)));
+    return;
+  }
   if (event.target.id === "sign-in-form") {
     event.preventDefault();
     submitSignIn(event.target);

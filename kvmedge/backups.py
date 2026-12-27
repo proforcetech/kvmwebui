@@ -786,16 +786,18 @@ class Backups:
                 listing = [line.strip() for line in self.machines.virsh("list", "--all", "--uuid").stdout.splitlines()
                            if line.strip()]
                 chosen = listing if schedule["all"] else [item for item in schedule["vms"] if item in listing]
+                by = {"kind": "schedule", "name": schedule["name"], "via": None, "address": None, "session": None}
                 for vm_uuid in chosen:
                     try:
                         vm = self.machines.find(vm_uuid)
                     except VmError:
                         continue
                     try:
-                        self.enqueue(Job("backup", vm, destination, schedule=schedule["id"], keep=schedule["keep"],
-                                         fullEvery=schedule.get("fullEvery", 1)),
-                                     lambda job: self.backup(job),
-                                     busy=f"{vm['name']} is being restored, so it can't be backed up now.")
+                        with self.tasks.acting(by):
+                            self.enqueue(Job("backup", vm, destination, schedule=schedule["id"], keep=schedule["keep"],
+                                             fullEvery=schedule.get("fullEvery", 1)),
+                                         lambda job: self.backup(job),
+                                         busy=f"{vm['name']} is being restored, so it can't be backed up now.")
                     except VmError as error:
                         self.log(f"Backup schedule {schedule['name']}: {error}")
 
