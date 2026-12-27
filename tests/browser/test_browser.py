@@ -257,7 +257,8 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#view", "Restart needed")
         self.assertIn("vCPUs: 2 now, 4 at next start", self.text("#view"))
         self.page.click('.vm-tabs a[href$="/hardware"]')
-        self.wait_for_text("#view", "Memory balloon")
+        # The Overview's restart notice names the balloon too: wait for the Hardware tab's own table.
+        self.page.wait_for_selector("table.hardware")
         self.assertIn("Watchdog: added at next start", self.text("#view"))
         self.assertIn("Also added at next start: Watchdog", self.text("#view"))
         self.assertIn("Virtual machines / web / Hardware", self.text("#breadcrumb"))
