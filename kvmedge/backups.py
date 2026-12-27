@@ -347,7 +347,8 @@ class Backups:
             try:
                 webhook = entry.get("webhook")
                 if webhook:
-                    if not isinstance(webhook, dict) or webhook.get("format") not in alerts.FORMATS:
+                    if not isinstance(webhook, dict) or not isinstance(webhook.get("format"), str) \
+                            or webhook["format"] not in alerts.FORMATS:
                         raise alerts.AlertError("Choose the webhook's format.")
                     # An empty URL keeps the one saved, which the UI never sees.
                     url = webhook.get("url") or (existing["webhook"] or {}).get("url")
@@ -431,7 +432,7 @@ class Backups:
         kind = entry.get("kind")
         if kind not in DESTINATION_KINDS:
             raise VmError("Choose a directory, SFTP, FTP, or S3-compatible storage.")
-        existing = self.data["destinations"].get(entry.get("id")) if entry.get("id") else None
+        existing = self.data["destinations"].get(entry["id"]) if isinstance(entry.get("id"), str) else None
         if entry.get("id") and (existing is None or existing["kind"] != kind):
             raise VmError("That destination doesn't exist any more. Reload the page.")
         clean = {"id": existing["id"] if existing else secrets.token_hex(16), "kind": kind,
@@ -575,7 +576,7 @@ class Backups:
         if not isinstance(entry, dict):
             raise VmError("Send the schedule's settings.")
         with self.lock:
-            existing = self.data["schedules"].get(entry.get("id")) if entry.get("id") else None
+            existing = self.data["schedules"].get(entry["id"]) if isinstance(entry.get("id"), str) else None
             if entry.get("id") and existing is None:
                 raise VmError("That schedule doesn't exist any more. Reload the page.")
             if existing is None and len(self.data["schedules"]) >= MAX_SCHEDULES:

@@ -2,7 +2,7 @@
 
 Installed hosts update to the newest **GitHub release** with `sudo kvm-edge update`, and `install.sh` run without a checkout installs it too. A release is a tag of the form `vMAJOR.MINOR.PATCH` (for example `v1.2.0`) on `main`, published as a GitHub release.
 
-1. Merge what goes into the release to `main`, and check that `python3 -m unittest discover -s tests` passes.
+1. Merge what goes into the release to `main`, and check that CI passed on it: the tests on every supported release, the frontend and installer checks, and the browser tests. Locally, `python3 -m unittest discover -s tests` runs the same tests, skipping the browser ones without Playwright. If a change touched what [THREAT_MODEL.md](THREAT_MODEL.md) covers, update it.
 2. Set the version in `VERSION`, without the `v`, and commit it:
 
    ```sh

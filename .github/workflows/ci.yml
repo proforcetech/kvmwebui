@@ -1,0 +1,85 @@
+# Every push to main and every pull request: the tests on each supported release's own Python,
+# the frontend and installer checks, and the UI in a real browser.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests on ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The releases README.md supports, each with the Python it ships: 3.10, 3.12, 3.14, 3.11 and 3.13.
+        image: ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "debian:13"]
+    steps:
+      - name: Install Python and the tools some tests use
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3 openssl zstd openssh-client ca-certificates
+          # Caddy checks the generated Caddyfiles where the release has it (not Ubuntu 22.04).
+          apt-get install -y --no-install-recommends caddy || echo "No Caddy on this release; its tests are skipped."
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the tests as an ordinary user
+        run: |
+          python3 --version
+          useradd --create-home tester
+          chown -R tester .
+          runuser -u tester -- python3 -m unittest discover -s tests -v
+
+  checks:
+    name: Frontend and installer checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: JavaScript syntax
+        run: for file in static/*.js; do node --check "$file" || exit 1; done
+      - name: Shell scripts
+        run: shellcheck install.sh
+      - name: Python syntax on the oldest supported Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m compileall -q app.py agent.py kvm-edge.py kvmedge tests
+
+  browser:
+    name: UI in a browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Playwright and Chromium, for the tests only
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install --quiet playwright==1.66.1
+          "$RUNNER_TEMP/browser/bin/python" -m playwright install --with-deps chromium
+      - name: Run the browser tests
+        env:
+          KVM_EDGE_BROWSER_TESTS: required
+        run: '"$RUNNER_TEMP/browser/bin/python" -m unittest tests.browser.test_browser -v'

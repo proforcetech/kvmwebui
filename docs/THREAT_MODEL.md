@@ -1,0 +1,125 @@
+# KVM Edge threat model
+
+This is the review Phase 12e of [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md) asked for. It covers privileged commands, browser access and console tickets, paths and outbound requests, secrets, and Docker exposure. Each area lists what is at stake, the controls that are in place (with the code that enforces them), and what the review changed. It ends with the risks that are accepted, so that a later change doesn't weaken a control without saying so.
+
+Reviewed in December 2026, against the code on `phase-12e-ci`. Review it again when a phase adds a command to the agent, a new kind of outbound request, a new file the agent reads from the UI's state, or a new way in from the network.
+
+## The parts and who trusts whom
+
+| Part | Runs as | Reachable from |
+| --- | --- | --- |
+| Browser | the administrator | — |
+| UI (`app.py`) | the `kvm-edge` user, in a systemd sandbox ([kvm-edge-ui.service](../deploy/systemd/kvm-edge-ui.service): no capabilities, `ProtectSystem=strict`, `PrivateDevices`, `RestrictNamespaces`) | `127.0.0.1` only. That covers the SSH tunnel and local users. Caddy is in front for remote access. |
+| Agent (`kvmedge/agent.py`) | root ([kvm-edge-agent.service](../deploy/systemd/kvm-edge-agent.service): `ProtectHome`, `ProtectSystem=full`, `PrivateTmp`) | a Unix socket, mode `0660`, group `kvm-edge` |
+| libvirt, nftables, Caddy, Docker | root | the agent, and libvirt's read-only socket for the UI |
+| The internet | — | the agent fetches downloads and cloud images, talks to backup destinations, alert webhooks and mail servers, Cloudflare's API and GitHub's releases |
+
+**The agent's socket is as good as root.** Its commands include saving and starting Compose stacks, which can mount any host path. They also include opening a shell in any container, defining storage pools and attaching their files to VMs. Anyone who controls the UI process, or is in the `kvm-edge` group, can do what root can. The controls below therefore aim at two things: keeping everyone but the administrator out of the UI, and making each agent command do only the one thing it names. They don't try to make a taken-over UI harmless, and that isn't possible while one administrator can run Compose.
+
+The attackers considered are:
+- another website the administrator visits;
+- someone on the network who reaches remote access;
+- a local user on the host who isn't the administrator;
+- a VM guest or container writing files the host later reads;
+- a download server, backup destination, webhook or DNS answer that is malicious or compromised.
+
+## 1. Privileged commands
+
+At stake: root on the host.
+
+Controls:
+- **Fixed commands.** The agent takes only the commands in `COMMANDS`, each with an exact set of argument names (`Agent.handle`). There is no way to pass a command line, a file path to act on outside a pool or destination, an HTTP method, or libvirt XML through to root. A request is at most 16 KiB.
+- **Arguments checked by the agent.** The UI checks each field's JSON type (`FIELD_TYPES` in `app.py`) to give a useful error. The agent checks every value again itself: names against patterns, paths against `pool_dir` and `check_directory`, and choices against their tables.
+- **The saved configuration is read untrusted.** `read_saved` opens it with `O_NOFOLLOW` and refuses anything but a regular file under 2 MiB. Then it validates the configuration fully. The upload directory is checked the same way: `import_upload` refuses links, other owners and files with more than one hard link.
+- **Locks.** Tasks hold resource locks (`kvmedge/tasks.py`), so a delete can't race a backup, a resize or a restore of the same VM.
+- **Reviewed changes** (12d). Deleting a VM or a volume, reverting a snapshot, Docker prune and removing a stack need a confirmation. It is bound to the session, the exact arguments and the preview's digest, and the agent rechecks it just before acting.
+- **Audit** (12c). Every change is recorded with who asked and how it went.
+
+The review changed:
+- **Malformed values no longer crash the agent.** A list or an object where text was expected raised a Python error inside the agent instead of an error reply. That happened for the command name, a VM's power action, backup destination and schedule IDs, a webhook's format, an email server's security setting, an SFTP or FTP directory, and an S3 region and prefix. The connection was dropped and nothing changed, but those checks relied on the UI. Each now refuses the value.
+- **New test** [tests/test_hostile_requests.py](../tests/test_hostile_requests.py). It sends every command about 2,500 malformed requests, plus about 1,800 with the fields inside objects malformed one at a time: destinations, schedules, alerts, a new VM's disk and installer, audit filters and previews. Every one must get an error reply, or an ordinary answer, and nothing on the host may change.
+
+## 2. Browser access, sessions and console tickets
+
+At stake: everything the UI can do (see above).
+
+Controls:
+- **DNS rebinding.** Only a loopback `Host` name, or a hostname configured for remote access, is answered (`Handler.begin`).
+- **Cross-site requests.** Every write must send the UI's own `Origin` and `Content-Type: application/json` (`json_body`), which another site's form can't. Uploads need `application/octet-stream` and the same `Origin`. Responses carry no CORS headers, so another site can't read them.
+- **Cookies and page.** The session cookie is `HttpOnly; SameSite=Strict`, and `Secure` over remote access. The CSP is `default-src 'none'` with scripts and styles from the UI only, and `frame-ancestors 'none'`. The page loads nothing from elsewhere ([tests/test_project.py](../tests/test_project.py) checks this).
+- **Remote access** needs an account with two-factor sign-in before Caddy's hostname is answered at all. Sign-in is throttled: 5 failures per address and 30 overall in 15 minutes. Behind Cloudflare, the visitor's address is taken from `CF-Connecting-IP`, and only when the connection came from Cloudflare.
+- **Sessions** end after 12 hours idle and 7 days in all. Changing the password, or moving two-factor sign-in to a new phone, signs out every other session.
+- **Console and shell tickets** (`kvmedge/tickets.py`) work once, for 30 seconds, only for the VM or container they were issued for, and only for the session that asked. At most 8 consoles are open at a time. The WebSocket must send the UI's own `Origin`. An open console checks the session every 15 seconds and closes within 15 seconds of a sign-out. A text console opened in a second tab takes over from the first. Browser frames must be masked and are at most 1 MiB.
+
+The review changed nothing here. Two behaviours were checked and kept:
+- A console ticket is in the WebSocket's URL. Python's request log could record it, but by then it has been used. It works only once and only for its session.
+- An open console keeps its session from going idle, as an open page polling for status already does. The 7-day limit still applies.
+
+## 3. Paths, archives and outbound requests
+
+At stake: host files, and the services on the host's network that the root agent can reach.
+
+Controls:
+- **Pools** (`pool_dir`) must be absolute and plain: no `..`, no hidden directories, checked again after following links. They can't be in or above system trees, home directories or KVM Edge's own state, and they can't overlap another pool. Backup work directories and local destinations follow the same rules (`check_directory`).
+- **qcow2 backing chains.** A disk given to a VM must keep its whole backing chain inside storage pools (`Machines.check_chain`). A downloaded image, or a raw disk a guest wrote a qcow2 header into, can't make qemu read `/etc/shadow` or a host disk.
+- **Archives.** A release tarball is unpacked as plain files and directories only, with no absolute paths, no `..`, and every path checked to be inside its directory (`Updater.unpack`). A backup archive restores only the files its index lists, with `O_EXCL | O_NOFOLLOW` (`Backups.read_archive`). Its HMAC, keyed from the passphrase, is checked before the VM is defined. Someone who can write to a backup destination but doesn't know the passphrase can't get a definition of theirs restored.
+- **Downloads** must be `https://`, up to 64 GiB, optionally checked against a SHA-256. Cloud images are checked against the distribution's checksum list.
+
+The review changed:
+- **Downloads go only to public addresses, after DNS and after redirects.** Before, only an address written as an IP was checked. A hostname that resolved to `127.0.0.1`, the LAN or `169.254.169.254` was fetched, and so was `https://2130706433/`. A redirect to an HTTPS address on the LAN was followed. The agent runs as root on the administrator's network, so a pasted link could make it fetch from services only the host can reach. Now `kvmedge/safehttp.py` checks the address each connection actually reaches, before TLS starts. That covers resolution, rebinding between a check and the connection, and every redirect. Through a configured proxy, the proxy decides.
+- **API keys never follow a redirect.** urllib sends a request's `Authorization` header on to wherever a redirect points. Requests to Cloudflare and to S3 storage now refuse redirects. An S3 "wrong region" answer is reported as the error it is.
+- **Webhooks never go from `https://` to `http://`** on a redirect, where the alert's text could be read on the way.
+- **Docker socket leak.** A Docker socket that couldn't be connected to, such as one the user may not open, leaked its file descriptor. It's closed now.
+
+## 4. Secrets
+
+At stake:
+- the backup passphrase, and destination passwords and keys;
+- the Cloudflare token;
+- the sign-in password hash and TOTP secret;
+- origin certificate keys;
+- Compose environment values.
+
+Controls:
+- **Where secrets live.** The agent's records, including the backup passphrase, destination passwords, S3 secret keys and SFTP keys, are in `/var/lib/kvm-edge-agent` (mode `0700`, root). The UI's are in `/var/lib/kvm-edge` (mode `0700`, the `kvm-edge` user). Files with secrets are written `0600` through a temporary file and a rename (`auth.json`, `dns-provider.json`, `backups.json`). Origin certificate keys are `0640`, group `caddy`, so Caddy can read them.
+- **Secrets never go back to the browser.** Destinations report `passwordSet` or `secretKeySet`, and alerts report only the webhook's host and whether an email password is set (`public_destination`, `public_alerts`). A saved secret is kept when a form sends an empty field.
+- **The audit log** keeps only the fields listed for each request, and redacts any key that looks secret. It removes private key blocks, a URL's user name and password, and its query (`kvmedge/audit.py`). It never records passwords, passphrases, tokens, Compose files or environment values.
+- **Backups** are encrypted before they leave the host (AES-256-CBC, PBKDF2) and authenticated with an HMAC over the encrypted stream.
+
+The review changed nothing here.
+
+## 5. Docker exposure
+
+At stake: services published to the internet, and the host, through containers.
+
+Controls:
+- **Published ports.** Each port shows who can reach it: `local`, a specific `address`, or `everywhere` (`docker.exposure`). This matters because Docker's NAT rules skip the host's input firewall. KVM Edge's own rules in Docker's `DOCKER-USER` chain only let VM traffic through.
+- **Stacks** run `docker compose` with a fixed set of subcommands, always naming the project, its directory and its file. Compose files are checked with `compose config` before they're saved, and kept readable by root only. Projects started outside KVM Edge are listed but never changed.
+- **Shells** open only in a running container, through a console ticket (section 2).
+
+The review changed nothing here. Default bindings and clearer exposure warnings are Phase 14j and 15d.
+
+## Accepted risks
+
+- **Compose, container shells, pools and VM disks are root's to give.** One administrator account can use all of them. Roles that can't escape to root need restricted templates first (Phase 15 and 19).
+- **Without an account, anyone who reaches `127.0.0.1` is the administrator.** That includes other local users of the host, not just the SSH tunnel. Create an account on a host other people can log in to; then every visit needs a password and a code.
+- **Releases are trusted on GitHub's TLS and the repository's account.** `kvm-edge update` doesn't check a signature. Signed releases would need a key kept outside GitHub.
+- **Docker logs and `inspect` data** can hold secrets an image prints or sets. They're shown to the administrator, never recorded in the audit log, and never sent elsewhere.
+- **Outbound requests to private addresses** are allowed where that's the point: backup destinations and webhooks on the LAN, a mail server, SFTP host key scans. The administrator chose them, and only plain `http://` is limited to private addresses.
+
+## How this is tested
+
+- **[CI](../.github/workflows/ci.yml)** runs the tests on every pull request. The tests run as an ordinary user on Ubuntu 22.04, 24.04 and 26.04 and Debian 12 and 13, each with its own Python (3.10 to 3.14). On releases with a Caddy package, Caddy checks the generated Caddyfiles. CI also checks JavaScript syntax, runs shellcheck on `install.sh`, compiles everything on Python 3.10, and runs [the browser tests](../tests/browser/test_browser.py) in Chromium against the real UI and agent with libvirt faked.
+- **[tests/test_project.py](../tests/test_project.py)** checks project rules on every run:
+  - what runs on the host imports only Python's standard library;
+  - noVNC is the only vendored code;
+  - every frontend import is exported by its module;
+  - the page loads only its own files.
+- **The security tests by area:**
+  - [tests/test_hostile_requests.py](../tests/test_hostile_requests.py): privileged commands;
+  - [tests/test_safehttp.py](../tests/test_safehttp.py): outbound requests;
+  - [tests/test_app_auth.py](../tests/test_app_auth.py): sessions, origins and remote access;
+  - [tests/test_console.py](../tests/test_console.py): console tickets;
+  - [tests/test_audit.py](../tests/test_audit.py): redaction;
+  - [tests/test_previews.py](../tests/test_previews.py): reviewed changes.
+- **Fakes don't stand in for hosts.** Real hosts with libvirt, Docker and Caddy remain a release step ([RELEASING.md](RELEASING.md)).

@@ -1,0 +1,180 @@
+"""The UI in a real browser, against the real UI server and agent, with libvirt faked.
+
+These need Playwright and its Chromium, which KVM Edge itself never uses; without them
+they're skipped, unless KVM_EDGE_BROWSER_TESTS=required, as in CI, which installs both:
+
+    pip install playwright && python3 -m playwright install --with-deps chromium
+    KVM_EDGE_BROWSER_TESTS=required python3 -m unittest tests.browser.test_browser
+"""
+
+import grp
+import os
+import sys
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+import app
+from kvmedge import vms
+from kvmedge.agent import Agent, AgentServer
+from kvmedge.applier import Applier
+from kvmedge.docker import Docker
+from kvmedge.machines import Machines
+from kvmedge.snapshots import Snapshots
+from kvmedge.tasks import Tasks
+from kvmedge.volumes import Storage
+from tests.fakes import FakeHost, FakeLibvirt
+from tests.test_model import example_config
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+WEB = "11111111-2222-3333-4444-555555555555"
+PAGES = ("overview", "guests", "storage", "backups", "containers", "tasks", "forwards", "routes", "dns", "network",
+         "firewall", "access", "host", "audit", "deploy")
+REQUIRED = os.environ.get("KVM_EDGE_BROWSER_TESTS") == "required"
+NO_HOST = {"available": False, "interfaces": [], "listening": [], "libvirt": {"networks": [], "domains": []}}
+
+
+@unittest.skipUnless(sync_playwright or REQUIRED, "needs Playwright: pip install playwright")
+class BrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if sync_playwright is None:
+            raise RuntimeError("KVM_EDGE_BROWSER_TESTS=required, but Playwright isn't installed.")
+        cls.handle = tempfile.TemporaryDirectory()
+        # For the whole class: requests a closed page left running can still log after a test.
+        cls.quiet = mock.patch.object(app.Handler, "log_message")
+        cls.quiet.start()
+        cls.playwright = sync_playwright().start()
+        try:
+            cls.browser = cls.playwright.chromium.launch()
+        except Exception as error:  # No Chromium downloaded for Playwright.
+            cls.playwright.stop()
+            cls.handle.cleanup()
+            cls.quiet.stop()
+            if REQUIRED:
+                raise
+            raise unittest.SkipTest(f"Playwright has no Chromium: {error}") from None
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.playwright.stop()
+        cls.handle.cleanup()
+        cls.quiet.stop()
+
+    def setUp(self):
+        root = Path(tempfile.mkdtemp(dir=self.handle.name))
+        self.libvirt = FakeLibvirt()
+        self.libvirt.add("web", WEB, disks=[("vda", "/images/web.qcow2", "disk", "qcow2"),
+                                            ("vdb", "/images/data.qcow2", "disk", "qcow2")])
+        self.libvirt.add_volume("/images/web.qcow2")
+        self.libvirt.add_volume("/images/data.qcow2")
+        machines = Machines(self.libvirt.run, capacity=lambda: {"cpus": 4, "memoryMiB": 8192}, log=lambda _: None)
+        self.agent = Agent(Applier(FakeHost(), "/nft", "/caddy"), root / "ui", root / "agent" / "state.json", 60,
+                           machines=machines, storage=Storage(self.libvirt.run, root / "uploads", log=lambda _: None),
+                           tasks=Tasks(log=lambda _: None), docker=Docker(root / "no-docker.sock", log=lambda _: None))
+        self.agent.snapshots = Snapshots(machines, memory_dir=root / "memory", log=lambda _: None)
+        self.addCleanup(self.agent.stop)
+        agent_server = AgentServer(root / "agent.sock", self.agent, grp.getgrgid(os.getgid()).gr_name)
+        threading.Thread(target=agent_server.serve_forever, daemon=True).start()
+        self.addCleanup(agent_server.server_close)
+        self.addCleanup(agent_server.shutdown)
+        patch = mock.patch("kvmedge.discovery.host_facts", return_value=NO_HOST)
+        patch.start()
+        self.addCleanup(patch.stop)
+        server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        report = server.handle_error
+        # Closing the page cuts off the requests it was polling with; anything else is still reported.
+        server.handle_error = lambda request, address: None if isinstance(
+            sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)) else report(request, address)
+        app.setup(server, root / "ui", root / "agent.sock")
+        server.store.update({"revision": 0, "config": example_config()})
+        server.vms = vms.Reader(self.libvirt.read)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        # The page's Content-Security-Policy would block Playwright's own scripts for waiting.
+        context = self.browser.new_context(viewport={"width": 1280, "height": 900}, bypass_csp=True)
+        self.addCleanup(context.close)
+        self.page = context.new_page()
+        self.page.set_default_timeout(10000)
+        self.errors = []
+        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.on("console", lambda message: message.type == "error" and self.errors.append(message.text))
+
+    def text(self, selector):
+        return " ".join(self.page.inner_text(selector).split())
+
+    def wait_for_text(self, selector, text):
+        self.page.wait_for_function("([selector, text]) => document.querySelector(selector)?.innerText.includes(text)",
+                                    arg=[selector, text])
+
+    def snapshot(self, name):
+        reply = self.agent.handle({"command": "vm-snapshot-create", "uuid": WEB, "name": name, "description": ""})
+        self.assertTrue(reply["ok"], reply)
+
+    def test_every_page_opens_without_errors(self):
+        self.page.goto(f"{self.base}/#overview")
+        for name in PAGES:
+            with self.subTest(page=name):
+                self.page.click(f'nav a[data-page="{name}"]')
+                self.page.wait_for_selector(f'nav a[data-page="{name}"][aria-current="page"]')
+                self.page.wait_for_selector("#view:not([aria-busy])")
+                self.assertTrue(self.text("#view"))
+        self.assertEqual(self.errors, [])
+
+    def test_a_revert_reviewed_before_a_new_snapshot_is_reviewed_again(self):
+        self.snapshot("s1")
+        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.page.click('[data-action="snapshot-revert"]')
+        self.page.wait_for_selector("[data-impact] .impact-group")
+        self.assertIn("go back to snapshot s1", self.text("[data-impact]"))
+        self.snapshot("s2")  # Meanwhile, somewhere else.
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#dialog-error", "different now")
+        self.wait_for_text("[data-impact]", "s2")
+        self.assertIn("Reference", self.text("#dialog-error"))
+        self.page.click("#dialog-submit")
+        self.page.wait_for_selector("#editor", state="hidden")
+        self.wait_for_text("#notice", "Reverted web to s1")
+        # The one error is the refused revert's 409, which the dialog showed.
+        self.assertEqual([error for error in self.errors if "409" not in error], [])
+
+    def test_deleting_a_vm_shows_which_disks_go(self):
+        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.page.click('[data-action="vm-delete"]')
+        self.page.wait_for_selector("[data-impact] .impact-group")
+        self.assertNotIn("Disk vda", self.text("[data-impact] .impact-group:first-of-type"))
+        self.page.check('input[name="disk"][value="vda"]')
+        self.wait_for_text("[data-impact] .impact-group:first-of-type", "Disk vda: /images/web.qcow2")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "Deleted web and 1 disk")
+        self.assertNotIn(WEB, self.libvirt.domains)
+        self.assertNotIn("/images/web.qcow2", self.libvirt.volumes)
+        self.assertIn("/images/data.qcow2", self.libvirt.volumes)
+        self.assertEqual(self.errors, [])
+
+    def test_the_audit_log_shows_what_was_done(self):
+        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.page.click('[data-action="snapshot-create"]')
+        self.page.fill('#dialog-fields [name="snapshot"]', "before-upgrade")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "before-upgrade")
+        self.page.click('nav a[data-page="audit"]')
+        self.wait_for_text("#view", "vm.snapshot-create")
+        row = self.text("#view tbody tr:first-child")
+        self.assertIn("before-upgrade", row)
+        self.assertIn("Done", row)
+        self.assertEqual(self.errors, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -255,7 +255,8 @@ class Agent:
         and their IDs come back in taskIds. For a change that was previewed, the context's
         "expect" is the preview's digest: the change is refused if it would now do something else."""
         try:
-            if not isinstance(request, dict) or request.get("command") not in COMMANDS:
+            if not isinstance(request, dict) or not isinstance(request.get("command"), str) \
+                    or request["command"] not in COMMANDS:
                 raise AgentError("Unknown command.")
             command = request["command"]
             context = request.get("context")

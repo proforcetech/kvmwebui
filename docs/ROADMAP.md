@@ -489,3 +489,32 @@ Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-founda
   - field-level errors from the agent itself;
   - a frontend form-validation component beyond the existing live validators.
 
+
+### 12e: CI matrix and threat-model review (done)
+
+- **CI (`.github/workflows/ci.yml`)** runs on every pull request and push to `main`:
+  - **Tests:** the whole suite, as an ordinary user, in Ubuntu 22.04, 24.04 and 26.04 and Debian 12 and 13 containers, on each release's own Python (3.10 to 3.14). openssl, zstd and ssh-keygen are installed so the backup tests run, and so is Caddy where the release has it, so the generated Caddyfiles are checked by `caddy adapt`.
+  - **Checks:** `node --check` on every frontend module, shellcheck on `install.sh`, and compiling on Python 3.10.
+  - **Browser:** `tests/browser/test_browser.py`, in Chromium through Playwright. These test dependencies are installed in CI only. The tests drive the real UI and agent with libvirt faked:
+    - every page opens without errors;
+    - a revert that was reviewed before a new snapshot is refused and reviewed again;
+    - deleting a VM shows which disks go;
+    - the audit log shows a snapshot just taken.
+
+    Without Playwright they're skipped; `KVM_EDGE_BROWSER_TESTS=required` makes that a failure.
+- **Project rules (`tests/test_project.py`):**
+  - what runs on a host imports only the standard library (`sys.stdlib_module_names`);
+  - noVNC is the only vendored code;
+  - every frontend `import { … } from "./x.js"` names something x.js exports;
+  - the page loads only `/app.js` and `/style.css`.
+- **Threat model ([THREAT_MODEL.md](THREAT_MODEL.md))** covers privileged commands, browser access and console tickets, paths and outbound requests, secrets, and Docker exposure: their controls, what changed, and the accepted risks. Changes from the review:
+  - **`kvmedge/safehttp.py`:**
+    - downloads connect only to public addresses, checked on the socket's peer before TLS, so DNS answers, rebinding, numeric host forms and redirects are all covered;
+    - Cloudflare and S3 requests refuse redirects, which would carry their `Authorization` header elsewhere;
+    - webhooks don't follow a redirect from https to http.
+  - **The agent refuses wrongly typed values** instead of raising inside a command. Nine spots: the command name, the VM power action, backup destination and schedule IDs, the webhook format, the email security setting, the SFTP/FTP directory, and the S3 region and prefix. `tests/test_hostile_requests.py` sends every command about 4,300 malformed requests, including fields inside objects, and checks each gets an error reply and the host is untouched.
+  - **`UnixConnection.connect`** closes its socket when it can't connect to Docker.
+- **Left for later:**
+  - signed releases;
+  - real-host integration runs (libvirt, Docker, nftables) in CI, which need self-hosted runners;
+  - keyboard and accessibility checks in the browser tests.
