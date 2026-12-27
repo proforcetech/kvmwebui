@@ -170,6 +170,9 @@ class Engine(BaseHTTPRequestHandler):
             if reference in self.state.get("remote", {}):
                 return self.reply(200, {"Descriptor": {"digest": self.state["remote"][reference]}})
             return self.reply(401, {"message": "unauthorized: authentication required"})
+        if path.startswith("/exec/") and path.endswith("/json"):
+            item = self.state["execs"][path.split("/")[2]]
+            return self.reply(200, {"Running": False, "ExitCode": item.get("exit")})
         if path.startswith("/images/") and path.endswith("/json"):
             wanted = path[len("/images/"):-len("/json")]
             image = next((item for item in self.state["images"] if wanted == item["Id"] or wanted in item["RepoTags"]), None)
@@ -309,6 +312,12 @@ class Engine(BaseHTTPRequestHandler):
         if verb == "resize":
             item["sizes"].append((int(query["w"][0]), int(query["h"][0])))
             return self.reply(201)
+        if json.loads(body) == {"Detach": False, "Tty": False}:  # A command whose output is read: stdout and stderr framed.
+            argv = item["config"]["Cmd"]
+            item["exit"] = 1 if "fail" in " ".join(argv) else 0
+            frames = [(1, b"-- dump by " + " ".join(argv).encode() + b"\n"), (2, b"a warning\n"), (1, b"x" * 300_000)]
+            data = b"".join(bytes([kind, 0, 0, 0]) + struct.pack(">I", len(chunk)) + chunk for kind, chunk in frames)
+            return self.reply(200, raw=data)
         assert self.headers["Upgrade"] == "tcp" and json.loads(body) == {"Detach": False, "Tty": True}
         # A shell: the stream starts straight after the reply, in the same write, to catch a client
         # that reads the reply through a buffer and loses the stream's first bytes.
@@ -563,6 +572,19 @@ class DownloadTests(EngineCase):
         self.assertEqual(size, len(b"saved nginx:1.27,redis:7") * 100_000)
         with self.assertRaisesRegex(DockerError, "reference does not exist"):
             self.docker.download("/images/get", {"names": ["missing:1"]}, io.BytesIO())
+
+
+class RunToFileTests(EngineCase):
+    def test_a_commands_output_streams_to_a_file_and_its_errors_are_kept(self):
+        import io
+        target = io.BytesIO()
+        code, errors, size = self.docker.run_to_file(WEB, ["sh", "-c", "pg_dumpall"], target)
+        self.assertEqual((code, errors, size), (0, "a warning", len(target.getvalue())))
+        self.assertTrue(target.getvalue().startswith(b"-- dump by sh -c pg_dumpall\n"))
+        self.assertEqual(target.getvalue().count(b"x"), 300_000)
+        self.assertEqual(self.docker.run_to_file(WEB, ["fail"], io.BytesIO())[0], 1)
+        with self.assertRaisesRegex(DockerError, "isn't a container's ID"):
+            self.docker.run_to_file("../x", ["true"], io.BytesIO())
 
 
 class ContainerCase(EngineCase):

@@ -46,7 +46,7 @@ import urllib.parse
 import uuid as uuids
 from xml.etree import ElementTree as ET
 
-from . import alerts, destinations, stackbackups, volumedata
+from . import alerts, destinations, dumps, stackbackups, volumedata
 from .alerts import Alerts
 from .destinations import DestinationError
 from .docker import DockerError
@@ -742,6 +742,17 @@ class Backups:
             notes.append(f"The disk files it had begun writing were removed: {', '.join(removed)}.")
         if info.get("swapping"):
             notes.append(f"It had begun replacing {vm.get('name')}'s disks: check them before starting it.")
+        stopped = [item for item in info.get("stopped") or [] if isinstance(item, str) and re.fullmatch(r"[0-9a-f]{12,64}", item)]
+        if stopped and self.docker():
+            failed = []
+            for container in stopped:
+                try:
+                    self.docker().request("POST", f"/containers/{container}/start", timeout=60)
+                except DockerError:
+                    failed.append(container[:12])
+            notes.append("The stack's containers it had stopped were started again." if not failed else
+                         f"It had stopped the stack's containers; {', '.join(failed)} couldn't be started again: "
+                         "start the stack.")
         made = info.get("createdVolume")
         if isinstance(made, str) and volumedata.VOLUME.fullmatch(made) and self.docker():
             try:
@@ -1057,7 +1068,9 @@ class Backups:
         tar.addfile(info, _bytes_io(data))
 
     def backup_stack(self, job):
-        """A stack's files, settings and the images it runs, as one encrypted file (see stackbackups)."""
+        """A stack's files, settings, the images it runs, its volumes and chosen bind mounts, as one encrypted file
+        (see stackbackups). Database dumps run first; with stop, its containers are stopped while its data is
+        copied, and always started again."""
         passphrase = self.data["passphrase"]
         if not passphrase:
             raise VmError("Set the backup passphrase first.")
@@ -1071,49 +1084,136 @@ class Backups:
             raise VmError(f"Couldn't read stack {name}: {error}") from error
         job.notes += notes
         chosen = stacks.backup_settings(name)
-        volumes = self.stack_volumes(job, name)
-        binds = self.stack_binds(job, stacks, name, chosen["binds"])
-        now = self.clock()
-        manifest.update({"created": iso(now), "host": os.uname().nodename,
-                         "volumes": [record for record, _ in volumes], "binds": [record for record, _ in binds]})
-        if volumes or binds:
-            live = any(record["runningDuringCopy"] for record, _ in volumes + binds)
-            manifest["consistency"] = "live" if live else "stopped"
-        job.total = sum(len(data) for data in members.values()) + sum(volumedata.scan(root)[0] for _, root in volumes + binds)
-        backup = stack_backup_name(name, stamp(now), job.extra["schedule"][:8] if job.extra.get("schedule") else "manual")
-        done, kept = [], []
-        work = self.work_dir(job) if chosen["images"] else None
+        backup = None
+        work = self.work_dir(job) if chosen["images"] or chosen["dumps"] else None
         try:
-            saved = self.save_images(job, manifest["images"], work) if work else None
-            if saved:
-                job.total += saved["bytes"]
-
-            def write(archive):
-                with tarfile.open(fileobj=archive, mode="w|", format=tarfile.PAX_FORMAT) as tar:
-                    for member, data in [("manifest.json", json.dumps(manifest, indent=2).encode()), *sorted(members.items())]:
-                        self.add_member(tar, member, data, now)
-                    done.extend(self.add_volumes(job, tar, volumes))
-                    for number, (record, root) in enumerate(binds):
-                        job.phase = f"Copying {record['source']}"
-                        summary, found = volumedata.add_tree(tar, f"binds/{number}", root, record["source"],
-                                                             cancelled=job.cancelled.is_set)
-                        job.notes += found
-                        kept.append({**record, **summary, "member": f"binds/{number}"})
-                    if saved:
-                        job.phase = "Adding the images"
-                        tar.add(work / "images.tar", arcname="images/images.tar", recursive=False)
-
-            self.send(job, backup, write, passphrase, lambda: {
-                **{key: manifest[key] for key in ("format", "type", "version", "stack", "created", "consistency", "files",
-                                                  "profiles", "revision", "source", "images", "host", "revisions")},
-                "volumes": done, "binds": kept, "imageArchive": saved and {key: saved[key] for key in ("images", "bytes")},
-                "name": backup, "schedule": job.extra.get("schedule")})
+            dumped = self.run_dumps(job, name, chosen["dumps"], work) if chosen["dumps"] else []
+            saved = self.save_images(job, manifest["images"], work) if chosen["images"] else None
+            stopped = self.stop_stack(job, stacks, name) if chosen["stop"] else []
+            try:
+                backup = self.send_stack(job, name, manifest, members, dumped, saved, work, passphrase, bool(stopped))
+            finally:
+                if stopped:
+                    self.start_again(job, stopped)
         finally:
             if work:
                 shutil.rmtree(work, ignore_errors=True)
         self.log(f"Backed up stack {name} to {job.destination['name']} as {backup} ({job.done} bytes)")
         if job.extra.get("schedule"):
             self.prune(job)
+
+    def send_stack(self, job, name, manifest, members, dumped, saved, work, passphrase, stopped):
+        stacks = self.stacks()
+        volumes = self.stack_volumes(job, name)
+        binds = self.stack_binds(job, stacks, name, stacks.backup_settings(name)["binds"])
+        now = self.clock()
+        manifest.update({"created": iso(now), "host": os.uname().nodename,
+                         "volumes": [record for record, _ in volumes], "binds": [record for record, _ in binds],
+                         "dumps": dumped, "stoppedDuringCopy": stopped})
+        if volumes or binds:
+            live = any(record["runningDuringCopy"] for record, _ in volumes + binds)
+            manifest["consistency"] = "live" if live else "stopped"
+        job.total = sum(len(data) for data in members.values()) + sum(volumedata.scan(root)[0] for _, root in volumes + binds) \
+            + sum(item["bytes"] for item in dumped) + (saved["bytes"] if saved else 0)
+        backup = stack_backup_name(name, stamp(now), job.extra["schedule"][:8] if job.extra.get("schedule") else "manual")
+        done, kept = [], []
+
+        def write(archive):
+            with tarfile.open(fileobj=archive, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+                for member, data in [("manifest.json", json.dumps(manifest, indent=2).encode()), *sorted(members.items())]:
+                    self.add_member(tar, member, data, now)
+                for item in dumped:
+                    if item.get("member"):
+                        tar.add(work / item["member"], arcname=item["member"], recursive=False)
+                done.extend(self.add_volumes(job, tar, volumes))
+                for number, (record, root) in enumerate(binds):
+                    job.phase = f"Copying {record['source']}"
+                    summary, found = volumedata.add_tree(tar, f"binds/{number}", root, record["source"],
+                                                         cancelled=job.cancelled.is_set)
+                    job.notes += found
+                    kept.append({**record, **summary, "member": f"binds/{number}"})
+                if saved:
+                    job.phase = "Adding the images"
+                    tar.add(work / "images.tar", arcname="images/images.tar", recursive=False)
+
+        self.send(job, backup, write, passphrase, lambda: {
+            **{key: manifest[key] for key in ("format", "type", "version", "stack", "created", "consistency", "files",
+                                              "profiles", "revision", "source", "images", "host", "revisions", "dumps",
+                                              "stoppedDuringCopy")},
+            "volumes": done, "binds": kept, "imageArchive": saved and {key: saved[key] for key in ("images", "bytes")},
+            "name": backup, "schedule": job.extra.get("schedule")})
+        return backup
+
+    def stack_containers(self, name, running=True):
+        query = {"filters": json.dumps({"label": [f"com.docker.compose.project={name}"],
+                                        **({"status": ["running"]} if running else {})})}
+        return self.docker().request("GET", "/containers/json", query) or []
+
+    def run_dumps(self, job, name, chosen, work):
+        """Each chosen service's database dump, made in its running container, into the work directory."""
+        found = {}
+        try:
+            for container in self.stack_containers(name):
+                found.setdefault((container.get("Labels") or {}).get("com.docker.compose.service"), container["Id"])
+        except DockerError as error:
+            raise VmError(f"Couldn't find the stack's containers to dump their databases: {error}") from error
+        done = []
+        (work / "dumps").mkdir(exist_ok=True)
+        for item in chosen:
+            profile = dumps.PROFILES[item["profile"]]
+            container = found.get(item["service"])
+            if container is None:
+                raise VmError(f"{item['service']} isn't running, so its database can't be dumped. Start it, or stop "
+                              "dumping it in the stack's backup settings.")
+            job.phase = f"Dumping {item['service']}'s database"
+            member = f"dumps/{item['service']}.{profile['extension']}" if profile["extension"] else None
+            try:
+                with open(work / member, "wb") if member else open(os.devnull, "wb") as target:
+                    code, errors, size = self.docker().run_to_file(container, profile["argv"], target)
+            except DockerError as error:
+                raise VmError(f"Couldn't dump {item['service']}'s database: {error}") from error
+            if code != 0:
+                raise VmError(f"Dumping {item['service']}'s database failed (exit {code}): {errors[-500:] or 'no message'}. "
+                              "Nothing was backed up.")
+            done.append({"service": item["service"], "profile": item["profile"], "label": profile["label"],
+                         "member": member, "bytes": size if member else 0})
+        return done
+
+    def stop_stack(self, job, stacks, name):
+        """Stop the stack's running containers, last-started first; returns them in the order to start them again."""
+        try:
+            running = self.stack_containers(name)
+            levels = stacks.inspect(name)["levels"]
+        except DockerError as error:
+            raise VmError(f"Couldn't read the stack to stop it: {error}") from error
+        step = {service: index for index, names in enumerate(levels) for service in names}
+        order = sorted(({"id": item["Id"], "service": (item.get("Labels") or {}).get("com.docker.compose.service"),
+                         "name": (item.get("Names") or ["?"])[0].lstrip("/")} for item in running),
+                       key=lambda item: (step.get(item["service"], len(levels)), item["name"]))
+        if not order:
+            return []
+        self.tasks.remember(job, stopped=[item["id"] for item in order])  # Started again after a restart, too.
+        job.phase = "Stopping the stack"
+        for item in reversed(order):
+            try:
+                self.docker().request("POST", f"/containers/{item['id']}/stop", {"t": "60"}, timeout=90)
+            except DockerError as error:
+                self.start_again(job, order)
+                raise VmError(f"Couldn't stop {item['name']}: {error}. The stack was started again; nothing was backed up.") \
+                    from error
+        job.notes.append(f"{', '.join(item['name'] for item in order)} {'was' if len(order) == 1 else 'were'} stopped while "
+                         "the data was copied, and started again.")
+        return order
+
+    def start_again(self, job, order):
+        """Start what stop_stack stopped, in dependency order; a failure is said, and doesn't stop the rest."""
+        job.phase = "Starting the stack again"
+        for item in order:
+            try:
+                self.docker().request("POST", f"/containers/{item['id']}/start", timeout=60)
+            except DockerError as error:
+                job.notes.append(f"Couldn't start {item['name']} again: {error}. Start the stack.")
+        self.tasks.remember(job, stopped=[])
 
     def stack_binds(self, job, stacks, name, chosen):
         """[(record, path)] for the bind mounts chosen to go in a stack's backups, checked again now."""
@@ -1600,7 +1700,7 @@ class Backups:
         shown = ("name", "vm", "created", "consistency", "size", "compression", "disks", "host", "schedule", "base") \
             if index["format"] == FORMAT else ("name", "stack", "created", "consistency", "size", "compression", "host",
                                                "schedule", "files", "profiles", "revision", "source", "images", "volumes",
-                                               "binds", "imageArchive", "revisions")
+                                               "binds", "imageArchive", "revisions", "dumps", "stoppedDuringCopy")
         workload = {FORMAT: "vm", STACK_FORMAT: "stack", VOLUME_FORMAT: "volume"}[index["format"]]
         return {"backup": {"workload": workload, **{key: index.get(key) for key in shown}},
                 "chain": [{"name": item["name"], "created": item["created"], "size": item.get("size")} for item in chain[:-1]],

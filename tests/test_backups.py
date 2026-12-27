@@ -848,11 +848,22 @@ class FakeDockerForStacks:
         self.fail, self.root = fail, root
         self.volumes = {}   # name -> labels
         self.users = {}     # volume -> [(container, running)]
+        self.containers = [{"Id": "c" * 64, "Names": ["/shop-web-1"], "State": "exited", "Image": "nginx:1.27",
+                            "ImageID": "sha256:abc", "Labels": {"com.docker.compose.project": "shop",
+                                                               "com.docker.compose.service": "web"}}]
+        self.actions, self.ran = [], []
 
     def add_volume(self, name, labels=None):
         (self.root / "volumes" / name / "_data").mkdir(parents=True)
         self.volumes[name] = labels or {}
         return self.root / "volumes" / name / "_data"
+
+    def run_to_file(self, container, argv, target):
+        self.ran.append((container, argv))
+        if "fail" in self.containers[-1]["Names"][0]:
+            return 1, "pg_dumpall: error: connection refused", 0
+        target.write(b"-- PostgreSQL database cluster dump\n")
+        return 0, "", 36
 
     def download(self, path, query, target):
         assert (path, query) == ("/images/get", {"names": ["nginx:1.27"]}), (path, query)
@@ -865,12 +876,21 @@ class FakeDockerForStacks:
             raise DockerError("Docker isn't running")
         filters = json.loads((query or {}).get("filters") or "{}")
         if path == "/containers/json" and "volume" in filters:
-            return [{"Names": [f"/{name}"], "State": "running" if running else "exited"}
+            states = {item["Names"][0].lstrip("/"): item["State"] for item in self.containers}
+            return [{"Names": [f"/{name}"], "State": states.get(name, "running" if running else "exited")}
                     for name, running in self.users.get(filters["volume"][0], [])]
         if path == "/containers/json":
             assert filters.get("label") == ["com.docker.compose.project=shop"], filters
-            return [{"Names": ["/shop-web-1"], "State": "exited", "Image": "nginx:1.27", "ImageID": "sha256:abc",
-                     "Labels": {"com.docker.compose.service": "web"}}] if "status" not in filters else []
+            return [dict(item) for item in self.containers if item["State"] in filters.get("status", [item["State"]])]
+        if path.startswith("/containers/") and method == "POST":
+            _, _, container, verb = path.split("/")
+            self.actions.append((verb, container[:1]))
+            if verb == "stop" and getattr(self, "refuse_stop", False):
+                raise DockerError("cannot stop container: permission denied")
+            for item in self.containers:
+                if item["Id"] == container:
+                    item["State"] = "running" if verb == "start" else "exited"
+            return None
         if path == "/images/sha256:abc/json":
             return {"RepoDigests": ["nginx@sha256:0123"], "Size": 1000}
         if path == "/volumes" and method == "GET":
@@ -1215,7 +1235,8 @@ class StackBackupTests(unittest.TestCase):
         self.assertEqual(answer["message"], "shop's backups will hold its files, named volumes, 2 bind mounts and its images.")
         # Saving the stack again keeps what its backups hold.
         stacks.save("shop", compose_with(config["services"]) + "# again\n", "TOKEN=sekrit-value", False)
-        self.assertEqual(stacks.backup_settings("shop"), {"binds": sorted([str(site), str(own)]), "images": True})
+        self.assertEqual(stacks.backup_settings("shop"), {"binds": sorted([str(site), str(own)]), "images": True,
+                                                          "stop": False, "dumps": []})
         self.backups.run_stacks(["shop"], destination)
         [job] = self.drain()
         self.assertEqual((job.state, job.error), ("done", None))
@@ -1235,3 +1256,96 @@ class StackBackupTests(unittest.TestCase):
         [job] = self.drain()
         self.assertEqual(job.state, "done", job.error)
         self.assertIn(f"{site} isn't in the backup: it isn't one of its bind mounts any more.", job.notes)
+
+    # ---------- consistency (18d)
+
+    def running_db(self, stacks, name="/shop-db-1"):
+        from tests.test_stacks import compose_with
+        stacks.save("shop", compose_with({"web": {"image": "nginx:1.27", "depends_on": {"db": {"condition": "service_started"}}},
+                                          "db": {"image": "postgres:16-alpine"}}), "TOKEN=sekrit-value", False)
+        self.engine.containers[0]["State"] = "running"
+        self.engine.containers.append({"Id": "d" * 64, "Names": [name], "State": "running", "Image": "postgres:16-alpine",
+                                       "ImageID": "sha256:abc", "Labels": {"com.docker.compose.project": "shop",
+                                                                          "com.docker.compose.service": "db"}})
+        root = self.engine.add_volume("shop_pgdata", {"com.docker.compose.project": "shop"})
+        (root / "PG_VERSION").write_text("16\n")
+        self.engine.users["shop_pgdata"] = [("shop-db-1", True)]
+
+    def test_dumps_and_stopping_make_a_consistent_copy_and_the_stack_starts_again(self):
+        from kvmedge.docker import DockerError
+        destination = self.ready()
+        stacks = self.stack()
+        self.running_db(stacks)
+        self.assertEqual(stacks.inspect("shop")["dumpable"], [{"service": "db", "profile": "postgres"}])
+        with self.assertRaisesRegex(DockerError, "Choose how to dump db"):
+            stacks.set_backup_settings("shop", [], False, True, [{"service": "db", "profile": "oracle"}])
+        with self.assertRaisesRegex(DockerError, "no service cache"):
+            stacks.set_backup_settings("shop", [], False, True, [{"service": "cache", "profile": "redis"}])
+        answer = stacks.set_backup_settings("shop", [], False, True, [{"service": "db", "profile": "postgres"}])
+        self.assertEqual(answer["message"], "shop's backups will hold its files, named volumes, dumps of db. It's stopped "
+                                            "while its data is copied, and started again.")
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error), ("done", None))
+        # Dumped while it ran; then stopped (the app first, the database last), copied, and started in the other order.
+        [(container, argv)] = self.engine.ran
+        self.assertEqual((container, argv[:2]), ("d" * 64, ["sh", "-c"]))
+        self.assertIn("pg_dumpall", argv[2])
+        self.assertEqual(self.engine.actions, [("stop", "c"), ("stop", "d"), ("start", "d"), ("start", "c")])
+        self.assertEqual([item["State"] for item in self.engine.containers], ["running", "running"])
+        members = self.opened(job.name)
+        self.assertEqual(members["dumps/db.sql"], "-- PostgreSQL database cluster dump\n")
+        info = self.backups.info(destination, job.name)["backup"]
+        self.assertEqual((info["consistency"], info["stoppedDuringCopy"], [item["consistency"] for item in info["volumes"]]),
+                         ("stopped", True, ["stopped"]))
+        self.assertEqual([(item["service"], item["profile"], item["member"]) for item in info["dumps"]],
+                         [("db", "postgres", "dumps/db.sql")])
+        self.assertIn("shop-db-1, shop-web-1 were stopped while the data was copied, and started again.", job.notes)
+
+    def test_a_failed_dump_backs_up_nothing_and_a_failure_while_stopped_still_starts_it_again(self):
+        destination = self.ready()
+        stacks = self.stack()
+        self.running_db(stacks, name="/shop-db-fail")
+        stacks.set_backup_settings("shop", [], False, False, [{"service": "db", "profile": "postgres"}])
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("Dumping db's database failed (exit 1): pg_dumpall: error: connection refused", job.error)
+        self.assertEqual([name for name in os.listdir(self.root / "dest")], [])
+        # Stopped, then the destination fails: started again all the same.
+        stacks.set_backup_settings("shop", [], False, True, [])
+        shutil.rmtree(self.root / "dest")
+        self.backups.run_stacks(["shop"], self.backups.data["destinations"][destination]["id"])
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertEqual([item["State"] for item in self.engine.containers], ["running", "running"])
+        self.assertEqual(self.engine.actions[-2:], [("start", "d"), ("start", "c")])
+        # A container that won't stop: what was stopped is started again, and nothing is backed up.
+        (self.root / "dest").mkdir()
+        self.engine.actions.clear()
+        self.engine.refuse_stop = True
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("Couldn't stop shop-web-1", job.error)
+        self.assertEqual([item["State"] for item in self.engine.containers], ["running", "running"])
+
+    def test_containers_a_backup_stopped_start_again_after_a_restart(self):
+        self.ready()
+        self.stack()
+        self.engine.containers[0]["State"] = "exited"
+        note = self.backups.recover({"id": "j2", "kind": "backup", "state": "running",
+                                     "resource": {"type": "stack", "id": "shop", "name": "shop"},
+                                     "recovery": {"vm": "shop", "destination": "NAS", "workload": "stack",
+                                                  "stopped": ["c" * 64]}})
+        self.assertIn("The stack's containers it had stopped were started again.", note)
+        self.assertEqual(self.engine.containers[0]["State"], "running")
+
+    def test_images_are_matched_to_dump_profiles(self):
+        from kvmedge import dumps
+        for image, profile in [("postgres:16", "postgres"), ("docker.io/library/postgres:16-alpine@sha256:abc", "postgres"),
+                               ("postgis/postgis:16-3.4", "postgres"), ("mariadb:11", "mysql"), ("mysql", "mysql"),
+                               ("mongo:7", "mongodb"), ("redis:7-alpine", "redis"), ("valkey/valkey:8", "redis"),
+                               ("nginx:1.27", None), ("my-postgres-exporter", None), (None, None)]:
+            with self.subTest(image):
+                self.assertEqual(dumps.suggest(image), profile)

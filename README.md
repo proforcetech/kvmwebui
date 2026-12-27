@@ -445,6 +445,13 @@ The **Backups** page makes full copies of VMs: their disks and their definition,
 - **What you can add**, in the **Backups** panel on the stack's page:
   - **Bind-mounted files and directories**, chosen one by one. Only the stack's real bind mounts can be chosen, and not every one: system directories, Docker's directory, sockets, and directories as broad as `/srv` are refused. A choice that's no longer a bind mount is left out, with a note.
   - **Its images** (`docker save`), for a host that can't pull them. This makes the backup much larger, and needs room in the work directory.
+- **Consistency**, also in that panel:
+  - **Live** (the default): the stack keeps running and the backup says "Live". Its files may be from different moments, which a database may not survive.
+  - **Stop it while its data is copied**: its running containers are stopped (dependents first), the data is copied, and they're started again in dependency order. This is consistent, with a short outage. They're started again if the backup fails, too, and after an agent restart.
+  - **Database dumps**, made first while it runs: the database's own consistent export, using the credentials in the container's environment (`POSTGRES_USER`, `MYSQL_ROOT_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME`, `REDIS_PASSWORD`).
+    - **PostgreSQL** with `pg_dumpall`, **MySQL and MariaDB** with `mysqldump` or `mariadb-dump`, **MongoDB** with `mongodump`.
+    - **Redis** gets `SAVE`, so the snapshot in its volume is whole.
+    - A failed dump fails the backup, rather than leaving a copy that looks fine but isn't.
 - **What isn't in it:** a Git token. It's sealed with a key only this host has, so the stack's settings are saved without it.
 - **Restoring whole stacks** comes in a later version. Until then, **Details** shows what a backup holds, and **Restore a volume** brings back one of its volumes.
 

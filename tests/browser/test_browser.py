@@ -653,6 +653,22 @@ class BrowserTests(unittest.TestCase):
         self.assertIn(str(conf), self.page.inner_text("#editor"))
         self.assertEqual(self.errors, [])
 
+    def test_a_stacks_backups_can_dump_its_database_and_stop_it(self):
+        import json
+        self.with_docker()
+        config = {"services": {"web": {"image": "nginx:1.27"}, "db": {"image": "postgres:16-alpine"}}}
+        self.agent.stacks.save("shop", f"services:\n  web:\n    image: nginx\n# config: {json.dumps(config)}\n", "", True)
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.wait_for_text("[data-stack-backup]", "PostgreSQL (pg_dumpall)")
+        self.assertTrue(self.page.is_checked('[name="backupStop"][value="live"]'))
+        self.page.check('[name="backupStop"][value="stop"]')
+        self.page.check('[name="backupDump"][value="db"]')
+        self.page.click('[data-action="docker-stack-backup-settings"]')
+        self.wait_for_text("#notice", "dumps of db. It's stopped while its data is copied, and started again.")
+        self.assertEqual(self.agent.stacks.backup_settings("shop")["dumps"], [{"service": "db", "profile": "postgres"}])
+        self.assertTrue(self.page.is_checked('[name="backupStop"][value="stop"]'))
+        self.assertEqual(self.errors, [])
+
     def test_a_volume_is_backed_up_and_restored_as_a_new_one(self):
         from unittest import mock
         from kvmedge import backups, volumes

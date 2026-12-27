@@ -1226,6 +1226,17 @@ function stackBackupPanel(name, detail) {
       <div class="heading-actions">${button("Save", "docker-stack-backup-settings", { name }, "small")}</div></div>
     <div class="panel-body stack-backup-choices">
       ${rows ? `<h3>Bind-mounted files and directories</h3>${rows}` : '<p class="muted">It has no bind mounts.</p>'}
+      <h3>While it's copied</h3>
+      <label class="check-inline"><input type="radio" name="backupStop" value="live"${detail.backup?.stop ? "" : " checked"}>
+        Keep it running: a live copy, whose files may be from different moments</label>
+      <label class="check-inline"><input type="radio" name="backupStop" value="stop"${detail.backup?.stop ? " checked" : ""}>
+        Stop its containers while its data is copied, then start them again: consistent, with a short outage</label>
+      ${(detail.dumpable || []).length ? `<h3>Database dumps, made first while it runs</h3>
+        ${detail.dumpable.map(item => `<label class="check-inline"><input type="checkbox" name="backupDump" value="${esc(item.service)}"
+          data-profile="${esc(item.profile)}"${(detail.backup?.dumps || []).some(dump => dump.service === item.service) ? " checked" : ""}>
+          Dump <strong>${esc(item.service)}</strong> <small class="muted">${esc(detail.dumpProfiles?.[item.profile]?.label || item.profile)}</small></label>`).join("")}
+        <small class="muted">A dump is the database's own consistent copy, restorable even from a live backup. It uses the
+          credentials in the container's environment (POSTGRES_USER, MYSQL_ROOT_PASSWORD, …). A failed dump fails the backup.</small>` : ""}
       <h3>Images</h3>
       <label class="check-inline"><input type="checkbox" name="backupImages"${detail.backup?.images ? " checked" : ""}>
         Save its images too, to restore on a host that can't pull them (much larger)</label></div></section>`;

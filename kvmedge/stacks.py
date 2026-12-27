@@ -37,6 +37,7 @@ import time
 
 from . import compose as reading
 from .docker import DockerError, reach, split_reference
+from . import dumps
 from .volumes import SYSTEM_TREES, TOO_BROAD, under
 from .stackhistory import History, stamp
 from .tasks import EXCLUSIVE, Task, Tasks
@@ -376,7 +377,9 @@ class Stacks:
         source = self.settings(name).get("source")
         described = self.described(name, config, notes, str(directory), None)
         return {"stack": stack, **described, "binds": self.bind_candidates(name, described["services"]),
-                "backup": self.backup_settings(name),
+                "backup": self.backup_settings(name), "dumpProfiles": dumps.public(),
+                "dumpable": [{"service": service["name"], "profile": dumps.suggest(service.get("image"))}
+                             for service in described["services"] if dumps.suggest(service.get("image"))],
                 "source": {key: value for key, value in source.items() if key != "token"} | {"token": bool(source.get("token"))}
                 if isinstance(source, dict) else None,
                 "projectDirectory": self.project_directory(name)}
@@ -630,7 +633,9 @@ class Stacks:
         found = self.settings(name).get("backup")
         found = found if isinstance(found, dict) else {}
         return {"binds": [item for item in found.get("binds") or [] if isinstance(item, str)],
-                "images": found.get("images") is True}
+                "images": found.get("images") is True, "stop": found.get("stop") is True,
+                "dumps": [item for item in found.get("dumps") or [] if isinstance(item, dict)
+                          and isinstance(item.get("service"), str) and item.get("profile") in dumps.PROFILES]}
 
     def bind_problem(self, name, source):
         """Why a bind mount's source can't go in a backup, or None. Only real data: not system directories,
@@ -662,26 +667,41 @@ class Stacks:
         return [{"source": source, "services": sorted(set(users)), "problem": self.bind_problem(name, source),
                  "chosen": source in chosen} for source, users in sorted(found.items())]
 
-    def set_backup_settings(self, name, binds, images):
+    def set_backup_settings(self, name, binds, images, stop=False, chosen_dumps=()):
         check_name(name)
         if not (self.directory / name / COMPOSE_FILE).is_file():
             raise DockerError(f"KVM Edge has no stack named {name}.")
         if not isinstance(binds, list) or len(binds) > 50 or not all(isinstance(item, str) for item in binds) \
-                or type(images) is not bool:
-            raise DockerError("Send the bind mounts to back up, as a list of their paths, and whether to save the images.")
-        candidates = {item["source"]: item for item in self.bind_candidates(name, self.inspect(name)["services"])}
+                or type(images) is not bool or type(stop) is not bool:
+            raise DockerError("Send the bind mounts to back up, as a list of their paths, and whether to save the images "
+                              "and to stop the stack.")
+        if not isinstance(chosen_dumps, (list, tuple)) or len(chosen_dumps) > dumps.MAX_DUMPS or not all(
+                isinstance(item, dict) and isinstance(item.get("service"), str) for item in chosen_dumps):
+            raise DockerError(f"Choose up to {dumps.MAX_DUMPS} services to dump, each with a profile.")
+        services = self.inspect(name)["services"]
+        names = {service["name"] for service in services}
+        for item in chosen_dumps:
+            if item["service"] not in names:
+                raise DockerError(f"{name} has no service {item['service']}.")
+            if item.get("profile") not in dumps.PROFILES:
+                raise DockerError(f"Choose how to dump {item['service']}: {', '.join(dumps.PROFILES)}.")
+        candidates = {item["source"]: item for item in self.bind_candidates(name, services)}
         for source in binds:
             if source not in candidates:
                 raise DockerError(f"{source} isn't a bind mount of {name}.")
             if candidates[source]["problem"]:
                 raise DockerError(f"{source} can't be backed up: {candidates[source]['problem']}.")
         settings = self.settings(name)
-        settings["backup"] = {"binds": sorted(set(binds)), "images": images}
+        kept = sorted({item["service"]: item["profile"] for item in chosen_dumps}.items())
+        settings["backup"] = {"binds": sorted(set(binds)), "images": images, "stop": stop,
+                              "dumps": [{"service": service, "profile": profile} for service, profile in kept]}
         self.write_settings(name, settings)
         chosen = len(set(binds))
         extra = f", {chosen} bind mount{'' if chosen == 1 else 's'}" if chosen else ""
+        extra += f", dumps of {', '.join(service for service, _ in kept)}" if kept else ""
+        how = " It's stopped while its data is copied, and started again." if stop else ""
         return {"notes": [], "message": f"{name}'s backups will hold its files, named volumes{extra}"
-                + (" and its images." if images else ".")}
+                + (" and its images." if images else ".") + how}
 
     def service_action(self, name, service, action, count=None):
         """Start, restart, stop, pull, rebuild, recreate or scale one service of a stack, in the background."""

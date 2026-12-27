@@ -344,6 +344,43 @@ class Docker:
         finally:
             connection.close()
 
+    def run_to_file(self, container_id, argv, target, timeout=3600):
+        """Run a command in a running container, without a terminal, its output written to a file as it comes
+        (such as a database dump). Returns (exit code, the end of what it wrote to stderr, bytes written)."""
+        if not isinstance(container_id, str) or not CONTAINER_ID.fullmatch(container_id):
+            raise DockerError("That isn't a container's ID.")
+        created = self.request("POST", f"/containers/{container_id}/exec", body={
+            "Cmd": argv, "AttachStdin": False, "AttachStdout": True, "AttachStderr": True, "Tty": False})
+        exec_id = created["Id"]
+        connection = UnixConnection(self.socket_path, timeout)
+        errors, size = b"", 0
+        try:
+            connection.request("POST", f"/v{self.api()}/exec/{exec_id}/start", body=json.dumps({"Detach": False, "Tty": False}),
+                               headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            if response.status >= 400:
+                raise DockerError(self.message(response.status, response.read()))
+            while header := response.read(8):
+                if len(header) < 8 or header[0] not in (0, 1, 2) or header[1:4] != b"\0\0\0":
+                    raise DockerError("Docker's answer to the command wasn't the stream it should be.")
+                left = struct.unpack(">I", header[4:])[0]
+                while left:
+                    chunk = response.read(min(left, 1024 * 1024))
+                    if not chunk:
+                        raise DockerError("The command's output stopped part-way.")
+                    left -= len(chunk)
+                    if header[0] == 2:
+                        errors = (errors + chunk)[-8192:]
+                    else:
+                        target.write(chunk)
+                        size += len(chunk)
+        except (OSError, http.client.HTTPException) as error:
+            raise DockerError(f"Couldn't run the command: {error}.") from error
+        finally:
+            connection.close()
+        code = (self.request("GET", f"/exec/{exec_id}/json") or {}).get("ExitCode")
+        return code, errors.decode(errors="replace").strip(), size
+
     def download(self, path, query, target, timeout=600):
         """Stream a GET's reply (such as `docker save`'s tar) into a file; returns its size."""
         if not os.path.exists(self.socket_path):

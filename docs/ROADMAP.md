@@ -1246,3 +1246,39 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - `Docker.download` against the fake engine;
   - a browser test.
 - **Next:** stopping or dumping for consistency (18d); restoring a whole stack, including its binds and images (18e).
+
+## Phase 18d: Consistent stack backups (done)
+
+- **New `kvmedge/dumps.py`:** a fixed command for each database, with credentials from the container's own environment variables, so nothing from KVM Edge reaches a shell:
+  - **The profiles:**
+    - `postgres` (`pg_dumpall --clean --if-exists`);
+    - `mysql` (`mariadb-dump` or `mysqldump --single-transaction`, the password in `MYSQL_PWD`);
+    - `mongodb` (`mongodump --archive`);
+    - `redis` (`SAVE`, its snapshot then copied with its volume).
+  - **`suggest`** matches an image's repository name to a profile.
+- **`Docker.run_to_file`** runs a command in a container without a terminal. It demultiplexes stdout into a file as it streams, keeps the end of stderr, and returns the exit code.
+- **Stack backup settings** gain `stop` and `dumps` (service and profile, checked against the stack's services). `inspect` returns each service's suggested profile.
+- **`Backups.backup_stack`**, in order:
+  1. reads the files;
+  2. runs the dumps into the work directory while the stack runs (a failed dump fails the backup, and nothing is sent);
+  3. saves the images;
+  4. with `stop`, stops the running containers, dependents first, recording their IDs with the task;
+  5. copies volumes and binds, and sends;
+  6. always starts them again in dependency order.
+  - **If a container won't stop:** what was stopped is started again, and nothing is backed up.
+  - **After an agent restart:** the recorded containers are started again.
+  - **The index** records the dumps, `stoppedDuringCopy`, and each volume's and bind's consistency.
+- **The UI:** the stack's Backups panel has Live or Stop, and dump checkboxes for services with a profile. Details shows "Stopped while copied" and the dumps.
+- **Tests:**
+  - a dump and a stop:
+    - dumped while running;
+    - stopped app-first and started database-first;
+    - the dump in the archive;
+    - consistency "stopped";
+  - a failed dump sending nothing;
+  - a destination failure while stopped, and a container that won't stop, both starting the stack again;
+  - recovery after a restart;
+  - image-to-profile matching;
+  - `run_to_file` against the fake engine;
+  - a browser test.
+- **Next:** restoring a whole stack: its files, volumes, binds, images and dumps (18e).

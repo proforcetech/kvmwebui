@@ -101,6 +101,7 @@ Controls:
   - **Allowed entries:** only files, directories and links, so device files are refused. Setuid and setgid bits are dropped.
   - **Owners** are restored by number, since the containers using the volume expect them. A volume's files are as trusted as the containers that wrote them.
   - **Backing up** reads only plain local volumes in Docker's own directory, without following links.
+- **Database dumps** (18d) run fixed commands in the database's own container. Credentials come from that container's environment variables, never from a request, so a stack's settings can only choose which service and which profile. A dump runs with whatever the container's credentials allow. Stopping a stack for its backup always starts it again, including after an agent restart.
 - **Bind-mounted data in a stack's backup** (18c) is only what was chosen, from the stack's own bind mounts, and checked again at each backup. A Compose file can mount anything, so the choice is limited:
   - **Refused:**
     - system trees and KVM Edge's directories;

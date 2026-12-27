@@ -1551,7 +1551,9 @@ async function saveStackBackupSettings(name) {
   try {
     const answer = await sendDocker("stack-backup-settings", { name,
       binds: [...panel.querySelectorAll('[name="backupBind"]:checked')].map(input => input.value),
-      images: panel.querySelector('[name="backupImages"]').checked });
+      images: panel.querySelector('[name="backupImages"]').checked,
+      stop: panel.querySelector('[name="backupStop"]:checked')?.value === "stop",
+      dumps: [...panel.querySelectorAll('[name="backupDump"]:checked')].map(input => ({ service: input.value, profile: input.dataset.profile })) });
     setNotice(answer.message);
     loadStackDetail(name);
   } catch (error) {
