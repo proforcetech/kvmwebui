@@ -122,7 +122,7 @@ class Machines:
     # ---------- commands
 
     def power(self, uuid, action):
-        if action not in POWER:
+        if not isinstance(action, str) or action not in POWER:
             raise VmError(f"Unknown action. Choose one of: {', '.join(POWER)}.")
         vm = self.find(uuid)
         command, allowed, verb = POWER[action]
@@ -274,6 +274,22 @@ class Machines:
     def delete(self, uuid, disks):
         """Remove a shut-off VM's definition, firmware variables, snapshot metadata, and
         saved state, and the disks asked for, if each is a pool volume no other VM uses."""
+        vm, paths, _kept = self.delete_plan(uuid, disks)
+        self.must(f"Couldn't delete {vm['name']}", "undefine", uuid, "--managed-save", "--snapshots-metadata",
+                  "--checkpoints-metadata", "--nvram")
+        notes = []
+        for target, path in paths:
+            result = self.virsh("vol-delete", path)
+            if result.returncode != 0:
+                notes.append(f"Couldn't delete disk {target} ({path}): {libvirt_message(result)}")
+        self.log(f"VM {vm['name']} ({uuid}): deleted, with disks {[path for _, path in paths]}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes,
+                "deletedDisks": [path for target, path in paths
+                                 if not any(note.startswith(f"Couldn't delete disk {target} ") for note in notes)]}
+
+    def delete_plan(self, uuid, disks):
+        """What delete() would do, checked: (vm, [(target, path)] deleted, [(target, path)] kept).
+        VmError says why it can't."""
         if not isinstance(disks, list) or len(disks) > MAX_DISKS or not all(
                 isinstance(target, str) and DISK_TARGET.fullmatch(target) for target in disks):
             raise VmError(f"disks must be a list of up to {MAX_DISKS} disk names, such as vda.")
@@ -283,8 +299,8 @@ class Machines:
         if not vm["persistent"]:
             raise VmError(f"{vm['name']} has no saved definition to delete.")
         paths = []
+        _, sources = self.domain_disks(uuid)
         if disks:
-            _, sources = self.domain_disks(uuid)
             others = [line.strip() for line in self.virsh("list", "--all", "--uuid").stdout.splitlines()
                       if line.strip() and line.strip() != uuid]
             used = {}
@@ -308,17 +324,9 @@ class Machines:
                     raise VmError(f"{vm['name']}'s disk {target} is the base image of {', '.join(backing)}, "
                                   "so deleting it would break them.")
                 paths.append((target, path))
-        self.must(f"Couldn't delete {vm['name']}", "undefine", uuid, "--managed-save", "--snapshots-metadata",
-                  "--checkpoints-metadata", "--nvram")
-        notes = []
-        for target, path in paths:
-            result = self.virsh("vol-delete", path)
-            if result.returncode != 0:
-                notes.append(f"Couldn't delete disk {target} ({path}): {libvirt_message(result)}")
-        self.log(f"VM {vm['name']} ({uuid}): deleted, with disks {[path for _, path in paths]}")
-        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes,
-                "deletedDisks": [path for target, path in paths
-                                 if not any(note.startswith(f"Couldn't delete disk {target} ") for note in notes)]}
+        deleted = {target for target, _ in paths}
+        kept = sorted((target, path) for target, path in sources.items() if target not in deleted)
+        return vm, paths, kept
 
     # ---------- hardware
 

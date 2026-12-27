@@ -227,6 +227,15 @@ The agent gathers this as root, mostly from libvirt itself (`virsh domcapabiliti
 
 Anything that can't be told, for example without the agent, is offered as before: only something known to be missing is held back.
 
+## Security
+
+The UI runs as its own unprivileged user, and only on `127.0.0.1`. Everything that needs root goes through the agent's fixed list of commands, which checks every value itself. Through Compose, container shells and storage pools, those commands can still do what root can, so whoever can use KVM Edge can. Without an account, that is anyone who reaches `127.0.0.1` on the host. [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) describes:
+- who is trusted with what;
+- the controls for each kind of access;
+- the risks that are accepted.
+
+The tests run on every supported release in CI.
+
 ## What KVM Edge reads from the host
 
 To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, `caddy version`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, storage pools and their volumes, through libvirt's read-only socket, which Ubuntu and Debian open to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
@@ -280,7 +289,7 @@ The **Storage** page shows libvirt's storage pools with their free space, and ea
 
 **Remove** on a pool no VM uses stops libvirt using it (and unmounts an NFS share), but never deletes its files: add the pool again to get them back. A stopped pool has a **Start** button.
 
-- **Download** has the host fetch a file over HTTPS (redirects must stay on HTTPS), up to 64 GiB. Paste the file's SHA-256 from the download page and KVM Edge deletes the file if it doesn't match.
+- **Download** has the host fetch a file over HTTPS from a public address, up to 64 GiB. Redirects must stay on HTTPS, and every address the download connects to must be a public one, after DNS and after any redirect: the agent runs as root on your network, so a link can't make it fetch from this host, your LAN, or a cloud provider's metadata address. Paste the file's SHA-256 from the download page and KVM Edge deletes the file if it doesn't match.
 - **Upload** sends a file from your browser, with a progress bar. Over an SSH tunnel that's as fast as your connection, so for large ISOs a download on the host is usually quicker. The UI writes the file to its own state directory, and the agent copies it into the pool, opening it without following links.
 - **New volume** creates an empty qcow2 or raw volume, and **Delete** removes a volume no VM uses, directly or as the base image of another volume.
 
@@ -358,6 +367,25 @@ KVM Edge's agent talks to Docker through its socket, which only root can use; th
 ### How VM changes are made
 
 Every VM action goes through the root agent, which checks each value again (a VM is named only by its UUID, and settings are numbers within this host's CPU count and memory) and runs `virsh` with fixed arguments. The UI never passes libvirt XML or file paths: disks and ISOs are named by storage pool and volume name, and networks by name. The one path it sends is a new pool's directory, which the agent checks as described in [Storage](#storage). VM actions take effect at once and aren't revisions: libvirt keeps each VM's definition itself. The agent logs each action to its journal (`journalctl -u kvm-edge-agent`).
+
+### Changes that are reviewed first
+
+These changes show what they'll do before you confirm them:
+- deleting a VM;
+- reverting it to a snapshot;
+- deleting a volume;
+- removing stopped containers or unnamed images;
+- removing a stack.
+
+The agent works it out by running the change's own checks without acting. The dialog lists what's **Deleted**, **Changed** and **Kept**, with any warnings, such as a backup schedule that will skip a deleted VM. Something that stops the change, such as a running VM, is said instead, and the change can't be confirmed. Changing an option in the dialog, such as which disks go too, shows the preview again.
+
+Confirming works once, for two minutes, for exactly what you reviewed, from your browser session. Just before acting, the agent works the preview out again. If anything has changed in the meantime, such as a new snapshot or a VM that was started, it stops, and the dialog shows what the change would do now.
+
+For scripts using the API, these requests need `confirm`: ask `POST /api/preview` with `{"path": …, "payload": …}` first, and send the `confirm` it returns with the change. Without it, the answer is `428`.
+
+### Errors
+
+Every error reply says what's wrong, and a request that names a field with the wrong type of value, such as text for a size, says which field. In a dialog, that field is marked. Each reply carries its request ID, in the body as `requestId` and in the `X-Request-Id` header. A failed change's notice shows it as **Reference**, which opens the change in the [audit log](#audit-log).
 
 ## Behind a home router
 

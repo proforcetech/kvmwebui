@@ -42,6 +42,7 @@ from .renderers import DEFAULT_UI_PORT
 from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
 from . import audit as auditing
 from .audit import Audit, AuditError
+from .previews import PREVIEWED, Changed, Previews
 
 
 MAX_REQUEST = 16384  # A new VM's request carries its SSH public keys.
@@ -65,6 +66,7 @@ COMMANDS = {
     "task-list": (),
     "task-cancel": ("id",),
     "audit-list": ("filters", "before", "limit"),
+    "preview": ("action", "arguments"),
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
@@ -203,6 +205,7 @@ class Agent:
         self.tasks = tasks or Tasks(Path(agent_state).parent / "tasks.json")
         if self.tasks.audit is None:
             self.tasks.audit = self.audit
+        self.previews = Previews(self)
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
@@ -249,9 +252,11 @@ class Agent:
     def handle(self, request):
         """Answer one request. Its optional context says who asked, through the UI, and which of
         the UI's requests this is: {"actor": {...}, "request": id}. Tasks it starts keep both,
-        and their IDs come back in taskIds."""
+        and their IDs come back in taskIds. For a change that was previewed, the context's
+        "expect" is the preview's digest: the change is refused if it would now do something else."""
         try:
-            if not isinstance(request, dict) or request.get("command") not in COMMANDS:
+            if not isinstance(request, dict) or not isinstance(request.get("command"), str) \
+                    or request["command"] not in COMMANDS:
                 raise AgentError("Unknown command.")
             command = request["command"]
             context = request.get("context")
@@ -265,7 +270,12 @@ class Agent:
             context = context or {}
             request_id = context.get("request")
             request_id = request_id[:40] if isinstance(request_id, str) else None
+            expect = context.get("expect")
             with self.tasks.acting(auditing.actor(context.get("actor")), request_id) as started:
+                if expect is not None:
+                    if not isinstance(expect, str) or command not in PREVIEWED:
+                        raise AgentError("Only a previewed change can expect a preview.")
+                    self.previews.recheck(command, arguments, expect)
                 reply = {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
             if started:
                 reply["taskIds"] = started
@@ -273,6 +283,8 @@ class Agent:
         except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError,
                 OriginError, TaskError, AuditError) as error:
             return {"ok": False, "error": str(error), **self.status()}
+        except Changed as error:
+            return {"ok": False, "error": str(error), "changed": True, **self.status()}
         except ET.ParseError as error:
             return {"ok": False, "error": f"libvirt returned XML KVM Edge can't read: {error}", **self.status()}
         except OSError as error:
@@ -312,6 +324,14 @@ class Agent:
         if not isinstance(id, str):
             raise AgentError("Say which task to cancel.")
         return {"task": self.tasks.cancel(id), **self.tasks.list()}
+
+    def preview(self, action, arguments):
+        """What a change would do, without doing it: {"impact", "blockers", "digest"}."""
+        if action not in PREVIEWED:
+            raise AgentError(f"KVM Edge can't preview {action}.")
+        if not isinstance(arguments, dict) or set(arguments) != set(COMMANDS[action]):
+            raise AgentError(f"{action} takes: {', '.join(COMMANDS[action])}.")
+        return self.previews.preview(action, arguments)
 
     def audit_list(self, filters, before, limit):
         """The agent's own audit events that match, newest first. The UI adds its own to these."""

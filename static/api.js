@@ -66,7 +66,9 @@ export async function request(path, options = {}) {
     const answer = await response.json().catch(() => ({}));
     // The session ended (or this browser never signed in): app.js shows the sign-in page.
     if (response.status === 401 && answer.signIn) window.dispatchEvent(new Event("kvmedge:sign-in"));
-    throw new RequestError(answer.error || "The request failed.", response.status, answer.errors || [], answer.field, answer);
+    const error = new RequestError(answer.error || "The request failed.", response.status, answer.errors || [], answer.field, answer);
+    error.method = options.method || "GET";  // A change's request ID is in the audit log; a read's isn't.
+    throw error;
   }
   return response;
 }

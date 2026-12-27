@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from urllib.parse import parse_qs, urlsplit
 
 from kvmedge import docker
@@ -459,5 +460,21 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(memory_used({"memory_stats": {}}), (None, None))
 
 
+class ConnectionTests(unittest.TestCase):
+    def test_a_socket_that_cant_connect_is_closed(self):
+        sockets = []
+        real = socket.socket
+
+        def tracked(*arguments):
+            sockets.append(real(*arguments))
+            return sockets[-1]
+
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch("kvmedge.docker.socket.socket", tracked):
+            with self.assertRaises(OSError):
+                docker.UnixConnection(str(Path(directory) / "missing.sock"), 5).connect()
+        self.assertEqual([item.fileno() for item in sockets], [-1])
+
+
 if __name__ == "__main__":
     unittest.main()
+

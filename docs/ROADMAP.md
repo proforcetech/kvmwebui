@@ -447,3 +447,74 @@ Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-founda
   - export, and CSV formula escaping.
 - **Left for later:** per-user identities come with RBAC (Phase 19), and the actor already carries a name and session for them. Denied requests from roles, and a retention setting, come then too.
 
+### 12d: Reviewed changes, request checks and errors (done)
+
+- **Previews (`kvmedge/previews.py`):** the agent's `preview` command (action, arguments) runs a command's own checks without acting. It returns:
+  - `impact`: a title; changes, each with an effect (`delete`, `change` or `keep`) and a sentence; warnings; and the state the outcome depends on;
+  - `blockers`: the checks that fail;
+  - `digest`: a SHA-256 of the impact.
+
+  A preview holds names, paths and IDs only, never anything that changes by itself, such as a container's uptime.
+  - **vm-delete:** the definition, the disks chosen, internal snapshots, and the disks kept. It warns about backup schedules that name the VM.
+  - **vm-snapshot-revert:** what goes back, what's lost, a change of power state, and the other snapshots kept.
+  - **volume-delete:** the volume's path. It's blocked by VMs using it, base images, and tasks using the file.
+  - **docker-prune:** the exact containers or images. It warns when stacks lose containers, and says how much space is freed.
+  - **docker-stack-remove:** containers, networks, the directory with what's in it, and volumes deleted or kept.
+  - To share the checks, `Machines.delete_plan`, `Storage.volume_delete_plan` and `Stacks.remove_plan` were split from the operations. Volume deletion now also refuses while a task uses the file.
+- **Confirmations (`kvmedge/reviews.py`):** `POST /api/preview` {path, payload} issues a token. It's bound to:
+  - the session key;
+  - the command and its exact arguments;
+  - the digest.
+
+  It's single-use, lasts 120 s, and at most 200 are held. The five changes need `confirm`: without one the answer is 428, and with a bad one 409 with `review: true`.
+  - The UI sends the digest to the agent as the context's `expect`. `Agent.handle` recomputes the preview just before acting, and refuses with `changed: true` if there's a blocker now, or the digest differs.
+  - The audit event of a reviewed change has `reviewed: true`.
+- **Request checks:** `app.FIELD_TYPES` gives every field sent to the agent its exact JSON types (`true` isn't a number), or null. `call_agent` and the preview answer a wrong type with 422 and `field`. A test fails if a field has no type.
+- **Errors:** every error reply carries `requestId`.
+  - In the browser, `RequestError` keeps the method.
+  - Failed changes show **Reference**, which opens the audit log filtered to that request.
+  - A field the server names is marked in the dialog.
+- **UI (`static/review.js`):** `startReview(path, payload)` runs on the open dialog. It shows the preview in `[data-impact]`, disables Submit until a confirmation arrives, previews again when the dialog's fields change the payload, and previews again after a refusal. `reviewed(payload)` adds the confirmation.
+- **Tests (`tests/test_previews.py`, and updated endpoint tests):**
+  - confirmations: single use, owner, arguments, expiry, bound;
+  - field types;
+  - each preview against the fake libvirt and a stubbed Docker;
+  - digests that ignore uptime;
+  - rechecks refusing after a VM starts or a snapshot is added;
+  - the endpoints end to end.
+
+  The dialogs were also driven in headless Chromium, through a refused revert, a fresh preview, and deleting a VM with one disk.
+- **Left for later:**
+  - previews for restoring over a VM, pool removal, disk detach and image removal;
+  - field-level errors from the agent itself;
+  - a frontend form-validation component beyond the existing live validators.
+
+
+### 12e: CI matrix and threat-model review (done)
+
+- **CI (`.github/workflows/ci.yml`)** runs on every pull request and push to `main`:
+  - **Tests:** the whole suite, as an ordinary user, in Ubuntu 22.04, 24.04 and 26.04 and Debian 12 and 13 containers, on each release's own Python (3.10 to 3.14). openssl, zstd and ssh-keygen are installed so the backup tests run, and so is Caddy where the release has it, so the generated Caddyfiles are checked by `caddy adapt`.
+  - **Checks:** `node --check` on every frontend module, shellcheck on `install.sh`, and compiling on Python 3.10.
+  - **Browser:** `tests/browser/test_browser.py`, in Chromium through Playwright. These test dependencies are installed in CI only. The tests drive the real UI and agent with libvirt faked:
+    - every page opens without errors;
+    - a revert that was reviewed before a new snapshot is refused and reviewed again;
+    - deleting a VM shows which disks go;
+    - the audit log shows a snapshot just taken.
+
+    Without Playwright they're skipped; `KVM_EDGE_BROWSER_TESTS=required` makes that a failure.
+- **Project rules (`tests/test_project.py`):**
+  - what runs on a host imports only the standard library (`sys.stdlib_module_names`);
+  - noVNC is the only vendored code;
+  - every frontend `import { … } from "./x.js"` names something x.js exports;
+  - the page loads only `/app.js` and `/style.css`.
+- **Threat model ([THREAT_MODEL.md](THREAT_MODEL.md))** covers privileged commands, browser access and console tickets, paths and outbound requests, secrets, and Docker exposure: their controls, what changed, and the accepted risks. Changes from the review:
+  - **`kvmedge/safehttp.py`:**
+    - downloads connect only to public addresses, checked on the socket's peer before TLS, so DNS answers, rebinding, numeric host forms and redirects are all covered;
+    - Cloudflare and S3 requests refuse redirects, which would carry their `Authorization` header elsewhere;
+    - webhooks don't follow a redirect from https to http.
+  - **The agent refuses wrongly typed values** instead of raising inside a command. Nine spots: the command name, the VM power action, backup destination and schedule IDs, the webhook format, the email security setting, the SFTP/FTP directory, and the S3 region and prefix. `tests/test_hostile_requests.py` sends every command about 4,300 malformed requests, including fields inside objects, and checks each gets an error reply and the host is untouched.
+  - **`UnixConnection.connect`** closes its socket when it can't connect to Docker.
+- **Left for later:**
+  - signed releases;
+  - real-host integration runs (libvirt, Docker, nftables) in CI, which need self-hosted runners;
+  - keyboard and accessibility checks in the browser tests.

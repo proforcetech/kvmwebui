@@ -210,6 +210,14 @@ class AgentTests(unittest.TestCase):
         connection.close()
         return response.status, answer
 
+    def reviewed(self, path, body):
+        """A change that's previewed first, made with the confirmation the preview gave."""
+        status, review = self.call("POST", "/api/preview", {"path": path, "payload": body})
+        self.assertEqual(status, 200, review)
+        if review["blockers"]:
+            return None, review
+        return self.call("POST", path, {**body, "confirm": review["confirm"]})
+
     def test_endpoints(self):
         status, answer = self.call("GET", f"/api/vms/{WEB}/snapshots")
         self.assertEqual((status, answer), (200, {"snapshots": [], "current": None, "method": "internal", "reason": None}))
@@ -218,7 +226,7 @@ class AgentTests(unittest.TestCase):
                          (200, ["s1"], "web"))
         status, answer = self.call("POST", f"/api/vms/{WEB}/snapshot-create", {"name": "s1"})
         self.assertEqual((status, answer["error"]), (409, "web already has a snapshot called s1."))
-        status, answer = self.call("POST", f"/api/vms/{WEB}/snapshot-revert", {"name": "s1"})
+        status, answer = self.reviewed(f"/api/vms/{WEB}/snapshot-revert", {"name": "s1"})
         self.assertEqual((status, answer["snapshots"]["current"]), (200, "s1"))
         status, answer = self.call("POST", f"/api/vms/{WEB}/snapshot-delete", {"name": "s1"})
         self.assertEqual((status, answer["snapshots"]["snapshots"]), (200, []))
@@ -227,14 +235,16 @@ class AgentTests(unittest.TestCase):
 
     def test_a_vm_with_external_snapshots_isnt_deleted_until_they_are(self):
         self.call("POST", f"/api/vms/{WIN}/snapshot-create", {"name": "s1"})
-        status, answer = self.call("POST", f"/api/vms/{WIN}/delete", {"disks": []})
-        self.assertEqual(status, 409)
-        self.assertIn("has snapshots kept in separate files (s1). Delete them first", answer["error"])
+        status, review = self.reviewed(f"/api/vms/{WIN}/delete", {"disks": []})
+        self.assertEqual((status, review["confirm"]), (None, None))
+        self.assertIn("has snapshots kept in separate files (s1). Delete them first", review["blockers"][0])
         self.call("POST", f"/api/vms/{WIN}/snapshot-delete", {"name": "s1"})
-        self.assertEqual(self.call("POST", f"/api/vms/{WIN}/delete", {"disks": []})[0], 200)
+        self.assertEqual(self.reviewed(f"/api/vms/{WIN}/delete", {"disks": []})[0], 200)
         # Internal snapshots go with the VM's disks, so they don't stop it being deleted.
         self.call("POST", f"/api/vms/{WEB}/snapshot-create", {"name": "s1"})
-        self.assertEqual(self.call("POST", f"/api/vms/{WEB}/delete", {"disks": ["vda"]})[0], 200)
+        status, review = self.call("POST", "/api/preview", {"path": f"/api/vms/{WEB}/delete", "payload": {"disks": ["vda"]}})
+        self.assertIn({"effect": "delete", "text": "Snapshot s1"}, review["impact"]["changes"])
+        self.assertEqual(self.call("POST", f"/api/vms/{WEB}/delete", {"disks": ["vda"], "confirm": review["confirm"]})[0], 200)
 
 
 if __name__ == "__main__":
