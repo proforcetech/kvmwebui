@@ -643,3 +643,10 @@ table.audit td:first-child { white-space: nowrap; }
 table.audit td small { overflow-wrap: anywhere; }
 @media (max-width: 1080px) { .audit-filters { grid-template-columns: 1fr 1fr 1fr; } }
 @media (max-width: 560px) { .audit-filters { grid-template-columns: 1fr; } }
+
+/* What a reviewed change would do, in its dialog. */
+.impact { display: grid; gap: 10px; margin-top: 4px; }
+.impact-group ul { margin: 6px 0 0 18px; font-size: 13px; line-height: 1.5; }
+.impact-group li { overflow-wrap: anywhere; }
+.impact .callout { margin-bottom: 0; }
+.impact .hint { color: var(--muted); font-size: 12px; line-height: 1.45; }

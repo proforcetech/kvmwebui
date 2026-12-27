@@ -225,7 +225,7 @@ class AuthAppTests(unittest.TestCase):
         self.assertEqual((status, body["clientAddress"]), (200, "198.51.100.7"))
         # A visitor through Cloudflare who isn't on the list is turned away here, as Caddy can't tell.
         status, body = session(cloudflare, "203.0.113.9")
-        self.assertEqual((status, body), (403, {"error": "Remote access isn't allowed from your address."}))
+        self.assertEqual((status, body["error"]), (403, "Remote access isn't allowed from your address."))
         self.assertEqual(session(cloudflare, "2001:db8::7")[0], 403)
         # The header only counts from Cloudflare: anyone else's copy is ignored (Caddy checks them itself).
         status, body = session("203.0.113.9", "198.51.100.7")

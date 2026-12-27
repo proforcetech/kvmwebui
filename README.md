@@ -359,6 +359,25 @@ KVM Edge's agent talks to Docker through its socket, which only root can use; th
 
 Every VM action goes through the root agent, which checks each value again (a VM is named only by its UUID, and settings are numbers within this host's CPU count and memory) and runs `virsh` with fixed arguments. The UI never passes libvirt XML or file paths: disks and ISOs are named by storage pool and volume name, and networks by name. The one path it sends is a new pool's directory, which the agent checks as described in [Storage](#storage). VM actions take effect at once and aren't revisions: libvirt keeps each VM's definition itself. The agent logs each action to its journal (`journalctl -u kvm-edge-agent`).
 
+### Changes that are reviewed first
+
+These changes show what they'll do before you confirm them:
+- deleting a VM;
+- reverting it to a snapshot;
+- deleting a volume;
+- removing stopped containers or unnamed images;
+- removing a stack.
+
+The agent works it out by running the change's own checks without acting. The dialog lists what's **Deleted**, **Changed** and **Kept**, with any warnings, such as a backup schedule that will skip a deleted VM. Something that stops the change, such as a running VM, is said instead, and the change can't be confirmed. Changing an option in the dialog, such as which disks go too, shows the preview again.
+
+Confirming works once, for two minutes, for exactly what you reviewed, from your browser session. Just before acting, the agent works the preview out again. If anything has changed in the meantime, such as a new snapshot or a VM that was started, it stops, and the dialog shows what the change would do now.
+
+For scripts using the API, these requests need `confirm`: ask `POST /api/preview` with `{"path": …, "payload": …}` first, and send the `confirm` it returns with the change. Without it, the answer is `428`.
+
+### Errors
+
+Every error reply says what's wrong, and a request that names a field with the wrong type of value, such as text for a size, says which field. In a dialog, that field is marked. Each reply carries its request ID, in the body as `requestId` and in the `X-Request-Id` header. A failed change's notice shows it as **Reference**, which opens the change in the [audit log](#audit-log).
+
 ## Behind a home router
 
 When the ingress address is a private one (`10.x`, `172.16–31.x`, `192.168.x`, or a provider's shared `100.64–127.x`), the internet doesn't see it: it sees your router's public address, and reaches this host only on ports the router forwards. KVM Edge notices and adjusts.

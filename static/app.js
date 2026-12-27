@@ -19,6 +19,7 @@ import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, conso
 import { hostPage } from "./host.js";
 import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
+import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
   containerById, containersPage, logsBody, pullsRunning, shellHeading, shellKey, shellTarget, stackBody,
   openOutputs,
@@ -60,6 +61,18 @@ function setNoticeHTML(html = "", error = false) {
 
 function setNotice(text = "", error = false) {
   setNoticeHTML(esc(text), error);
+}
+
+// A failed change's request ID, which finds it in the audit log.
+function reference(error) {
+  const id = error?.answer?.requestId;
+  return id && error.method && error.method !== "GET"
+    ? ` <button class="text-button" type="button" data-action="audit-related" data-id="${esc(id)}"
+        title="Find this request in the audit log">Reference ${esc(id.slice(0, 8))}</button>` : "";
+}
+
+function showError(error) {
+  setNoticeHTML(`${esc(error.message)}${reference(error)}`, true);
 }
 
 // ---------- loading
@@ -196,7 +209,7 @@ function vmPower(uuid, power) {
     });
     return;
   }
-  runPower(vm, power).catch(error => setNotice(error.message, true));
+  runPower(vm, power).catch(error => showError(error));
 }
 
 function vmSettingsDialog(uuid) {
@@ -253,14 +266,15 @@ async function vmDeleteDialog(uuid) {
   }
   if (!dialog.open) return;
   const guests = guestsOf(vm);
+  const chosenDisks = () => [...dialogFields.querySelectorAll('input[name="disk"]:checked')].map(input => input.value);
   openDialog({
-    title, body: deleteBody(vm, disks, guests), submitLabel: "Delete VM", danger: true,
+    title, body: `${deleteBody(vm, disks, guests)}${REVIEW_LOADING}`, submitLabel: "Delete VM", danger: true,
     submit: async () => {
-      const chosen = [...dialogFields.querySelectorAll('input[name="disk"]:checked')].map(input => input.value);
+      const chosen = chosenDisks();
       const forget = guests.length && checked(dialogFields, "forget");
       let answer;
       try {
-        answer = await sendVm(uuid, "delete", { disks: chosen });
+        answer = await sendVm(uuid, "delete", reviewed({ disks: chosen }));
       } catch (error) {
         failure(dialogError, error);
         return false;
@@ -285,6 +299,7 @@ async function vmDeleteDialog(uuid) {
       return true;
     },
   });
+  startReview(`/api/vms/${encodeURIComponent(uuid)}/delete`, () => ({ disks: chosenDisks() }));
 }
 
 // Give one of a libvirt VM's interfaces a KVM Edge address, on the network it's attached to.
@@ -383,7 +398,7 @@ async function refreshDocker() {
   try {
     store.docker = (await getJSON("/api/docker")).docker;
   } catch (error) {
-    if (!store.docker && currentPage() === "containers") setNotice(error.message, true);
+    if (!store.docker && currentPage() === "containers") showError(error);
   } finally {
     loadingDocker = false;
   }
@@ -459,7 +474,7 @@ function containerAction(id, action) {
   }
   sendDocker("container", { id, action })
     .then(answer => { setNotice(answer.message); render(); })
-    .catch(error => setNotice(error.message, true));
+    .catch(error => showError(error));
 }
 
 async function logsDialog(id, tail = 200) {
@@ -468,7 +483,7 @@ async function logsDialog(id, tail = 200) {
   try {
     answer = await sendDocker("logs", { id, tail });
   } catch (error) {
-    setNotice(error.message, true);
+    showError(error);
     return;
   }
   openDialog({
@@ -512,7 +527,7 @@ async function stackDialog(name = null) {
     try {
       stack = (await sendDocker("stack", { name })).stack;
     } catch (error) {
-      setNotice(error.message, true);
+      showError(error);
       return;
     }
   }
@@ -553,9 +568,11 @@ function stackRemoveDialog(name) {
     title: `Remove ${name}?`, submitLabel: "Remove", danger: true,
     body: `<p class="wide">Its containers and networks are removed, then its compose file, its .env, and anything kept in
         its directory, such as <code>./data</code> folders.</p>
-      <label class="check-inline wide"><input type="checkbox" name="volumes"> Also delete its named volumes, and the data in them</label>`,
-    send: () => sendDocker("stack-remove", { name, volumes: checked(dialogFields, "volumes") }),
+      <label class="check-inline wide"><input type="checkbox" name="volumes"> Also delete its named volumes, and the data in them</label>
+      ${REVIEW_LOADING}`,
+    send: () => sendDocker("stack-remove", reviewed({ name, volumes: checked(dialogFields, "volumes") })),
   });
+  startReview("/api/docker/stack-remove", () => ({ name, volumes: checked(dialogFields, "volumes") }));
 }
 
 // ---------- backups
@@ -574,7 +591,7 @@ async function refreshBackups() {
   try {
     store.backups = (await getJSON("/api/backups")).backups;
   } catch (error) {
-    if (!store.backups && currentPage() === "backups") setNotice(error.message, true);
+    if (!store.backups && currentPage() === "backups") showError(error);
   } finally {
     loadingBackups = false;
   }
@@ -783,7 +800,7 @@ async function backupRestoreDialog(destination, name) {
   try {
     info = await sendBackups("info", { destination, name });
   } catch (error) {
-    setNotice(error.message, true);
+    showError(error);
     return;
   }
   await withStorage();
@@ -884,7 +901,7 @@ async function refreshStorage(force = false) {
     store.storage = await getJSON(`/api/storage${force ? "?refresh=1" : ""}`);
     ended = jobsEnded();
   } catch (error) {
-    if (!store.storage) setNotice(error.message, true);
+    if (!store.storage) showError(error);
   } finally {
     loadingStorage = false;
   }
@@ -1043,10 +1060,12 @@ function poolRemoveDialog(name) {
 function volumeDeleteDialog(pool, name) {
   storageDialog({
     title: `Delete ${name}?`, danger: true, submitLabel: "Delete",
-    body: `<p class="wide">This deletes <strong>${esc(name)}</strong> from pool ${esc(pool)} on the host. It can't be undone.</p>`,
-    send: () => sendStorage("/api/storage/volumes/delete", { pool, name }),
+    body: `<p class="wide">This deletes <strong>${esc(name)}</strong> from pool ${esc(pool)} on the host. It can't be undone.</p>
+      ${REVIEW_LOADING}`,
+    send: () => sendStorage("/api/storage/volumes/delete", reviewed({ pool, name })),
     done: () => `Deleted ${name}.`,
   });
+  startReview("/api/storage/volumes/delete", () => ({ pool, name }));
 }
 
 // ---------- a VM's disks, CD-ROMs, and interfaces
@@ -1370,10 +1389,11 @@ function snapshotRevertDialog(uuid, name) {
   hardwareDialog({
     uuid, title: `Revert ${vm.name} to ${name}?`, submitLabel: "Revert", danger: true,
     body: `<p class="wide">${esc(vm.name)} goes back to how it was on ${esc(formatTime(item.created))}: its disks${item.memory ? ", memory," : ""}
-      and settings. Everything since then is lost, unless you take a snapshot of it first. ${afterwards}</p>`,
-    request: () => ["snapshot-revert", { name }],
+      and settings. Everything since then is lost, unless you take a snapshot of it first. ${afterwards}</p>${REVIEW_LOADING}`,
+    request: () => ["snapshot-revert", reviewed({ name })],
     done: () => `Reverted ${vm.name} to ${name}.`,
   });
+  startReview(`/api/vms/${encodeURIComponent(uuid)}/snapshot-revert`, () => ({ name }));
 }
 
 function snapshotDeleteDialog(uuid, name) {
@@ -1724,7 +1744,7 @@ async function load() {
     refreshCapabilities();
   } catch (error) {
     view.innerHTML = '<button class="button" type="button" data-action="reload">Retry connection</button>';
-    setNotice(error.message, true);
+    showError(error);
   } finally {
     view.removeAttribute("aria-busy");
   }
@@ -1736,7 +1756,7 @@ async function loadRevisions() {
     store.revisions = (await getJSON("/api/revisions")).revisions;
   } catch (error) {
     store.revisions = [];
-    setNotice(error.message, true);
+    showError(error);
   } finally {
     loadingRevisions = false;
   }
@@ -1765,9 +1785,18 @@ async function save(config, message = "Saved.") {
 
 // A 409 from a config save means someone else saved first; from the agent, it's just a refusal.
 function failure(box, error, reload = true) {
-  box.innerHTML = `<p>${esc(error.message)}</p>${reload && error.status === 409
+  const review = box === dialogError && error.answer?.review && active?.context?.review;
+  box.innerHTML = `<p>${esc(error.message)}${reference(error)}</p>${reload && error.status === 409 && !review
     ? '<button class="button" type="button" data-action="reload">Reload latest</button>' : ""}`;
   box.hidden = false;
+  if (review) runReview();  // The change was refused as reviewed: show what it would do now.
+  // The server named the field that's wrong: point at it.
+  const input = box === dialogError && error.field && dialogFields.querySelector(`[name="${CSS.escape(error.field)}"]`);
+  if (input) {
+    input.setAttribute("aria-invalid", "true");
+    input.dataset.serverInvalid = "";
+    input.focus();
+  }
 }
 
 // Whether an input is in use: fields for other network types are hidden and ignored.
@@ -2093,7 +2122,7 @@ async function agentAction(path, body, success) {
     store.deploy = { ...store.deploy, ...status, plan: null };
     success(status);
   } catch (error) {
-    setNotice(error.message, true);
+    showError(error);
   }
   await refreshDeploy({ plan: currentPage() === "deploy" });
   if (safeToRender()) render();
@@ -2116,7 +2145,7 @@ async function apply() {
   const waiting = store.startAfterApply;
   store.startAfterApply = null;
   const vm = waiting && vmByUuid(waiting);
-  if (applied && vm?.state === "shut-off") runPower(vm, "start").catch(error => setNotice(error.message, true));
+  if (applied && vm?.state === "shut-off") runPower(vm, "start").catch(error => showError(error));
 }
 
 function applyDialog() {
@@ -2477,6 +2506,45 @@ function openDialog({ title, body, submitLabel = "Save", danger = false, build =
   if (!dialog.open) dialog.showModal();
   (dialogFields.querySelector("input, select, .tile") || dialogSubmit).focus();
   active.validator?.run();
+}
+
+// ---------- reviewed changes
+
+// Have the open dialog review a dangerous change before it's made. payload() gives the change's
+// fields as the dialog stands; the agent's preview of it goes in the dialog's [data-impact] box,
+// and Submit waits for the confirmation that comes with it, which reviewed() adds to the fields.
+function startReview(path, payload) {
+  if (!active) return;
+  active.context.review = { path, payload, token: null, asked: 0, last: null };
+  runReview();
+}
+
+async function runReview() {
+  const review = active?.context?.review;
+  if (!review) return;
+  const asked = ++review.asked;
+  const fields = review.payload();
+  review.last = JSON.stringify(fields);
+  review.token = null;
+  dialogSubmit.disabled = true;
+  let html;
+  let token = null;
+  try {
+    const answer = await sendJSON("/api/preview", "POST", { path: review.path, payload: fields });
+    html = impactHtml(answer);
+    token = answer.confirm;
+  } catch (error) {
+    html = `<div class="callout bad">${esc(error.message)}</div>`;
+  }
+  if (active?.context?.review !== review || review.asked !== asked) return;
+  const box = dialogFields.querySelector("[data-impact]");
+  if (box) box.innerHTML = html;
+  review.token = token;
+  dialogSubmit.disabled = !token;
+}
+
+function reviewed(payload) {
+  return { ...payload, confirm: active?.context?.review?.token || null };
 }
 
 function confirmDialog({ title, body, submitLabel, config, message }) {
@@ -3136,7 +3204,7 @@ async function preview(file) {
     target.replaceChildren(title, code);
     target.hidden = false;
   } catch (error) {
-    setNotice(error.message, true);
+    showError(error);
   } finally {
     buttons.forEach(item => { item.disabled = false; });
   }
@@ -3148,7 +3216,7 @@ async function refreshHostPreservingForm() {
   try {
     store.host = await getJSON("/api/host?refresh=1");
   } catch (error) {
-    setNotice(error.message, true);
+    showError(error);
     return;
   }
   render();
@@ -3373,7 +3441,7 @@ const actions = {
   "vm-cdrom": ({ uuid, target }) => cdromDialog(uuid, target),
   "vm-eject": ({ uuid, target }) => sendVm(uuid, "cdrom", { target, pool: null, name: null })
     .then(answer => { setNotice([`Ejected the disc from ${target}.`, ...answer.notes].join(" ")); render(); })
-    .catch(error => setNotice(error.message, true)),
+    .catch(error => showError(error)),
   "vm-nic-add": ({ uuid }) => nicDialog(uuid),
   "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
   "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
@@ -3387,19 +3455,22 @@ const actions = {
     body: '<p class="wide">The image is deleted from this host. Pull it again to use it.</p>',
     send: () => sendDocker("image-remove", { image }).then(answer => ({ ...answer, message: `Removed ${label}.` })),
   }),
-  "docker-prune": ({ what }) => dockerDialog({
-    title: what === "images" ? "Remove unnamed images?" : "Remove stopped containers?", submitLabel: "Remove", danger: true,
-    body: `<p class="wide">${what === "images"
-      ? "Images without a name that no container uses are deleted: usually old versions left behind by pulls and builds."
-      : "Every stopped container is deleted with its own files. Volumes are kept."}</p>`,
-    send: () => sendDocker("prune", { what }),
-  }),
+  "docker-prune": ({ what }) => {
+    dockerDialog({
+      title: what === "images" ? "Remove unnamed images?" : "Remove stopped containers?", submitLabel: "Remove", danger: true,
+      body: `<p class="wide">${what === "images"
+        ? "Images without a name that no container uses are deleted: usually old versions left behind by pulls and builds."
+        : "Every stopped container is deleted with its own files. Volumes are kept."}</p>${REVIEW_LOADING}`,
+      send: () => sendDocker("prune", reviewed({ what })),
+    });
+    startReview("/api/docker/prune", () => ({ what }));
+  },
   "backup-passphrase": () => passphraseDialog(),
   "backup-destination": ({ id }) => destinationDialog(id || null),
   "backup-host-keys": () => hostKeysCheck(),
   "backup-destination-test": ({ id }) => sendBackups("destinations/test", { id })
     .then(answer => { setNotice(answer.notes.join(" ")); render(); })
-    .catch(error => setNotice(error.message, true)),
+    .catch(error => showError(error)),
   "backup-destination-remove": ({ id }) => backupDialog({
     title: `Remove ${destinationById(id)?.name}?`, danger: true, submitLabel: "Remove",
     body: '<p class="wide">KVM Edge stops using this destination and forgets its settings and key. Backups already there stay.</p>',
@@ -3408,25 +3479,31 @@ const actions = {
   "backup-schedule": ({ id }) => (store.vms ? scheduleDialog(id || null) : refreshVms().then(() => scheduleDialog(id || null))),
   "backup-schedule-remove": ({ id }) => sendBackups("schedules/remove", { id })
     .then(answer => { setNotice(["Removed the schedule.", ...answer.notes].join(" ")); render(); })
-    .catch(error => setNotice(error.message, true)),
+    .catch(error => showError(error)),
   "backup-run": ({ uuid }) => runBackupDialog(uuid || null),
   "audit-refresh": () => refreshAudit(),
   "audit-more": () => refreshAudit(true),
   "audit-clear": () => filterAudit({}),
-  "audit-related": ({ id }) => filterAudit({ q: id }),
+  "audit-related": ({ id }) => {
+    if (dialog.open) dialog.close();
+    if (currentPage() === "audit") return filterAudit({ q: id });
+    store.auditFilters = { q: id };
+    store.audit = null;
+    location.hash = "#audit";
+  },
   "task-cancel": async ({ task }) => {
     try {
       store.tasks = await sendJSON("/api/tasks/cancel", "POST", { id: task });
       setNotice("Cancelling.");
     } catch (error) {
-      setNotice(error.message, true);
+      showError(error);
     }
     render();
     scheduleTasks();
   },
   "backup-cancel": ({ job }) => sendBackups("cancel", { job })
     .then(() => { setNotice("Cancelling."); render(); })
-    .catch(error => setNotice(error.message, true)),
+    .catch(error => showError(error)),
   "backup-list": ({ id }) => listBackups(id),
   "backup-restore": ({ destination, name }) => backupRestoreDialog(destination, name),
   "backup-delete": ({ destination, name }) => backupDeleteDialog(destination, name),
@@ -3434,18 +3511,18 @@ const actions = {
   "backup-alerts": () => alertsDialog(),
   "backup-alerts-test": () => sendBackups("alerts/test", {})
     .then(answer => { setNotice(answer.message); render(); })
-    .catch(error => { setNotice(error.message, true); refreshBackups(); }),
+    .catch(error => { showError(error); refreshBackups(); }),
   "pool-remove": ({ name }) => poolRemoveDialog(name),
   "pool-start": ({ name }) => sendStorage("/api/storage/pools/start", { name })
     .then(() => { setNotice(`Started pool ${name}.`); render(); })
-    .catch(error => setNotice(error.message, true)),
+    .catch(error => showError(error)),
   "pool-create": ({ name }) => sendStorage("/api/storage/pools", { name })
     .then(() => { setNotice(`Created storage pool ${name}.`); render(); })
-    .catch(error => setNotice(error.message, true)),
+    .catch(error => showError(error)),
   "volume-new": ({ pool }) => volumeDialog(pool),
   "cloud-image": ({ image }) => sendStorage("/api/storage/cloud-image", { image })
     .then(() => { showImages(); scheduleStorage(); })
-    .catch(error => setNotice(error.message, true)),
+    .catch(error => showError(error)),
   "apply-start": ({ uuid }) => {
     store.startAfterApply = uuid;
     applyDialog();
@@ -3454,7 +3531,7 @@ const actions = {
   "storage-download": ({ pool }) => downloadDialog(pool),
   "storage-upload": ({ pool }) => uploadDialog(pool),
   "storage-cancel": ({ job }) => sendStorage("/api/storage/jobs/cancel", { job })
-    .then(() => render()).catch(error => setNotice(error.message, true)),
+    .then(() => render()).catch(error => showError(error)),
   "docker-stack-new": () => stackDialog(),
   "docker-stack-edit": ({ name }) => stackDialog(name),
   "docker-stack-remove": ({ name }) => stackRemoveDialog(name),
@@ -3469,7 +3546,7 @@ const actions = {
     }
     sendDocker("stack-action", { name, action })
       .then(answer => { setNotice(answer.message); render(); refreshDocker(); })
-      .catch(error => setNotice(error.message, true));
+      .catch(error => showError(error));
   },
   "docker-website": ({ port }) => exposeForm({ guestId: HOST_TARGET, service: "web", port: Number(port) }),
   expose: ({ guest, service, mode }) => {
@@ -3511,7 +3588,7 @@ const actions = {
       await followServer();
       showRouter();
     } catch (error) {
-      setNotice(error.message, true);
+      showError(error);
     }
   },
   "router-check": async () => {
@@ -3521,7 +3598,7 @@ const actions = {
       setNotice(live?.error ? `UPnP: ${live.error}` : "Checked the router.", Boolean(live?.error));
       showRouter();
     } catch (error) {
-      setNotice(error.message, true);
+      showError(error);
     }
   },
   "dns-follow": async () => {
@@ -3531,7 +3608,7 @@ const actions = {
       setNotice(box.checked ? "Records now follow the public address when it changes." : "Records now wait for your review when the public address changes.");
     } catch (error) {
       box.checked = !box.checked;
-      setNotice(error.message, true);
+      showError(error);
     }
   },
   "host-refresh": refreshHostPreservingForm,
@@ -3549,7 +3626,7 @@ const actions = {
       await refreshDns(true);
       render();
     } catch (error) {
-      setNotice(error.message, true);
+      showError(error);
     }
   },
   preview: ({ file }) => preview(file),
@@ -3614,6 +3691,10 @@ document.addEventListener("click", event => {
 });
 
 dialogFields.addEventListener("input", event => {
+  if (event.target.dataset?.serverInvalid !== undefined) {
+    event.target.removeAttribute("aria-invalid");
+    delete event.target.dataset.serverInvalid;
+  }
   if (event.target.name === "domain") showAlias(event.target.value);
   active?.validator?.schedule(event.target.name);
 });
@@ -3640,6 +3721,9 @@ function websiteOption(input) {
 }
 
 dialogFields.addEventListener("change", event => {
+  // An option that changes what a reviewed change does: preview it again.
+  const review = active?.context?.review;
+  if (review && JSON.stringify(review.payload()) !== review.last) runReview();
   if (active?.context?.pool && event.target.name === "kind") showPoolKind(dialogFields);
   if (active?.context?.backupDestination && event.target.name === "kind") showDestinationKind(dialogFields);
   if (active?.context?.backupDestination && event.target.name === "provider") {
@@ -3706,6 +3790,8 @@ dialogForm.addEventListener("submit", async event => {
   } finally {
     dialogForm.removeAttribute("aria-busy");
     controls.forEach(item => { item.disabled = false; });
+    // A reviewed change waits for its (new) confirmation.
+    if (active?.context?.review && !active.context.review.token) dialogSubmit.disabled = true;
   }
 });
 
