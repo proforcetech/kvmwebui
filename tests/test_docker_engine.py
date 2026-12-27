@@ -1,6 +1,7 @@
 """Docker containers and images: the agent's client against a fake engine on a real unix socket."""
 
 import hashlib
+import ipaddress
 from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ import unittest
 import unittest.mock
 from urllib.parse import parse_qs, urlsplit
 
-from kvmedge import containers, docker
+from kvmedge import containers, docker, dockerobjects
 from kvmedge.docker import Docker, DockerError, cpu_percent, demultiplex, memory_used, split_reference
 
 
@@ -63,6 +64,48 @@ class Engine(BaseHTTPRequestHandler):
             return None, None
         return "/" + path, parse_qs(url.query)
 
+    def networks(self):
+        return self.state.setdefault("networks", [{"Name": "bridge", "Driver": "bridge"},
+                                                  {"Name": "site_default", "Driver": "bridge"}])
+
+    def network(self, wanted):
+        return next((item for item in self.networks() if wanted in (item["Name"], f"net-{item['Name']}")), None)
+
+    def objects(self, method, path, body):
+        """Networks and volumes: (handled, ...)."""
+        parts = path.split("/")
+        if method == "POST" and path == "/networks/create":
+            self.networks().append({"Name": body["Name"], "Driver": body["Driver"], "Internal": body["Internal"],
+                                    "IPAM": body.get("IPAM", {"Config": []}), "Labels": body.get("Labels", {})})
+            self.state["actions"].append((body["Name"], "network create"))
+            return self.reply(201, {"Id": f"net-{body['Name']}"})
+        if parts[1] == "networks" and len(parts) >= 3:
+            network = self.network(parts[2])
+            if network is None:
+                return self.reply(404, {"message": "network not found"})
+            if method == "DELETE":
+                self.networks().remove(network)
+                self.state["actions"].append((network["Name"], "network remove"))
+                return self.reply(204)
+            container = self.state["containers"][body["Container"]]
+            joined = container["summary"].setdefault("NetworkSettings", {}).setdefault("Networks", {})
+            if parts[3] == "connect":
+                joined[network["Name"]] = {"Aliases": body["EndpointConfig"].get("Aliases"),
+                                           "IPAMConfig": body["EndpointConfig"].get("IPAMConfig")}
+            else:
+                joined.pop(network["Name"])
+            self.state["actions"].append((body["Container"], f"{parts[3]} {network['Name']}"))
+            return self.reply(200)
+        if method == "POST" and path == "/volumes/create":
+            self.state.setdefault("volumes", []).append({"Name": body["Name"], "Driver": "local", "Labels": body["Labels"],
+                                                         "CreatedAt": "2026-12-27T10:00:00Z"})
+            return self.reply(201, {"Name": body["Name"]})
+        if method == "DELETE" and parts[1] == "volumes":
+            self.state["volumes"] = [item for item in self.state.get("volumes", []) if item["Name"] != parts[2]]
+            self.state["actions"].append((parts[2], "volume remove"))
+            return self.reply(204)
+        return None
+
     def find(self, path):
         parts = path.split("/")
         return self.state["containers"].get(parts[2]) if len(parts) > 2 else None
@@ -93,8 +136,10 @@ class Engine(BaseHTTPRequestHandler):
         if path == "/images/json":
             return self.reply(200, self.state["images"])
         if path == "/networks":
-            return self.reply(200, self.state.get("networks", [{"Name": "bridge", "Driver": "bridge"},
-                                                               {"Name": "site_default", "Driver": "bridge"}]))
+            return self.reply(200, [{"Id": f"net-{item['Name']}", **item} for item in self.networks()])
+        if path == "/system/df":
+            return self.reply(200, {"Volumes": [{"Name": item["Name"], "UsageData": {"Size": 2 ** 20, "RefCount": 0}}
+                                                for item in self.state.get("volumes", [])]})
         if path.startswith("/images/") and path.endswith("/json"):
             wanted = path[len("/images/"):-len("/json")]
             image = next((item for item in self.state["images"] if wanted == item["Id"] or wanted in item["RepoTags"]), None)
@@ -111,7 +156,9 @@ class Engine(BaseHTTPRequestHandler):
                                     "State": {"Running": container["summary"]["State"] == "running",
                                               "Status": container["summary"]["State"], "ExitCode": container.get("exit", 0),
                                               **({"Health": {"Status": container["health"]}} if "health" in container else {})},
-                                    "Config": {"Tty": container.get("tty", False)}} | container.get("inspect", {}))
+                                    "Config": {"Tty": container.get("tty", False)},
+                                    "NetworkSettings": container["summary"].get("NetworkSettings", {})}
+                               | container.get("inspect", {}))
         if path.endswith("/logs"):
             lines = [f"2026-12-20T10:00:0{i}Z line {i}\n".encode() for i in range(5)][-int(query["tail"][0]):]
             if container.get("tty"):
@@ -131,6 +178,8 @@ class Engine(BaseHTTPRequestHandler):
         if path is None:
             return None
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if path.startswith(("/networks", "/volumes")):
+            return self.objects("POST", path, json.loads(body or b"{}"))
         if path.startswith("/exec/"):
             return self.exec(path, query, body)
         if path == "/images/create":
@@ -178,7 +227,10 @@ class Engine(BaseHTTPRequestHandler):
         image = next(item["Id"] for item in self.state["images"] if body["Image"] in [item["Id"], *item["RepoTags"]])
         self.state["containers"][new] = {
             "summary": {"Id": new, "Names": ["/" + name], "Image": body["Image"], "ImageID": image, "State": "created",
-                        "Status": "Created", "Created": 3, "Labels": body.get("Labels") or {}, "Ports": []},
+                        "Status": "Created", "Created": 3, "Labels": body.get("Labels") or {}, "Ports": [],
+                        "Mounts": [{"Type": mount["Type"], "Name": mount.get("Source"), "Destination": mount["Target"],
+                                    "RW": not mount.get("ReadOnly")} for mount in body["HostConfig"]["Mounts"]],
+                        "NetworkSettings": {"Networks": {body["HostConfig"]["NetworkMode"]: {}}}},
             "inspect": {"Config": {key: body.get(key) for key in ("Image", "Cmd", "Env", "Labels", "Healthcheck")},
                         "HostConfig": body["HostConfig"],
                         "Mounts": [{"Type": mount["Type"], "Name": mount["Source"] if mount["Type"] == "volume" else None,
@@ -224,6 +276,8 @@ class Engine(BaseHTTPRequestHandler):
         path, _ = self.route()
         if path is None:
             return None
+        if path.startswith(("/networks", "/volumes")):
+            return self.objects("DELETE", path, {})
         if path.startswith("/images/"):
             image = path.split("/", 2)[2]
             if image == NGINX:
@@ -686,6 +740,97 @@ class RecreateTests(ContainerCase):
         self.assertEqual(self.named("app"), self.app)
 
 
+class ObjectTests(ContainerCase):
+    """Docker's networks and volumes."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = [(ipaddress.IPv4Network("192.168.1.0/24"), "eth0 (192.168.1.0/24)"),
+                     (ipaddress.IPv4Network("10.10.0.0/24"), "libvirt network kvm (10.10.0.0/24)")]
+        Engine.state["volumes"] = [{"Name": "old", "Driver": "local", "Labels": {}}]
+
+    def create(self, name="apps", internal=False, subnet="172.30.0.0/24", gateway="172.30.0.1"):
+        return dockerobjects.create_network(self.docker, name, internal, subnet, gateway, host=lambda: self.host)
+
+    def test_networks_and_volumes_are_listed_with_who_uses_them(self):
+        app = containers.create(self.docker, self.spec(), [])["id"]
+        state = self.docker.state()
+        networks = {item["name"]: item for item in state["networks"]}
+        self.assertEqual([item["name"] for item in state["networks"]][:1], ["bridge"])
+        self.assertTrue(networks["bridge"]["builtin"])
+        self.assertEqual(networks["site_default"]["containers"], ["app", "web"])
+        Engine.state["volumes"].append({"Name": "app_data", "Driver": "local", "Labels": {}})
+        volumes = {item["name"]: item for item in self.docker.state()["volumes"]}
+        self.assertEqual(volumes["app_data"]["usedBy"], [{"container": "app", "destination": "/data", "readOnly": False,
+                                                          "running": True}])
+        self.assertEqual((volumes["app_data"]["orphan"], volumes["old"]["orphan"]), (False, True))
+        self.assertEqual(dockerobjects.usage(self.docker)["usage"]["old"], {"size": 2 ** 20, "references": 0})
+        self.assertTrue(app)
+
+    def test_a_network_is_made_clear_of_the_others_and_the_hosts(self):
+        answer = self.create(internal=True)
+        self.assertIn("internal", answer["notes"][0])
+        made = next(item for item in Engine.state["networks"] if item["Name"] == "apps")
+        self.assertEqual((made["Internal"], made["IPAM"]["Config"]), (True, [{"Subnet": "172.30.0.0/24", "Gateway": "172.30.0.1"}]))
+        self.create(name="auto", subnet="", gateway="")  # Docker picks the subnet.
+        for arguments, message in [
+            ({"subnet": "172.30.0.128/25", "name": "b"}, "overlaps Docker network apps"),
+            ({"subnet": "192.168.0.0/16", "name": "b", "gateway": ""}, "overlaps eth0 .192.168.1.0/24. on this host"),
+            ({"subnet": "10.10.0.0/25", "name": "b", "gateway": ""}, "overlaps libvirt network kvm"),
+            ({"subnet": "8.8.8.0/24", "name": "b", "gateway": ""}, "isn't a private range"),
+            ({"subnet": "172.31.0.0/30", "name": "b", "gateway": ""}, "from /8 to /29"),
+            ({"subnet": "172.31.0.1/24", "name": "b", "gateway": ""}, "no host bits"),
+            ({"subnet": "172.31.0.0/24", "name": "b", "gateway": "172.31.1.1"}, "gateway has to be an address in"),
+            ({"subnet": "", "name": "b", "gateway": "172.31.1.1"}, "A gateway needs a subnet"),
+            ({"name": "bridge"}, "one of Docker's own"), ({"name": "apps", "subnet": "172.31.0.0/24", "gateway": ""}, "called apps already"),
+            ({"name": "-x"}, "Name the network"),
+        ]:
+            with self.subTest(arguments), self.assertRaisesRegex(DockerError, message):
+                self.create(**arguments)
+
+    def test_containers_join_and_leave_networks(self):
+        self.create()
+        answer = dockerobjects.connect(self.docker, "apps", DB, ["database", "pg"], "172.30.0.10")
+        self.assertEqual(answer["message"], "Connected db to apps.")
+        joined = Engine.state["containers"][DB]["summary"]["NetworkSettings"]["Networks"]["apps"]
+        self.assertEqual(joined, {"Aliases": ["database", "pg"], "IPAMConfig": {"IPv4Address": "172.30.0.10"}})
+        for arguments, message in [
+            (("apps", DB, [], ""), "db is on apps already"), (("bridge", WEB, ["x"], ""), "default bridge has no aliases"),
+            (("host", WEB, [], ""), "can't join host"), (("apps", WEB, [], "172.30.1.5"), "isn't an address in apps"),
+            (("apps", WEB, [], "172.30.0.1"), "is apps's gateway"), (("apps", WEB, ["bad_alias"], ""), "aliases"),
+            (("nowhere", WEB, [], ""), "no Docker network nowhere"),
+        ]:
+            with self.subTest(arguments), self.assertRaisesRegex(DockerError, message):
+                dockerobjects.connect(self.docker, *arguments)
+        self.create(name="auto", subnet="", gateway="")
+        with self.assertRaisesRegex(DockerError, "auto has no subnet"):
+            dockerobjects.connect(self.docker, "auto", WEB, [], "172.17.0.9")
+        with self.assertRaisesRegex(DockerError, "db is on it: disconnect or remove it first"):
+            dockerobjects.remove_network(self.docker, "apps")
+        answer = dockerobjects.disconnect(self.docker, "apps", DB)
+        self.assertEqual((answer["message"], answer["notes"]), ("Disconnected db from apps.", ["db is on no network now: it reaches "
+                                                                                              "nothing until it joins one."]))
+        with self.assertRaisesRegex(DockerError, "db isn't on apps"):
+            dockerobjects.disconnect(self.docker, "apps", DB)
+        self.assertEqual(dockerobjects.remove_network(self.docker, "apps")["message"], "Removed the network apps.")
+        with self.assertRaisesRegex(DockerError, "Docker's own networks, which stay"):
+            dockerobjects.remove_network(self.docker, "bridge")
+        Engine.state["networks"].append({"Name": "site_net", "Driver": "bridge", "Labels": {"com.docker.compose.project": "site"}})
+        with self.assertRaisesRegex(DockerError, "belongs to the stack site"):
+            dockerobjects.remove_network(self.docker, "site_net")
+
+    def test_volumes_are_made_and_deleted_only_when_unused(self):
+        self.assertEqual(dockerobjects.create_volume(self.docker, "media")["message"], "Created the volume media.")
+        with self.assertRaisesRegex(DockerError, "called media already"):
+            dockerobjects.create_volume(self.docker, "media")
+        containers.create(self.docker, self.spec(mounts=[{"type": "volume", "source": "media", "target": "/media"}]), [])
+        with self.assertRaisesRegex(DockerError, "app mounts it: remove that container first"):
+            dockerobjects.remove_volume(self.docker, "media")
+        self.assertEqual(dockerobjects.remove_volume(self.docker, "old")["message"], "Deleted the volume old and its data.")
+        with self.assertRaisesRegex(DockerError, "no volume old"):
+            dockerobjects.remove_volume(self.docker, "old")
+
+
 class ShellTests(EngineCase):
     def test_a_shell_is_a_socket_straight_into_the_container(self):
         info, fd = self.docker.shell(WEB, 100, 30)
@@ -780,6 +925,28 @@ class ApiTests(EngineCase):
         self.assertEqual(events["container.reveal"]["resource"]["id"], WEB)
         self.assertEqual(events["container.create"]["resource"]["name"], "app")
         self.assertNotIn("env", str(events["container.create"]))
+
+    def test_networks_and_volumes_through_the_agent(self):
+        Engine.state["volumes"] = [{"Name": "old", "Driver": "local", "Labels": {}}]
+        with unittest.mock.patch.object(dockerobjects, "host_networks", return_value=[]):
+            status, answer = self.api.call("POST", "/api/docker/network-create", {"name": "apps", "subnet": "172.30.0.0/24"})
+        self.assertEqual(status, 200, answer)
+        self.assertIn("apps", [item["name"] for item in json.loads(answer)["docker"]["networks"]])
+        status, answer = self.api.call("POST", "/api/docker/network-connect", {"network": "apps", "container": DB,
+                                                                              "aliases": ["pg"]})
+        self.assertEqual(status, 200, answer)
+        # Deleting a volume is reviewed first.
+        status, answer = self.api.call("POST", "/api/docker/volume-remove", {"name": "old"})
+        self.assertEqual(status, 428, answer)
+        status, answer = self.api.call("POST", "/api/preview", {"path": "/api/docker/volume-remove", "payload": {"name": "old"}})
+        self.assertEqual(status, 200, answer)
+        answer = json.loads(answer)
+        self.assertEqual(answer["impact"]["changes"], [{"effect": "delete", "text": "Volume old, with every file in it"}])
+        status, answer = self.api.call("POST", "/api/docker/volume-remove", {"name": "old", "confirm": answer["confirm"]})
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(Engine.state["volumes"], [])
+        status, answer = self.api.call("POST", "/api/docker/volume-usage", {})
+        self.assertEqual((status, json.loads(answer)["usage"]), (200, {}))
 
     def test_stacks_through_the_agent(self):
         status, answer = self.api.call("POST", "/api/docker/stack-save", {"name": "site", "compose": "services: {}\n",

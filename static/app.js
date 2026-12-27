@@ -23,7 +23,7 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  containerBody, containerById, containerSpec, containersPage, exposedBody, portsLocally, specChanges, logsBody, pullsRunning, publishLocally, shellHeading, shellKey, shellTarget,
+  connectBody, containerBody, containerById, containerSpec, containersPage, exposedBody, networkBody, portsLocally, specChanges, logsBody, pullsRunning, publishLocally, shellHeading, shellKey, shellTarget,
   stackBody, openOutputs,
 } from "./containers.js";
 import {
@@ -719,6 +719,44 @@ function containerRollbackDialog(id) {
       return answer;
     },
   });
+}
+
+function networkCreateDialog() {
+  dockerDialog({
+    title: "New network", submitLabel: "Create", body: networkBody(),
+    send: () => sendDocker("network-create", { name: value(dialogFields, "name").trim(), internal: checked(dialogFields, "internal"),
+      subnet: value(dialogFields, "subnet").trim(), gateway: value(dialogFields, "gateway").trim() }),
+  });
+}
+
+function networkConnectDialog(network) {
+  dockerDialog({
+    title: `Connect a container to ${network}`, submitLabel: "Connect", body: connectBody(store.docker, network),
+    send: () => sendDocker("network-connect", { network, container: value(dialogFields, "container"),
+      aliases: (dialogFields.querySelector('[name="aliases"]')?.value || "").split(/[\s,]+/).filter(Boolean),
+      address: (dialogFields.querySelector('[name="address"]')?.value || "").trim() }),
+  });
+}
+
+function volumeCreateDialog() {
+  dockerDialog({
+    title: "New volume", submitLabel: "Create",
+    body: `<div class="field wide"><label for="f-dv-name">Name</label>
+      <input id="f-dv-name" name="name" maxlength="128" placeholder="media" data-required autocomplete="off" spellcheck="false"></div>
+      <p class="wide dialog-note">Storage that Docker keeps apart from any container, to mount in one: it stays when the container goes.</p>`,
+    send: () => sendDocker("volume-create", { name: value(dialogFields, "name").trim() }),
+  });
+}
+
+async function measureVolumes() {
+  setNotice("Measuring volumes: Docker reads every file, which can take a while.");
+  try {
+    store.dockerUsage = (await sendDocker("volume-usage", {})).usage;
+    setNotice("");
+  } catch (error) {
+    showError(error);
+  }
+  render();
 }
 
 function containerPublishLocally() {
@@ -3930,6 +3968,31 @@ const actions = {
   "docker-container": ({ id, do: action }) => containerAction(id, action),
   "docker-logs": ({ id }) => logsDialog(id),
   "docker-container-new": () => containerCreateDialog(),
+  "docker-network-new": () => networkCreateDialog(),
+  "docker-network-connect": ({ network }) => networkConnectDialog(network),
+  "docker-network-disconnect": ({ network, container }) => {
+    const name = containerById(container)?.name || "the container";
+    dockerDialog({
+      title: `Disconnect ${name} from ${network}?`, submitLabel: "Disconnect",
+      body: `<p class="wide">${esc(name)} can no longer reach containers on ${esc(network)}, or be reached by them.</p>`,
+      send: () => sendDocker("network-disconnect", { network, container }),
+    });
+  },
+  "docker-network-remove": ({ network }) => dockerDialog({
+    title: `Remove ${network}?`, submitLabel: "Remove", danger: true,
+    body: `<p class="wide">No container is on it. Containers made later can't choose it.</p>`,
+    send: () => sendDocker("network-remove", { name: network }),
+  }),
+  "docker-volume-new": () => volumeCreateDialog(),
+  "docker-volume-usage": () => measureVolumes(),
+  "docker-volume-remove": ({ name }) => {
+    dockerDialog({
+      title: `Delete the volume ${name}?`, submitLabel: "Delete", danger: true,
+      body: `<p class="wide">No container uses it. Its files are deleted with it, and can't be got back.</p>${REVIEW_LOADING}`,
+      send: () => sendDocker("volume-remove", reviewed({ name })),
+    });
+    startReview("/api/docker/volume-remove", () => ({ name }));
+  },
   "docker-container-clone": ({ id }) => containerCloneDialog(id),
   "docker-container-edit": ({ id }) => containerEditDialog(id),
   "docker-container-update": ({ id }) => containerUpdateDialog(id),

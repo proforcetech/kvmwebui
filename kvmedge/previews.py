@@ -15,13 +15,14 @@ import hashlib
 import json
 from pathlib import Path
 
+from . import dockerobjects
 from .docker import DockerError
 from .machines import VmError
 from .tasks import EXCLUSIVE, TaskError
 
 DELETE, CHANGE, KEEP = "delete", "change", "keep"
 PREVIEWED = ("vm-delete", "vm-snapshot-revert", "volume-delete", "docker-prune", "docker-stack-remove",
-             "docker-stack-delete-kept")
+             "docker-stack-delete-kept", "docker-volume-remove")
 
 
 class Changed(Exception):
@@ -176,6 +177,15 @@ class Previews:
         warnings = (["Deleted data can't be got back. Back up anything you'll need first."]
                     if (volumes and named) or files else [])
         return {"title": f"Remove {name}", "changes": changes, "warnings": warnings, "state": {}}
+
+    def docker_volume_remove(self, name):
+        found = dockerobjects.volume_plan(self.agent.docker, name)
+        project = (found.get("Labels") or {}).get("com.docker.compose.project")
+        warnings = ["Deleted data can't be got back. Back up anything you'll need first."]
+        if project:
+            warnings.append(f"It belongs to the stack {project}, which makes it again, empty, when it next starts.")
+        return {"title": f"Delete the volume {name}", "changes": [item(DELETE, f"Volume {name}, with every file in it")],
+                "warnings": warnings, "state": {}}
 
     def docker_stack_delete_kept(self, id):
         agent = self.agent

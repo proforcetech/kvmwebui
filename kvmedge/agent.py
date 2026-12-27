@@ -34,7 +34,7 @@ from .volumes import Storage
 from .backups import Backups
 from .destinations import DestinationError
 from .docker import Docker, DockerError
-from . import containers
+from . import containers, dockerobjects
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
@@ -139,6 +139,13 @@ COMMANDS = {
     "docker-container-rename": ("id", "name"),
     "docker-container-recreate": ("id", "spec", "public", "pull", "stopTimeout"),
     "docker-container-rollback": ("id", "stopTimeout"),
+    "docker-network-create": ("name", "internal", "subnet", "gateway"),
+    "docker-network-remove": ("name",),
+    "docker-network-connect": ("network", "container", "aliases", "address"),
+    "docker-network-disconnect": ("network", "container"),
+    "docker-volume-create": ("name",),
+    "docker-volume-remove": ("name",),
+    "docker-volume-usage": (),
     "docker-pull": ("reference",),
     "docker-image-remove": ("image",),
     "docker-prune": ("what",),
@@ -621,6 +628,27 @@ class Agent:
 
     def docker_container_rollback(self, id, stopTimeout):
         return containers.roll_back(self.docker, id, stopTimeout)
+
+    def docker_network_create(self, name, internal, subnet, gateway):
+        return dockerobjects.create_network(self.docker, name, internal, subnet, gateway)
+
+    def docker_network_remove(self, name):
+        return dockerobjects.remove_network(self.docker, name)
+
+    def docker_network_connect(self, network, container, aliases, address):
+        return dockerobjects.connect(self.docker, network, container, aliases, address)
+
+    def docker_network_disconnect(self, network, container):
+        return dockerobjects.disconnect(self.docker, network, container)
+
+    def docker_volume_create(self, name):
+        return dockerobjects.create_volume(self.docker, name)
+
+    def docker_volume_remove(self, name):
+        return dockerobjects.remove_volume(self.docker, name)
+
+    def docker_volume_usage(self):
+        return dockerobjects.usage(self.docker)
 
     def docker_logs(self, id, tail):
         return self.docker.logs(id, tail)

@@ -377,6 +377,44 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#view", "site.previous")
         self.assertEqual(self.errors, [])
 
+    def test_docker_networks_and_volumes(self):
+        from kvmedge import dockerobjects
+        from tests.test_docker_engine import DB, Engine
+        self.with_docker()
+        Engine.state["volumes"] = [{"Name": "old", "Driver": "local", "Labels": {}}]
+        patch = unittest.mock.patch.object(dockerobjects, "host_networks", return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-network-new"]')
+        self.page.fill("#f-dn-name", "apps")
+        self.page.fill("#f-dn-subnet", "172.30.0.0/24")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Created the network apps.")
+        self.page.click('[data-action="docker-network-connect"][data-network="apps"]')
+        self.page.select_option("#f-dc-container", DB)
+        self.page.fill("#f-dc-aliases", "pg, database")
+        self.page.fill("#f-dc-address", "172.30.0.10")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Connected db to apps.")
+        self.assertEqual(Engine.state["containers"][DB]["summary"]["NetworkSettings"]["Networks"]["apps"]["Aliases"], ["pg", "database"])
+        self.page.click(f'[data-action="docker-network-disconnect"][data-network="apps"][data-container="{DB}"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Disconnected db from apps.")
+        self.page.click('[data-action="docker-network-remove"][data-network="apps"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Removed the network apps.")
+        # Volumes: unused ones stand out, sizes come on request, and deleting is reviewed.
+        self.wait_for_text("#view", "Not used")
+        self.page.click('[data-action="docker-volume-usage"]')
+        self.wait_for_text("#view", "1 MiB")
+        self.page.click('[data-action="docker-volume-remove"][data-name="old"]')
+        self.wait_for_text("[data-impact]", "Volume old, with every file in it")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Deleted the volume old and its data.")
+        self.assertEqual(Engine.state["volumes"], [])
+        self.assertEqual(self.errors, [])
+
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()
         self.page.goto(f"{self.base}/#containers")

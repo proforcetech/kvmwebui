@@ -183,6 +183,58 @@ def exposure(port):
 
 
 OWN_ADDRESS_DRIVERS = ("macvlan", "ipvlan")
+BUILTIN_NETWORKS = ("bridge", "host", "none")
+
+
+def short_name(container):
+    names = container.get("Names") or []
+    return names[0].lstrip("/") if names else container["Id"][:12]
+
+
+# ---------- what there is
+
+def list_networks(found, containers):
+    """Docker's networks, with their subnets and who's on them."""
+    joined = {}
+    for container in containers:
+        for name in ((container.get("NetworkSettings") or {}).get("Networks") or {}):
+            joined.setdefault(name, []).append(short_name(container))
+    listed = []
+    for item in found:
+        name = item.get("Name")
+        if not name:
+            continue
+        labels = item.get("Labels") or {}
+        listed.append({
+            "name": name, "id": item.get("Id"), "driver": item.get("Driver"), "scope": item.get("Scope"),
+            "internal": bool(item.get("Internal")), "builtin": name in BUILTIN_NETWORKS,
+            "subnets": [{"subnet": config.get("Subnet"), "gateway": config.get("Gateway") or None}
+                        for config in (item.get("IPAM") or {}).get("Config") or [] if config.get("Subnet")],
+            "containers": sorted(joined.get(name, [])), "project": labels.get("com.docker.compose.project"),
+        })
+    return sorted(listed, key=lambda item: (not item["builtin"], item["name"]))
+
+
+def list_volumes(found, containers):
+    """Docker's volumes, with the containers that mount them; those nothing mounts are orphans."""
+    users = {}
+    for container in containers:
+        for mount in container.get("Mounts") or []:
+            if mount.get("Type") == "volume" and mount.get("Name"):
+                users.setdefault(mount["Name"], []).append({"container": short_name(container),
+                                                            "destination": mount.get("Destination"),
+                                                            "readOnly": not mount.get("RW", True),
+                                                            "running": container.get("State") == "running"})
+    listed = []
+    for item in found:
+        labels = item.get("Labels") or {}
+        used = sorted(users.get(item.get("Name"), []), key=lambda entry: entry["container"])
+        listed.append({"name": item.get("Name"), "driver": item.get("Driver"), "created": item.get("CreatedAt"),
+                       "project": labels.get("com.docker.compose.project"),
+                       "anonymous": labels.get("com.docker.volume.anonymous") is not None
+                       or (len(item.get("Name") or "") == 64 and all(c in "0123456789abcdef" for c in item["Name"])),
+                       "usedBy": used, "orphan": not used})
+    return sorted(listed, key=lambda item: (item["orphan"], item["name"] or ""))
 
 
 class Job(Task):
@@ -285,6 +337,7 @@ class Docker:
             containers = self.request("GET", "/containers/json", {"all": "1"})
             images = self.request("GET", "/images/json")
             networks = self.request("GET", "/networks") or []
+            volumes = (self.request("GET", "/volumes") or {}).get("Volumes") or []
             drivers = {item.get("Name"): item.get("Driver") for item in networks}
         except DockerError as error:
             return {"available": False, "reason": str(error), "containers": [], "images": [], "jobs": self.describe_jobs()}
@@ -300,8 +353,8 @@ class Docker:
                                "size": item.get("Size"), "created": item.get("Created"),
                                "usedBy": used.get(item["Id"], [])} for item in images),
                              key=lambda item: (item["tags"] or ["~"])[0]),
-            "networks": sorted(({"name": name, "driver": driver} for name, driver in drivers.items() if name),
-                               key=lambda item: item["name"]),
+            "networks": list_networks(networks, containers),
+            "volumes": list_volumes(volumes, containers),
             "jobs": self.describe_jobs(),
         }
 
