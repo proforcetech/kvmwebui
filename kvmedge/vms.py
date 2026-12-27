@@ -88,6 +88,11 @@ def describe_device(element, index):
         return device("input", f"input:{kind}:{bus}", (kind or "input").capitalize(), bus or "", type=kind, bus=bus)
     if tag == "channel":
         name = text_of(element, "target", "name")
+        if element.get("type") == "qemu-vdagent":
+            copy = text_of(element, "source/clipboard", "copypaste") == "yes"
+            return device("channel", f"channel:{name or index}", "Clipboard agent",
+                          "copy and paste through the console" if copy else "without copy and paste", name=name,
+                          clipboard=copy)
         return device("channel", f"channel:{name or index}", CHANNELS.get(name, "Channel"), name or element.get("type") or "",
                       name=name)
     if tag in ("serial", "console", "parallel"):

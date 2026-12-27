@@ -79,6 +79,7 @@ COMMANDS = {
     "vm-disk-add": ("uuid", "pool", "name", "sizeGiB"),
     "vm-disk-resize": ("uuid", "target", "sizeGiB"),
     "vm-disk-detach": ("uuid", "target"),
+    "vm-clipboard": ("uuid", "enabled"),
     "vm-nic-settings": ("uuid", "mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"),
     "vm-disk-settings": ("uuid", "target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
     "vm-cdrom": ("uuid", "target", "pool", "name"),
@@ -503,6 +504,10 @@ class Agent:
     def vm_nic_settings(self, uuid, mac, model, link, newMac, inboundMbps, outboundMbps, mtu):
         self.need_vm(uuid, "change an interface's settings")
         return self.machines.nic_settings(uuid, mac, model, link, newMac, inboundMbps, outboundMbps, mtu)
+
+    def vm_clipboard(self, uuid, enabled):
+        self.need_vm(uuid, "change the VM's clipboard sharing", SHARED)
+        return self.machines.clipboard(uuid, enabled)
 
     def vm_cdrom_remove(self, uuid, target):
         self.need_vm(uuid, "remove a CD-ROM drive")

@@ -80,6 +80,7 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "nic-add": ("vm-nic-add", {"network": None}),
     "nic-remove": ("vm-nic-remove", {"mac": None}),
     "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
+    "clipboard": ("vm-clipboard", {"enabled": None}),
     "nic-settings": ("vm-nic-settings", {"mac": None, "model": None, "link": "up", "newMac": None, "inboundMbps": None,
                                          "outboundMbps": None, "mtu": None}),
     "snapshot-create": ("vm-snapshot-create", {"name": None, "description": ""}),
@@ -239,7 +240,7 @@ VM_AUDITED = {
     "disk-settings": ("target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
     "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",),
     "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
-    "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"),
+    "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"), "clipboard": ("enabled",),
     "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
 }
 AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
@@ -255,7 +256,7 @@ FIELD_TYPES = {
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
     "iops": NUMBER, "bytesPerSec": NUMBER, "inboundMbps": NUMBER, "outboundMbps": NUMBER, "mtu": NUMBER,
-    "autostart": BOOL, "create": BOOL, "readonly": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
+    "autostart": BOOL, "create": BOOL, "enabled": BOOL, "readonly": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
@@ -1507,11 +1508,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
         except AgentRefused as error:
             return self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+        kind = kind_of(reply)
         try:
-            ticket = self.server.tickets.issue(fd, target, kind_of(reply), self.session_key())
+            ticket = self.server.tickets.issue(fd, target, kind, self.session_key())
         except Busy as error:
             return self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(error)})
-        self.send_json(HTTPStatus.OK, {"ticket": ticket, key: reply[key]})
+        # Others watching the same screen see what this one types, and the reverse.
+        self.send_json(HTTPStatus.OK, {"ticket": ticket, key: reply[key], "others": self.server.tickets.viewers(target, kind)})
 
     def console(self, uuid, ticket):
         """Carry a console's bytes over a WebSocket until either side closes it."""

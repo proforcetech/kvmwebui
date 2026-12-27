@@ -528,6 +528,19 @@ class HardwareTests(unittest.TestCase):
         with self.assertRaisesRegex(VmError, "no interface with MAC address 52:54:00:00:00:99"):
             self.nic("52:54:00:00:00:99")
 
+    def test_the_clipboard_agent_is_added_and_removed(self):
+        result = self.machines.clipboard(WEB, True)
+        self.assertIn("spice-vdagent", result["notes"][0])
+        channel = ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("devices/channel")
+        self.assertEqual((channel.get("type"), channel.find("source/clipboard").get("copypaste")), ("qemu-vdagent", "yes"))
+        clipboard = [item for item in self.saved()["devices"] if item["label"] == "Clipboard agent"]
+        self.assertEqual([item["clipboard"] for item in clipboard], [True])
+        self.assertEqual(self.machines.clipboard(WEB, True)["notes"], [])  # Already there.
+        self.machines.clipboard(WEB, False)
+        self.assertIsNone(ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("devices/channel"))
+        with self.assertRaisesRegex(VmError, "share the clipboard"):
+            self.machines.clipboard(WEB, "yes")
+
     def test_interfaces_are_added_moved_and_removed(self):
         mac = self.machines.nic_add(WEB, "kvm-edge")["mac"]
         self.assertRegex(mac, r"52:54:00(:[0-9a-f]{2}){3}")

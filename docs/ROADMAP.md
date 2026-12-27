@@ -712,3 +712,26 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - live cable and limits on a running VM, and what it refuses;
   - the pending text for disk and interface settings;
   - a browser test of the dialog, the hardware table, and the reservation following a new MAC address.
+
+## Phase 13b: The console: pop-out, keys, clipboard and display options (done)
+
+- **Pop out:** a console moves into its own window, at the same page with `?popout`, which hides the sidebar and top bar and gives the console the whole window. The page it came from goes back to the VM, so there's one console per window and a text console isn't fought over.
+- **Keys:**
+  - **Other keys…** sends Ctrl+Alt+Backspace, Ctrl+Alt+F1–F7, Alt+Tab, Alt+F4, Super, Print Screen and Escape. Each key goes down in order and comes up in reverse, with both keysym and key code, so QEMU's extended key events use scancodes where they're offered.
+  - **Keyboard layout:** QEMU's extended key events send scancodes, so the guest's own layout applies and there's no layout to choose. **Type text…** still assumes a US layout.
+- **Clipboard:**
+  - **In the console:** the RFB cut-text messages both ways (noVNC's `clipboard` event and `clipboardPasteFrom`), shown in a Clipboard form with Copy for this computer.
+  - **The agent:** it works when the VM has QEMU's `qemu-vdagent` channel with copy-paste, which `vm-clipboard` (`POST /api/vms/<uuid>/clipboard`) adds or removes, and the guest runs spice-vdagent.
+  - **Hosts that can't:** a new capability `vm.clipboard` (libvirt 8.4 and QEMU 6.1 or later) says whether this host can. Ubuntu 22.04's libvirt 8.0 can't, and the form says so.
+  - **The hardware table:** shows the agent, with Remove.
+- **Display options**, remembered in the browser: fit to window, resize the guest's display to match (`resizeSession`), view only, and quality and compression for slow links.
+- **Session limits:**
+  - **Per VM:** at most 4 windows can watch one VM's screen, as each gets every screen update. The total stays at 8, and one text console per VM.
+  - **Who else is watching:** the console's POST says how many others have the same screen open, and the bar shows it, since they see what each other types.
+- **SPICE, assessed:** not added.
+  - **Browser clients:** spice-html5 is unmaintained, and would need a second WebSocket proxy, codecs and its own input handling.
+  - **What QEMU offers instead:** QEMU's VNC server now covers what SPICE was chosen for here: the clipboard (via qemu-vdagent), resizing, and audio-less admin use.
+  - **For SPICE features** (USB redirection, multiple monitors, streaming video): use virt-manager or remote-viewer over the SSH tunnel.
+- **Tests:**
+  - **Browser:** a test against a fake RFB server, checking a key combination arriving in order, view only holding keys back and being remembered, clipboard text both ways, adding the clipboard agent, and pop-out into a window without the sidebar.
+  - **Unit:** the per-VM viewer limit, the viewer count, the clipboard channel, and the capability on old and new hosts.

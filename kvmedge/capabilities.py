@@ -210,6 +210,11 @@ def report(facts, clock=time.time):
     else:
         item("libvirt", "Virtualization", "libvirt", "missing", "Runs VMs and their networks; KVM Edge needs it.",
              fix="sudo apt install libvirt-daemon-system")
+    # Copy and paste through the graphical console: QEMU's own clipboard agent, which libvirt 8.4 can add.
+    numbers = lambda text: tuple(int(part) for part in (text or "0").split(".")[:3])  # noqa: E731
+    clipboard = bool(libvirt) and numbers(libvirt["daemon"]) >= (8, 4) and numbers(libvirt["hypervisorVersion"]) >= (6, 1)
+    feature("vm.clipboard", clipboard, None if clipboard else
+            "Copy and paste through the console needs libvirt 8.4 and QEMU 6.1 or later (Debian 12, Ubuntu 24.04).")
     can_create = bool(libvirt and kvm["device"])
     feature("vm.create", can_create, None if can_create else "VMs need libvirt and KVM acceleration: see the Host page.")
 

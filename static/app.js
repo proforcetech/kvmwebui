@@ -36,6 +36,8 @@ import {
 } from "./storage.js";
 
 const $ = selector => document.querySelector(selector);
+// A console popped out into its own window: the same page, without the sidebar (see console.js).
+if (new URLSearchParams(location.search).has("popout")) document.body.classList.add("popout");
 const view = $("#view");
 const notice = $("#notice");
 const dialog = $("#editor");
@@ -3646,6 +3648,12 @@ const actions = {
   "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
   "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
   "vm-nic-settings": ({ uuid, mac }) => nicSettingsDialog(uuid, mac),
+  "vm-clipboard": ({ uuid, enabled }) => sendVm(uuid, "clipboard", { enabled: enabled !== "false" })
+    .then(answer => {
+      setNotice([enabled === "false" ? "Removed the clipboard agent." : "Added the clipboard agent.", ...answer.notes].join(" "));
+      render();
+    })
+    .catch(error => showError(error)),
   "nic-generate-mac": () => {
     const input = dialogFields.querySelector('[name="newMac"]');
     if (input) input.value = randomMac();

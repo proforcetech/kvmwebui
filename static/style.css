@@ -667,3 +667,21 @@ table.audit td small { overflow-wrap: anywhere; }
 .checksum code { font-size: 11px; }
 .checksum-full { display: block; overflow-wrap: anywhere; font-size: 13px; }
 .install-boot p + p { margin-top: 8px; }
+
+/* The console's Display options, clipboard, and a console popped out into its own window. */
+.console-keys { min-height: 30px; border: 1px solid #ced9e9; border-radius: 6px; padding: 3px 6px; font-size: 12px; background: #fff; }
+.console-options { position: relative; display: flex; height: 30px; }
+.console-options summary { display: inline-flex; align-items: center; height: 30px; box-sizing: border-box; list-style: none; cursor: pointer; }
+.console-options summary::-webkit-details-marker { display: none; }
+.console-options-body { position: absolute; right: 0; top: calc(100% + 6px); z-index: 5; display: grid; gap: 8px; min-width: 260px;
+  padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: white; box-shadow: 0 8px 24px rgba(15, 30, 60, .14); }
+.console-options-body select { margin-left: 6px; border: 1px solid #ced9e9; border-radius: 6px; padding: 2px 4px; }
+.console-form-note { flex-basis: 100%; color: var(--muted); font-size: 12px; }
+body.popout .sidebar, body.popout .topbar, body.popout .back-link, body.popout .console-hint, body.popout #pending,
+body.popout [data-console-do="popout"] { display: none; }
+body.popout .shell { display: block; }
+body.popout .content { padding: 0; max-width: none; }
+body.popout .console-heading { margin: 0; padding: 8px 12px; }
+body.popout .console-heading h1 { font-size: 20px; }
+body.popout .console-panel { border: 0; border-radius: 0; }
+body.popout .console-screen { height: calc(100vh - 112px); min-height: 200px; }
