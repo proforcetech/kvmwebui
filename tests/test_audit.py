@@ -225,8 +225,9 @@ class AgentAuditTests(Folder):
     def test_rollbacks_the_agent_decides_on_are_recorded(self):
         agent = self.make(confirm_seconds=0.05)
         self.assertTrue(agent.handle({"command": "apply", "revision": 1})["ok"])
-        deadline = time.time() + 2
-        while agent.state.data["pending"] and time.time() < deadline:
+        deadline = time.time() + 5
+        # The rollback clears the pending change, then records it: wait for the record.
+        while not agent.audit.search() and time.time() < deadline:
             time.sleep(0.02)
         [event] = agent.audit.search()
         self.assertEqual((event["action"], event["outcome"], event["actor"]["kind"], event["resource"]["id"]),
