@@ -532,6 +532,13 @@ Each shows what goes before anything does.
 
   What's typed survives the page's refreshes. The chosen profiles are kept with the stack and passed to every Compose command.
 
+**A stack's history**, on its page, keeps every save as a revision. A stack saved before this release starts with its files as they were.
+- **Changes** shows what each revision changed: the compose and override files line by line, the profiles, and which `.env` variables were added, removed or changed. Values aren't shown, and aren't kept as text: they're encrypted with a key only root can read, so a copy of the history doesn't hold the secrets.
+- **Deployments** list each start and update: who ran it, with which revision, how it ended, and the image each service ran, by ID.
+- **Roll back** saves an old revision's files again as a new revision, after showing what changes. With **Start it now**, the images it last ran with are put back under their tags if they're still on this host, and it's started without pulling: a broken update is undone even when the tag has moved on.
+
+The history is kept in the stack's directory (`.kvm-edge-history`), so it goes with the stack when it's removed and kept, or restored. The last 50 revisions and 100 deployments are kept. Without `openssl` (`apt install openssl`), only the `.env`'s variable names are kept.
+
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
 
 KVM Edge's agent talks to Docker through its socket, which only root can use; the UI asks the agent for one of a fixed set of things, the same way it changes VMs. Anything that can run containers, including a compose file, can do what root can, such as mount the host's files: KVM Edge's sign-in guards this as it guards the VMs. The agent can't read `/root`, so Docker's client settings, such as registry logins for private images, are in `/var/lib/kvm-edge-agent/docker-config` (`sudo DOCKER_CONFIG=/var/lib/kvm-edge-agent/docker-config docker login REGISTRY`).

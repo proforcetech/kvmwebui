@@ -36,7 +36,8 @@ import threading
 import time
 
 from . import compose as reading
-from .docker import DockerError, reach
+from .docker import DockerError, reach, split_reference
+from .stackhistory import History, stamp
 from .tasks import EXCLUSIVE, Task, Tasks
 
 
@@ -206,6 +207,8 @@ class Stacks:
         self.popen, self.run = popen, run
         self.jobs = []
         self.lock = threading.Lock()
+        self.history = History(self.directory)
+        self.engine = None  # () -> the agent's Docker, to read which images a deployment ran.
 
     # ---------- the compose command
 
@@ -385,7 +388,7 @@ class Stacks:
 
     # ---------- changing
 
-    def save(self, name, compose, env, create, projects=(), public=None, override="", profiles=None):
+    def save(self, name, compose, env, create, projects=(), public=None, override="", profiles=None, reason=None):
         """Write a stack's files after Compose has read them without complaint, and anything it opens to
         other networks has been accepted: `public` names what's accepted now, as exposures() keys them.
         The override file is deleted when it's saved empty; profiles None keeps the stack's."""
@@ -404,6 +407,8 @@ class Stacks:
             raise DockerError(f"KVM Edge has no stack named {name}.")
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         profiles = (self.profiles(name) if exists else []) if profiles is None else check_profiles(profiles)
+        if exists:
+            self.baseline(name)
         directory.mkdir(mode=0o700, exist_ok=True)
         # Checked as a project of its own beside the stack, so .env and env_file: .env are the new ones.
         with tempfile.TemporaryDirectory(dir=self.directory, prefix=".check-") as scratch:
@@ -426,11 +431,111 @@ class Stacks:
             draft.write_text(json.dumps({"public": opened, **({"profiles": profiles} if profiles else {})}, indent=2) + "\n")
             os.chmod(draft, 0o600)
             os.replace(draft, settings)
-        self.log(f"Docker stack {name}: {'created' if create else 'saved'}")
+        revision = self.history.record(name, {"compose": compose, "override": override, "env": env, "profiles": profiles},
+                                       reason or ("Created" if create else "Saved"), self.actor())
+        self.log(f"Docker stack {name}: {'created' if create else 'saved'} as revision {revision}")
         lan = [item["text"] for item in found if item["kind"] == "lan"]
         if lan:
             notes.append("Reachable from your LAN: " + "; ".join(lan) + ".")
-        return {"notes": notes, "exposures": found, "message": f"{'Created' if create else 'Saved'} stack {name}."}
+        if not self.history.openssl:
+            notes.append("The history keeps the .env's variable names only: install openssl to keep their values, encrypted.")
+        return {"notes": notes, "exposures": found, "revision": revision,
+                "message": f"{'Created' if create else 'Saved'} stack {name}."}
+
+    # ---------- history
+
+    def actor(self):
+        current = getattr(self.tasks.context, "current", None)
+        actor = current[0] if current else None
+        return actor.get("name") if isinstance(actor, dict) else None
+
+    def baseline(self, name):
+        """A stack saved before KVM Edge kept history gets its files as they are as revision 1."""
+        if not self.history.ids(name):
+            stack = self.get(name)
+            self.history.record(name, {key: stack[key] for key in ("compose", "override", "env", "profiles")},
+                                "As it was before history was kept")
+
+    def stack_history(self, name):
+        check_name(name)
+        self.get(name)
+        self.baseline(name)
+        revisions = self.history.revisions(name)
+        return {"revisions": revisions, "current": revisions[0]["id"] if revisions else None,
+                "deployments": self.history.deployments(name)}
+
+    def diff(self, name, older, newer):
+        check_name(name)
+        self.get(name)
+        return {"diff": self.history.diff(name, older, newer)}
+
+    def rollback(self, name, revision, public, deploy, projects=()):
+        """Save a revision's files again, as a new revision; with deploy, start the stack with them, putting back
+        the images the revision last ran well with where they're still on this host."""
+        check_name(name)
+        if type(deploy) is not bool:
+            raise DockerError("Say whether to deploy it now.")
+        current = self.get(name)
+        files = self.history.files(name, revision)
+        notes = []
+        if files["env"] is None:
+            notes.append(f"Revision {revision} kept only the .env's variable names, so the current .env is kept.")
+        saved = self.save(name, files["compose"], current["env"] if files["env"] is None else files["env"], False,
+                          projects, public, files["override"], files["profiles"], reason=f"Rolled back to revision {revision}")
+        notes += saved["notes"]
+        message = f"Rolled {name} back to revision {revision}, saved as revision {saved['revision']}."
+        if deploy:
+            self.need_compose()
+            restored, missing = self.put_back(self.history.last_good(name, revision))
+            if restored:
+                notes.append(f"Put back the images it ran with: {', '.join(restored)}.")
+            if missing:
+                notes.append(f"No longer on this host, so they're used as tagged now: {', '.join(missing)}.")
+            job = self.enqueue(name, "up", rollback=revision)
+            return {"notes": notes, "job": job.describe(), "revision": saved["revision"], "message": f"{message} Starting it."}
+        return {"notes": notes, "revision": saved["revision"], "message": f"{message} Start or update it to use it."}
+
+    def put_back(self, images):
+        """Tag the images a deployment ran with as they were named then. ([names put back], [names missing])."""
+        docker = self.engine() if self.engine else None
+        if not images or docker is None:
+            return [], []
+        restored, missing = [], []
+        for service, image in sorted(images.items()):
+            reference, wanted = image.get("image") or "", image.get("id") or ""
+            if not reference or reference.startswith("sha256:") or not wanted:
+                continue
+            try:
+                found = docker.request("GET", f"/images/{wanted}/json")
+            except DockerError:
+                missing.append(reference)
+                continue
+            if reference in (found.get("RepoTags") or []):
+                continue
+            repository, tag = split_reference(reference)
+            docker.request("POST", f"/images/{wanted}/tag", {"repo": repository, "tag": tag or "latest"})
+            restored.append(f"{reference} ({service})")
+        return restored, missing
+
+    def images_of(self, name):
+        """The image each of a stack's services runs, by name, ID and registry digests; None without Docker."""
+        docker = self.engine() if self.engine else None
+        if docker is None:
+            return None
+        found, digests = {}, {}
+        for item in docker.request("GET", "/containers/json", {"all": "1"}) or []:
+            labels = item.get("Labels") or {}
+            if labels.get("com.docker.compose.project") != name or not labels.get("com.docker.compose.service"):
+                continue
+            image_id = item.get("ImageID")
+            if image_id and image_id not in digests:
+                try:
+                    digests[image_id] = docker.request("GET", f"/images/{image_id}/json").get("RepoDigests") or []
+                except DockerError:
+                    digests[image_id] = []
+            found[labels["com.docker.compose.service"]] = {"image": item.get("Image"), "id": image_id,
+                                                           "digests": digests.get(image_id, [])}
+        return found
 
     def read_config(self, name, scratch, files, directory, profiles=None):
         """Compose's own reading of the files in scratch (a stack's drafts, or its directory with files None),
@@ -515,8 +620,9 @@ class Stacks:
         os.replace(self.directory / name, target)
         return target
 
-    def enqueue(self, name, action, kept=None):
+    def enqueue(self, name, action, kept=None, rollback=None):
         job = StackJob(name, action, kept)
+        job.rollback = rollback
         job.canceller = self.cancel
         with self.lock:
             self.tasks.add(job, error=DockerError, busy=f"{name} is busy. Wait for it to finish.")
@@ -540,6 +646,7 @@ class Stacks:
     def working(self, job):
         name = job.stack
         state, error = "failed", "It stopped unexpectedly."
+        deployment = self.deploying(job) if job.action in ("up", "update") else None
         try:
             volumes, files = REMOVALS.get(job.action, (False, False))
             if job.action == "delete-kept":
@@ -578,7 +685,36 @@ class Stacks:
             if state != "done" and job.cancelled.is_set():
                 state, error = "cancelled", "Cancelled."
             job.finished = time.time()
+            if deployment:
+                self.deployed(name, deployment, state, error)
             self.tasks.finish(job, state, error)
+
+    def deploying(self, job):
+        """A deployment's record as it starts, or None if the history can't be written."""
+        latest = self.history.latest(job.stack)
+        deployment = {"id": job.id, "action": job.action, "revision": latest["id"] if latest else None,
+                      "rollback": job.rollback, "started": stamp(), "actor": self.actor_of(job), "state": "running"}
+        try:
+            self.history.deployed(job.stack, deployment)
+        except OSError:
+            return None
+        return deployment
+
+    def deployed(self, name, deployment, state, error):
+        try:
+            images = self.images_of(name) if state == "done" else None
+        except DockerError:
+            images = None
+        try:
+            self.history.deployed(name, {"id": deployment["id"], "finished": stamp(), "state": state, "error": error,
+                                         "images": images})
+        except OSError as failure:
+            self.log(f"Docker stack {name}: its deployment couldn't be recorded: {failure}")
+
+    @staticmethod
+    def actor_of(job):
+        actor = getattr(job, "actor", None)
+        return actor.get("name") if isinstance(actor, dict) else None
 
     def execute(self, job, subcommand):
         argv = self.argv(job.stack, *subcommand)

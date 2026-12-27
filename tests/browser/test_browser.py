@@ -295,6 +295,7 @@ class BrowserTests(unittest.TestCase):
         self.agent.docker = engine.docker
         engine.docker.auth = self.agent.registries.auth_header
         self.agent.stacks = Stacks(engine.path.parent / "stacks", log=lambda _: None, docker=str(fake), tasks=self.agent.tasks)
+        self.agent.stacks.engine = lambda: engine.docker
         return engine
 
     def test_a_container_in_detail_and_a_new_one(self):
@@ -554,6 +555,32 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue((directory / "compose.override.yaml").is_file())
         self.page.wait_for_selector("[data-stack-editor]", state="detached")
         self.page.wait_for_selector('[data-action="docker-stack-edit"]')
+        self.assertEqual(self.errors, [])
+
+    def test_a_stacks_history_deployments_and_rollback(self):
+        from tests.test_stacks import GOOD
+        engine = self.with_docker()
+        self.agent.stacks.save("shop", GOOD, "TOKEN=one", True)
+        self.agent.stacks.save("shop", GOOD.replace("1.27", "1.28"), "TOKEN=two\nNEW=1", False)
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.wait_for_text("#view", "Rolling back saves an old revision again")
+        self.page.click('[data-action="docker-stack-diff"][data-newer="2"]')
+        self.wait_for_text("#editor", "+    image: nginx:1.28")
+        editor = self.page.inner_text("#editor")
+        self.assertIn("Changed: TOKEN", editor)
+        self.assertNotIn("TOKEN=two", editor)  # Which variables changed, never their values.
+        self.page.click("#editor button[type=submit]")
+        self.page.click('[data-action="docker-stack-action"][data-do="up"]')
+        self.wait_for_text(".deployments", "Start with revision 2")
+        self.wait_for_text(".deployments", "Done")
+        self.page.click('[data-action="docker-stack-rollback"][data-revision="1"]')
+        self.wait_for_text("#editor", "-    image: nginx:1.28")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Rolled shop back to revision 1, saved as revision 3. Starting it.")
+        self.wait_for_text("#view", "Rolled back to revision 1")
+        self.wait_for_text(".deployments", "Roll back to 1")
+        directory = engine.path.parent / "stacks" / "shop"
+        self.assertEqual(((directory / "compose.yaml").read_text(), (directory / ".env").read_text()), (GOOD, "TOKEN=one\n"))
         self.assertEqual(self.errors, [])
 
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):

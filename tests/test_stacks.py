@@ -107,7 +107,9 @@ class StackTests(StackCase):
         with self.assertRaisesRegex(DockerError, "Compose can't use this file: yaml: line 2"):
             self.stacks.save("demo", "services:\n  bad: [\n", "", False)
         self.assertEqual((directory / "compose.yaml").read_text(), GOOD)
-        self.assertEqual([path.name for path in (self.root / "stacks").iterdir()], ["demo"])  # No drafts left.
+        # No drafts left; the history's key is root's alone.
+        self.assertEqual(sorted(path.name for path in (self.root / "stacks").iterdir()), [".history.key", "demo"])
+        self.assertEqual(stat.S_IMODE((self.root / "stacks" / ".history.key").stat().st_mode), 0o600)
 
     def test_names_and_files_are_checked(self):
         for name in ("Demo", "../x", "-x", "", "a" * 64, None):
@@ -148,7 +150,8 @@ class StackTests(StackCase):
         self.assertFalse((self.root / "stacks" / "demo").exists())
         [kept] = self.stacks.kept()
         self.assertRegex(kept["id"], r"^demo\.[0-9]{8}T[0-9]{6}Z$")
-        self.assertEqual((kept["name"], kept["files"]), ("demo", [".env", "compose.yaml", "data"]))
+        # Its history goes with it.
+        self.assertEqual((kept["name"], kept["files"]), ("demo", [".env", ".kvm-edge-history", "compose.yaml", "data"]))
         self.assertIn(f"Kept its files in {kept['directory']}", job["output"])
         self.assertEqual(self.stacks.state([])["keptStacks"], [kept])
         self.assertEqual([item["name"] for item in self.stacks.state([])["stacks"]], [])
@@ -351,6 +354,124 @@ class StackFileTests(StackCase):
         found = self.stacks.check("demo", "services: {}\n# old compose\n", "", "", [], True)
         self.assertEqual((found["available"], found["services"]), ([], []))
         self.assertIn("can't say which ports", found["notes"][0])
+
+
+class FakeEngine:
+    """Just enough of Docker for a stack's deployments: its containers, and images that can be tagged."""
+
+    def __init__(self):
+        self.images = {"sha256:new": ["nginx:1.27"], "sha256:old": []}
+        self.running = "sha256:new"
+        self.tagged = []
+
+    def request(self, method, path, query=None, **_):
+        if path == "/containers/json":
+            return [{"Labels": {"com.docker.compose.project": "demo", "com.docker.compose.service": "web"},
+                     "Image": "nginx:1.27", "ImageID": self.running},
+                    {"Labels": {"com.docker.compose.project": "other", "com.docker.compose.service": "x"}, "ImageID": "y"}]
+        image = path.split("/")[2]
+        if image not in self.images:
+            raise DockerError("No such image")
+        if method == "POST":
+            for tags in self.images.values():
+                tags[:] = [tag for tag in tags if tag != f"{query['repo']}:{query['tag']}"]
+            self.images[image].append(f"{query['repo']}:{query['tag']}")
+            self.tagged.append((image, f"{query['repo']}:{query['tag']}"))
+            return None
+        return {"RepoTags": self.images[image], "RepoDigests": [f"nginx@sha256:{image[7:]}"]}
+
+
+class HistoryTests(StackCase):
+    """Every save is a revision, every start or update a deployment, and a revision can be rolled back to."""
+
+    def setUp(self):
+        super().setUp()
+        self.engine = FakeEngine()
+        self.stacks.engine = lambda: self.engine
+
+    def test_each_save_is_a_revision_with_its_env_sealed(self):
+        self.stacks.save("demo", GOOD, "TOKEN=sekrit-one\nPLAIN=1", True)
+        self.assertEqual(self.stacks.save("demo", GOOD, "TOKEN=sekrit-one\nPLAIN=1", False)["revision"], 1)  # Nothing changed.
+        changed = GOOD.replace("1.27", "1.28")
+        saved = self.stacks.save("demo", changed, "TOKEN=sekrit-two\nPLAIN=1\nNEW=2", False, profiles=["debug"])
+        self.assertEqual(saved["revision"], 2)
+        history = self.stacks.stack_history("demo")
+        self.assertEqual([(item["id"], item["reason"]) for item in history["revisions"]], [(2, "Saved"), (1, "Created")])
+        self.assertEqual(history["revisions"][0]["envKeys"], ["NEW", "PLAIN", "TOKEN"])
+        place = self.root / "stacks" / "demo" / ".kvm-edge-history"
+        for path in place.iterdir():
+            self.assertNotIn("sekrit", path.read_text())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(self.stacks.history.files("demo", 1)["env"], "TOKEN=sekrit-one\nPLAIN=1\n")
+        diff = self.stacks.diff("demo", 1, 2)["diff"]
+        self.assertIn("-    image: nginx:1.27", diff["compose"])
+        self.assertIn("+    image: nginx:1.28", diff["compose"])
+        self.assertEqual((diff["env"], diff["profiles"]), ({"added": ["NEW"], "removed": [], "changed": ["TOKEN"]},
+                                                           {"added": ["debug"], "removed": []}))
+        with self.assertRaisesRegex(DockerError, "no revision 9"):
+            self.stacks.diff("demo", 1, 9)
+
+    def test_a_tampered_env_is_refused(self):
+        self.stacks.save("demo", GOOD, "TOKEN=abc", True)
+        path = self.root / "stacks" / "demo" / ".kvm-edge-history" / "000001.json"
+        record = json.loads(path.read_text())
+        record["env"]["sealed"] = record["env"]["sealed"][:-4] + "AAAA"
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(DockerError, "can't be read: it was changed"):
+            self.stacks.history.files("demo", 1)
+
+    def test_without_openssl_only_names_are_kept(self):
+        self.stacks.history.openssl = ""
+        answer = self.stacks.save("demo", GOOD, "TOKEN=abc", True)
+        self.assertIn("install openssl", answer["notes"][-1])
+        self.assertEqual(self.stacks.history.files("demo", 1)["env"], None)
+        self.assertFalse(self.stacks.stack_history("demo")["revisions"][0]["envKept"])
+
+    def test_a_stack_from_before_history_starts_with_its_files(self):
+        directory = self.root / "stacks" / "demo"
+        directory.mkdir(parents=True)
+        (directory / "compose.yaml").write_text(GOOD)
+        self.stacks.save("demo", GOOD.replace("8080", "8081"), "", False)
+        self.assertEqual([item["reason"] for item in self.stacks.stack_history("demo")["revisions"]],
+                         ["Saved", "As it was before history was kept"])
+
+    def test_deployments_keep_their_outcome_and_images(self):
+        self.stacks.save("demo", GOOD, "", True)
+        self.wait(self.stacks.act("demo", "up")["job"]["id"])
+        self.stacks.save("demo", GOOD + "# fail-on: up\n", "", False)
+        self.wait(self.stacks.act("demo", "up")["job"]["id"])
+        failed, done = self.stacks.stack_history("demo")["deployments"]
+        self.assertEqual((done["revision"], done["state"], done["images"]["web"]),
+                         (1, "done", {"image": "nginx:1.27", "id": "sha256:new", "digests": ["nginx@sha256:new"]}))
+        self.assertEqual((failed["revision"], failed["state"], failed["images"]), (2, "failed", None))
+        self.assertIn("failed", failed["error"])
+
+    def test_rolling_back_puts_the_files_and_images_back(self):
+        self.engine.running = "sha256:old"
+        self.engine.images = {"sha256:old": ["nginx:1.27"], "sha256:new": []}
+        self.stacks.save("demo", GOOD, "TOKEN=abc", True)
+        self.wait(self.stacks.act("demo", "up")["job"]["id"])
+        # An update pulls a newer image under the same tag, and a broken change follows.
+        self.engine.images = {"sha256:old": [], "sha256:new": ["nginx:1.27"]}
+        self.engine.running = "sha256:new"
+        self.stacks.save("demo", GOOD + "# fail-on: up\n", "TOKEN=xyz", False)
+        self.wait(self.stacks.act("demo", "up")["job"]["id"])
+        answer = self.stacks.rollback("demo", 1, [], True)
+        self.assertEqual(answer["message"], "Rolled demo back to revision 1, saved as revision 3. Starting it.")
+        self.assertIn("Put back the images it ran with: nginx:1.27 (web).", answer["notes"])
+        self.assertEqual(self.engine.tagged, [("sha256:old", "nginx:1.27")])
+        job = self.wait(answer["job"]["id"])
+        self.assertEqual(job["state"], "done")
+        directory = self.root / "stacks" / "demo"
+        self.assertEqual(((directory / "compose.yaml").read_text(), (directory / ".env").read_text()), (GOOD, "TOKEN=abc\n"))
+        latest = self.stacks.stack_history("demo")
+        self.assertEqual((latest["revisions"][0]["reason"], latest["deployments"][0]["rollback"]),
+                         ("Rolled back to revision 1", 1))
+        # Without deploying, only the files go back; images no longer here are said to be.
+        self.engine.images = {"sha256:new": ["nginx:1.27"]}
+        self.assertEqual(self.stacks.rollback("demo", 2, [], False)["message"],
+                         "Rolled demo back to revision 2, saved as revision 4. Start or update it to use it.")
+        self.assertEqual(self.stacks.put_back({"web": {"image": "nginx:1.27", "id": "sha256:gone"}}), ([], ["nginx:1.27"]))
 
 
 if __name__ == "__main__":

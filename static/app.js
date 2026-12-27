@@ -23,7 +23,7 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  connectBody, containerBody, containerById, containerSpec, containersPage, exposedBody, imageBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
+  connectBody, containerBody, containerById, containerSpec, containersPage, diffBody, exposedBody, imageBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
   openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
   specChanges, stackBody,
 } from "./containers.js";
@@ -448,8 +448,63 @@ async function refreshStats() {
 // A stack's files and Compose's reading of them, for its page.
 const STACK_DRAFT_FIELDS = { compose: true, override: true, env: true };
 
+async function loadStackHistory(name) {
+  try {
+    store.stackHistory = { name, ...(await sendJSON("/api/docker/stack-history", "POST", { name })) };
+  } catch (error) {
+    store.stackHistory = { name, error: error.message };
+  }
+  if (currentPage() === "containers" && pageArgument() === `stack/${name}` && !dialog.open && safeToRender()) render();
+}
+
+async function stackDiffDialog(name, older, newer, title = `Changes in revision ${newer}`) {
+  let answer;
+  try {
+    answer = await sendJSON("/api/docker/stack-diff", "POST", { name, older, newer });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  openDialog({ title, submitLabel: "Close", body: diffBody(answer.diff), submit: () => true });
+  wideDialog();
+}
+
+async function stackRollbackDialog(name, revision) {
+  const current = store.stackHistory?.current;
+  let diff = null;
+  try {
+    diff = current ? (await sendJSON("/api/docker/stack-diff", "POST", { name, older: current, newer: revision })).diff : null;
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  dockerDialog({
+    title: `Roll ${name} back to revision ${revision}?`, submitLabel: "Roll back",
+    body: `<p class="wide">Its files are saved again as they were in revision ${revision}, as a new revision. What changes from now:</p>
+      ${diff ? diffBody(diff) : ""}
+      <label class="check-inline wide"><input type="checkbox" name="deploy" checked> Start it now, with the images it last ran with where
+        they're still on this host (their tags are moved back to them)</label>
+      <div class="wide" data-exposed></div>`,
+    send: async () => {
+      const accepted = checked(dialogFields, "acceptExposed") ? (active.context.exposed || []).map(item => item.key) : [];
+      try {
+        const answer = await sendDocker("stack-rollback", { name, revision, deploy: checked(dialogFields, "deploy"), public: accepted });
+        loadStackDetail(name);
+        return answer;
+      } catch (error) {
+        if (!error.answer?.exposed) throw error;
+        active.context.exposed = error.answer.exposed;
+        dialogFields.querySelector("[data-exposed]").innerHTML = exposedBody(error.answer.exposed, `Revision ${revision}`, null);
+        return null;
+      }
+    },
+  });
+  wideDialog();
+}
+
 async function loadStackDetail(name) {
   if (store.stackDetail?.name === name && store.stackDetail.loading) return;
+  loadStackHistory(name);
   store.stackDetail = { name, loading: true, detail: store.stackDetail?.name === name ? store.stackDetail.detail : null };
   try {
     store.stackDetail = { name, detail: await sendJSON("/api/docker/stack-inspect", "POST", { name }) };
@@ -536,7 +591,18 @@ async function loadContainerDetail(id, reveal = false) {
   if (currentPage() === "containers" && pageArgument() === id && !dialog.open && safeToRender()) render();
 }
 
+// A stack's jobs, as last seen on its page: when one ends, its deployment's outcome is read again.
+let shownStackJobs = "";
+
 function showDocker() {
+  const [part, stackName] = currentPage() === "containers" ? pageArgument().split("/") : [];
+  if (part === "stack" && stackName) {
+    const jobs = JSON.stringify((store.docker?.stackJobs || []).filter(job => job.stack === stackName).map(job => [job.id, job.state]));
+    if (jobs !== shownStackJobs) {
+      if (shownStackJobs) loadStackHistory(stackName);
+      shownStackJobs = jobs;
+    }
+  }
   // The detail is read again once the container's state changes, by an action here or elsewhere.
   const detail = store.containerDetail;
   const now = detail?.container && containerById(detail.id);
@@ -4381,6 +4447,8 @@ const actions = {
   "docker-stack-edit": ({ name }) => editStack(name),
   "docker-stack-edit-cancel": () => { store.stackDraft = null; render(); },
   "docker-stack-check": () => checkStack(),
+  "docker-stack-diff": ({ name, older, newer }) => stackDiffDialog(name, Number(older), Number(newer)),
+  "docker-stack-rollback": ({ name, revision }) => stackRollbackDialog(name, Number(revision)),
   "docker-stack-page-save": ({ then }) => saveStack(then),
   "stack-page-publish-locally": () => stackPagePublishLocally(),
   "stack-tab": ({ tab }) => { store.stackDraft.tab = tab; render(); view.querySelector("[data-stack-editor] textarea:not([hidden])")?.focus(); },

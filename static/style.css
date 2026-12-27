@@ -747,3 +747,11 @@ table.layers td code { white-space: pre-wrap; word-break: break-word; font-size:
 .compose-reading { padding: 14px 18px; }
 .compose-reading summary { cursor: pointer; }
 .compose-reading pre { max-height: 420px; overflow: auto; margin-top: 10px; }
+pre.diff { background: #0f172a; color: #e2e8f0; padding: 10px 12px; border-radius: 8px; overflow: auto; max-height: 360px; font-size: 12px; }
+pre.diff .added { color: #86efac; }
+pre.diff .removed { color: #fca5a5; }
+pre.diff .hunk { color: #93c5fd; }
+pre.diff .file { color: #94a3b8; }
+.deployments { list-style: none; margin: 0; padding: 0; }
+.deployments li { display: flex; justify-content: space-between; gap: 16px; padding: 8px 0; border-top: 1px solid #edf1f7; }
+.panel-body { padding: 0 18px 16px; }
