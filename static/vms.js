@@ -248,8 +248,48 @@ function restartNotice(vm, tab) {
 
 const ORDINALS = ["1st", "2nd", "3rd"];
 
+// The boot sequence as device keys. A definition that boots by kind (<os><boot dev>) is expanded:
+// "hd" means its disks, "cdrom" its drives, and "network" its interfaces, each in definition order.
+export function bootKeys(vm) {
+  const kinds = { hd: vm.disks.filter(disk => disk.device === "disk").map(disk => `disk:${disk.target}`),
+    cdrom: vm.disks.filter(disk => disk.device === "cdrom").map(disk => `disk:${disk.target}`),
+    network: vm.interfaces.map(nic => `nic:${nic.mac}`) };
+  return (vm.boot || []).flatMap(key => key.startsWith("dev:") ? kinds[key.slice(4)] || [] : [key]);
+}
+
+// The drive the VM starts from first, when that's a CD-ROM with a disc in it.
+export function installerFirst(vm) {
+  const first = bootKeys(vm)[0];
+  const drive = vm.disks.find(disk => `disk:${disk.target}` === first);
+  return drive?.device === "cdrom" && drive.source.path ? drive : null;
+}
+
+// While a VM starts from an installer: say so, and offer the disk once the system is installed.
+function installNotice(vm) {
+  const drive = installerFirst(vm);
+  const disk = vm.disks.find(item => item.device === "disk");
+  if (!drive || !vm.persistent) return "";
+  const name = drive.source.path.split("/").at(-1);
+  return `<div class="callout install-boot"><p><strong>Starts from the installer.</strong> ${esc(vm.name)} boots from
+      <code>${esc(name)}</code> in ${esc(drive.target)} first. Once the system is installed, start it from its disk instead,
+      and eject the disc.</p>
+    ${disk ? `<p>${button("Boot from the disk first", "vm-boot-first", { uuid: vm.uuid, key: `disk:${disk.target}` }, "small")}</p>` : ""}
+  </div>`;
+}
+
+// A VM made from an installer boots from its disk first, and reaches the disc only while the disk has no system.
+function fallbackNote(vm) {
+  if (installerFirst(vm)) return "";
+  const keys = bootKeys(vm);
+  const drive = vm.disks.find(disk => disk.device === "cdrom" && disk.source.path && keys.includes(`disk:${disk.target}`));
+  if (!drive || keys[0] === `disk:${drive.target}`) return "";
+  return `<p class="hint panel-note">It starts from ${esc(keys[0].startsWith("nic:") ? "the network" : keys[0].slice(5))} first, and from
+    <code>${esc(drive.source.path.split("/").at(-1))}</code> only when that has nothing to boot. <strong>Boot from it</strong> to start
+    the installer again.</p>`;
+}
+
 function bootPosition(vm, key) {
-  const index = (vm.boot || []).indexOf(key);
+  const index = bootKeys(vm).indexOf(key);
   return index < 0 ? "" : ` <span class="badge neutral" title="Boot order">Boots ${ORDINALS[index] || `${index + 1}th`}</span>`;
 }
 
@@ -281,9 +321,8 @@ const DISK_KINDS = { disk: "Disk", cdrom: "CD-ROM drive", floppy: "Floppy drive"
 // Every device in one table: disks and drives, network interfaces, then the rest, which KVM Edge shows but doesn't edit yet.
 function hardwarePanel(vm) {
   const off = vm.state === "shut-off" || vm.state === "crashed";
-  const hasDrive = vm.disks.some(disk => disk.device === "cdrom");
   const actions = vm.persistent ? `${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
-    ${!hasDrive && off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}
+    ${off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}
     ${button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small")}` : "";
   const disks = vm.disks.map(disk => `<tr>
     <td><strong>${esc(DISK_KINDS[disk.device] || disk.device)}</strong> <code>${esc(disk.target)}</code>${bootPosition(vm, `disk:${disk.target}`)}${pendingMark(vm, `disk:${disk.target}`)}</td>
@@ -303,11 +342,12 @@ function hardwarePanel(vm) {
   return `<section class="panel"><div class="panel-head"><div><h2>Hardware</h2>
       <p>${vm.persistent ? "What the VM runs with. Disks come from your storage pools."
         : "This VM only exists while it runs, so libvirt keeps no settings for it."}
-        ${!hasDrive && !off && vm.persistent ? " Shut it down to add a CD-ROM drive." : ""}</p></div>
+        ${!off && vm.persistent ? " Shut it down to add or remove a CD-ROM drive." : ""}</p></div>
       <div class="heading-actions">${actions}</div></div>
     <div class="table-wrap"><table class="hardware"><thead><tr><th scope="col">Device</th><th scope="col">Details</th>
       <th scope="col">Bus or model</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>${[...disks, ...nics, ...others].join("") || '<tr><td colspan="4">No devices.</td></tr>'}</tbody></table></div>
+    ${fallbackNote(vm)}
     ${upcoming.length ? `<p class="hint panel-note">Also added at next start: ${upcoming.map(item => esc(item.text.replace(/: added at next start$/, ""))).join(", ")}.</p>` : ""}
   </section>`;
 }
@@ -329,8 +369,13 @@ function diskActions(vm, disk) {
   if (!vm.persistent) return "";
   const data = `data-uuid="${esc(vm.uuid)}" data-target="${esc(disk.target)}"`;
   if (disk.device === "cdrom") {
-    return `<button class="text-button" type="button" data-action="vm-cdrom" ${data}>${disk.source.path ? "Change" : "Insert"}</button>
-      ${disk.source.path ? `<button class="text-button" type="button" data-action="vm-eject" ${data}>Eject</button>` : ""}`;
+    const off = vm.state === "shut-off" || vm.state === "crashed";
+    const first = bootKeys(vm)[0] === `disk:${disk.target}`;
+    return `${disk.source.path && !first ? `<button class="text-button" type="button" data-action="vm-boot-first" data-uuid="${esc(vm.uuid)}"
+        data-key="disk:${esc(disk.target)}">Boot from it</button>` : ""}
+      <button class="text-button" type="button" data-action="vm-cdrom" ${data}>${disk.source.path ? "Change" : "Insert"}</button>
+      ${disk.source.path ? `<button class="text-button" type="button" data-action="vm-eject" ${data}>Eject</button>` : ""}
+      ${off ? `<button class="text-button remove" type="button" data-action="vm-cdrom-remove" ${data}>Remove</button>` : ""}`;
   }
   if (disk.device !== "disk") return "";
   return `<button class="text-button" type="button" data-action="vm-disk-resize" ${data}>Grow</button>
@@ -374,7 +419,8 @@ export function vmPage(uuid, tab = "") {
         ? `<a class="button" href="#guests/${esc(vm.uuid)}/console">Console</a>` : ""}${powerButtons(vm)}</div></div>
     ${vmTabs(vm, chosen)}
     ${stalledNotice(vm)}
-    ${restartNotice(vm, chosen)}`;
+    ${restartNotice(vm, chosen)}
+    ${chosen === "snapshots" ? "" : installNotice(vm)}`;
   if (chosen === "hardware") return `${top}<div class="vm-detail single">${hardwarePanel(vm)}${definitionPanel(vm)}</div>`;
   if (chosen === "snapshots") return `${top}<div class="vm-detail single">${snapshotsPanel(vm)}${backupsPanel(vm)}</div>`;
   return `${top}

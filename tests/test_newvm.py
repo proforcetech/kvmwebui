@@ -245,6 +245,21 @@ class CreateTests(unittest.TestCase):
         self.assertIsNotNone(root.find("features/hyperv"))
         self.assertEqual(self.libvirt.volumes[f"{self.images}/win11.qcow2"]["backing"], None)
 
+    def test_a_windows_vm_can_get_the_virtio_drivers_in_a_second_drive(self):
+        self.libvirt.add_volume("/isos/virtio-win.iso", pool="isos", format="iso")
+        install = {"kind": "iso", "pool": "isos", "name": "win11.iso", "guest": "windows",
+                   "drivers": {"pool": "isos", "name": "virtio-win.iso"}}
+        result = self.creator.create(**self.cloud(name="win11", firmware="uefi", install=install, start=False))
+        root = ET.fromstring(self.libvirt.domains[result["vm"]["uuid"]]["xml"])
+        self.assertEqual([(d.get("device"), d.find("source").get("file").rsplit("/", 1)[-1])
+                          for d in root.findall("devices/disk")[1:]], [("cdrom", "win11.iso"), ("cdrom", "virtio-win.iso")])
+        for drivers, message in [({"pool": "isos", "name": "win11.iso"}, "other than the installer"),
+                                 ({"pool": "isos"}, "the drivers ISO"), ({"pool": "isos", "name": "nope.iso"}, "no volume")]:
+            with self.subTest(drivers), self.assertRaisesRegex(VmError, message):
+                self.creator.create(**self.cloud(name="win12", firmware="uefi", mac="52:54:00:aa:bb:cd",
+                                                 install={**install, "drivers": drivers}))
+        self.assertNotIn("win12", [d["name"] for d in self.libvirt.domains.values()])
+
     def test_windows_without_swtpm_says_how_to_get_it(self):
         del self.which["swtpm"]
         result = self.creator.create(**self.cloud(

@@ -306,7 +306,11 @@ The page has:
   - **Where it shows:** a **Restart needed** badge beside its state, and a list of each difference, such as "vCPUs: 2 now, 4 at next start", "CD-ROM drive sda: debian.iso now, empty at next start", or a device added or removed. A device attached to the running VM alone is "attached until the VM stops". The Hardware tab marks each device that changes **At next start**.
   - **What to do:** shut the VM down and start it again; a reboot from inside the guest isn't enough.
 - **Definition:** libvirt's XML for the VM, read-only and for reference, as it runs and, if different, as saved. libvirt leaves passwords out of it, and KVM Edge blanks any that slip through.
-- **Disks:** **Add disk** creates a new qcow2 volume in a storage pool (it only takes space as the guest fills it) or attaches a spare volume; **Grow** enlarges a disk that's a pool volume (disks never shrink: afterwards, grow the partition inside the guest, which cloud images do themselves at boot); **Detach** removes a disk from the VM but keeps its volume. CD-ROM drives take an ISO from your storage pools with **Insert** and **Eject**; **Add CD-ROM drive** needs the VM shut down, because running VMs can't gain one.
+- **Disks:** **Add disk** creates a new qcow2 volume in a storage pool (it only takes space as the guest fills it) or attaches a spare volume; **Grow** enlarges a disk that's a pool volume (disks never shrink: afterwards, grow the partition inside the guest, which cloud images do themselves at boot); **Detach** removes a disk from the VM but keeps its volume. CD-ROM drives take an ISO from your storage pools with **Insert**, **Change** and **Eject**; the ISO list says which VMs already use each one. A VM can have several drives, say an installer and Windows' drivers: **Add CD-ROM drive** and **Remove** need the VM shut down, because running VMs can't gain or lose one.
+- **Booting from an installer.** **Boot from it** on a drive with a disc puts it first in the boot order, with the VM's other disks after it.
+  - **While the installer is first:** the page says the VM starts from the installer, and offers **Boot from the disk first** for when the system is installed.
+  - **For a VM that only falls back to its disc** (the way new VMs are made): the Hardware tab says so.
+  - **On a running VM:** the new order takes effect at its next start.
 - **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**.
 
 - **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too, including the cloud-init seed of a VM made from a cloud image; installer ISOs in its CD-ROM drives always stay. A VM with external snapshots (see below) has to have them deleted first, so their files go too. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
@@ -330,6 +334,15 @@ The **Storage** page shows libvirt's storage pools with their free space, and ea
 - **Upload** sends a file from your browser, with a progress bar. Over an SSH tunnel that's as fast as your connection, so for large ISOs a download on the host is usually quicker. The UI writes the file to its own state directory, and the agent copies it into the pool, opening it without following links.
 - **New volume** creates an empty qcow2 or raw volume, and **Delete** removes a volume no VM uses, directly or as the base image of another volume.
 
+**The ISO library:**
+
+- **Finding a volume.** With more than a few volumes, a search box finds them by name, and **ISOs only** hides disk images.
+- **Checksums.** Each ISO can show its SHA-256, to compare with the one on its publisher's download page.
+  - A download's checksum is worked out as it arrives, and checked against the one you gave, if any.
+  - For any other ISO, **Check its SHA-256** works it out in the background, as a task you can cancel.
+  - The agent remembers each checksum only while the file is unchanged, and forgets them all when it restarts.
+- **Windows drivers.** The Download dialog fills in the address of the Fedora project's VirtIO driver ISO for Windows guests (`virtio-win.iso`). It publishes no checksum list beside it, so there's none to check.
+
 Downloads and uploads run in the background, so you can leave the page; the page lists them with their progress and lets you cancel them. ISOs are readable by everyone on the host; disk images stay readable by root only, and libvirt gives them to a VM when it starts.
 
 ### Create VMs
@@ -337,7 +350,7 @@ Downloads and uploads run in the background, so you can leave the page; the page
 **New VM** on the **Virtual machines** page makes a VM in one form:
 
 - **From a cloud image**: Debian 13 or 12, or Ubuntu 24.04 or 22.04. Choose **Download** beside an image the first time: the host fetches it from `cloud.debian.org` or `cloud-images.ubuntu.com` over HTTPS and checks it against the checksum list the distribution publishes beside it, deleting it if they differ. The VM's disk is a copy-on-write layer over the image, so the image stays unchanged for the next VM (and can't be deleted while a VM is built on it). You give a user name, your SSH public keys, and optionally a password for the console; cloud-init sets them up at first boot, along with the host name and the QEMU guest agent. The user gets `sudo` without a password, and SSH accepts keys only.
-- **From an installer ISO** in your storage pools, for any system. **Linux or BSD** gets virtio devices; **Windows** gets devices its installer knows (SATA, e1000e), UEFI with Secure Boot, and an emulated TPM when the host has `swtpm` (`sudo apt install swtpm swtpm-tools`). The VM boots from its disk and falls back to the ISO while the disk is empty, so an installed system starts by itself; install it through the VM's **Console** in the browser.
+- **From an installer ISO** in your storage pools, for any system. **Linux or BSD** gets virtio devices; **Windows** gets devices its installer knows (SATA, e1000e), UEFI with Secure Boot, and an emulated TPM when the host has `swtpm` (`sudo apt install swtpm swtpm-tools`). The VM boots from its disk and falls back to the ISO while the disk is empty, so an installed system starts by itself; install it through the VM's **Console** in the browser. A Windows VM can also get a **Drivers ISO**, such as the VirtIO drivers (see [Storage](#storage)), in a second CD-ROM drive.
 
 On a KVM Edge network, the form reserves the VM's address (the next free one is filled in), and saves it as a revision. Because these networks only give addresses to reserved MAC addresses, the VM waits: **Apply and start** applies the revision and then starts it, so its first boot finds its address. On a bridged network or libvirt's own networks, the VM starts at once.
 

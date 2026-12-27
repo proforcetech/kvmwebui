@@ -72,6 +72,8 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "disk-resize": ("vm-disk-resize", {"target": None, "sizeGiB": None}),
     "disk-detach": ("vm-disk-detach", {"target": None}),
     "cdrom": ("vm-cdrom", {"target": None, "pool": None, "name": None}),
+    "cdrom-remove": ("vm-cdrom-remove", {"target": None}),
+    "boot": ("vm-boot", {"order": None}),
     "nic-add": ("vm-nic-add", {"network": None}),
     "nic-remove": ("vm-nic-remove", {"mac": None}),
     "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
@@ -88,6 +90,7 @@ STORAGE_ACTIONS = {
     "/api/storage/download": ("storage-download", {"pool": None, "url": None, "name": None, "sha256": None}),
     "/api/storage/jobs/cancel": ("storage-cancel", {"job": None}),
     "/api/storage/cloud-image": ("storage-cloud-image", {"image": None}),
+    "/api/storage/checksum": ("volume-checksum", {"pool": None, "name": None}),
 }
 # Backups: the agent keeps their settings and secrets; the UI only passes requests on.
 BACKUP_ACTIONS = {
@@ -180,6 +183,7 @@ AUDITED = {
     "/api/storage/volumes": audited("volume.create", "volume", ("pool", "name"), "name", ("sizeGiB", "format")),
     "/api/storage/volumes/delete": audited("volume.delete", "volume", ("pool", "name"), "name"),
     "/api/storage/download": audited("volume.download", "volume", ("pool", "name"), "name", ("url", "sha256")),
+    "/api/storage/checksum": audited("volume.checksum", "volume", ("pool", "name"), "name"),
     "/api/storage/upload": audited("volume.upload", "volume", ("pool", "name"), "name", ("size",)),
     "/api/storage/jobs/cancel": audited("volume.cancel", "task", "job"),
     "/api/storage/cloud-image": audited("volume.cloud-image", "image", "image", "image"),
@@ -227,7 +231,7 @@ AUDITED = {
 VM_AUDITED = {
     "power": ("action",), "settings": ("name", "vcpus", "memoryMiB", "autostart"), "delete": ("disks",),
     "disk-add": ("pool", "name", "sizeGiB"), "disk-resize": ("target", "sizeGiB"), "disk-detach": ("target",),
-    "cdrom": ("target", "pool", "name"), "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
+    "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",), "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
     "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
 }
 AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
@@ -242,7 +246,7 @@ FIELD_TYPES = {
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
     "autostart": BOOL, "create": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
-    "disks": LIST, "public": LIST, "uuids": LIST,
+    "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
@@ -707,10 +711,12 @@ def clear_uploads(directory, age=24 * 3600):
 
 
 def storage_jobs(agent):
+    """Downloads, uploads and checksums from the agent, and the checksums it has worked out, by path."""
     try:
-        return agent.call("storage-jobs").get("jobs", [])
+        reply = agent.call("storage-jobs")
     except (AgentUnavailable, AgentRefused):
-        return []
+        return {"jobs": [], "checksums": {}}
+    return {"jobs": reply.get("jobs", []), "checksums": reply.get("checksums") or {}}
 
 
 def public_names(config):
@@ -1052,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.backup_action("backup-state", {}, {})
             if path == "/api/storage":
                 return self.send_json(HTTPStatus.OK, {**self.server.storage.get(refresh="refresh" in query),
-                                                      "jobs": storage_jobs(self.server.agent)})
+                                                      **storage_jobs(self.server.agent)})
             vm = VM_PATH.fullmatch(path)
             if vm and vm.group(2) == "disks":
                 disks = self.server.vms.disks(vm.group(1))
@@ -1462,7 +1468,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(HTTPStatus.OK, {"vm": reply.get("vm"), "notes": reply.get("notes", []),
                                        **self.server.vms.get(refresh=True),
                                        "storage": {**self.server.storage.get(refresh=True),
-                                                   "jobs": storage_jobs(self.server.agent)}})
+                                                   **storage_jobs(self.server.agent)}})
 
     # ---------- consoles
 
@@ -1542,7 +1548,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(HTTPStatus.OK, {**{key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS},
                                        "storage": {**self.server.storage.get(refresh=True),
-                                                   "jobs": storage_jobs(self.server.agent)}})
+                                                   **storage_jobs(self.server.agent)}})
 
     def upload(self):
         """Receive a file from the browser into the UI's own state directory, then
@@ -1599,7 +1605,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(HTTPStatus.OK, {"job": reply.get("job"),
                                        "storage": {**self.server.storage.get(refresh=True),
-                                                   "jobs": storage_jobs(self.server.agent)}})
+                                                   **storage_jobs(self.server.agent)}})
 
     def validate_draft(self, payload):
         """Report every error and warning for a draft without saving it."""

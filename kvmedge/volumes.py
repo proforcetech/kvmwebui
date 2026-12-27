@@ -116,10 +116,14 @@ def default_name(url):
 PARTIAL = ".kvm-edge-part"
 
 
+JOB_TITLES = {"download": "Download {name} into pool {pool}", "upload": "Add the upload {name} into pool {pool}",
+              "checksum": "Work out the checksum of {name} in pool {pool}"}
+
+
 class Job(Task):
     def __init__(self, kind, pool, name, total=None):
-        super().__init__(f"{'Download' if kind == 'download' else 'Add the upload'} {name} into pool {pool}",
-                         {f"pool:{pool}": SHARED, f"file:{pool}/{name}": EXCLUSIVE},
+        super().__init__(JOB_TITLES[kind].format(name=name, pool=pool),
+                         {f"pool:{pool}": SHARED, f"file:{pool}/{name}": SHARED if kind == "checksum" else EXCLUSIVE},
                          {"type": "volume", "id": f"{pool}/{name}", "name": name})
         self.kind, self.pool, self.name = kind, pool, name
         self.total = total
@@ -139,6 +143,7 @@ class Storage:
         self.log = log
         self.jobs = []
         self.lock = threading.Lock()
+        self.sums = {}  # path -> {"sha256", "size", "mtime", "how"}: worked out here, or checked on download.
 
     # ---------- plumbing
 
@@ -359,7 +364,7 @@ class Storage:
     def start(self, job, work):
         with self.lock:
             if sum(1 for other in self.jobs if other.state == "running") >= 4:
-                raise VmError("Four downloads or uploads are already running. Wait for one to finish.")
+                raise VmError("Four downloads, uploads or checksums are already running. Wait for one to finish.")
             job.canceller = lambda task: task.cancelled.set()
             self.tasks.add(job, error=VmError, busy=f"{job.name} is already on its way into {job.pool}.")
             self.jobs.append(job)
@@ -475,6 +480,9 @@ class Storage:
                     raise VmError(f"The file's {label} checksum doesn't match, so it was deleted. Expected {expected}, "
                                   f"got {digest.hexdigest()}.")
                 self.place(job, partial, final)
+                if algorithm == "sha256":
+                    self.remember_sum(final, digest.hexdigest(), "checked against the one given" if expected
+                                      else "worked out while downloading")
             except (urllib.error.URLError, OSError, ValueError) as error:
                 raise VmError(f"Couldn't download {name}: {getattr(error, 'reason', error)}") from error
             finally:
@@ -556,7 +564,53 @@ class Storage:
 
     def list_jobs(self):
         with self.lock:
-            return {"jobs": [job.describe() for job in reversed(self.jobs)]}
+            return {"jobs": [job.describe() for job in reversed(self.jobs)], "checksums": self.checksums()}
+
+    # ---------- checksums
+
+    def remember_sum(self, path, digest, how):
+        try:
+            info = os.stat(path)
+        except OSError:
+            return
+        self.sums[path] = {"sha256": digest, "size": info.st_size, "mtime": info.st_mtime_ns, "how": how}
+
+    def checksums(self):
+        """The SHA-256 of each volume worked out, while the file is as it was then."""
+        found = {}
+        for path, item in list(self.sums.items()):
+            try:
+                info = os.stat(path)
+            except OSError:
+                self.sums.pop(path, None)
+                continue
+            if (info.st_size, info.st_mtime_ns) == (item["size"], item["mtime"]):
+                found[path] = {"sha256": item["sha256"], "how": item["how"]}
+        return found
+
+    def checksum(self, pool, name):
+        """Work out a volume's SHA-256 in the background, to compare with the one its publisher lists."""
+        self.pool(pool)
+        path = self.volume_path(pool, name)
+        if not path or not path.startswith("/"):
+            raise VmError(f"{pool} has no volume called {name}.")
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise VmError(f"{name} isn't a file, so KVM Edge doesn't work out its checksum.")
+        job = Job("checksum", pool, name, total=info.st_size)
+
+        def work(job):
+            digest = hashlib.sha256()
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as source:
+                while chunk := source.read(CHUNK):
+                    if job.cancelled.is_set():
+                        raise VmError("Cancelled.")
+                    digest.update(chunk)
+                    job.done += len(chunk)
+            self.remember_sum(path, digest.hexdigest(), "worked out")
+
+        return self.start(job, work)
 
     def cancel(self, job):
         with self.lock:

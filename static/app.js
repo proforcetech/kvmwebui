@@ -12,7 +12,7 @@ import {
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import {
-  VM_TABS, deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+  VM_TABS, bootKeys, deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
 } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
@@ -32,6 +32,7 @@ import {
 } from "./backups.js";
 import {
   directoryPools, downloadBody, isoVolumes, poolBody, poolByName, runningJobs, showPoolKind, spareVolumes, storagePage, uploadBody, volumeBody,
+  volumeFilter, volumeShown,
 } from "./storage.js";
 
 const $ = selector => document.querySelector(selector);
@@ -1506,7 +1507,8 @@ async function cdromDialog(uuid, target) {
   hardwareDialog({
     uuid, title: target ? `Insert an ISO in ${target}` : `Add a CD-ROM drive to ${vm.name}`, submitLabel: "Insert",
     body: selectField({ scope: "cd", name: "iso", label: "ISO", wide: true, value: "",
-      options: isos.map(volume => [`${volume.pool}/${volume.name}`, `${volume.name} · ${volume.pool}`]) }),
+      options: isos.map(volume => [`${volume.pool}/${volume.name}`, `${volume.name} · ${volume.pool}${volume.usedBy.length
+        ? ` · in ${volume.usedBy.join(", ")}` : ""}`]) }),
     request: () => {
       const [pool, ...rest] = value(dialogFields, "iso").split("/");
       return ["cdrom", { target: target || null, pool, name: rest.join("/") }];
@@ -1580,6 +1582,7 @@ function syncNewVm(form, changed) {
   form.dataset.kind = kind;
   for (const section of form.querySelectorAll("[data-section]")) section.hidden = section.dataset.section !== kind;
   const windows = kind === "iso" && value(form, "guest") === "windows";
+  form.querySelector("[data-drivers]").hidden = !windows;
   if (changed === "guest" || changed === "kind") {
     form.querySelector('[name="firmware"]').value = windows ? "uefi" : "bios";
     if (windows) {
@@ -1618,6 +1621,8 @@ async function createVm(form) {
   const mac = randomMac();
   const image = (store.storage?.catalog || []).find(item => item.id === form.querySelector('[name="image"]:checked')?.value);
   const [isoPool, ...isoName] = value(form, "iso").split("/");
+  const [driversPool, ...driversName] = value(form, "drivers").split("/");
+  const drivers = value(form, "guest") === "windows" && driversPool ? { pool: driversPool, name: driversName.join("/") } : null;
   const payload = {
     name: value(form, "vmname"),
     vcpus: number(form, "vcpus"),
@@ -1628,7 +1633,7 @@ async function createVm(form) {
       ? { kind, pool: image?.volume?.pool || null, name: image?.volume?.name || null, user: value(form, "user"),
         sshKeys: form.querySelector('[name="keys"]').value.split("\n").map(line => line.trim()).filter(Boolean),
         password: form.querySelector('[name="password"]').value || null }
-      : { kind, pool: isoPool || null, name: isoName.join("/") || null, guest: value(form, "guest") },
+      : { kind, pool: isoPool || null, name: isoName.join("/") || null, guest: value(form, "guest"), ...(drivers ? { drivers } : {}) },
     network: networkName, mac,
     autostart: checked(form, "autostart"),
     start: !reserves(network),
@@ -3521,6 +3526,22 @@ const actions = {
   "vm-disk-resize": ({ uuid, target }) => diskResizeDialog(uuid, target),
   "vm-disk-detach": ({ uuid, target }) => diskDetachDialog(uuid, target),
   "vm-cdrom": ({ uuid, target }) => cdromDialog(uuid, target),
+  "vm-cdrom-remove": ({ uuid, target }) => sendVm(uuid, "cdrom-remove", { target })
+    .then(answer => { store.storage = null; setNotice([`Removed the CD-ROM drive ${target}.`, ...answer.notes].join(" ")); render(); })
+    .catch(error => showError(error)),
+  "vm-boot-first": ({ uuid, key }) => {
+    const vm = vmByUuid(uuid);
+    if (!vm) return;
+    const order = [key, ...bootKeys(vm).filter(item => item !== key)];
+    // A VM booted by kind lists only some devices: its disks follow, so it still starts from one.
+    for (const disk of vm.disks.filter(item => item.device === "disk")) {
+      if (!order.includes(`disk:${disk.target}`)) order.push(`disk:${disk.target}`);
+    }
+    const name = vm.disks.find(disk => `disk:${disk.target}` === key)?.source.path?.split("/").at(-1) || key.split(":").slice(1).join(":");
+    sendVm(uuid, "boot", { order: order.slice(0, 8) })
+      .then(answer => { setNotice([`${vm.name} now boots from ${name} first.`, ...answer.notes].join(" ")); render(); })
+      .catch(error => showError(error));
+  },
   "vm-eject": ({ uuid, target }) => sendVm(uuid, "cdrom", { target, pool: null, name: null })
     .then(answer => { setNotice([`Ejected the disc from ${target}.`, ...answer.notes].join(" ")); render(); })
     .catch(error => showError(error)),
@@ -3611,6 +3632,25 @@ const actions = {
   },
   "volume-delete": ({ pool, name }) => volumeDeleteDialog(pool, name),
   "storage-download": ({ pool }) => downloadDialog(pool),
+  "download-virtio": ({ url }) => {
+    const input = dialogFields.querySelector('[name="url"]');
+    if (!input) return;
+    input.value = url;
+    dialogFields.querySelector('[name="filename"]').value = "virtio-win.iso";
+    input.focus();
+  },
+  "volume-checksum": ({ pool, name }) => sendStorage("/api/storage/checksum", { pool, name })
+    .then(() => { setNotice(`Working out the SHA-256 of ${name}. Compare it with the one its publisher lists.`); render(); })
+    .catch(error => showError(error)),
+  "volume-checksum-show": ({ path, name }) => {
+    const known = store.storage?.checksums?.[path];
+    if (!known) return;
+    openDialog({ title: `SHA-256 of ${name}`,
+      body: `<p class="wide"><code class="checksum-full">${esc(known.sha256)}</code></p>
+        <p class="wide dialog-note">${known.how === "checked against the one given"
+          ? "It matched the checksum given when it was downloaded."
+          : `${esc(known.how[0].toUpperCase() + known.how.slice(1))}. Compare it with the one on the download page.`}</p>` });
+  },
   "storage-upload": ({ pool }) => uploadDialog(pool),
   "storage-cancel": ({ job }) => sendStorage("/api/storage/jobs/cancel", { job })
     .then(() => render()).catch(error => showError(error)),
@@ -3888,7 +3928,26 @@ dialogForm.addEventListener("submit", async event => {
   }
 });
 
+// The storage library's filter hides rows in place, so typing keeps its focus.
+function filterVolumes() {
+  for (const panel of view.querySelectorAll(".pool")) {
+    let shown = 0;
+    for (const row of panel.querySelectorAll("tr[data-volume]")) {
+      row.hidden = !volumeShown({ name: row.dataset.volume, iso: Boolean(row.dataset.iso) });
+      if (!row.hidden) shown += 1;
+    }
+    const empty = panel.querySelector(".filter-empty");
+    if (empty) empty.hidden = shown > 0;
+  }
+}
+
 view.addEventListener("input", event => {
+  if (event.target.id === "volume-filter" || event.target.id === "volume-filter-isos") {
+    volumeFilter.text = view.querySelector("#volume-filter").value;
+    volumeFilter.isos = view.querySelector("#volume-filter-isos").checked;
+    filterVolumes();
+    return;
+  }
   const form = event.target.closest("form[data-form]");
   if (!form || !pageValidator) return;
   if (event.target.name === "type") {
