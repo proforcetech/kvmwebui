@@ -141,6 +141,10 @@ class Engine(BaseHTTPRequestHandler):
                                     and all(any(n.search(name) for name in c["summary"]["Names"]) for n in names)
                                     and all(any(mount.get("Name") == volume for mount in c["summary"].get("Mounts") or [])
                                             for volume in filters.get("volume", []))])
+        if path == "/images/get":  # docker save: a tar of the images named.
+            if query.get("names") == ["missing:1"]:
+                return self.reply(404, {"message": "reference does not exist"})
+            return self.reply(200, raw=("saved " + ",".join(query.get("names", []))).encode() * 100_000)
         if path == "/volumes":
             return self.reply(200, {"Volumes": self.state.get("volumes", [])})
         if path.startswith("/volumes/"):  # A volume, in a directory here when the test gave one (volumeRoot).
@@ -548,6 +552,17 @@ INSPECT = {
                         "Ports": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"},
                                              {"HostIp": "::", "HostPort": "8080"}], "9000/tcp": None}},
 }
+
+
+class DownloadTests(EngineCase):
+    def test_a_saved_image_streams_to_a_file(self):
+        import io
+        target = io.BytesIO()
+        size = self.docker.download("/images/get", {"names": ["nginx:1.27", "redis:7"]}, target)
+        self.assertEqual((size, target.getvalue()[:24]), (len(target.getvalue()), b"saved nginx:1.27,redis:7"))
+        self.assertEqual(size, len(b"saved nginx:1.27,redis:7") * 100_000)
+        with self.assertRaisesRegex(DockerError, "reference does not exist"):
+            self.docker.download("/images/get", {"names": ["missing:1"]}, io.BytesIO())
 
 
 class ContainerCase(EngineCase):

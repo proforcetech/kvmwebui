@@ -1068,7 +1068,7 @@ function stackPage(name) {
     ${detail.warnings.length ? `<div class="callout warn"><p><strong>Worth a second look:</strong></p><ul>${detail.warnings.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
     ${detail.notes.map(note => `<p class="muted">${esc(note)}</p>`).join("")}
     <div class="page-panels">${draft ? stackEditor(draft, detail) : ""}${servicesTable(detail, members)}${dependencyMap(detail)}
-      ${gitPanel(name, detail)}${historyPanel(name, store.stackHistory?.name === name ? store.stackHistory : null)}
+      ${gitPanel(name, detail)}${stackBackupPanel(name, detail)}${historyPanel(name, store.stackHistory?.name === name ? store.stackHistory : null)}
       ${detail.config ? `<section class="panel"><details class="compose-reading"><summary><strong>Compose's reading</strong>
         <small class="muted">the files merged, with .env filled in; environment values, build arguments and secret-looking labels hidden</small></summary>
         <pre class="container-logs">${esc(JSON.stringify(detail.config, null, 2))}</pre></details></section>` : ""}</div>`;
@@ -1212,4 +1212,21 @@ export function serviceBody(service, members) {
     </fieldset>
     ${service.scalable ? field({ scope: "service", name: "count", label: "Containers", type: "number", value: String(members.length || 1),
       hint: "For scaling: between 0 and 20. The stack's next update puts it back to what the files say." }) : ""}`;
+}
+
+// What a stack's backups hold besides its files and named volumes: chosen bind mounts, and its images.
+function stackBackupPanel(name, detail) {
+  const binds = detail.binds || [];
+  const rows = binds.map(item => `<label class="check-inline bind-choice"><input type="checkbox" name="backupBind" value="${esc(item.source)}"
+      ${item.chosen ? " checked" : ""}${item.problem ? " disabled" : ""}> <code>${esc(item.source)}</code>
+      <small class="muted">${esc(item.services.join(", "))}${item.problem ? `: not this one, ${esc(item.problem)}` : ""}</small></label>`).join("");
+  return `<section class="panel" data-stack-backup><div class="panel-head"><div><h2>Backups</h2>
+      <p>A backup of this stack holds its files, its history's revisions and its named volumes' files. Choose what else
+        goes in, then use <strong>Back up</strong> or a schedule on the Backups page.</p></div>
+      <div class="heading-actions">${button("Save", "docker-stack-backup-settings", { name }, "small")}</div></div>
+    <div class="panel-body stack-backup-choices">
+      ${rows ? `<h3>Bind-mounted files and directories</h3>${rows}` : '<p class="muted">It has no bind mounts.</p>'}
+      <h3>Images</h3>
+      <label class="check-inline"><input type="checkbox" name="backupImages"${detail.backup?.images ? " checked" : ""}>
+        Save its images too, to restore on a host that can't pull them (much larger)</label></div></section>`;
 }

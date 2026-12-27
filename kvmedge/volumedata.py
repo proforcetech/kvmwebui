@@ -78,7 +78,10 @@ def mountpoint(docker, name):
 
 
 def scan(root):
-    """(bytes, entries) under a directory, without following links: for progress and the room a restore needs."""
+    """(bytes, entries) under a directory (or of a file), without following links: for progress and room."""
+    details = os.lstat(root)
+    if not stat.S_ISDIR(details.st_mode):
+        return (details.st_size if stat.S_ISREG(details.st_mode) else 0), 1
     total, count = 0, 1
     stack = [root]
     while stack:
@@ -124,7 +127,13 @@ def info_for(name, details, kind, size=0, target=""):
 
 def add_volume(tar, name, root, progress=lambda amount: None, cancelled=lambda: False):
     """Write a volume's files to an open tar stream; returns (summary, notes)."""
-    prefix = f"volumes/{name}/data"
+    summary, notes = add_tree(tar, f"volumes/{name}", root, f"Volume {name}", progress, cancelled)
+    return {"name": name, **summary}, notes
+
+
+def add_tree(tar, base, root, label, progress=lambda amount: None, cancelled=lambda: False):
+    """Write a directory's files (or one file) to an open tar stream as base/data, then base/manifest.jsonl."""
+    prefix = f"{base}/data"
     notes, skipped, changed = [], [], []
     files = total = 0
     with tempfile.TemporaryFile() as listing:
@@ -132,10 +141,24 @@ def add_volume(tar, name, root, progress=lambda amount: None, cancelled=lambda: 
             listing.write(json.dumps(entry, ensure_ascii=False).encode("utf-8", "surrogateescape") + b"\n")
 
         details = os.lstat(root)
-        tar.addfile(info_for(prefix, details, "dir"))
-        record({"path": "", "type": "dir", "mode": stat.S_IMODE(details.st_mode), "uid": details.st_uid,
-                "gid": details.st_gid})
         stack = [(root, "")]
+        if stat.S_ISREG(details.st_mode):  # A bind-mounted file: the entry is the file itself.
+            stack = []
+            with os.fdopen(os.open(root, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+                reader = Exactly(handle, details.st_size, progress)
+                tar.addfile(info_for(prefix, details, "file", size=details.st_size), reader)
+                if reader.changed or handle.read(1):
+                    changed.append(os.path.basename(root))
+            files, total = 1, details.st_size
+            record({"path": "", "type": "file", "mode": stat.S_IMODE(details.st_mode), "uid": details.st_uid,
+                    "gid": details.st_gid, "mtime": int(details.st_mtime), "size": details.st_size,
+                    "sha256": reader.sha.hexdigest()})
+        elif stat.S_ISDIR(details.st_mode):
+            tar.addfile(info_for(prefix, details, "dir"))
+            record({"path": "", "type": "dir", "mode": stat.S_IMODE(details.st_mode), "uid": details.st_uid,
+                    "gid": details.st_gid})
+        else:
+            raise DataError(f"{label} isn't a file or a directory.")
         while stack:
             directory, relative = stack.pop()
             with os.scandir(directory) as found:
@@ -172,21 +195,21 @@ def add_volume(tar, name, root, progress=lambda amount: None, cancelled=lambda: 
                 else:
                     skipped.append(path)
         listing.flush()
-        item = tarfile.TarInfo(f"volumes/{name}/manifest.jsonl")
+        item = tarfile.TarInfo(f"{base}/manifest.jsonl")
         item.size, item.mode = listing.tell(), 0o600
         listing.seek(0)
         tar.addfile(item, listing)
     if skipped:
         one = len(skipped) == 1
         what = "entry that isn’t a file, directory or link" if one else "entries that aren’t files, directories or links"
-        notes.append(f"Volume {name}: {len(skipped)} {what} "
+        notes.append(f"{label}: {len(skipped)} {what} "
                      f"(a socket, pipe or device), or that went away, {'was' if one else 'were'} left out: "
                      f"{', '.join(skipped[:5])}{'…' if len(skipped) > 5 else ''}.")
     if changed:
-        notes.append(f"Volume {name}: {len(changed)} file{'' if len(changed) == 1 else 's'} changed while being copied, "
+        notes.append(f"{label}: {len(changed)} file{'' if len(changed) == 1 else 's'} changed while being copied, "
                      f"so {'it' if len(changed) == 1 else 'they'} may not be whole: {', '.join(changed[:5])}"
                      f"{'…' if len(changed) > 5 else ''}.")
-    return {"name": name, "files": files, "bytes": total, "changed": len(changed), "skipped": len(skipped)}, notes
+    return {"files": files, "bytes": total, "changed": len(changed), "skipped": len(skipped)}, notes
 
 
 def parts_of(relative):

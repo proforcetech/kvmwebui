@@ -616,6 +616,43 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("Stack shop", self.page.inner_text("#view"))
         self.assertEqual(self.errors, [])
 
+    def test_a_stacks_backups_hold_the_bind_mounts_chosen(self):
+        import json
+        from unittest import mock
+        from kvmedge import backups, volumes
+        engine = self.with_docker()
+        root = engine.path.parent
+        conf = root / "stacks" / "shop" / "nginx.conf"
+        config = {"services": {"web": {"image": "nginx:1.27", "volumes": [
+            {"type": "bind", "source": str(conf), "target": "/etc/nginx/nginx.conf"},
+            {"type": "bind", "source": "/etc/ssl", "target": "/ssl"}]}}}
+        self.agent.stacks.save("shop", f"services:\n  web:\n    image: nginx\n# config: {json.dumps(config)}\n", "", True)
+        conf.write_text("worker_processes 1;\n")
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (root / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS", "path": str(root / "dest")})["id"]
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.wait_for_text("[data-stack-backup]", "nginx.conf")
+        self.assertTrue(self.page.is_disabled('[name="backupBind"][value="/etc/ssl"]'))
+        self.assertIn("not this one, it's in a system directory", self.page.inner_text("[data-stack-backup]"))
+        self.page.check(f'[name="backupBind"][value="{conf}"]')
+        self.page.click('[data-action="docker-stack-backup-settings"]')
+        self.wait_for_text("#notice", "shop's backups will hold its files, named volumes, 1 bind mount.")
+        self.assertTrue(self.page.is_checked(f'[name="backupBind"][value="{conf}"]'))
+        self.agent.backups.run_stacks(["shop"], destination)
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.page.click('[data-action="backup-stack-info"]')
+        self.wait_for_text("#editor", "Bind mounts:")
+        self.assertIn(str(conf), self.page.inner_text("#editor"))
+        self.assertEqual(self.errors, [])
+
     def test_a_volume_is_backed_up_and_restored_as_a_new_one(self):
         from unittest import mock
         from kvmedge import backups, volumes

@@ -344,6 +344,26 @@ class Docker:
         finally:
             connection.close()
 
+    def download(self, path, query, target, timeout=600):
+        """Stream a GET's reply (such as `docker save`'s tar) into a file; returns its size."""
+        if not os.path.exists(self.socket_path):
+            raise DockerError("Docker isn't running on this host.")
+        connection = UnixConnection(self.socket_path, timeout)
+        try:
+            connection.request("GET", f"/v{self.api()}{path}?{urllib.parse.urlencode(query, doseq=True)}")
+            response = connection.getresponse()
+            if response.status >= 400:
+                raise DockerError(self.message(response.status, response.read()))
+            size = 0
+            while chunk := response.read(1024 * 1024):
+                target.write(chunk)
+                size += len(chunk)
+            return size
+        except (OSError, http.client.HTTPException) as error:
+            raise DockerError(f"Couldn't read from Docker: {error}.") from error
+        finally:
+            connection.close()
+
     @staticmethod
     def message(status, data):
         try:

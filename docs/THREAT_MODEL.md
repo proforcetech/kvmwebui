@@ -101,6 +101,14 @@ Controls:
   - **Allowed entries:** only files, directories and links, so device files are refused. Setuid and setgid bits are dropped.
   - **Owners** are restored by number, since the containers using the volume expect them. A volume's files are as trusted as the containers that wrote them.
   - **Backing up** reads only plain local volumes in Docker's own directory, without following links.
+- **Bind-mounted data in a stack's backup** (18c) is only what was chosen, from the stack's own bind mounts, and checked again at each backup. A Compose file can mount anything, so the choice is limited:
+  - **Refused:**
+    - system trees and KVM Edge's directories;
+    - Docker's directory and sockets;
+    - directories as broad as `/srv`.
+  - **Allowed:** the stack's own and project directories.
+  - **How it's read:** links aren't followed.
+  This keeps a backup from becoming an archive of the host, even for someone who can edit a stack.
 - **A stack's backup** (18a) holds its `.env` in the clear inside that encryption, so a restore on another host can use it. Anyone with the passphrase can read the stack's secrets, as they can a VM's disks. A Git token is left out: it's sealed with this host's key and would be useless elsewhere.
 
 The review changed nothing here.
