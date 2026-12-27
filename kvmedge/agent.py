@@ -131,7 +131,8 @@ COMMANDS = {
     "docker-state": (),
     "docker-stats": (),
     "docker-container": ("id", "action"),
-    "docker-logs": ("id", "tail"),
+    "docker-logs": ("id", "tail", "stream"),
+    "docker-processes": ("id",),
     "docker-inspect": ("id",),
     "docker-inspect-reveal": ("id",),
     "docker-container-create": ("spec", "public"),
@@ -149,7 +150,7 @@ COMMANDS = {
     "docker-pull": ("reference",),
     "docker-image-remove": ("image",),
     "docker-prune": ("what",),
-    "docker-shell": ("id", "cols", "rows"),
+    "docker-shell": ("id", "cols", "rows", "shell", "user", "workDir"),
     "docker-shell-resize": ("exec", "cols", "rows"),
     "docker-stack-get": ("name",),
     "docker-stack-save": ("name", "compose", "env", "create", "public"),
@@ -650,8 +651,11 @@ class Agent:
     def docker_volume_usage(self):
         return dockerobjects.usage(self.docker)
 
-    def docker_logs(self, id, tail):
-        return self.docker.logs(id, tail)
+    def docker_logs(self, id, tail, stream):
+        return self.docker.logs(id, tail, stream)
+
+    def docker_processes(self, id):
+        return self.docker.processes(id)
 
     def docker_pull(self, reference):
         return self.docker.pull(reference)
@@ -662,8 +666,8 @@ class Agent:
     def docker_prune(self, what):
         return self.docker.prune(what)
 
-    def docker_shell(self, id, cols, rows):
-        info, fd = self.docker.shell(id, cols, rows)
+    def docker_shell(self, id, cols, rows, shell, user, workDir):
+        info, fd = self.docker.shell(id, cols, rows, shell, user, workDir)
         return {"shell": info, FD: fd}
 
     def docker_shell_resize(self, exec, cols, rows):

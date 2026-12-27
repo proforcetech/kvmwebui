@@ -23,8 +23,9 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  connectBody, containerBody, containerById, containerSpec, containersPage, exposedBody, networkBody, portsLocally, specChanges, logsBody, pullsRunning, publishLocally, shellHeading, shellKey, shellTarget,
-  stackBody, openOutputs,
+  connectBody, containerBody, containerById, containerSpec, containersPage, exposedBody, logLines, logsBody, networkBody,
+  openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
+  specChanges, stackBody,
 } from "./containers.js";
 import {
   alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
@@ -520,32 +521,99 @@ function containerAction(id, action) {
     .catch(error => showError(error));
 }
 
-async function logsDialog(id, tail = 200) {
+// A container's logs: how many lines, which stream, with times or not, searched, followed, and downloaded.
+async function logsDialog(id) {
   const container = containerById(id);
   let answer;
   try {
-    answer = await sendDocker("logs", { id, tail });
+    answer = await sendDocker("logs", { id, tail: 200 });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  let lines = answer.lines;
+  let timer = null;
+  const option = name => dialogFields.querySelector(`[name="${name}"]`);
+  const show = () => {
+    const pre = dialogFields.querySelector("[data-logs]");
+    if (!pre) return;
+    const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+    const shown = logLines(lines, { timestamps: option("timestamps").checked, search: option("search").value });
+    pre.innerHTML = shown.html;
+    dialogFields.querySelector("[data-log-count]").textContent = option("search").value.trim()
+      ? `${shown.count} of ${lines.length} lines` : "";
+    if (atEnd || !pre.dataset.shown) pre.scrollTop = pre.scrollHeight;
+    pre.dataset.shown = "1";
+  };
+  const fetchLines = async () => {
+    try {
+      const again = await sendDocker("logs", { id, tail: Number(option("tail").value), stream: option("stream")?.value || "both" });
+      lines = again.lines;
+      dialogError.hidden = true;
+      show();
+    } catch (error) {
+      failure(dialogError, error, false);
+    }
+  };
+  openDialog({
+    title: `${container?.name || answer.name}: logs`, submitLabel: "Refresh",
+    body: logsBody(answer),
+    submit: async () => {
+      await fetchLines();
+      return false;  // Stay open.
+    },
+  });
+  active.context.logs = { name: container?.name || answer.name, lines: () => lines };
+  const listening = new AbortController();  // The dialog's fields are shared: these go when it closes.
+  dialogFields.addEventListener("change", event => {
+    if (["tail", "stream"].includes(event.target.name)) fetchLines();
+    if (event.target.name === "timestamps") show();
+    if (event.target.name === "follow") {
+      clearInterval(timer);
+      timer = event.target.checked ? setInterval(() => { if (!document.hidden) fetchLines(); }, 2000) : null;
+    }
+  }, { signal: listening.signal });
+  dialogFields.querySelector('[name="search"]').addEventListener("input", show, { signal: listening.signal });
+  dialog.addEventListener("close", () => {
+    clearInterval(timer);
+    listening.abort();
+  }, { once: true });
+  wideDialog();
+  show();
+}
+
+function downloadLogs() {
+  const logs = active?.context?.logs;
+  if (!logs) return;
+  const text = logs.lines().map(line => `${line.stream === "err" ? "[stderr] " : ""}${line.text}`).join("\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([`${text}\n`], { type: "text/plain" }));
+  link.download = `${logs.name}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.log`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function processesDialog(id) {
+  const load = () => sendDocker("processes", { id });
+  let answer;
+  try {
+    answer = await load();
   } catch (error) {
     showError(error);
     return;
   }
   openDialog({
-    title: `${container?.name || answer.name}: last ${tail} lines`, submitLabel: "Refresh",
-    body: logsBody(answer),
+    title: `What runs in ${answer.name}`, submitLabel: "Refresh", body: processesBody(answer),
     submit: async () => {
       try {
-        const again = await sendDocker("logs", { id, tail });
-        dialogFields.querySelector(".container-logs").textContent = again.logs || "No output.";
-        scrollLogs();
+        dialogFields.querySelector(".processes").outerHTML = processesBody(await load()).replace(/^<div[^>]*>|<\/div>$/g, "");
       } catch (error) {
         failure(dialogError, error, false);
       }
-      return false;  // Stay open.
+      return false;
     },
   });
-  dialog.classList.add("wide-dialog");
-  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
-  scrollLogs();
+  wideDialog();
 }
 
 function scrollLogs() {
@@ -3967,6 +4035,8 @@ const actions = {
   "docker-refresh": () => refreshDocker(),
   "docker-container": ({ id, do: action }) => containerAction(id, action),
   "docker-logs": ({ id }) => logsDialog(id),
+  "docker-logs-download": () => downloadLogs(),
+  "docker-processes": ({ id }) => processesDialog(id),
   "docker-container-new": () => containerCreateDialog(),
   "docker-network-new": () => networkCreateDialog(),
   "docker-network-connect": ({ network }) => networkConnectDialog(network),
@@ -4267,6 +4337,17 @@ const actions = {
 document.addEventListener("click", event => {
   const target = event.target.closest("[data-action]");
   if (target && Object.hasOwn(actions, target.dataset.action)) actions[target.dataset.action](target.dataset);
+});
+
+view.addEventListener("submit", event => {
+  const form = event.target.closest?.("[data-shell-options]");
+  if (!form) return;
+  event.preventDefault();
+  const id = form.dataset.shellOptions;
+  const field = name => form.querySelector(`[name="${name}"]`).value.trim();
+  store.shellOptions = { ...store.shellOptions,
+    [id]: { shell: field("shell"), user: field("user"), workDir: field("workDir"), session: shellOptions(id).session + 1 } };
+  render();
 });
 
 dialogFields.addEventListener("change", event => {

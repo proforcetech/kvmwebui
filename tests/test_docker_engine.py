@@ -163,8 +163,12 @@ class Engine(BaseHTTPRequestHandler):
             lines = [f"2026-12-20T10:00:0{i}Z line {i}\n".encode() for i in range(5)][-int(query["tail"][0]):]
             if container.get("tty"):
                 return self.reply(200, raw=b"".join(lines))
+            wanted = {1: query["stdout"][0] == "1", 2: query["stderr"][0] == "1"}
             return self.reply(200, raw=b"".join(struct.pack(">BxxxI", 1 + i % 2, len(line)) + line
-                                                for i, line in enumerate(lines)))
+                                                for i, line in enumerate(lines) if wanted[1 + i % 2]))
+        if path.endswith("/top"):
+            return self.reply(200, {"Titles": ["UID", "PID", "CMD"], "Processes": [["root", "1", "nginx: master"],
+                                                                                   ["101", "7", "nginx: worker"]]})
         if path.endswith("/stats"):
             return self.reply(200, {"cpu_stats": {"cpu_usage": {"total_usage": 3_000_000}, "system_cpu_usage": 20_000_000,
                                                   "online_cpus": 4},
@@ -413,6 +417,26 @@ class DockerTests(EngineCase):
         self.assertEqual(self.docker.logs(DB, 1)["logs"], "2026-12-20T10:00:04Z line 4\n")
         with self.assertRaisesRegex(DockerError, "1 to 2000"):
             self.docker.logs(WEB, 0)
+
+    def test_logs_say_which_stream_each_line_came_from(self):
+        logs = self.docker.logs(WEB, 4)
+        self.assertEqual([(line["stream"], line["text"][-6:]) for line in logs["lines"]],
+                         [("out", "line 1"), ("err", "line 2"), ("out", "line 3"), ("err", "line 4")])
+        self.assertEqual([line["text"][-6:] for line in self.docker.logs(WEB, 4, "err")["lines"]], ["line 2", "line 4"])
+        self.assertEqual(self.docker.logs(DB, 2)["tty"], True)
+        with self.assertRaisesRegex(DockerError, "both streams"):
+            self.docker.logs(WEB, 4, "all")
+        # A line split across frames is one line, and the last without a newline still shows.
+        framed = b"".join(docker.struct.pack(">BxxxI", kind, len(chunk)) + chunk
+                          for kind, chunk in [(1, b"hel"), (2, b"oops\n"), (1, b"lo\nend")])
+        self.assertEqual(docker.log_lines(framed, False), [{"stream": "err", "text": "oops"}, {"stream": "out", "text": "hello"},
+                                                           {"stream": "out", "text": "end"}])
+
+    def test_processes_of_a_running_container(self):
+        found = self.docker.processes(WEB)
+        self.assertEqual((found["name"], found["titles"], len(found["processes"])), ("web", ["UID", "PID", "CMD"], 2))
+        with self.assertRaisesRegex(DockerError, "db isn't running"):
+            self.docker.processes(DB)
 
     def test_stats_give_cpu_and_memory_of_running_containers(self):
         stats = self.docker.stats()["stats"]
@@ -863,6 +887,16 @@ class ShellTests(EngineCase):
                 self.docker.shell(container_id, *size)
         with self.assertRaisesRegex(DockerError, "isn't a shell KVM Edge opened"):
             self.docker.resize("f" * 64, 80, 24)
+
+    def test_a_shell_of_your_choice_as_another_user_elsewhere(self):
+        info, fd = self.docker.shell(WEB, 80, 24, "ash", "www-data:www-data", "/var/www")
+        socket.socket(fileno=fd).close()
+        config = Engine.state["execs"][info["exec"]]["config"]
+        self.assertEqual((config["Cmd"], config["User"], config["WorkingDir"]), (["ash"], "www-data:www-data", "/var/www"))
+        for arguments, message in [(("fish", "", ""), "Choose a shell"), (("sh", "root; rm", ""), "user as a name"),
+                                   (("sh", "", "relative"), "absolute path"), (("sh", "", "/a/../b"), "absolute path")]:
+            with self.subTest(arguments), self.assertRaisesRegex(DockerError, message):
+                self.docker.shell(WEB, 80, 24, *arguments)
 
 
 class ApiTests(EngineCase):

@@ -714,3 +714,14 @@ details.labels summary { cursor: pointer; color: var(--muted); }
 /* Two buttons beside a long description stay side by side, while there's room. */
 .panel-head > .heading-actions { flex-shrink: 0; }
 @media (max-width: 720px) { .panel-head > .heading-actions { flex-shrink: 1; } }
+
+/* Logs, processes and shell options. */
+.log-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; font-size: 13px; }
+.log-controls label { display: inline-flex; align-items: center; gap: 6px; }
+.log-controls input[type="search"] { flex: 1; min-width: 160px; }
+.container-logs .stderr { color: #ffb4b4; }
+table.processes td code { white-space: pre-wrap; word-break: break-all; }
+.shell-options-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 10px 0 6px; }
+.shell-options-form label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.shell-options { margin-top: 12px; font-size: 13px; }
+.shell-options summary { cursor: pointer; font-weight: 700; color: var(--muted); }

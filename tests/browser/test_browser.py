@@ -415,6 +415,46 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(Engine.state["volumes"], [])
         self.assertEqual(self.errors, [])
 
+    def test_logs_processes_and_shell_options(self):
+        from tests.test_docker_engine import WEB as CONTAINER, Engine
+        self.with_docker()
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click(f'[data-action="docker-logs"][data-id="{CONTAINER}"]')
+        self.page.wait_for_selector("[data-logs] .log-line")
+        self.assertEqual(self.page.locator("[data-logs] .stderr").count(), 2)  # Lines 1 and 3 of 0–4 are stderr.
+        self.page.fill('[name="search"]', "line 3")
+        self.wait_for_text("[data-log-count]", "1 of 5 lines")
+        self.page.fill('[name="search"]', "")
+        self.page.uncheck('[name="timestamps"]')
+        self.assertEqual(self.page.inner_text("[data-logs]").splitlines()[0], "line 0")
+        self.page.select_option('[name="stream"]', "err")
+        self.page.wait_for_function("() => document.querySelectorAll('[data-logs] .log-line').length === 2")
+        with self.page.expect_download() as download:
+            self.page.click('[data-action="docker-logs-download"]')
+        self.assertTrue(download.value.suggested_filename.startswith("web-"))
+        self.page.keyboard.press("Escape")
+        # What runs in it.
+        self.page.goto(f"{self.base}/#containers/{CONTAINER}")
+        self.page.click('[data-action="docker-processes"]')
+        self.wait_for_text("#editor", "nginx: worker")
+        self.page.keyboard.press("Escape")
+        # A shell as another user, in another directory.
+        self.page.goto(f"{self.base}/#containers/{CONTAINER}/shell")
+        self.wait_for_text("[data-console-status]", "Connected")
+        self.page.click(".shell-options summary")
+        self.page.select_option('[data-shell-options] [name="shell"]', "sh")
+        self.page.fill('[data-shell-options] [name="user"]', "www-data")
+        self.page.fill('[data-shell-options] [name="workDir"]', "/srv")
+        self.page.click('[data-shell-options] button[type="submit"]')
+        for _ in range(50):
+            configs = [item["config"] for item in Engine.state["execs"].values()]
+            if len(configs) == 2:
+                break
+            self.page.wait_for_timeout(100)
+        self.assertEqual((configs[-1]["Cmd"], configs[-1]["User"], configs[-1]["WorkingDir"]), (["sh"], "www-data", "/srv"))
+        self.wait_for_text("[data-console-status]", "Connected")
+        self.assertEqual(self.errors, [])
+
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()
         self.page.goto(f"{self.base}/#containers")

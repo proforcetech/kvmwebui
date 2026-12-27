@@ -485,6 +485,16 @@ Containers of a Compose project are changed in their stack instead; they can be 
 
 KVM Edge doesn't browse a volume's files: reach them through a container that mounts it, with its **Shell**.
 
+**Logs, processes and shells.**
+- **Logs** shows a container's last 100 to 2000 lines:
+  - errors (stderr) are marked in red, and can be shown alone, or only the output (stdout);
+  - Docker's times are shown or hidden;
+  - **Search** filters the lines;
+  - **Follow** reads them again every two seconds;
+  - **Download** saves them as a text file.
+- **Processes**, on a running container's page, lists what runs in it, as `ps` shows it.
+- **Shell options**, under the shell, choose the shell (bash or sh by default, or sh, ash, bash or zsh), the user (a name or number, with an optional `:group`) and the working directory, and open a new shell with them. Each window has its own shell. The link there opens another in a new window. The audit log records the choices.
+
 **Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
 
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.

@@ -880,3 +880,25 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
     - through the UI server: the review before a volume delete.
   - **Browser:** the whole flow.
 - **Left for later:** macvlan and ipvlan networks, IPv6 subnets, volume drivers other than local, and scoped file upload and download.
+
+## Phase 14d: Logs, processes and shell options (done)
+
+- **Logs:**
+  - **`docker.log_lines`** splits Docker's framed log stream into lines marked `out` or `err`. A line split across frames is joined, and a last line without a newline still shows. A container with a terminal has one stream.
+  - **`docker-logs`** takes `stream` (both, out or err), which it passes to Docker's stdout/stderr choice. It returns the lines, newest kept up to the 2 MiB limit, and the plain text as before.
+  - **The dialog:**
+    - lines (100–2000), stream, and times shown or hidden;
+    - search, with a count, and stderr in red;
+    - follow, polling every 2 s while the page is visible;
+    - download as `NAME-TIME.log`, with stderr lines prefixed.
+  - **Its listeners** are scoped to the dialog with an AbortController, so they don't outlive it.
+- **Processes (`docker-processes`):** Docker's `top` for a running container (up to 500 rows), in a dialog from its page.
+- **Shell options:**
+  - **What can be chosen:** `docker-shell` takes the shell from a fixed list (auto, bash, sh, ash, zsh; auto is the old bash-or-sh), a user (name or number, optionally `:group`, checked by pattern), and an absolute working directory without `..`.
+  - **The ticket request** (`open_shell`) accepts them as optional fields. The audit log keeps them.
+  - **The shell page:** an options form opens a new session with them; a new choice is a new console key. There's a link to open another shell in a new window. Reconnect, resizing and separate sessions per window were there already.
+- **Tests:**
+  - **Fake engine:** it honours stdout/stderr and answers `top`.
+  - **Unit tests:** stream marking and filtering, split frames, processes, and shell choices with their refusals.
+  - **Browser:** stderr marking, search, times, stream, download, processes, and a shell opened with options.
+- **Left for later:** streaming logs over a WebSocket instead of polling, and `ps` arguments.
