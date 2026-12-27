@@ -14,7 +14,7 @@ import secrets
 import tempfile
 from xml.etree import ElementTree as ET
 
-from .vms import UUID, host_capacity, owned, parse_domain, to_bytes
+from .vms import UUID, disk_tuning, host_capacity, owned, parse_domain, to_bytes
 
 
 LIBVIRT_URI = "qemu:///system"
@@ -28,6 +28,10 @@ MIN_MEMORY_MIB = 128
 MAX_DISKS = 32
 # virsh domstate's words, and the action each state allows.
 INACTIVE = {"shut off", "crashed"}
+DISK_CACHES = ("default", "none", "writeback", "writethrough", "directsync")
+DISK_IO = ("default", "native", "threads", "io_uring")
+DISK_DISCARD = ("default", "unmap", "ignore")
+DISK_SERIAL = re.compile(r"[A-Za-z0-9._-]{1,20}")
 POWER = {
     "start": (("start",), INACTIVE, "start"),
     "shutdown": (("shutdown",), {"running", "idle", "blocked"}, "shut down"),
@@ -478,6 +482,115 @@ class Machines:
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": [
             f"{target} is now {sizeGiB} GiB. Grow its partition and file system inside the guest to use the space "
             "(cloud images do this themselves when they boot)."]}
+
+    def disk_settings(self, uuid, target, bus, cache, io, discard, readonly, serial, iops, bytesPerSec):
+        """Change a disk's or drive's bus, cache and I/O modes, discard, read-only flag, serial, and total
+        I/O limits, in its saved definition. A new bus needs the VM shut off, and gives the disk a new name
+        (vda becomes sda); a running VM gets new limits at once, and the rest at its next start."""
+        vm = self.editable(uuid)
+        active = vm["state"] not in INACTIVE
+        if not isinstance(target, str) or not DISK_TARGET.fullmatch(target):
+            raise VmError("That isn't a disk's name, such as vda.")
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        element = next((disk for disk in root.findall("devices/disk")
+                        if disk.find("target") is not None and disk.find("target").get("dev") == target), None)
+        if element is None or element.get("device", "disk") not in ("disk", "cdrom"):
+            raise VmError(f"{vm['name']} has no disk or drive called {target}.")
+        drive = element.get("device") == "cdrom"
+        current = disk_tuning(element)
+        was_readonly = element.find("readonly") is not None
+        q35 = "q35" in (root.find("os/type").get("machine", "") if root.find("os/type") is not None else "")
+        buses = ("sata", "scsi") if drive else ("virtio", "scsi", "sata")
+        if not q35:
+            buses += ("ide",)
+        if bus not in buses:
+            raise VmError(f"Choose a bus for {target}: {', '.join(buses)}.")
+        for value, choices, what in ((cache, DISK_CACHES, "cache mode"), (io, DISK_IO, "I/O mode"),
+                                     (discard, DISK_DISCARD, "discard setting")):
+            if value not in choices:
+                raise VmError(f"Choose a {what}: {', '.join(choices)}.")
+        if io == "native" and cache not in ("none", "directsync"):
+            raise VmError("Native I/O needs the cache mode none or directsync, which bypass the host's cache.")
+        if type(readonly) is not bool:
+            raise VmError("Say whether the disk is read-only.")
+        if drive and not readonly:
+            raise VmError("CD-ROM drives are always read-only.")
+        if serial is not None and (not isinstance(serial, str) or not DISK_SERIAL.fullmatch(serial)):
+            raise VmError("A disk's serial is up to 20 letters, numbers, dots, hyphens or underscores.")
+        for value, top, what in ((iops, 1_000_000, "IOPS limit"), (bytesPerSec, 100_000 * 1024 * 1024, "throughput limit")):
+            if value is not None and (type(value) is not int or not 1 <= value <= top):
+                raise VmError(f"The {what} is a whole number above zero, or none.")
+        limits_changed = (iops, bytesPerSec) != (current["iops"], current["bytesPerSec"])
+        if limits_changed and current["otherLimits"]:
+            raise VmError(f"{target} has I/O limits KVM Edge doesn't edit ({', '.join(current['otherLimits'])}). "
+                          f"Change them with virsh blkdeviotune or virsh edit {vm['name']}.")
+        old_bus = element.find("target").get("bus")
+        new_target = target
+        if bus != old_bus:
+            if active:
+                raise VmError(f"Shut down {vm['name']} to move {target} to another bus.")
+            taken = [{"target": disk.find("target").get("dev")} for disk in root.findall("devices/disk")
+                     if disk is not element and disk.find("target") is not None]
+            new_target = self.free_target(taken, {"virtio": "vd", "scsi": "sd", "sata": "sd", "ide": "hd"}[bus])
+            element.find("target").set("dev", new_target)
+            element.find("target").set("bus", bus)
+            for address in element.findall("address"):
+                element.remove(address)  # libvirt places it again on the new bus.
+            devices = root.find("devices")
+            if bus == "scsi" and not any(controller.get("type") == "scsi" and controller.get("model") == "virtio-scsi"
+                                         for controller in devices.findall("controller")):
+                ET.SubElement(devices, "controller", type="scsi", index=str(sum(
+                    1 for controller in devices.findall("controller") if controller.get("type") == "scsi")),
+                    model="virtio-scsi")
+        driver = element.find("driver")
+        if driver is None:
+            driver = ET.SubElement(element, "driver", name="qemu")
+        for attribute, value in (("cache", cache), ("io", io), ("discard", discard)):
+            if value == "default":
+                driver.attrib.pop(attribute, None)
+            else:
+                driver.set(attribute, value)
+        if not drive:
+            for old in element.findall("readonly"):
+                element.remove(old)
+            if readonly:
+                ET.SubElement(element, "readonly")
+        for old in element.findall("serial"):
+            element.remove(old)
+        if serial:
+            ET.SubElement(element, "serial").text = serial
+        if limits_changed:
+            for old in element.findall("iotune"):
+                element.remove(old)
+            if iops or bytesPerSec:
+                iotune = ET.SubElement(element, "iotune")
+                if bytesPerSec:
+                    ET.SubElement(iotune, "total_bytes_sec").text = str(bytesPerSec)
+                if iops:
+                    ET.SubElement(iotune, "total_iops_sec").text = str(iops)
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        notes = []
+        if new_target != target:
+            notes.append(f"{target} is now {new_target} on the {bus} bus. The guest needs a driver for it, and finds it "
+                         "by its file system's UUID or label rather than its old device name.")
+        if active:
+            plain = lambda value: None if value == "default" else value  # noqa: E731
+            before = (current["cache"], current["io"], current["discard"], current["serial"], was_readonly)
+            after = (plain(cache), plain(io), plain(discard), serial or None, readonly if not drive else was_readonly)
+            applied = True
+            if limits_changed:
+                applied = self.virsh("blkdeviotune", uuid, target, "--total-iops-sec", str(iops or 0),
+                                     "--total-bytes-sec", str(bytesPerSec or 0), "--live").returncode == 0
+            if before != after or not applied:
+                notes.append(f"{vm['name']} gets the new settings when it next starts: shut it down, then start it."
+                             + (" Its new I/O limits apply already." if limits_changed and applied else ""))
+            elif limits_changed:
+                notes.append("The new I/O limits apply already.")
+        self.log(f"VM {vm['name']} ({uuid}): disk {target} settings bus={bus} cache={cache} io={io} discard={discard} "
+                 f"readonly={readonly} serial={serial} iops={iops} bytesPerSec={bytesPerSec}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "target": new_target, "notes": notes}
 
     def disk_detach(self, uuid, target):
         vm = self.editable(uuid)

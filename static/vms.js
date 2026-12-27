@@ -316,6 +316,48 @@ function nicActions(vm, nic) {
     data-mac="${esc(nic.mac)}">Remove</button>` : ""}`;
 }
 
+// A disk's settings that differ from the defaults, in a few words.
+function tuning(disk) {
+  const parts = [disk.cache && `cache ${disk.cache}`, disk.io && `${disk.io} I/O`, disk.discard === "unmap" && "discard",
+    disk.serial && `serial ${disk.serial}`, disk.iops && `${disk.iops} IOPS`,
+    disk.bytesPerSec && `${Math.round(disk.bytesPerSec / 1024 ** 2)} MiB/s`].filter(Boolean);
+  return parts.length ? `<br><small class="muted">${parts.map(esc).join(" · ")}</small>` : "";
+}
+
+export const DISK_BUSES = { virtio: "VirtIO, fastest; the guest needs its driver", scsi: "SCSI (virtio-scsi), for many disks or discard on old guests",
+  sata: "SATA, which every installer knows", ide: "IDE, for very old systems" };
+
+export function diskSettingsBody(vm, disk, field, selectField, checkField) {
+  const running = vm.state !== "shut-off" && vm.state !== "crashed";
+  const q35 = (vm.machine || "").includes("q35");
+  const buses = (disk.device === "cdrom" ? ["sata", "scsi"] : ["virtio", "scsi", "sata"]).concat(q35 ? [] : ["ide"]);
+  return `${selectField({ scope: "dk", name: "bus", label: "Bus", wide: true, value: disk.bus,
+      options: (running ? [disk.bus] : buses).map(bus => [bus, DISK_BUSES[bus] || bus]),
+      hint: running ? `Shut ${esc(vm.name)} down to move it to another bus.`
+        : "A new bus gives the disk a new name (vda becomes sda). The guest needs a driver for it, and has to find its file systems by UUID or label: Windows has no VirtIO driver until you install one." })}
+    ${selectField({ scope: "dk", name: "cache", label: "Cache", value: disk.cache || "default", options: [
+      ["default", "Default (libvirt's choice)"], ["none", "None: straight to disk, safest with migration"],
+      ["writeback", "Write-back: fastest, uses host memory"], ["writethrough", "Write-through: reads cached"],
+      ["directsync", "Direct sync: slowest, safest"]] })}
+    ${selectField({ scope: "dk", name: "io", label: "I/O mode", value: disk.io || "default", options: [
+      ["default", "Default"], ["threads", "Threads"], ["native", "Native (cache none or direct sync)"], ["io_uring", "io_uring"]] })}
+    ${selectField({ scope: "dk", name: "discard", label: "Freed space", value: disk.discard || "default", options: [
+      ["default", "Default"], ["unmap", "Return it to the host (discard)"], ["ignore", "Keep it allocated"]],
+      hint: "With discard, space the guest frees (fstrim) shrinks the file on the host." })}
+    ${field({ scope: "dk", name: "serial", label: "Serial", value: disk.serial || "", optional: true, maxlength: 20,
+      hint: "Shown to the guest, as in <code>/dev/disk/by-id</code>. Up to 20 letters, numbers, dots, hyphens or underscores." })}
+    ${disk.device === "cdrom" ? "" : checkField({ scope: "dk", name: "readonly", label: "Read-only", checked: disk.readonly,
+      hint: "The guest can read the disk but not change it." })}
+    ${disk.otherLimits?.length ? `<p class="wide dialog-note">${esc(disk.target)} has I/O limits KVM Edge doesn't edit
+      (${esc(disk.otherLimits.join(", "))}), so they stay as they are.</p>`
+      : `${field({ scope: "dk", name: "iops", label: "IOPS limit", type: "number", value: disk.iops || "", optional: true, min: 1, max: 1000000,
+          hint: "Reads and writes a second, together. Empty for none." })}
+        ${field({ scope: "dk", name: "mbps", label: "Throughput limit, MiB/s", type: "number", value: disk.bytesPerSec
+          ? Math.round(disk.bytesPerSec / 1024 ** 2) : "", optional: true, min: 1, max: 100000, hint: "Empty for none." })}`}
+    ${running ? `<p class="wide dialog-note">${esc(vm.name)} is running: new I/O limits apply at once, and the rest when it's
+      shut down and started again.</p>` : ""}`;
+}
+
 const DISK_KINDS = { disk: "Disk", cdrom: "CD-ROM drive", floppy: "Floppy drive", lun: "LUN" };
 
 // Every device in one table: disks and drives, network interfaces, then the rest, which KVM Edge shows but doesn't edit yet.
@@ -329,7 +371,7 @@ function hardwarePanel(vm) {
     <td>${diskSource(disk)}${disk.capacity ? `<br><small class="muted">${esc(formatBytes(disk.capacity))}${disk.allocation !== undefined
       && disk.device === "disk" ? `, ${esc(formatBytes(disk.allocation))} used on the host` : ""}</small>` : ""}</td>
     <td>${esc(disk.bus || "")}${disk.format ? ` <small class="muted">${esc(disk.format)}</small>` : ""}${disk.readonly
-      && disk.device !== "cdrom" ? " <small>read-only</small>" : ""}</td>
+      && disk.device !== "cdrom" ? " <small>read-only</small>" : ""}${tuning(disk)}</td>
     <td class="row-actions">${diskActions(vm, disk)}</td></tr>`);
   const nics = vm.interfaces.map(nic => `<tr>
     <td><strong>Network interface</strong> <code>${esc(nic.mac)}</code>${bootPosition(vm, `nic:${nic.mac}`)}${pendingMark(vm, `nic:${nic.mac}`)}</td>
@@ -378,7 +420,8 @@ function diskActions(vm, disk) {
       ${off ? `<button class="text-button remove" type="button" data-action="vm-cdrom-remove" ${data}>Remove</button>` : ""}`;
   }
   if (disk.device !== "disk") return "";
-  return `<button class="text-button" type="button" data-action="vm-disk-resize" ${data}>Grow</button>
+  return `<button class="text-button" type="button" data-action="vm-disk-settings" ${data}>Settings</button>
+    <button class="text-button" type="button" data-action="vm-disk-resize" ${data}>Grow</button>
     <button class="text-button remove" type="button" data-action="vm-disk-detach" ${data}>Detach</button>`;
 }
 

@@ -655,3 +655,35 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - tags on ISOs;
   - fetching a publisher's checksum list for any download;
   - a full boot-order editor and one-time boot (13c).
+
+## Phase 13e: Disk settings (done)
+
+- **`vm-disk-settings`** (`POST /api/vms/<uuid>/disk-settings`) edits a disk's saved definition. Each choice is constrained:
+  - **bus:** virtio, scsi or sata, plus ide only on non-q35 machines; drives get sata or scsi;
+  - **cache:** default, none, writeback, writethrough or directsync. `unsafe` isn't offered;
+  - **I/O mode:** default, threads, native or io_uring. Native is refused unless the cache is none or directsync;
+  - **discard:** default, unmap or ignore;
+  - **read-only;**
+  - **serial:** up to 20 safe characters;
+  - **limits:** total IOPS and bytes a second.
+- **A new bus:**
+  - **When:** only when the VM is shut off.
+  - **The disk's name:** it gets a free name with the bus's prefix (vda becomes sda).
+  - **Address and boot order:** its old `<address>` goes, so libvirt places it again, and its `<boot order>` follows it.
+  - **SCSI:** a virtio-scsi controller is added if there's none.
+  - **The note:** it says the guest needs a driver and has to find file systems by UUID or label.
+- **A running VM:**
+  - **Limits:** new limits apply at once with `blkdeviotune --live`.
+  - **The rest:** it waits for the next start. Phase 13a's pending list reports each setting in words ("cache default now, none at next start").
+- **Limits KVM Edge doesn't edit:** a disk with read, write or burst limits keeps them. Changing its limits is refused with a pointer to `virsh`, while its other settings can still change.
+- **The hardware table:** shows each disk's non-default settings under its bus.
+- **Detach:** it was already separate from deleting the volume. It now warns when it's the disk the VM boots from.
+- **Tests:**
+  - every setting saved, and set back to the defaults;
+  - live limits;
+  - a bus change, with the boot order kept, the address dropped, and the controller added once;
+  - each refusal;
+  - a browser test of the dialog, a refusal shown in it, and a bus change.
+- **Left for later:**
+  - setting the boot priority in this dialog: Phase 13f's **Boot from it**, and 13c's boot-order editor;
+  - per-direction and burst limits.

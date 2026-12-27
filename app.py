@@ -71,6 +71,9 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "disk-add": ("vm-disk-add", {"pool": None, "name": None, "sizeGiB": None}),
     "disk-resize": ("vm-disk-resize", {"target": None, "sizeGiB": None}),
     "disk-detach": ("vm-disk-detach", {"target": None}),
+    "disk-settings": ("vm-disk-settings", {"target": None, "bus": None, "cache": "default", "io": "default",
+                                           "discard": "default", "readonly": False, "serial": None, "iops": None,
+                                           "bytesPerSec": None}),
     "cdrom": ("vm-cdrom", {"target": None, "pool": None, "name": None}),
     "cdrom-remove": ("vm-cdrom-remove", {"target": None}),
     "boot": ("vm-boot", {"order": None}),
@@ -231,6 +234,7 @@ AUDITED = {
 VM_AUDITED = {
     "power": ("action",), "settings": ("name", "vcpus", "memoryMiB", "autostart"), "delete": ("disks",),
     "disk-add": ("pool", "name", "sizeGiB"), "disk-resize": ("target", "sizeGiB"), "disk-detach": ("target",),
+    "disk-settings": ("target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
     "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",), "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
     "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
 }
@@ -240,12 +244,13 @@ AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
 # the values. One table, since a field means the same everywhere, and every field must be in it.
 TEXT, NUMBER, BOOL, LIST, OBJECT = (str,), (int,), (bool,), (list,), (dict,)
 FIELD_TYPES = {
-    "action": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
+    "action": TEXT, "bus": TEXT, "cache": TEXT, "discard": TEXT, "io": TEXT, "serial": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
     "firmware": TEXT, "format": TEXT, "host": TEXT, "id": TEXT, "image": TEXT, "job": TEXT, "kind": TEXT, "mac": TEXT,
     "name": TEXT, "network": TEXT, "passphrase": TEXT, "path": TEXT, "pool": TEXT, "reference": TEXT, "sha256": TEXT,
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
-    "autostart": BOOL, "create": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
+    "iops": NUMBER, "bytesPerSec": NUMBER,
+    "autostart": BOOL, "create": BOOL, "readonly": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
