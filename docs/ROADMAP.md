@@ -1173,3 +1173,42 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - bind data and an image archive (18c);
   - consistency choices (18d);
   - restore (18e).
+
+## Phase 18b: Docker volumes, backed up and restored (done)
+
+- **New `kvmedge/volumedata.py`:**
+  - **`mountpoint`** takes only plain local volumes (no driver options) whose directory is Docker's own `.../volumes/NAME/_data`, with no links on the way.
+  - **`add_volume`** walks a volume without following links and archives `volumes/NAME/data/...`: regular files, directories and symbolic links, with uid, gid, mode and time.
+    - Hard links become separate files. Sockets, pipes and devices are left out with a note.
+    - A file that changes while it's read is padded or cut to its listed size, and noted.
+    - A `manifest.jsonl` follows the data, with each entry's SHA-256 or link target.
+  - **`Extractor`** writes one volume's entries into a new directory, never trusting the archive:
+    - names must be under the volume's prefix, with no empty, `.` or `..` parts and limits on length and depth;
+    - each directory is opened with `O_NOFOLLOW` from the volume's own descriptor, files are created `O_EXCL | O_NOFOLLOW`, and link targets are only data;
+    - setuid and setgid bits are dropped, owners are restored by number when root, and only files, directories and links are accepted;
+    - the result is checked against the manifest.
+- **`Backups`:**
+  - **A volume workload:**
+    - **Backing up:** `run_volumes` and `backup_volume`, named `NAME.volume.STAMP.manual.kvmbackup`, with manifest type `kvm-edge-volume-backup/1`.
+    - **The record:** the volume's driver, labels, users, and whether any ran during the copy ("live" or "stopped"), plus files, bytes and changes.
+  - **Stacks' backups include their named volumes** (by Compose's project label), with the same records. A stack's consistency is "live" if any volume was copied while in use.
+  - **`send`** accepts index fields known only after the archive is written.
+  - **`restore_volume`** restores one volume, from a volume's or a stack's backup, into a new volume:
+    - **Before it starts:** an existing name is refused, and the passphrase is checked.
+    - **The job:** it creates the volume, checks free space, unpacks as the backup streams in, then checks the HMAC and the manifest.
+    - **On any failure:** the new volume is deleted. A restore the agent was stopped during deletes it on restart.
+  - **The rest:** `list`, `info`, `delete`, history and alerts handle volumes. VM `restore` refuses stack and volume backups.
+- **Commands:** `backup-run-volumes` and `backup-restore-volume`, both audited.
+- **The UI:**
+  - **Back up** on each volume.
+  - **Restore** for volume backups, and **Restore a volume** for stack backups.
+  - Volumes in a stack backup's Details, with a "Live" badge explaining it's not a consistent copy of a database.
+- **Tests (real openssl):**
+  - a volume with modes, a link pointing outside and a pipe, backed up live and restored exactly;
+  - a stack's backup with its volume, which is restored;
+  - damaged and truncated backups leaving no volume behind;
+  - crafted archives refused: a file under a link the archive made, `..`, and a device file;
+  - non-local volumes;
+  - recovery after a restart;
+  - a browser test: back up from the volumes list, then restore as a new volume.
+- **Next:** bind mounts on allowlisted paths, and an image archive (18c); stopping or dumping for consistency (18d); whole-stack restore (18e).

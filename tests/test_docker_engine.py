@@ -105,6 +105,8 @@ class Engine(BaseHTTPRequestHandler):
         if method == "POST" and path == "/volumes/create":
             self.state.setdefault("volumes", []).append({"Name": body["Name"], "Driver": "local", "Labels": body["Labels"],
                                                          "CreatedAt": "2026-12-27T10:00:00Z"})
+            if "volumeRoot" in self.state:
+                Path(self.state["volumeRoot"], "volumes", body["Name"], "_data").mkdir(parents=True)
             return self.reply(201, {"Name": body["Name"]})
         if method == "DELETE" and parts[1] == "volumes":
             self.state["volumes"] = [item for item in self.state.get("volumes", []) if item["Name"] != parts[2]]
@@ -136,9 +138,17 @@ class Engine(BaseHTTPRequestHandler):
             return self.reply(200, [c["summary"] for c in containers.values()
                                     if ("status" not in filters or c["summary"]["State"] in filters["status"])
                                     and all((c["summary"].get("Labels") or {}).get(k) == v for k, v in labels.items())
-                                    and all(any(n.search(name) for name in c["summary"]["Names"]) for n in names)])
+                                    and all(any(n.search(name) for name in c["summary"]["Names"]) for n in names)
+                                    and all(any(mount.get("Name") == volume for mount in c["summary"].get("Mounts") or [])
+                                            for volume in filters.get("volume", []))])
         if path == "/volumes":
             return self.reply(200, {"Volumes": self.state.get("volumes", [])})
+        if path.startswith("/volumes/"):  # A volume, in a directory here when the test gave one (volumeRoot).
+            found = next((item for item in self.state.get("volumes", []) if item["Name"] == path.split("/")[2]), None)
+            if found is None:
+                return self.reply(404, {"message": "no such volume"})
+            root = self.state.get("volumeRoot", "/var/lib/docker")
+            return self.reply(200, {"Options": None, **found, "Mountpoint": f"{root}/volumes/{found['Name']}/_data"})
         if path == "/images/json":
             return self.reply(200, self.state["images"])
         if path == "/networks":
