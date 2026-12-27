@@ -40,6 +40,8 @@ from .capabilities import Capabilities, gather as gather_capabilities
 from .origincerts import OriginCertificates, OriginError, wanted
 from .renderers import DEFAULT_UI_PORT
 from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
+from . import audit as auditing
+from .audit import Audit, AuditError
 
 
 MAX_REQUEST = 16384  # A new VM's request carries its SSH public keys.
@@ -62,6 +64,7 @@ COMMANDS = {
     # Background work of every kind: pulls, stack actions, downloads and uploads, backups and restores.
     "task-list": (),
     "task-cancel": ("id",),
+    "audit-list": ("filters", "before", "limit"),
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
@@ -125,7 +128,8 @@ COMMANDS = {
 }
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
-STATUS_KEYS = ("ok", "applied", "pending", "lastResult", "confirmSeconds")
+# Keys of every reply that the UI keeps to itself: the agent's status, and the tasks a request started.
+STATUS_KEYS = ("ok", "applied", "pending", "lastResult", "confirmSeconds", "taskIds")
 FD = "_fd"  # A reply's open file, sent alongside it over the socket rather than in the JSON.
 
 
@@ -192,10 +196,13 @@ class AgentState:
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
                  ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None,
-                 origin=None, capabilities=None, tasks=None):
+                 origin=None, capabilities=None, tasks=None, audit=None):
         self.applier = applier
         self.origin = origin or OriginCertificates(applier.origin_dir)
+        self.audit = audit or Audit(Path(agent_state).parent / "audit.jsonl")
         self.tasks = tasks or Tasks(Path(agent_state).parent / "tasks.json")
+        if self.tasks.audit is None:
+            self.tasks.audit = self.audit
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
@@ -229,7 +236,7 @@ class Agent:
         interrupted is cleaned up after."""
         with self.lock:
             if self.state.data["pending"]:
-                self.rollback("the agent restarted before the change was confirmed")
+                self.rollback("the agent restarted before the change was confirmed", by_agent=True)
         self.tasks.recover()
 
     def stop(self):
@@ -240,18 +247,31 @@ class Agent:
     # ---------- protocol
 
     def handle(self, request):
+        """Answer one request. Its optional context says who asked, through the UI, and which of
+        the UI's requests this is: {"actor": {...}, "request": id}. Tasks it starts keep both,
+        and their IDs come back in taskIds."""
         try:
             if not isinstance(request, dict) or request.get("command") not in COMMANDS:
                 raise AgentError("Unknown command.")
             command = request["command"]
-            arguments = {key: value for key, value in request.items() if key != "command"}
+            context = request.get("context")
+            arguments = {key: value for key, value in request.items() if key not in ("command", "context")}
             if set(arguments) != set(COMMANDS[command]):
                 raise AgentError(f"{command} takes: {', '.join(COMMANDS[command]) or 'no arguments'}.")
             if "revision" in arguments and (type(arguments["revision"]) is not int or arguments["revision"] < 1):
                 raise AgentError("Revision must be a positive integer.")
-            return {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
+            if context is not None and not isinstance(context, dict):
+                raise AgentError("A request's context must be an object.")
+            context = context or {}
+            request_id = context.get("request")
+            request_id = request_id[:40] if isinstance(request_id, str) else None
+            with self.tasks.acting(auditing.actor(context.get("actor")), request_id) as started:
+                reply = {"ok": True, **getattr(self, command.replace("-", "_"))(**arguments)}
+            if started:
+                reply["taskIds"] = started
+            return reply
         except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError,
-                OriginError, TaskError) as error:
+                OriginError, TaskError, AuditError) as error:
             return {"ok": False, "error": str(error), **self.status()}
         except ET.ParseError as error:
             return {"ok": False, "error": f"libvirt returned XML KVM Edge can't read: {error}", **self.status()}
@@ -292,6 +312,15 @@ class Agent:
         if not isinstance(id, str):
             raise AgentError("Say which task to cancel.")
         return {"task": self.tasks.cancel(id), **self.tasks.list()}
+
+    def audit_list(self, filters, before, limit):
+        """The agent's own audit events that match, newest first. The UI adds its own to these."""
+        if not isinstance(filters, dict):
+            raise AgentError("filters must be an object.")
+        if type(limit) is not int or not 1 <= limit <= auditing.MOST:
+            raise AgentError(f"limit must be a whole number from 1 to {auditing.MOST}.")
+        events = self.audit.search(auditing.check_filters(filters), auditing.check_cursor(before), limit)
+        return {"events": events}
 
     def firewall_counters(self):
         """Packets each of KVM Edge's firewall rules has matched since it was loaded: the host
@@ -630,7 +659,9 @@ class Agent:
     def origin_list(self):
         return {"certificates": self.origin.installed()}
 
-    def rollback(self, reason="you asked to roll back"):
+    def rollback(self, reason="you asked to roll back", by_agent=False):
+        """Put back what the unconfirmed apply changed. by_agent: the agent decided to,
+        rather than someone asking through the UI, which records that itself."""
         with self.lock:
             pending = self.state.data["pending"]
             if not pending:
@@ -643,6 +674,10 @@ class Agent:
             if errors:
                 message += " Some parts couldn't be restored: " + " ".join(errors)
             self.record("rolled-back", pending["revision"], message, errors)
+            if by_agent:
+                self.audit.record("config.rollback", "failed" if errors else "ok", auditing.AGENT,
+                                  {"type": "config", "id": pending["revision"], "name": f"Revision {pending['revision']}"},
+                                  error=" ".join(errors) or None, details={"reason": reason})
             return self.status()
 
     # ---------- helpers
@@ -667,7 +702,7 @@ class Agent:
         with self.lock:
             pending = self.state.data["pending"]
             if pending and pending["revision"] == revision:
-                self.rollback("it wasn't confirmed in time")
+                self.rollback("it wasn't confirmed in time", by_agent=True)
 
 
 class RequestHandler(socketserver.StreamRequestHandler):

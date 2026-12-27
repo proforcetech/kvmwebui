@@ -635,3 +635,11 @@ textarea.code-editor { width: 100%; font: 13px/1.5 ui-monospace, SFMono-Regular,
 .stack-output { max-height: 260px; margin-top: 6px; }
 fieldset.choice-list { border: 0; padding: 0; margin: 0; display: grid; gap: 6px; }
 fieldset.choice-list legend { font-size: 13px; font-weight: 700; margin-bottom: 6px; padding: 0; }
+
+/* The Audit page. */
+.audit-filters { display: grid; grid-template-columns: 2fr 1.4fr 1fr 1fr 1fr auto; gap: 12px; align-items: end; padding: 16px 18px; margin-bottom: 15px; }
+.audit-buttons { display: flex; gap: 8px; }
+table.audit td:first-child { white-space: nowrap; }
+table.audit td small { overflow-wrap: anywhere; }
+@media (max-width: 1080px) { .audit-filters { grid-template-columns: 1fr 1fr 1fr; } }
+@media (max-width: 560px) { .audit-filters { grid-template-columns: 1fr; } }

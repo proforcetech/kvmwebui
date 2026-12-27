@@ -12,8 +12,12 @@ run in their own module, as a Task. The registry here:
 
 A task's recovery data, which its module reads after a restart, holds paths and
 names, never a secret.
+
+Each task keeps who started it, and the request that did, from acting(). How it
+ends goes into the audit log.
 """
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -22,6 +26,8 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+
+from kvmedge.audit import AGENT
 
 ACTIVE = ("queued", "running")
 FINISHED = ("done", "failed", "cancelled", "interrupted")
@@ -59,6 +65,7 @@ class Task:
         self.cancelled = threading.Event()
         self.canceller = None  # Called with the task to cancel it; None if it can't be.
         self.recovery = {}
+        self.actor, self.request = None, None  # Who started it, and the UI request that did; set by Tasks.add.
 
     def progress(self):
         """(phase, done, total) for the task list."""
@@ -71,13 +78,15 @@ class Task:
                 "phase": phase, "done": done, "total": total, "error": self.error, "notes": list(self.notes),
                 "created": iso(self.created), "started": iso(self.started), "finished": iso(self.finished),
                 "cancellable": active and self.canceller is not None and not self.cancelled.is_set(),
-                "cancelling": active and self.cancelled.is_set()}
+                "cancelling": active and self.cancelled.is_set(), "actor": self.actor, "request": self.request}
 
 
 class Tasks:
-    def __init__(self, path=None, clock=time.time, log=print):
+    def __init__(self, path=None, clock=time.time, log=print, audit=None):
         self.path = Path(path) if path else None
         self.clock, self.log = clock, log
+        self.audit = audit  # An audit.Audit, told how each task ended.
+        self.context = threading.local()  # Who's asking, on the thread handling their request.
         self.lock = threading.RLock()
         self.active = []  # Task objects, oldest first.
         self.history = []  # Finished tasks' records, oldest first.
@@ -143,16 +152,33 @@ class Tasks:
             raise error(f"Can't {doing} while a task uses it: {task.title} ({'waiting' if task.state == 'queued' else 'running'}). "
                         "Let it finish, or cancel it on the Tasks page.")
 
+    # ---------- who's asking
+
+    @contextmanager
+    def acting(self, actor, request=None):
+        """Tasks added on this thread inside the block are started by actor, for request.
+        Yields the list of the IDs of the tasks added."""
+        saved = getattr(self.context, "current", None)
+        started = []
+        self.context.current = (actor, request, started)
+        try:
+            yield started
+        finally:
+            self.context.current = saved
+
     # ---------- a task's life
 
     def add(self, task, error=TaskError, busy=None):
         """Take on a task, unless what it needs is held. Its state is queued or running."""
+        actor, request, started = getattr(self.context, "current", None) or (None, None, [])
         with self.lock:
             other = self.holder(task.locks)
             if other:
                 raise error(busy or f"{other.title} is using what this needs. Let it finish, or cancel it on the Tasks page.")
+            task.actor, task.request = actor or dict(AGENT), request
             self.active.append(task)
             self.save()
+        started.append(task.id)
         return task
 
     def start(self, task, when=None):
@@ -173,10 +199,12 @@ class Tasks:
             if error is not None:
                 task.error = error
             task.finished = task.finished or self.clock()
-            if task in self.active:
-                self.active.remove(task)
-                self.history = (self.history + [self.record(task)])[-HISTORY:]
+            if task not in self.active:
+                return
+            self.active.remove(task)
+            self.history = (self.history + [self.record(task)])[-HISTORY:]
             self.save()
+        self.ended(task.summary())
 
     def cancel(self, task_id):
         with self.lock:
@@ -216,9 +244,19 @@ class Tasks:
             self.log(f"Task {record.get('title')} was interrupted by a restart. {' '.join(notes)}".strip())
             with self.lock:
                 self.history = (self.history + [record])[-HISTORY:]
+            self.ended(record)
         if left:
             with self.lock:
                 self.save()
+
+    def ended(self, summary):
+        """Record how a task ended in the audit log."""
+        if self.audit is None:
+            return
+        error = summary.get("error") if summary.get("state") != "cancelled" else None
+        self.audit.record(f"task.{summary.get('kind')}", summary.get("state"), summary.get("actor") or AGENT,
+                          summary.get("resource"), error=error, request=summary.get("request"), task=summary.get("id"),
+                          details={"title": summary.get("title"), "notes": summary.get("notes") or []})
 
     # ---------- the list
 

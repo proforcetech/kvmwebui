@@ -2,6 +2,7 @@
 
 import { esc, store } from "./api.js";
 import { heading } from "./views.js";
+import { actorLabel } from "./audit.js";
 import { formatBytes } from "./vms.js";
 
 const KINDS = {
@@ -33,7 +34,8 @@ function what(task) {
   const [label, page] = KINDS[task.kind] || ["Task", null];
   const link = task.kind === "backup" || task.kind === "restore"
     ? (task.resource?.id && task.state !== "queued" ? `#guests/${task.resource.id}` : page) : page;
-  return `<strong>${esc(task.title)}</strong><br><small class="muted">${link ? `<a href="${esc(link)}">${label}</a>` : label}</small>`;
+  const by = task.actor ? ` · ${esc(actorLabel(task.actor))}` : "";
+  return `<strong>${esc(task.title)}</strong><br><small class="muted">${link ? `<a href="${esc(link)}">${label}</a>` : label}${by}</small>`;
 }
 
 function progress(task) {

@@ -185,7 +185,26 @@ A task also holds what it works on, so nothing can change it underneath:
 - **While anything is downloaded, uploaded or restored into a storage pool:** the pool can't be removed.
 - **The same file, image or stack:** only one task at a time works on it.
 
-What's refused says which task is in the way.
+What's refused says which task is in the way. Each task also shows who started it: you, or a backup schedule.
+
+## Audit log
+
+The **Audit log** page lists who changed what on this host, and how it went, newest first. You can filter it by words, by who, by result and by date, and export it as CSV or JSON lines. It records:
+- **Every change asked of KVM Edge:** saving, applying and rolling back the configuration; VMs, storage, backups, containers, DNS and the router; and opening a console or shell.
+- **Sign-ins:** each attempt, and changes to the account.
+- **Downloads:** of the configuration bundle, and of the log itself.
+- **Each background task's end,** including the ones a restart interrupted, and rollbacks the agent does itself, after a restart or when nobody confirmed in time.
+
+Each event says:
+- **Who:** your username, with remote access's address, or the **local address** before an account exists. The local address is the SSH tunnel, or someone on the host itself.
+- **What, on which resource, and the result:** done, refused, denied or failed, with KVM Edge's reason.
+- **A request ID:** the UI's replies carry it as `X-Request-Id`. A change that started a task names the task, and the task's own event names the request. **Related** shows both.
+
+Events keep names, IDs and a few chosen settings. They never keep passwords, passphrases, private keys, tokens, alert settings, Compose files or environment values. A download URL is kept without its user name, password or query.
+
+Reads aren't recorded. Neither are requests without a signed-in session, apart from sign-in attempts, or attempts refused for being too many: anyone could send those by the thousand, and push older events out of the log.
+
+The UI keeps its events in `audit.jsonl` in its state directory, and the agent its own in `/var/lib/kvm-edge-agent/audit.jsonl`, both readable only by their owner. Each file is moved aside to `audit.jsonl.1` at 2 MiB, replacing the one before, so each log stays under 4 MiB.
 
 ## What this host can do
 
