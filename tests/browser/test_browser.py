@@ -653,6 +653,54 @@ class BrowserTests(unittest.TestCase):
         self.assertIn(str(conf), self.page.inner_text("#editor"))
         self.assertEqual(self.errors, [])
 
+    def test_a_stacks_backup_is_verified_and_restored_as_a_new_stack(self):
+        from unittest import mock
+        from kvmedge import backups, volumes
+        from tests.test_stacks import compose_with
+        engine = self.with_docker()
+        root = engine.path.parent
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.agent.stacks.save("shop", compose_with({"web": {"image": "nginx:1.27", "ports": [
+            {"target": 80, "published": "8080", "host_ip": "127.0.0.1", "protocol": "tcp"}]}}), "TOKEN=one", True)
+        (root / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS", "path": str(root / "dest")})["id"]
+        self.agent.backups.run_stacks(["shop"], destination)
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.page.click('[data-action="backup-verify"]')
+        self.wait_for_text("#editor", "Nothing is written or restored.")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Verifying")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.assertIn("It's whole", " ".join(self.agent.backups.state()["history"][0]["notes"]))
+        self.page.click('[data-action="backup-restore-stack"]')
+        self.wait_for_text("#editor", "Preview first")
+        self.assertEqual(self.page.input_value("#f-sr-newName"), "shop-restored")
+        self.page.fill("#f-sr-newName", "shop-copy")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-restore-preview]", "Stack shop-copy from shop's files")
+        self.assertEqual(self.page.inner_text("#dialog-submit"), "Restore")
+        self.page.fill('[name="restorePort"][data-key="web:80/tcp"]', "18080")
+        self.page.click("#editor button[type=submit]")  # Changed: previewed again.
+        self.page.wait_for_function("document.querySelector('[name=restorePort]').dataset.original === '8080' && "
+                                    "document.querySelector('[name=restorePort]').value === '18080'")
+        self.page.check('[name="restoreStart"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Restoring as a new stack")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        copy = root / "stacks" / "shop-copy"
+        self.assertEqual((copy / ".env").read_text(), "TOKEN=one\n")
+        self.assertIn("127.0.0.1:18080:80/tcp", (copy / "compose.override.yaml").read_text())
+        self.assertEqual(self.errors, [])
+
     def test_a_stacks_backups_can_dump_its_database_and_stop_it(self):
         import json
         self.with_docker()

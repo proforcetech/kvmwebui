@@ -221,24 +221,29 @@ def parts_of(relative):
 
 
 class Extractor:
-    """Writes one volume's entries from an archive into its (new, empty) directory."""
+    """Writes one tree's entries from an archive (base `volumes/NAME` or `binds/N`) into a new, empty directory,
+    or with dry, only checks them. A tree whose root is a file (a bind-mounted file) is written as file_name."""
 
-    def __init__(self, name, root, as_root=None):
-        self.name, self.prefix = name, f"volumes/{name}/data"
+    def __init__(self, base, root=None, as_root=None, dry=False, file_name=None, label=None):
+        self.base, self.prefix, self.dry, self.file_name = base, f"{base}/data", dry, file_name
+        self.name = label or base.split("/", 1)[-1]
         self.as_root = os.geteuid() == 0 if as_root is None else as_root
-        self.root = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.root = None if dry else os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.written = {}
         self.manifest = None
+        self.bytes = 0
 
     def close(self):
-        os.close(self.root)
+        if self.root is not None:
+            os.close(self.root)
+            self.root = None
 
     def owns(self, member):
         return member.name == self.prefix or member.name.startswith(self.prefix + "/") \
-            or member.name == f"volumes/{self.name}/manifest.jsonl"
+            or member.name == f"{self.base}/manifest.jsonl"
 
     def parent(self, parts):
-        """An open descriptor of the directory parts lead to from the volume's, made as needed, never through a link."""
+        """An open descriptor of the directory parts lead to from the tree's, made as needed, never through a link."""
         fd = os.dup(self.root)
         try:
             for part in parts:
@@ -262,13 +267,30 @@ class Extractor:
         os.fchmod(fd, mode)
 
     def add(self, tar, member):
-        if member.name == f"volumes/{self.name}/manifest.jsonl":
+        if member.name == f"{self.base}/manifest.jsonl":
             if not member.isreg() or member.size > 1024 ** 3:
-                raise DataError(f"Volume {self.name}'s manifest in the backup isn't one.")
+                raise DataError(f"{self.name}'s manifest in the backup isn't one.")
             self.manifest = tar.extractfile(member).read()
             return
         relative = member.name[len(self.prefix) + 1:] if member.name != self.prefix else ""
         parts = parts_of(relative)
+        if relative in self.written:
+            raise DataError(f"The backup has {relative or '/'} twice. Nothing more was restored.")
+        if not (member.isdir() or member.isreg() or member.issym()):
+            raise DataError(f"The backup has {relative or '/'}, which is a {'device' if member.isdev() else 'kind of'} file "
+                            "KVM Edge doesn't restore. Nothing more was restored.")
+        if not parts and not member.isdir() and not (member.isreg() and self.file_name):
+            raise DataError(f"{self.name}'s root in the backup isn't a directory.")
+        if self.dry:
+            if member.isreg():
+                sha, source = hashlib.sha256(), tar.extractfile(member)
+                while data := source.read(CHUNK):
+                    sha.update(data)
+                self.bytes += member.size
+                self.written[relative] = ("file", sha.hexdigest())
+            else:
+                self.written[relative] = ("dir", None) if member.isdir() else ("symlink", member.linkname)
+            return
         if member.isdir():
             fd = self.parent(parts)
             try:
@@ -277,17 +299,16 @@ class Extractor:
                 os.close(fd)
             self.written[relative] = ("dir", None)
             return
-        if not parts:
-            raise DataError("The backup's volume directory isn't a directory.")
         parent = self.parent(parts[:-1])
+        leaf = parts[-1] if parts else self.file_name
         try:
             if member.issym():
-                os.symlink(member.linkname, parts[-1], dir_fd=parent)
+                os.symlink(member.linkname, leaf, dir_fd=parent)
                 if self.as_root:
-                    os.chown(parts[-1], member.uid, member.gid, dir_fd=parent, follow_symlinks=False)
+                    os.chown(leaf, member.uid, member.gid, dir_fd=parent, follow_symlinks=False)
                 self.written[relative] = ("symlink", member.linkname)
-            elif member.isreg():
-                fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            else:
+                fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
                 sha = hashlib.sha256()
                 try:
                     source = tar.extractfile(member)
@@ -298,28 +319,27 @@ class Extractor:
                     os.utime(fd, (member.mtime, member.mtime))
                 finally:
                     os.close(fd)
+                self.bytes += member.size
                 self.written[relative] = ("file", sha.hexdigest())
-            else:
-                raise DataError(f"The backup has {relative}, which is a {'device' if member.isdev() else 'kind of'} file "
-                                "KVM Edge doesn't restore. Nothing more was restored.")
         except FileExistsError:
-            raise DataError(f"The backup has {relative} twice. Nothing more was restored.") from None
+            raise DataError(f"{leaf} is already there, so the backup's {relative or '/'} wasn't written over it. "
+                            "Nothing more was restored.") from None
         finally:
             os.close(parent)
 
     def check(self):
         """Compare what was written with the manifest that came with it."""
         if self.manifest is None:
-            raise DataError(f"Volume {self.name}'s manifest is missing from the backup.")
+            raise DataError(f"{self.name}'s manifest is missing from the backup.")
         expected = {}
         for line in self.manifest.decode("utf-8", "surrogateescape").splitlines():
             entry = json.loads(line)
             expected[entry["path"]] = (entry["type"], entry.get("sha256") if entry["type"] == "file" else entry.get("target"))
         if expected.keys() - self.written.keys():
             missing = sorted(expected.keys() - self.written.keys())
-            raise DataError(f"Volume {self.name} is missing {len(missing)} entr{'y' if len(missing) == 1 else 'ies'} the "
+            raise DataError(f"{self.name} is missing {len(missing)} entr{'y' if len(missing) == 1 else 'ies'} the "
                             f"backup lists, such as {missing[0] or '/'}.")
         for path, value in self.written.items():
             if expected.get(path) != value:
-                raise DataError(f"Volume {self.name}'s {path or '/'} doesn't match the backup's manifest.")
+                raise DataError(f"{self.name}'s {path or '/'} doesn't match the backup's manifest.")
         return len(self.written)
