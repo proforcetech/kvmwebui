@@ -35,6 +35,7 @@ from .backups import Backups
 from .destinations import DestinationError
 from .docker import Docker, DockerError
 from . import containers, dockerobjects, images
+from .registries import Registries
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
@@ -152,6 +153,12 @@ COMMANDS = {
     "docker-image-detail": ("image",),
     "docker-image-tag": ("image", "reference"),
     "docker-image-updates": (),
+    "docker-push": ("reference",),
+    "docker-registries": (),
+    "docker-registry-login": ("server", "username", "password"),
+    "docker-registry-test": ("server",),
+    "docker-registry-logout": ("server",),
+    "docker-registry-tags": ("server", "repository"),
     "docker-build-cache": (),
     "docker-prune": ("what",),
     "docker-shell": ("id", "cols", "rows", "shell", "user", "workDir"),
@@ -253,6 +260,9 @@ class Agent:
         self.backups = backups or Backups(self.machines, self.storage, Path(agent_state).parent, start_threads=False)
         self.docker = docker or Docker()
         self.stacks = stacks or Stacks(Path(agent_state).parent / "stacks")
+        # Registry logins, in the Docker client settings Compose uses too (stacks.environment).
+        self.registries = Registries(Path(agent_state).parent / "docker-config", lambda: self.docker)
+        self.docker.auth = self.registries.auth_header
         # One registry for every module's tasks, so they can't race each other.
         for owner in (self.storage, self.backups, self.docker, self.stacks):
             owner.tasks = self.tasks
@@ -605,6 +615,10 @@ class Agent:
         state = self.docker.state()
         if state["available"]:
             state.update(self.stacks.state(state["containers"]))
+            try:
+                state["registries"] = self.registries.list()
+            except DockerError as error:
+                state["registries"] = {"registries": [], "helpers": [], "error": str(error)}
         return {"docker": state}
 
     def docker_stats(self):
@@ -662,7 +676,25 @@ class Agent:
         return images.tag(self.docker, image, reference)
 
     def docker_image_updates(self):
-        return images.check_updates(self.docker)
+        return images.check_updates(self.docker, self.registries.auth_header)
+
+    def docker_push(self, reference):
+        return self.docker.pull(reference, kind="push")
+
+    def docker_registries(self):
+        return self.registries.list()
+
+    def docker_registry_login(self, server, username, password):
+        return self.registries.login(server, username, password)
+
+    def docker_registry_test(self, server):
+        return self.registries.test(server)
+
+    def docker_registry_logout(self, server):
+        return self.registries.logout(server)
+
+    def docker_registry_tags(self, server, repository):
+        return self.registries.tags(server, repository)
 
     def docker_build_cache(self):
         return images.build_cache(self.docker)

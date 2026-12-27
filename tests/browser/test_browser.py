@@ -293,6 +293,7 @@ class BrowserTests(unittest.TestCase):
         fake.write_text(FAKE_DOCKER)
         fake.chmod(0o755)
         self.agent.docker = engine.docker
+        engine.docker.auth = self.agent.registries.auth_header
         self.agent.stacks = Stacks(engine.path.parent / "stacks", log=lambda _: None, docker=str(fake), tasks=self.agent.tasks)
         return engine
 
@@ -479,6 +480,45 @@ class BrowserTests(unittest.TestCase):
         self.page.click("#editor button[type=submit]")
         self.wait_for_text("#notice", "Removed 2 build cache entries, freeing 300 MiB.")
         self.assertEqual(self.errors, [])
+
+    def test_registry_logins_pushes_and_tags(self):
+        from tests.test_docker_engine import Engine, Registry
+        self.with_docker()
+        self.agent.registries.opener = Registry()
+        self.page.goto(f"{self.base}/#containers")
+        self.wait_for_text("#view", "No logins")
+        self.page.click('[data-action="docker-registry-login"]')
+        self.page.fill("#f-rg-server", "registry.example.com")
+        self.page.fill("#f-rg-username", "robot")
+        self.page.fill("#f-rg-password", "wrong")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#editor", "bad credentials")
+        self.page.fill("#f-rg-password", "right")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Signed in to registry.example.com as robot.")
+        self.wait_for_text("#view", "robot")
+        self.page.click('[data-action="docker-registry-test"][data-server="registry.example.com"]')
+        self.wait_for_text("#notice", "works: Login Succeeded")
+        self.page.click('[data-action="docker-registry-tags"][data-server="registry.example.com"]')
+        self.page.fill("#f-rt-repository", "team/private")
+        self.page.press("#f-rt-repository", "Enter")
+        self.wait_for_text("[data-registry-tags]", "3 tags of registry.example.com/team/private")
+        self.page.click('[data-registry-pull="registry.example.com/team/private:2.0"]')
+        self.wait_for_text("#notice", "Pulling registry.example.com/team/private:2.0.")
+        self.assertIn("team/private:2.0", " ".join(Engine.state["pulled"]))
+        self.page.click('[data-action="docker-image-tag"][data-image="nginx:1.27"]')
+        self.page.fill("#f-it-reference", "registry.example.com/team/web:1")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Tagged it")
+        self.page.click('[data-action="docker-push"]')
+        self.page.select_option("#f-push-reference", "registry.example.com/team/web:1")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Pushing registry.example.com/team/web:1.")
+        self.wait_for_text("#view", "Pushed")
+        self.page.click('[data-action="docker-registry-logout"][data-server="registry.example.com"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Signed out of registry.example.com")
+        self.assertEqual([error for error in self.errors if "409" not in error], [])
 
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()

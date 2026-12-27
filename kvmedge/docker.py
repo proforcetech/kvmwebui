@@ -270,11 +270,14 @@ def list_volumes(found, containers):
 
 
 class Job(Task):
+    """Pulling an image, or pushing one, in the background."""
+
     kind = "pull"
 
-    def __init__(self, reference):
-        super().__init__(f"Pull {reference}", {f"image:{reference}": EXCLUSIVE},
+    def __init__(self, reference, kind="pull"):
+        super().__init__(f"{'Push' if kind == 'push' else 'Pull'} {reference}", {f"image:{reference}": EXCLUSIVE},
                          {"type": "image", "id": reference, "name": reference})
+        self.kind = kind
         self.reference = reference
         self.status = "Starting"
         self.layers = {}
@@ -286,7 +289,7 @@ class Job(Task):
 
     def describe(self):
         _, done, total = self.progress()
-        return {"id": self.id, "kind": "pull", "reference": self.reference, "state": self.state, "error": self.error,
+        return {"id": self.id, "kind": self.kind, "reference": self.reference, "state": self.state, "error": self.error,
                 "status": self.status, "done": done, "total": total, "started": round(self.started),
                 "finished": round(self.finished) if self.finished else None}
 
@@ -298,6 +301,7 @@ class Docker:
         self.tasks = tasks or Tasks()
         self.jobs = []
         self.shells = []  # Exec IDs of shells opened here, which the UI may resize.
+        self.auth = None  # reference -> X-Registry-Auth for it, from the registry logins kept (registries.py).
         self.lock = threading.Lock()
         self.agreed = None  # The API version agreed with Docker, until Docker restarts or refuses it.
 
@@ -617,14 +621,20 @@ class Docker:
         plural = ("y" if count == 1 else "ies") if noun.endswith("entr") else ("" if count == 1 else "s")
         return {"notes": [], "message": f"Removed {count} {noun}{plural}, freeing {freed // 1024 ** 2} MiB."}
 
-    def pull(self, reference):
+    def pull(self, reference, kind="pull"):
         check_image(reference)
         if IMAGE_ID.fullmatch(reference):
-            raise DockerError("Pull an image by its name, such as nginx:1.27.")
-        job = Job(reference)
+            raise DockerError(f"{kind.capitalize()} an image by its name, such as nginx:1.27.")
+        if kind == "push":
+            try:
+                self.request("GET", f"/images/{urllib.parse.quote(reference, safe=':@/')}/json")
+            except DockerError:
+                raise DockerError(f"There's no image {reference} on this host to push. Tag one with that name first.") from None
+        job = Job(reference, kind)
         job.canceller = self.cancel_pull
         with self.lock:
-            self.tasks.add(job, error=DockerError, busy=f"{reference} is already being pulled.")
+            doing = "pushed" if kind == "push" else "pulled"
+            self.tasks.add(job, error=DockerError, busy=f"{reference} is already being {doing}.")
             self.jobs = (self.jobs + [job])[-MAX_JOBS:]
         threading.Thread(target=self.pulling, args=(job,), daemon=True).start()
         return {"notes": [], "job": job.describe()}
@@ -641,15 +651,22 @@ class Docker:
                 pass  # It closed meanwhile.
 
     def pulling(self, job):
+        """A pull or push, its progress read from Docker's stream of events."""
         image, tag = split_reference(job.reference)
-        query = {"fromImage": image, **({"tag": tag} if tag else {})}
+        if job.kind == "push":
+            url = f"/images/{urllib.parse.quote(image, safe=':@/')}/push?{urllib.parse.urlencode({'tag': tag or 'latest'})}"
+        else:
+            url = f"/images/create?{urllib.parse.urlencode({'fromImage': image, **({'tag': tag} if tag else {})})}"
+        # The registry login for it, if one is kept; Docker wants the header for every push.
+        auth = self.auth(job.reference) if self.auth else None
+        headers = {"X-Registry-Auth": auth} if auth else ({"X-Registry-Auth": "e30="} if job.kind == "push" else {})
         connection = UnixConnection(self.socket_path, 600)
         job.connection = connection
         state, error = "failed", "It stopped unexpectedly."
         try:
             if job.cancelled.is_set():
                 raise DockerError("Cancelled.")
-            connection.request("POST", f"/v{self.api()}/images/create?{urllib.parse.urlencode(query)}")
+            connection.request("POST", f"/v{self.api()}{url}", headers=headers)
             response = connection.getresponse()
             if response.status >= 400:
                 raise DockerError(self.message(response.status, response.read()))
@@ -672,8 +689,8 @@ class Docker:
                 job.status = event.get("status") or job.status
             if job.cancelled.is_set():
                 raise DockerError("Cancelled.")
-            state, error, job.status = "done", None, "Pulled"
-            self.log(f"Docker image {job.reference} pulled")
+            state, error, job.status = "done", None, "Pushed" if job.kind == "push" else "Pulled"
+            self.log(f"Docker image {job.reference} {job.status.lower()}")
         except (DockerError, OSError, http.client.HTTPException) as failure:
             error = str(failure)
         finally:
@@ -687,7 +704,8 @@ class Docker:
     @staticmethod
     def recover(record):
         """After a restart: Docker stopped the pull when the agent did."""
-        return f"Docker stopped pulling {(record.get('resource') or {}).get('name', 'the image')} then. Pull it again."
+        doing = "pushing" if record.get("kind") == "push" else "pulling"
+        return f"Docker stopped {doing} {(record.get('resource') or {}).get('name', 'the image')} then. Try again."
 
     def describe_jobs(self):
         return [job.describe() for job in self.jobs][::-1]

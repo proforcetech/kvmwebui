@@ -305,9 +305,10 @@ function exposedNotice(docker) {
 function jobsPanel(docker) {
   const jobs = docker.jobs.filter(job => job.state === "running" || Date.now() / 1000 - (job.finished || 0) < 600);
   if (!jobs.length) return "";
-  return `<ul class="docker-jobs">${jobs.map(job => `<li><strong>${job.kind === "recreate" ? `Recreate ${esc(job.reference)}` : esc(job.reference)}</strong>
+  const doing = { recreate: "Recreate ", push: "Push " };
+  return `<ul class="docker-jobs">${jobs.map(job => `<li><strong>${esc(doing[job.kind] || "")}${esc(job.reference)}</strong>
       ${job.state === "running" ? `${esc(job.status)}${job.total ? ` · ${esc(formatBytes(job.done))} of ${esc(formatBytes(job.total))}` : ""}`
-        : job.state === "done" ? `<span class="badge good">${job.kind === "recreate" ? esc(job.status) : "Pulled"}</span>
+        : job.state === "done" ? `<span class="badge good">${job.kind === "pull" ? "Pulled" : esc(job.status)}</span>
           ${(job.notes || []).map(note => `<small class="muted">${esc(note)}</small>`).join(" ")}`
           : job.state === "cancelled" ? '<span class="badge warning">Cancelled</span>'
             : `<span class="badge bad">Failed</span> ${esc(job.error)}`}</li>`).join("")}</ul>`;
@@ -340,6 +341,7 @@ function imagesPanel(docker) {
       <td>${image.usedBy.length ? esc(image.usedBy.join(", ")) : '<span class="muted">Not in use</span>'}</td>
       <td class="row-actions"><button class="text-button" type="button" data-action="docker-image-detail" data-image="${esc(ref)}">Details</button>
         <button class="text-button" type="button" data-action="docker-image-tag" data-image="${esc(ref)}" data-label="${esc(label)}">Tag</button>
+        ${image.tags.length ? `<button class="text-button" type="button" data-action="docker-push" data-image="${esc(image.id)}">Push</button>` : ""}
         ${image.usedBy.length ? "" : `<button class="text-button remove" type="button" data-action="docker-image-remove"
         data-image="${esc(ref)}" data-label="${esc(label)}">Remove</button>`}</td>
     </tr>`;
@@ -458,7 +460,7 @@ export function containersPage(argument = "") {
   return `${heading("Containers", `${intro} Docker ${esc(docker.version)}.`, button("Refresh", "docker-refresh", {}, "small"))}
     ${exposedNotice(docker)}
     <div class="page-panels">${stacksPanel(docker)}${keptPanel(docker)}${containersPanel(docker)}${imagesPanel(docker)}
-      ${networksPanel(docker)}${volumesPanel(docker)}</div>`;
+      ${networksPanel(docker)}${volumesPanel(docker)}${registriesPanel(docker)}</div>`;
 }
 
 // The logs dialog: its controls, then the lines, which logLines() fills.
@@ -890,4 +892,43 @@ function volumesPanel(docker) {
     <div class="table-wrap"><table><thead><tr><th scope="col">Volume</th><th scope="col">Used by</th><th scope="col">Size</th>
       <th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>${rows || '<tr><td colspan="4">No volumes.</td></tr>'}</tbody></table></div></section>`;
+}
+
+// Logins to registries, kept by the agent where Docker's client and Compose read them. Only
+// registries and user names reach the browser.
+function registriesPanel(docker) {
+  const found = docker.registries || { registries: [], helpers: [] };
+  const rows = found.registries.map(login => `<tr>
+      <td><strong>${esc(login.server)}</strong></td>
+      <td>${login.username ? esc(login.username) : '<span class="muted">Unreadable</span>'}</td>
+      <td class="row-actions"><button class="text-button" type="button" data-action="docker-registry-tags" data-server="${esc(login.server)}">Browse</button>
+        <button class="text-button" type="button" data-action="docker-registry-test" data-server="${esc(login.server)}">Test</button>
+        <button class="text-button remove" type="button" data-action="docker-registry-logout" data-server="${esc(login.server)}">Sign out</button></td>
+    </tr>`).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Registries</h2>
+      <p>Logins Docker uses to pull and push private images, for containers and stacks alike. Passwords and tokens stay on the host.</p></div>
+      <div class="heading-actions">${button("Browse tags", "docker-registry-tags", { server: "docker.io" }, "small")}
+        ${button("Add login", "docker-registry-login", {}, "small")}</div></div>
+    ${found.error ? `<p class="callout bad">${esc(found.error)}</p>` : ""}
+    ${found.helpers?.length ? `<p class="muted">Docker's settings also name credential helpers (${found.helpers.map(esc).join(", ")}), which KVM Edge leaves alone.</p>` : ""}
+    <div class="table-wrap"><table><thead><tr><th scope="col">Registry</th><th scope="col">User</th>
+      <th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="3">No logins: public images need none.</td></tr>'}</tbody></table></div></section>`;
+}
+
+export function registryTagsBody(docker, server) {
+  const servers = ["docker.io", ...(docker.registries?.registries || []).map(login => login.server).filter(name => name !== "docker.io")];
+  return `<div class="field"><label for="f-rt-server">Registry</label>
+      <select id="f-rt-server" name="server">${servers.map(name => `<option${name === server ? " selected" : ""}>${esc(name)}</option>`).join("")}</select></div>
+    <div class="field"><label for="f-rt-repository">Repository</label>
+      <div class="input-row"><input id="f-rt-repository" name="repository" placeholder="team/app, or nginx on Docker Hub" maxlength="255">
+        <button class="button secondary small" type="button" data-registry-list>List tags</button></div></div>
+    <div class="wide" data-registry-tags></div>`;
+}
+
+export function registryTagList(found) {
+  if (!found.tags.length) return `<p class="muted">${esc(found.reference)} has no tags.</p>`;
+  return `<p class="muted">${found.tags.length} tag${found.tags.length === 1 ? "" : "s"} of <code>${esc(found.reference)}</code>, by name, highest first.</p>
+    <ul class="registry-tags">${found.tags.map(tag => `<li><code>${esc(tag)}</code>
+      <button class="text-button" type="button" data-registry-pull="${esc(`${found.reference}:${tag}`)}">Pull</button></li>`).join("")}</ul>`;
 }

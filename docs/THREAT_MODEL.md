@@ -73,6 +73,7 @@ The review changed:
 - **Downloads go only to public addresses, after DNS and after redirects.** Before, only an address written as an IP was checked. A hostname that resolved to `127.0.0.1`, the LAN or `169.254.169.254` was fetched, and so was `https://2130706433/`. A redirect to an HTTPS address on the LAN was followed. The agent runs as root on the administrator's network, so a pasted link could make it fetch from services only the host can reach. Now `kvmedge/safehttp.py` checks the address each connection actually reaches, before TLS starts. That covers resolution, rebinding between a check and the connection, and every redirect. Through a configured proxy, the proxy decides.
 - **API keys never follow a redirect.** urllib sends a request's `Authorization` header on to wherever a redirect points. Requests to Cloudflare and to S3 storage now refuse redirects. An S3 "wrong region" answer is reported as the error it is.
 - **Webhooks never go from `https://` to `http://`** on a redirect, where the alert's text could be read on the way.
+- **Registry requests** (listing tags, 14h) are HTTPS only, with the certificate checked, and never follow a redirect. A registry's sign-in challenge is followed only to an `https://` auth server, which is sent the login kept for that registry, as Docker does.
 - **Docker socket leak.** A Docker socket that couldn't be connected to, such as one the user may not open, leaked its file descriptor. It's closed now.
 
 ## 4. Secrets
@@ -82,12 +83,14 @@ At stake:
 - the Cloudflare token;
 - the sign-in password hash and TOTP secret;
 - origin certificate keys;
-- Compose environment values.
+- Compose environment values;
+- registry logins (passwords or access tokens).
 
 Controls:
 - **Where secrets live.** The agent's records, including the backup passphrase, destination passwords, S3 secret keys and SFTP keys, are in `/var/lib/kvm-edge-agent` (mode `0700`, root). The UI's are in `/var/lib/kvm-edge` (mode `0700`, the `kvm-edge` user). Files with secrets are written `0600` through a temporary file and a rename (`auth.json`, `dns-provider.json`, `backups.json`). Origin certificate keys are `0640`, group `caddy`, so Caddy can read them.
 - **Secrets never go back to the browser.** Destinations report `passwordSet` or `secretKeySet`, and alerts report only the webhook's host and whether an email password is set (`public_destination`, `public_alerts`). A saved secret is kept when a form sends an empty field.
 - **The audit log** keeps only the fields listed for each request, and redacts any key that looks secret. It removes private key blocks, a URL's user name and password, and its query (`kvmedge/audit.py`). It never records passwords, passphrases, tokens, Compose files or environment values.
+- **Registry logins** are kept where Docker's client keeps them, `docker-config/config.json` in the agent's state (`0600`, written through a temporary file), so Compose reads them too. Docker checks each one with the registry before it's kept. The browser sees registries and user names only, and the audit log keeps the user name, never the password (`kvmedge/registries.py`). They're base64 in that file, as `docker login` leaves them: anyone who can read root's files can read them. Access tokens with only the rights needed limit what one can do.
 - **Backups** are encrypted before they leave the host (AES-256-CBC, PBKDF2) and authenticated with an HMAC over the encrypted stream.
 
 The review changed nothing here.
@@ -117,7 +120,7 @@ The review changed nothing here. Phase 14j/15d then added the exposure classes, 
 - **Without an account, anyone who reaches `127.0.0.1` is the administrator.** That includes other local users of the host, not just the SSH tunnel. Create an account on a host other people can log in to; then every visit needs a password and a code.
 - **Releases are trusted on GitHub's TLS and the repository's account.** `kvm-edge update` doesn't check a signature. Signed releases would need a key kept outside GitHub.
 - **Docker logs and `inspect` data** can hold secrets an image prints or sets. They're shown to the administrator, never recorded in the audit log, and never sent elsewhere.
-- **Outbound requests to private addresses** are allowed where that's the point: backup destinations and webhooks on the LAN, a mail server, SFTP host key scans. The administrator chose them, and only plain `http://` is limited to private addresses.
+- **Outbound requests to private addresses** are allowed where that's the point: backup destinations and webhooks on the LAN, a mail server, SFTP host key scans, registries on the LAN. The administrator chose them, and only plain `http://` is limited to private addresses.
 
 ## How this is tested
 
