@@ -122,7 +122,7 @@ class Machines:
     # ---------- commands
 
     def power(self, uuid, action):
-        if action not in POWER:
+        if not isinstance(action, str) or action not in POWER:
             raise VmError(f"Unknown action. Choose one of: {', '.join(POWER)}.")
         vm = self.find(uuid)
         command, allowed, verb = POWER[action]

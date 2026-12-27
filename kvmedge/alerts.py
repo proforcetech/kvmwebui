@@ -19,6 +19,7 @@ import urllib.parse
 import urllib.request
 
 from . import destinations
+from .safehttp import no_downgrade_opener
 
 
 FORMATS = {"json": "JSON", "slack": "Slack or Mattermost", "discord": "Discord", "ntfy": "ntfy"}
@@ -68,7 +69,7 @@ def check_email(entry, existing=None):
     if not isinstance(entry, dict):
         raise AlertError("Send the email settings.")
     security = entry.get("security") or "starttls"
-    if security not in SECURITY:
+    if not isinstance(security, str) or security not in SECURITY:
         raise AlertError("Choose STARTTLS, TLS, or no encryption.")
     try:
         host = destinations.check_host(entry.get("host"))
@@ -110,8 +111,9 @@ def describe(event):
 
 
 class Alerts:
-    def __init__(self, opener=urllib.request.urlopen, smtp=smtplib.SMTP, smtp_ssl=smtplib.SMTP_SSL, sleep=time.sleep):
-        self.opener, self.smtp, self.smtp_ssl, self.sleep = opener, smtp, smtp_ssl, sleep
+    def __init__(self, opener=None, smtp=smtplib.SMTP, smtp_ssl=smtplib.SMTP_SSL, sleep=time.sleep):
+        self.opener = opener or no_downgrade_opener().open
+        self.smtp, self.smtp_ssl, self.sleep = smtp, smtp_ssl, sleep
 
     def send(self, settings, event, retries=RETRIES):
         """Send to every channel set up; returns {channel: None or the error}."""

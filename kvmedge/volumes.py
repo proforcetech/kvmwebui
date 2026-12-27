@@ -28,6 +28,7 @@ import urllib.request
 from xml.etree import ElementTree as ET
 
 from .machines import LIBVIRT_URI, VmError, libvirt_message
+from .safehttp import public_opener
 from .storage import CLOUD_IMAGES, POOL_NAME, STANDARD_POOLS, VOLUME_NAME
 from .tasks import EXCLUSIVE, SHARED, Task, Tasks
 from .vms import parse_domain
@@ -93,15 +94,6 @@ def nfs_client():
     return any(os.path.exists(path) for path in ("/sbin/mount.nfs", "/usr/sbin/mount.nfs"))
 
 
-class HttpsOnly(urllib.request.HTTPRedirectHandler):
-    """Follow redirects only to other HTTPS addresses."""
-
-    def redirect_request(self, request, fp, code, message, headers, url):
-        if urllib.parse.urlsplit(url).scheme != "https":
-            raise urllib.error.URLError(f"the download redirected to a non-HTTPS address ({url})")
-        return super().redirect_request(request, fp, code, message, headers, url)
-
-
 def check_url(url):
     if not isinstance(url, str) or len(url) > 2048:
         raise VmError("Paste the file's HTTPS address.")
@@ -112,7 +104,7 @@ def check_url(url):
         if not ipaddress.ip_address(parts.hostname).is_global:
             raise VmError("Download from a public HTTPS address.")
     except ValueError:
-        pass  # A hostname.
+        pass  # A hostname: the connection checks the address it leads to.
     return url.strip()
 
 
@@ -142,7 +134,8 @@ class Storage:
         self.run = run
         self.tasks = tasks or Tasks()
         self.uploads = Path(uploads_dir)
-        self.opener = opener or urllib.request.build_opener(HttpsOnly)
+        # Only to public addresses, also after DNS and redirects: the agent runs as root, on the LAN.
+        self.opener = opener or public_opener()
         self.log = log
         self.jobs = []
         self.lock = threading.Lock()

@@ -227,6 +227,15 @@ The agent gathers this as root, mostly from libvirt itself (`virsh domcapabiliti
 
 Anything that can't be told, for example without the agent, is offered as before: only something known to be missing is held back.
 
+## Security
+
+The UI runs as its own unprivileged user, and only on `127.0.0.1`. Everything that needs root goes through the agent's fixed list of commands, which checks every value itself. Through Compose, container shells and storage pools, those commands can still do what root can, so whoever can use KVM Edge can. Without an account, that is anyone who reaches `127.0.0.1` on the host. [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) describes:
+- who is trusted with what;
+- the controls for each kind of access;
+- the risks that are accepted.
+
+The tests run on every supported release in CI.
+
 ## What KVM Edge reads from the host
 
 To fill in settings and spot mistakes, the UI runs read-only commands as the user who started it: `ip -j` (interfaces, bridges, addresses, routes, and the neighbour table), `ss -tuln` (listening ports), `systemctl is-active caddy`, `caddy version`, and `virsh -r -c qemu:///system` (libvirt networks, VMs, their definitions and `domstats` counters, storage pools and their volumes, through libvirt's read-only socket, which Ubuntu and Debian open to local users). None of these change anything, and the UI works without them; you simply get fewer suggestions. It also looks up the DNS records of your routed hostnames using the host's resolver. If you connect Cloudflare, the UI also calls Cloudflare's API (see [DNS](#dns)).
@@ -280,7 +289,7 @@ The **Storage** page shows libvirt's storage pools with their free space, and ea
 
 **Remove** on a pool no VM uses stops libvirt using it (and unmounts an NFS share), but never deletes its files: add the pool again to get them back. A stopped pool has a **Start** button.
 
-- **Download** has the host fetch a file over HTTPS (redirects must stay on HTTPS), up to 64 GiB. Paste the file's SHA-256 from the download page and KVM Edge deletes the file if it doesn't match.
+- **Download** has the host fetch a file over HTTPS from a public address, up to 64 GiB. Redirects must stay on HTTPS, and every address the download connects to must be a public one, after DNS and after any redirect: the agent runs as root on your network, so a link can't make it fetch from this host, your LAN, or a cloud provider's metadata address. Paste the file's SHA-256 from the download page and KVM Edge deletes the file if it doesn't match.
 - **Upload** sends a file from your browser, with a progress bar. Over an SSH tunnel that's as fast as your connection, so for large ISOs a download on the host is usually quicker. The UI writes the file to its own state directory, and the agent copies it into the pool, opening it without following links.
 - **New volume** creates an empty qcow2 or raw volume, and **Delete** removes a volume no VM uses, directly or as the base image of another volume.
 

@@ -31,6 +31,8 @@ import urllib.parse
 import urllib.request
 from xml.etree import ElementTree as ET
 
+from .safehttp import credentialed_opener
+
 
 class DestinationError(RuntimeError):
     """A destination couldn't be reached or refused something, in words for the UI."""
@@ -75,7 +77,7 @@ def check_port(port, default):
 
 
 def check_remote_dir(path):
-    path = (path or "").strip()
+    path = (path or "").strip() if isinstance(path, (str, type(None))) else None
     if not isinstance(path, str) or not REMOTE_DIR.fullmatch(path) or ".." in path.split("/"):
         raise DestinationError("Enter the directory on the server, such as backups/kvm, or leave it empty.")
     return path.rstrip("/")
@@ -716,14 +718,14 @@ class S3:
     def __init__(self, endpoint, region, bucket, prefix, access_key, secret_key, addressing="auto", opener=None,
                  clock=None):
         self.endpoint = check_endpoint(endpoint)
-        self.region = (region or "us-east-1").strip()
-        if not REGION.fullmatch(self.region):
+        self.region = (region or "us-east-1").strip() if isinstance(region, (str, type(None))) else None
+        if self.region is None or not REGION.fullmatch(self.region):
             raise DestinationError("Enter the region, such as us-east-1.")
         if not isinstance(bucket, str) or not BUCKET.fullmatch(bucket.strip()):
             raise DestinationError("Enter the bucket's name: lowercase letters, numbers, dots and hyphens.")
         self.bucket = bucket.strip()
-        self.prefix = (prefix or "").strip().strip("/")
-        if not PREFIX.fullmatch(self.prefix) or ".." in self.prefix.split("/"):
+        self.prefix = (prefix or "").strip().strip("/") if isinstance(prefix, (str, type(None))) else None
+        if self.prefix is None or not PREFIX.fullmatch(self.prefix) or ".." in self.prefix.split("/"):
             raise DestinationError("Enter a folder inside the bucket, such as kvm-edge, or leave it empty.")
         if not isinstance(access_key, str) or not ACCESS_KEY.fullmatch(access_key.strip()):
             raise DestinationError("Enter the access key ID.")
@@ -735,7 +737,7 @@ class S3:
             raise DestinationError("Choose path-style or virtual-hosted addressing.")
         self.virtual = addressing == "virtual" or (addressing == "auto" and host.endswith(".amazonaws.com")
                                                     and "." not in self.bucket)
-        self.opener = opener or urllib.request.build_opener()
+        self.opener = opener or credentialed_opener()  # Never send the signed request elsewhere.
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
     def where(self):

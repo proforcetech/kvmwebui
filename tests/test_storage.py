@@ -21,7 +21,8 @@ from kvmedge import storage, vms, volumes
 from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
 from kvmedge.machines import Machines, VmError
-from kvmedge.volumes import HttpsOnly, Storage, check_url
+from kvmedge.safehttp import HttpsRedirects
+from kvmedge.volumes import Storage, check_url
 from tests.fakes import FakeHost, FakeLibvirt
 
 
@@ -238,7 +239,7 @@ class BringingFilesInTests(unittest.TestCase):
         self.assertEqual(oct((self.pool / "cloud.qcow2").stat().st_mode & 0o777), "0o600")
 
     def test_redirects_must_stay_on_https(self):
-        handler = HttpsOnly()
+        handler = HttpsRedirects()
         request = urllib.request.Request("https://example.org/debian.iso")
         with self.assertRaisesRegex(urllib.error.URLError, "non-HTTPS"):
             handler.redirect_request(request, None, 302, "Found", {}, "http://example.org/debian.iso")

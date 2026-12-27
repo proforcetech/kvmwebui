@@ -17,9 +17,10 @@ import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from .origincerts import CLOUDFLARE_ID, needs, wanted
+from .safehttp import credentialed_opener
 
 API = "https://api.cloudflare.com/client/v4"
 # Records KVM Edge creates carry this comment. Only those are ever removed when a
@@ -58,9 +59,9 @@ def cloudflare_message(payload):
 class Cloudflare:
     """The handful of Cloudflare API calls KVM Edge needs."""
 
-    def __init__(self, token, opener=urlopen):
+    def __init__(self, token, opener=None):
         self.token = token
-        self.opener = opener
+        self.opener = opener or credentialed_opener().open  # The token goes only to Cloudflare.
 
     def call(self, method, path, query=None, body=None, permission="DNS → Edit for your zones"):
         url = API + path + (f"?{urlencode(query)}" if query else "")

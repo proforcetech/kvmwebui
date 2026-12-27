@@ -82,8 +82,12 @@ class UnixConnection(http.client.HTTPConnection):
 
     def connect(self):
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        connection.settimeout(self.timeout)
-        connection.connect(self.socket_path)
+        try:
+            connection.settimeout(self.timeout)
+            connection.connect(self.socket_path)
+        except OSError:
+            connection.close()
+            raise
         # Kept after http.client lets go of sock, as it does once a response is to be read to its end,
         # so a pull can be cancelled by shutting it down.
         self.sock = self.unix_socket = connection
