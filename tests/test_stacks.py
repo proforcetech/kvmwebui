@@ -484,9 +484,15 @@ class ProjectEngine:
             "com.docker.compose.project.config_files": ",".join(str(file) for file in files)}}]
         self.mounts = list(mounts)
 
+    @staticmethod
+    def name(container):
+        return container["Names"][0].lstrip("/")
+
     def request(self, method, path, query=None, **_):
         if path == "/containers/json":
             return self.containers
+        if path == "/volumes":
+            return {"Volumes": []}
         if path.startswith("/containers/"):
             return {"Config": {"Image": self.containers[0]["Image"]}, "Mounts": self.mounts}
         raise DockerError("No such image")
@@ -540,6 +546,16 @@ class AdoptionTests(StackCase):
                          (self.compose, str(self.working)))
         with self.assertRaisesRegex(DockerError, "already a stack named blog"):
             adoption.plan(self.stacks, "blog")
+
+    def test_removing_an_adopted_stack_keeps_where_it_came_from(self):
+        from types import SimpleNamespace
+        from kvmedge import adoption
+        from kvmedge.previews import Previews
+        adoption.adopt(self.stacks, "blog", adoption.plan(self.stacks, "blog")["digest"], [])
+        agent = SimpleNamespace(stacks=self.stacks, docker=self.engine, tasks=self.stacks.tasks)
+        changes = Previews(agent).docker_stack_remove("blog", False, True)["changes"]
+        self.assertIn({"effect": "keep", "text": f"Its project directory {self.working}, with the files it was adopted from: "
+                                                 "KVM Edge never deletes files outside the stack's directory"}, changes)
 
     def test_differences_from_what_runs_are_shown(self):
         from kvmedge import adoption

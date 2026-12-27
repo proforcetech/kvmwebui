@@ -35,6 +35,7 @@ from .backups import Backups
 from .destinations import DestinationError
 from .docker import Docker, DockerError
 from . import adoption, containers, dockerobjects, images
+from .gitstacks import GitStacks
 from .registries import Registries
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
@@ -168,6 +169,10 @@ COMMANDS = {
     "docker-stack-inspect": ("name",),
     "docker-stack-history": ("name",),
     "docker-stack-adopt-plan": ("name",),
+    "docker-stack-git-review": ("name", "url", "ref", "path", "username", "token", "create"),
+    "docker-stack-git-deploy": ("name", "url", "ref", "path", "username", "token", "commit", "create", "public", "start"),
+    "docker-stack-git-check": ("name",),
+    "docker-stack-git-unlink": ("name",),
     "docker-stack-adopt": ("name", "digest", "public"),
     "docker-stack-diff": ("name", "older", "newer"),
     "docker-stack-rollback": ("name", "revision", "public", "deploy"),
@@ -746,6 +751,28 @@ class Agent:
 
     def docker_stack_history(self, name):
         return self.stacks.stack_history(name)
+
+    def docker_stack_git_review(self, name, url, ref, path, username, token, create):
+        return {"review": self.git_stacks().review(name, url, ref, path, username, token, create,
+                                                   self.projects() if create is True else ())}
+
+    def docker_stack_git_deploy(self, name, url, ref, path, username, token, commit, create, public, start):
+        if not isinstance(public, list):
+            raise DockerError("Say which public ports to accept, as a list of their keys.")
+        return self.git_stacks().deploy(name, url, ref, path, username, token, commit, create, public, start,
+                                        self.projects() if create is True else ())
+
+    def docker_stack_git_check(self, name):
+        return {"review": self.git_stacks().check(name)}
+
+    def docker_stack_git_unlink(self, name):
+        return self.git_stacks().unlink(name)
+
+    def git_stacks(self):
+        # Made for the stacks in use, which tests may swap.
+        if getattr(self, "_git_stacks", None) is None or self._git_stacks.stacks is not self.stacks:
+            self._git_stacks = GitStacks(self.stacks)
+        return self._git_stacks
 
     def docker_stack_adopt_plan(self, name):
         return {"plan": adoption.public_plan(adoption.plan(self.stacks, name))}

@@ -606,6 +606,49 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual((engine.path.parent / "stacks" / "site" / ".env").read_text(), "SECRET=sekrit\n")
         self.assertEqual(self.errors, [])
 
+    def test_a_stack_from_git_is_reviewed_deployed_and_updated(self):
+        import os
+        import subprocess
+        from kvmedge.gitstacks import GitStacks
+        from tests.test_gitstacks import URL, LocalGit
+        engine = self.with_docker()
+        repository = engine.path.parent / "repository"
+        (repository / "deploy").mkdir(parents=True)
+        env = {"PATH": os.environ["PATH"], "HOME": str(engine.path.parent), "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_CONFIG_NOSYSTEM": "1"}
+
+        def commit(subject, image):
+            (repository / "deploy" / "compose.yaml").write_text(f"services:\n  web:\n    image: {image}\n")
+            for arguments in (["add", "-A"], ["commit", "--quiet", "-m", subject]):
+                subprocess.run(["git", "-C", str(repository), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                *arguments], check=True, env=env, capture_output=True)
+
+        subprocess.run(["git", "-C", str(repository), "init", "--quiet", "--initial-branch", "main"], check=True, env=env)
+        commit("First version", "nginx:1.27")
+        self.agent._git_stacks = GitStacks(self.agent.stacks, LocalGit(repository))
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-stack-git"]')
+        self.page.fill("#f-git-name", "shop")
+        self.page.fill("#f-git-url", URL)
+        self.page.fill("#f-git-path", "deploy")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-git-review]", "First version")
+        self.assertIn("+    image: nginx:1.27", self.page.inner_text("[data-git-review]"))
+        self.assertEqual(self.page.inner_text("#dialog-submit"), "Create")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Created shop from")
+        self.wait_for_text("#breadcrumb", "Containers / Stacks / shop")
+        self.wait_for_text("#view", f"Deployed from {URL}, main, in deploy.")
+        commit("Second version", "nginx:1.28")
+        self.page.click('[data-action="docker-stack-git-check"]')
+        self.wait_for_text("#editor", "Second version")
+        self.assertIn("+    image: nginx:1.28", self.page.inner_text("#editor"))
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Deployed shop from")
+        self.wait_for_text("#view", "Second version")
+        self.assertIn("nginx:1.28", (engine.path.parent / "stacks" / "shop" / "compose.yaml").read_text())
+        self.assertEqual(self.errors, [])
+
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()
         self.page.goto(f"{self.base}/#containers")

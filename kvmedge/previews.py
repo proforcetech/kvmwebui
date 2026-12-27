@@ -193,6 +193,10 @@ class Previews:
                     for path in sorted(inside) if path != "."]
         changes += [item(KEEP, f"Data bind-mounted from {path}: KVM Edge never deletes files outside the stack's directory")
                     for path in sorted(outside)]
+        project = agent.stacks.project_directory(name)
+        if project and not Path(project).resolve().is_relative_to(root):
+            changes.append(item(KEEP, f"Its project directory {project}, with the files it was adopted from: KVM Edge "
+                                      "never deletes files outside the stack's directory"))
         changes += [item(DELETE if volumes else KEEP, f"Volume {volume}") for volume in named]
         warnings = (["Deleted data can't be got back. Back up anything you'll need first."]
                     if (volumes and named) or files else [])

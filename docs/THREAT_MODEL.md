@@ -73,6 +73,7 @@ The review changed:
 - **Downloads go only to public addresses, after DNS and after redirects.** Before, only an address written as an IP was checked. A hostname that resolved to `127.0.0.1`, the LAN or `169.254.169.254` was fetched, and so was `https://2130706433/`. A redirect to an HTTPS address on the LAN was followed. The agent runs as root on the administrator's network, so a pasted link could make it fetch from services only the host can reach. Now `kvmedge/safehttp.py` checks the address each connection actually reaches, before TLS starts. That covers resolution, rebinding between a check and the connection, and every redirect. Through a configured proxy, the proxy decides.
 - **API keys never follow a redirect.** urllib sends a request's `Authorization` header on to wherever a redirect points. Requests to Cloudflare and to S3 storage now refuse redirects. An S3 "wrong region" answer is reported as the error it is.
 - **Webhooks never go from `https://` to `http://`** on a redirect, where the alert's text could be read on the way.
+- **Git** (stacks from a repository, 15e) runs with only `https` allowed: no `file://`, `ext::` or other transports, and no redirects. There are no prompts, no system or user settings, and hooks are pointed at nothing. A token reaches git as an HTTP header through its environment, never on a command line or in a URL, and is kept encrypted like a history's `.env`. Reviewing fetches into a directory of its own; deploying checks out the reviewed commit by its ID only.
 - **Registry requests** (listing tags, 14h) are HTTPS only, with the certificate checked, and never follow a redirect. A registry's sign-in challenge is followed only to an `https://` auth server, which is sent the login kept for that registry, as Docker does.
 - **Docker socket leak.** A Docker socket that couldn't be connected to, such as one the user may not open, leaked its file descriptor. It's closed now.
 
@@ -123,7 +124,7 @@ The review changed nothing here. Phase 14j/15d then added the exposure classes, 
 - **Without an account, anyone who reaches `127.0.0.1` is the administrator.** That includes other local users of the host, not just the SSH tunnel. Create an account on a host other people can log in to; then every visit needs a password and a code.
 - **Releases are trusted on GitHub's TLS and the repository's account.** `kvm-edge update` doesn't check a signature. Signed releases would need a key kept outside GitHub.
 - **Docker logs and `inspect` data** can hold secrets an image prints or sets. They're shown to the administrator, never recorded in the audit log, and never sent elsewhere.
-- **Outbound requests to private addresses** are allowed where that's the point: backup destinations and webhooks on the LAN, a mail server, SFTP host key scans, registries on the LAN. The administrator chose them, and only plain `http://` is limited to private addresses.
+- **Outbound requests to private addresses** are allowed where that's the point: backup destinations and webhooks on the LAN, a mail server, SFTP host key scans, registries and Git servers on the LAN. The administrator chose them, and only plain `http://` is limited to private addresses.
 
 ## How this is tested
 

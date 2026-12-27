@@ -1062,3 +1062,52 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - projects from the old `docker-compose`, which doesn't label its source;
   - more than two compose files;
   - moving an adopted project's data under KVM Edge.
+
+## Phase 15e: Stacks deployed from Git, by hand (done)
+
+- **`kvmedge/gitsource.py`:**
+  - **Sources:** `https://` only, with no credentials in the URL. Branch or tag names can't start with `-` or hold `..`. The directory must be relative, with no `..`.
+  - **git runs** with:
+    - `GIT_ALLOW_PROTOCOL=https`, and `protocol.allow=never` except https;
+    - no prompts and no askpass;
+    - no system or user settings;
+    - `http.followRedirects=false`, and hooks pointed at `/dev/null`.
+  - **A token** goes in an `http.extraHeader` through `GIT_CONFIG_*` environment variables, never on a command line.
+  - **Fetches** are one commit deep. A checkout is forced and keeps untracked files. A checkout over 512 MiB is refused.
+  - **The compose file** is the first of the usual names in the directory, plus an override if there is one. Neither can be a link out of the repository.
+- **`kvmedge/gitstacks.py`:**
+  - **`review`:** fetches into `stacks/.git-review/NAME`, so a running stack's files don't change. It returns the commit (ID, subject, author, date), diffs against the stack's files, Compose's reading, warnings, what isn't accepted, and whether anything is built.
+    - **Linking an existing stack:** this warns about data bind-mounted from its own directory, which would be looked for in the checkout.
+  - **`deploy`:**
+    - **The commit:** it fetches into the stack's checkout (`NAME/.kvm-edge-git`), refuses a commit the branch has moved on from, and checks out the reviewed commit.
+    - **Saving:** it saves through the usual checks with the checkout as the project directory. On failure, it puts the checkout back, or removes a new stack.
+    - **The source:** URL, ref, directory, user name, sealed token and commit go in `.kvm-edge.json`.
+    - **Starting:** with `start`, it runs `build` (`up --build`) when a service is built, or else `update`.
+  - **`check`:** reviews the head again. **`unlink`:** forgets the source.
+- **`Stacks`:**
+  - **`save`:** takes a project directory, and keeps `source`.
+  - **`inspect`:** returns the source (whether a token is kept, never the token) and the project directory.
+  - **`build`:** a new action, recorded as a deployment.
+- **Removal:** removing an adopted stack says its project directory and original files are kept (the 15d review).
+- **Commands:**
+  - `docker-stack-git-review` and `docker-stack-git-check`, which change nothing;
+  - `docker-stack-git-deploy`, audited without the token;
+  - `docker-stack-git-unlink`.
+- **The installer** adds `git` with Docker.
+- **The UI:**
+  - **From Git:** a two-step dialog, review then create or deploy. Changing the source after a review asks for a new one.
+  - **The stack page's Git panel:** the source and deployed commit, Check for updates (a review dialog, then Deploy), and Unlink.
+- **Tests:**
+  - **Unit tests:** a real local repository stands in for an https one (`url.insteadOf`, file allowed in the test only). They cover:
+    - a new stack reviewed then deployed;
+    - updates reviewed, with the running files untouched and a moved branch refused;
+    - a commit Compose refuses, which leaves the checkout and nothing new;
+    - what a source can be;
+    - git's environment;
+    - the token sealed and used again;
+    - unlinking.
+  - **Browser:** create, then check and deploy an update.
+- **Left for later:**
+  - automatic deploys from a webhook or polling, with signatures, approval and rollback;
+  - SSH repositories;
+  - submodules.

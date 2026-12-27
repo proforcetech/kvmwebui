@@ -2,7 +2,7 @@
 // Every value from Docker passes through esc().
 
 import { esc, store } from "./api.js";
-import { button, heading, HOST_TARGET } from "./views.js";
+import { button, field, heading, HOST_TARGET } from "./views.js";
 import { formatBytes } from "./vms.js";
 
 const STATES = {
@@ -18,14 +18,14 @@ export function pullsRunning() {
   return [...(store.docker?.jobs || []), ...(store.docker?.stackJobs || [])].some(job => job.state === "running");
 }
 
-const STACK_ACTIONS = { up: "started", update: "updated", pull: "images pulled", restart: "restarted",
+const STACK_ACTIONS = { up: "started", update: "updated", build: "built and started", pull: "images pulled", restart: "restarted",
   stop: "stopped", down: "taken down", remove: "removed, data kept", "remove-volumes": "removed with its volumes",
   "remove-files": "removed with its files", "remove-all": "removed with all its data", "delete-kept": "kept data deleted" };
 
 export const openOutputs = new Set();  // Stack jobs whose output is shown.
 
 // What a stack job is doing, or failed doing.
-const STACK_RUNNING = { up: "starting", update: "updating", pull: "pulling images", restart: "restarting",
+const STACK_RUNNING = { up: "starting", update: "updating", build: "building and starting", pull: "pulling images", restart: "restarting",
   stop: "stopping", down: "taking down", remove: "removing", "remove-volumes": "removing", "remove-files": "removing",
   "remove-all": "removing", "delete-kept": "deleting kept data" };
 function recent(job) {
@@ -71,7 +71,7 @@ function stacksPanel(docker) {
   }
   const busy = new Set((docker.stackJobs || []).filter(job => job.state === "running").map(job => job.stack));
   const jobs = (docker.stackJobs || []).filter(recent);
-  const add = button("New stack", "docker-stack-new", {}, "small primary");
+  const add = `${button("From Git", "docker-stack-git", {}, "small")}${button("New stack", "docker-stack-new", {}, "small primary")}`;
   return `<section class="panel"><div class="panel-head"><div><h2>Stacks</h2>
       <p>Groups of containers from a compose file KVM Edge keeps. Compose ${esc(docker.compose)}.</p></div>
       <div class="heading-actions">${add}</div></div>
@@ -1044,7 +1044,7 @@ function stackPage(name) {
     ${detail.warnings.length ? `<div class="callout warn"><p><strong>Worth a second look:</strong></p><ul>${detail.warnings.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
     ${detail.notes.map(note => `<p class="muted">${esc(note)}</p>`).join("")}
     <div class="page-panels">${draft ? stackEditor(draft, detail) : ""}${servicesTable(detail, members)}${dependencyMap(detail)}
-      ${historyPanel(name, store.stackHistory?.name === name ? store.stackHistory : null)}
+      ${gitPanel(name, detail)}${historyPanel(name, store.stackHistory?.name === name ? store.stackHistory : null)}
       ${detail.config ? `<section class="panel"><details class="compose-reading"><summary><strong>Compose's reading</strong>
         <small class="muted">the files merged, with .env filled in; environment values, build arguments and secret-looking labels hidden</small></summary>
         <pre class="container-logs">${esc(JSON.stringify(detail.config, null, 2))}</pre></details></section>` : ""}</div>`;
@@ -1130,4 +1130,49 @@ export function adoptBody(plan) {
     ${plan.notes.map(note => `<p class="muted">${esc(note)}</p>`).join("")}
     ${plan.unaccepted.length ? exposedBody(plan.unaccepted, `Project ${plan.name}`, null).replace("Save it with these open", "Adopt it with these open") : ""}
   </div>`;
+}
+
+// ---------- stacks from a Git repository
+
+function gitPanel(name, detail) {
+  const source = detail.source;
+  if (!source) {
+    return `<section class="panel"><div class="panel-head"><div><h2>Git</h2>
+        <p>Deploy this stack's compose file from a repository: each commit is reviewed before it's deployed, and nothing deploys by itself.</p></div>
+      <div class="heading-actions">${button("Deploy from Git", "docker-stack-git", { name }, "small")}</div></div></section>`;
+  }
+  return `<section class="panel"><div class="panel-head"><div><h2>Git</h2>
+      <p>Deployed from <code>${esc(source.url)}</code>, ${esc(source.ref)}${source.path ? `, in <code>${esc(source.path)}</code>` : ""}${source.token ? ", with a token" : ""}.</p></div>
+      <div class="heading-actions">${button("Check for updates", "docker-stack-git-check", { name }, "small")}
+        <button class="text-button remove" type="button" data-action="docker-stack-git-unlink" data-name="${esc(name)}">Unlink</button></div></div>
+    <div class="panel-body"><p><code>${esc(source.commit.slice(0, 12))}</code> ${esc(source.subject)}
+      <small class="muted">${source.date ? esc(new Date(source.date).toLocaleString()) : ""}</small></p></div></section>`;
+}
+
+export function gitSourceFields(name, source) {
+  return `${name ? "" : field({ scope: "git", name: "name", label: "Stack name", placeholder: "shop", maxlength: 63,
+      hint: "Lowercase letters, digits, - and _." })}
+    ${field({ scope: "git", name: "url", label: "Repository", value: source?.url || "", wide: true, maxlength: 500,
+      placeholder: "https://github.com/team/app.git", hint: "An https:// address. KVM Edge fetches it one commit deep." })}
+    ${field({ scope: "git", name: "ref", label: "Branch or tag", value: source?.ref || "main", maxlength: 200 })}
+    ${field({ scope: "git", name: "path", label: "Directory", value: source?.path || "", maxlength: 200, optional: true,
+      placeholder: "deploy/prod", hint: "Where the compose file is, in the repository." })}
+    ${field({ scope: "git", name: "username", label: "User name", value: source?.username || "", maxlength: 255, optional: true })}
+    ${field({ scope: "git", name: "token", label: "Token", type: "password", maxlength: 4096, optional: true,
+      hint: source?.token ? "Kept for this repository: leave it empty to use it." : "For a private repository: one that can only read it. It's kept encrypted." })}
+    <div class="wide" data-git-review></div>`;
+}
+
+export function gitReviewBody(review, diffBody) {
+  const date = review.date ? new Date(review.date).toLocaleString() : "";
+  const diff = { compose: review.diff.compose, override: review.diff.override, profiles: { added: [], removed: [] },
+    env: { added: [], removed: [], changed: [] } };
+  return `<div class="callout"><strong>${esc(review.commit.slice(0, 12))}</strong> ${esc(review.subject)}
+      <br><small class="muted">${esc(review.author)}${date ? `, ${esc(date)}` : ""}</small>
+      ${review.upToDate ? "<br>This is the commit deployed now." : review.current ? `<br><small>Deployed now: ${esc(review.current.slice(0, 12))}</small>` : ""}</div>
+    ${diffBody(diff)}
+    ${review.warnings.length ? `<div class="callout warn"><p><strong>Worth a second look:</strong></p><ul>${review.warnings.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
+    ${review.notes.map(note => `<p class="muted">${esc(note)}</p>`).join("")}
+    ${review.unaccepted.length ? exposedBody(review.unaccepted, "This commit", null).replace("Save it with these open", "Deploy it with these open") : ""}
+    <label class="check-inline"><input type="checkbox" name="start" checked> Once deployed, ${review.build ? "build and start it" : "start it with its images pulled again"}</label>`;
 }
