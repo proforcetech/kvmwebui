@@ -32,6 +32,7 @@ DISK_CACHES = ("default", "none", "writeback", "writethrough", "directsync")
 DISK_IO = ("default", "native", "threads", "io_uring")
 DISK_DISCARD = ("default", "unmap", "ignore")
 DISK_SERIAL = re.compile(r"[A-Za-z0-9._-]{1,20}")
+NIC_MODELS = ("virtio", "e1000e", "e1000", "rtl8139")
 POWER = {
     "start": (("start",), INACTIVE, "start"),
     "shutdown": (("shutdown",), {"running", "idle", "blocked"}, "shut down"),
@@ -745,6 +746,118 @@ class Machines:
                 notes.append(f"{vm['name']} moves to {network} when it next starts: shut it down, then start it.")
         self.log(f"VM {vm['name']} ({uuid}): interface {mac} moved to {network}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def macs_in_use(self, except_uuid):
+        """MAC addresses of every other VM's interfaces, saved or running."""
+        found = set()
+        for uuid in [line.strip() for line in self.virsh("list", "--all", "--uuid").stdout.splitlines() if line.strip()]:
+            if uuid == except_uuid:
+                continue
+            for flags in (["--inactive"], []):
+                result = self.virsh("dumpxml", *flags, uuid)
+                parsed = parse_domain(result.stdout) if result.returncode == 0 else None
+                found.update(nic["mac"] for nic in (parsed or {}).get("interfaces", []) if nic["mac"])
+        return found
+
+    def nic_settings(self, uuid, mac, model, link, newMac, inboundMbps, outboundMbps, mtu):
+        """Change an interface's model, virtual cable, MAC address, average bandwidth limits and MTU
+        in its saved definition. A new model or MAC needs the VM shut off; a running VM gets the cable
+        and limits at once, and the MTU at its next start."""
+        vm = self.editable(uuid)
+        active = vm["state"] not in INACTIVE
+        if not isinstance(mac, str) or not MAC.fullmatch(mac):
+            raise VmError("That isn't a MAC address.")
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        element = next((nic for nic in root.findall("devices/interface")
+                        if (nic.find("mac") is not None and (nic.find("mac").get("address") or "").lower() == mac)), None)
+        if element is None:
+            raise VmError(f"{vm['name']} has no interface with MAC address {mac}.")
+        current = parse_domain(text)
+        current = next(nic for nic in current["interfaces"] if nic["mac"] == mac)
+        if model not in NIC_MODELS:
+            raise VmError(f"Choose a model: {', '.join(NIC_MODELS)}.")
+        if link not in ("up", "down"):
+            raise VmError("Say whether the virtual cable is plugged in (up) or not (down).")
+        if newMac is not None:
+            if not isinstance(newMac, str) or not MAC.fullmatch(newMac.lower()):
+                raise VmError("A MAC address is six pairs of hexadecimal digits, such as 52:54:00:12:34:56.")
+            newMac = newMac.lower()
+            if int(newMac[:2], 16) & 1:
+                raise VmError("That's a multicast MAC address: the first pair must be even, as in 52:54:00:….")
+            if newMac == mac:
+                newMac = None
+        if newMac and (newMac in self.macs_in_use(uuid) or any(
+                (nic.find("mac").get("address") or "").lower() == newMac for nic in root.findall("devices/interface")
+                if nic is not element and nic.find("mac") is not None)):
+            raise VmError(f"Another interface already uses MAC address {newMac}.")
+        for value, what in ((inboundMbps, "download limit"), (outboundMbps, "upload limit")):
+            if value is not None and (type(value) is not int or not 1 <= value <= 100_000):
+                raise VmError(f"The {what} is a whole number of Mbit/s from 1 to 100000, or none.")
+        if mtu is not None and (type(mtu) is not int or not 576 <= mtu <= 9216):
+            raise VmError("Choose an MTU from 576 to 9216, or none for the network's.")
+        if mtu is not None and element.get("type") not in ("network", "bridge"):
+            raise VmError(f"Interface {mac} is a {element.get('type')} interface, which libvirt can't give an MTU.")
+        if active and model != (current["model"] or model):
+            raise VmError(f"Shut down {vm['name']} to change the interface's model.")
+        if active and newMac:
+            raise VmError(f"Shut down {vm['name']} to change the interface's MAC address.")
+        model_element = element.find("model")
+        if model_element is None:
+            model_element = ET.SubElement(element, "model")
+        if model_element.get("type") != model:
+            model_element.set("type", model)
+            for address in element.findall("address"):
+                element.remove(address)
+        for old in element.findall("link"):
+            element.remove(old)
+        if link == "down":
+            ET.SubElement(element, "link", state="down")
+        if newMac:
+            element.find("mac").set("address", newMac)
+        inbound = inboundMbps * 125 if inboundMbps else None
+        outbound = outboundMbps * 125 if outboundMbps else None
+        limits_changed = (inbound, outbound) != (current["inboundKBps"], current["outboundKBps"])
+        if limits_changed:
+            for old in element.findall("bandwidth"):
+                element.remove(old)
+            if inbound or outbound:
+                bandwidth = ET.SubElement(element, "bandwidth")
+                if inbound:
+                    ET.SubElement(bandwidth, "inbound", average=str(inbound))
+                if outbound:
+                    ET.SubElement(bandwidth, "outbound", average=str(outbound))
+        for old in element.findall("mtu"):
+            element.remove(old)
+        if mtu:
+            ET.SubElement(element, "mtu", size=str(mtu))
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        notes = []
+        if active:
+            live = parse_domain(self.must("Couldn't read the VM", "dumpxml", uuid)) or {"interfaces": []}
+            running = next((nic for nic in live["interfaces"] if nic["mac"] == mac), None)
+            later = []
+            if running is None:
+                later.append("all of it")
+            else:
+                if (running["link"] or "up") != link and \
+                        self.virsh("domif-setlink", uuid, mac, link).returncode != 0:
+                    later.append("the cable")
+                if (running["inboundKBps"], running["outboundKBps"]) != (inbound, outbound) and self.virsh(
+                        "domiftune", uuid, mac, "--inbound", str(inbound or 0), "--outbound", str(outbound or 0),
+                        "--live").returncode != 0:
+                    later.append("the limits")
+                if running["mtu"] != mtu:
+                    later.append("the MTU")
+            if later:
+                notes.append(f"{vm['name']} gets {', '.join(later)} when it next starts: shut it down, then start it.")
+        if newMac:
+            notes.append(f"Its MAC address is now {newMac}. The guest sees a new network card, and DHCP gives it a new "
+                         "lease.")
+        self.log(f"VM {vm['name']} ({uuid}): interface {mac} model={model} link={link} mac={newMac or mac} "
+                 f"inbound={inboundMbps} outbound={outboundMbps} mtu={mtu}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "mac": newMac or mac, "notes": notes}
 
     def with_xml(self, xml, action):
         fd, path = tempfile.mkstemp(prefix="kvm-edge-device-", suffix=".xml")

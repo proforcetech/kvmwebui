@@ -480,6 +480,54 @@ class HardwareTests(unittest.TestCase):
             self.settings(iops=5)
         self.settings(cache="none")  # Leaving the limits alone is fine.
 
+    def nic(self, mac="52:54:00:00:00:01", **changes):
+        values = {"model": "virtio", "link": "up", "newMac": None, "inboundMbps": None, "outboundMbps": None, "mtu": None}
+        values.update(changes)
+        return self.machines.nic_settings(WEB, mac, **values)
+
+    def test_an_interfaces_model_cable_limits_and_mtu_are_saved(self):
+        self.nic(model="e1000e", link="down", inboundMbps=100, outboundMbps=20, mtu=9000)
+        nic = self.saved()["interfaces"][0]
+        self.assertEqual({key: nic[key] for key in ("model", "link", "inboundKBps", "outboundKBps", "mtu")},
+                         {"model": "e1000e", "link": "down", "inboundKBps": 12500, "outboundKBps": 2500, "mtu": 9000})
+        self.nic()
+        nic = self.saved()["interfaces"][0]
+        self.assertEqual((nic["model"], nic["link"], nic["inboundKBps"], nic["mtu"]), ("virtio", None, None, None))
+        self.assertIsNone(ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("devices/interface/bandwidth"))
+
+    def test_a_new_mac_address_is_checked_and_saved(self):
+        other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        self.libvirt.add("db", other, interfaces=[("52:54:00:00:00:02", "default")])
+        result = self.nic(newMac="52:54:00:AB:CD:EF")
+        self.assertEqual(result["mac"], "52:54:00:ab:cd:ef")
+        self.assertIn("now 52:54:00:ab:cd:ef", result["notes"][0])
+        self.assertEqual(self.saved()["interfaces"][0]["mac"], "52:54:00:ab:cd:ef")
+        for mac, message in [("52:54:00:00:00:02", "already uses"), ("01:00:5e:00:00:01", "multicast"),
+                             ("52-54-00-00-00-03", "six pairs")]:
+            with self.subTest(mac), self.assertRaisesRegex(VmError, message):
+                self.nic("52:54:00:ab:cd:ef", newMac=mac)
+
+    def test_a_running_vm_gets_the_cable_and_limits_at_once(self):
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.assertEqual(self.nic(link="down", inboundMbps=50)["notes"], [])
+        self.assertIn(["domif-setlink", WEB, "52:54:00:00:00:01", "down"], self.libvirt.commands)
+        self.assertIn(["domiftune", WEB, "52:54:00:00:00:01", "--inbound", "6250", "--outbound", "0", "--live"],
+                      self.libvirt.commands)
+        self.assertIn("gets the MTU when it next starts", self.nic(link="down", inboundMbps=50, mtu=1400)["notes"][0])
+        for changes, message in [({"model": "e1000e"}, "to change the interface's model"),
+                                 ({"newMac": "52:54:00:00:00:09"}, "to change the interface's MAC")]:
+            with self.subTest(changes), self.assertRaisesRegex(VmError, message):
+                self.nic(**changes)
+
+    def test_interface_settings_are_checked(self):
+        for changes, message in [({"model": "ne2k"}, "Choose a model"), ({"link": "off"}, "virtual cable"),
+                                 ({"inboundMbps": 0}, "download limit"), ({"outboundMbps": 1.5}, "upload limit"),
+                                 ({"mtu": 100}, "MTU from 576")]:
+            with self.subTest(changes), self.assertRaisesRegex(VmError, message):
+                self.nic(**changes)
+        with self.assertRaisesRegex(VmError, "no interface with MAC address 52:54:00:00:00:99"):
+            self.nic("52:54:00:00:00:99")
+
     def test_interfaces_are_added_moved_and_removed(self):
         mac = self.machines.nic_add(WEB, "kvm-edge")["mac"]
         self.assertRegex(mac, r"52:54:00(:[0-9a-f]{2}){3}")

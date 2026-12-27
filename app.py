@@ -80,6 +80,8 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "nic-add": ("vm-nic-add", {"network": None}),
     "nic-remove": ("vm-nic-remove", {"mac": None}),
     "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
+    "nic-settings": ("vm-nic-settings", {"mac": None, "model": None, "link": "up", "newMac": None, "inboundMbps": None,
+                                         "outboundMbps": None, "mtu": None}),
     "snapshot-create": ("vm-snapshot-create", {"name": None, "description": ""}),
     "snapshot-revert": ("vm-snapshot-revert", {"name": None}),
     "snapshot-delete": ("vm-snapshot-delete", {"name": None}),
@@ -235,7 +237,9 @@ VM_AUDITED = {
     "power": ("action",), "settings": ("name", "vcpus", "memoryMiB", "autostart"), "delete": ("disks",),
     "disk-add": ("pool", "name", "sizeGiB"), "disk-resize": ("target", "sizeGiB"), "disk-detach": ("target",),
     "disk-settings": ("target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
-    "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",), "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
+    "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",),
+    "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
+    "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"),
     "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
 }
 AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
@@ -244,12 +248,13 @@ AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
 # the values. One table, since a field means the same everywhere, and every field must be in it.
 TEXT, NUMBER, BOOL, LIST, OBJECT = (str,), (int,), (bool,), (list,), (dict,)
 FIELD_TYPES = {
-    "action": TEXT, "bus": TEXT, "cache": TEXT, "discard": TEXT, "io": TEXT, "serial": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
+    "action": TEXT, "bus": TEXT, "cache": TEXT, "discard": TEXT, "io": TEXT, "serial": TEXT, "link": TEXT, "model": TEXT,
+    "newMac": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
     "firmware": TEXT, "format": TEXT, "host": TEXT, "id": TEXT, "image": TEXT, "job": TEXT, "kind": TEXT, "mac": TEXT,
     "name": TEXT, "network": TEXT, "passphrase": TEXT, "path": TEXT, "pool": TEXT, "reference": TEXT, "sha256": TEXT,
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
-    "iops": NUMBER, "bytesPerSec": NUMBER,
+    "iops": NUMBER, "bytesPerSec": NUMBER, "inboundMbps": NUMBER, "outboundMbps": NUMBER, "mtu": NUMBER,
     "autostart": BOOL, "create": BOOL, "readonly": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,

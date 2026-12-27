@@ -12,7 +12,7 @@ import {
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import {
-  VM_TABS, bootKeys, deleteBody, diskSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+  VM_TABS, bootKeys, deleteBody, diskSettingsBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
 } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
@@ -1579,6 +1579,61 @@ function nicDialog(uuid, mac = null) {
   });
 }
 
+function nicSettingsDialog(uuid, mac) {
+  const vm = vmByUuid(uuid);
+  const nic = vm?.interfaces.find(item => item.mac === mac);
+  if (!nic) return;
+  const guest = store.saved.config.guests.find(item => item.mac === mac);
+  hardwareDialog({
+    uuid, title: `Interface ${mac}`, submitLabel: "Save",
+    body: nicSettingsBody(vm, nic, field, selectField, checkField),
+    request: () => {
+      const newMac = value(dialogFields, "newMac").toLowerCase();
+      const mtu = dialogFields.querySelector('[name="mtu"]') ? number(dialogFields, "mtu") : null;
+      const payload = { mac, model: value(dialogFields, "model"), link: checked(dialogFields, "link") ? "up" : "down",
+        newMac: newMac && newMac !== mac ? newMac : null, inboundMbps: number(dialogFields, "inbound"),
+        outboundMbps: number(dialogFields, "outbound"), mtu };
+      const problem = payload.newMac && !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(payload.newMac) ? ["newMac", "A MAC address is six pairs of hexadecimal digits, such as 52:54:00:12:34:56."]
+        : payload.newMac && vmMacs(uuid).has(payload.newMac) ? ["newMac", `Another VM already uses ${payload.newMac}.`]
+          : [["inbound", payload.inboundMbps], ["outbound", payload.outboundMbps]].find(([, limit]) => limit !== null
+            && (!Number.isInteger(limit) || limit < 1)) ? [null, "Limits are whole numbers of Mbit/s, or empty for none."] : null;
+      if (problem) {
+        failure(dialogError, { message: problem[1] });
+        if (problem[0]) dialogFields.querySelector(`[name="${problem[0]}"]`)?.focus();
+        return [null];
+      }
+      return ["nic-settings", payload];
+    },
+    done: answer => {
+      if (guest && answer.mac !== mac) followMac(guest, answer.mac);
+      return `Saved interface ${answer.mac}.`;
+    },
+  });
+}
+
+// The port forwards and websites that reach a KVM Edge address.
+function reachedThrough(guest) {
+  if (!guest) return [];
+  const config = store.saved.config;
+  return [...config.forwards.filter(rule => rule.guestId === guest.id).map(rule => `${rule.protocol.toUpperCase()} port ${rule.externalPort}`),
+    ...config.routes.filter(route => route.guestId === guest.id).map(route => route.domain)];
+}
+
+// Every MAC address the VMs on this host use, but the one being edited.
+function vmMacs(exceptUuid) {
+  return new Set((store.vms?.vms || []).filter(vm => vm.uuid !== exceptUuid).flatMap(vm => vm.interfaces.map(nic => nic.mac)));
+}
+
+// A KVM Edge address is reserved by MAC address, so it follows an interface's new one.
+async function followMac(guest, mac) {
+  try {
+    await save(withEntries("guests", [{ ...guest, mac }], [guest.id]), "");
+    setNotice(`Saved interface ${mac}. Its KVM Edge address ${guest.ip} follows it in revision ${store.saved.revision}: apply it, then renew the guest's DHCP lease.`);
+  } catch (error) {
+    setNotice(`Saved interface ${mac}, but its KVM Edge address wasn't moved to it: ${error.message}`, true);
+  }
+}
+
 function nicRemoveDialog(uuid, mac) {
   const vm = vmByUuid(uuid);
   if (!vm) return;
@@ -1586,7 +1641,9 @@ function nicRemoveDialog(uuid, mac) {
   hardwareDialog({
     uuid, title: `Remove interface ${mac}?`, submitLabel: "Remove", danger: true,
     body: `<p class="wide">${esc(vm.name)} loses this network interface.${guest ? ` Its KVM Edge address
-      (<code>${esc(guest.ip)}</code>, ${esc(guest.name)}) stays until you remove it from the VM's card.` : ""}</p>`,
+      (<code>${esc(guest.ip)}</code>, ${esc(guest.name)}) stays until you remove it from the VM's card.` : ""}</p>
+      ${reachedThrough(guest).length ? `<p class="wide callout warn">${esc(reachedThrough(guest).join(", "))} reach${reachedThrough(guest).length === 1
+        ? "es" : ""} ${esc(vm.name)} through this interface, and stop${reachedThrough(guest).length === 1 ? "s" : ""} working until it has the address again.</p>` : ""}`,
     request: () => ["nic-remove", { mac }],
     done: () => `Removed interface ${mac} from ${vm.name}.`,
   });
@@ -3580,6 +3637,11 @@ const actions = {
   "vm-nic-add": ({ uuid }) => nicDialog(uuid),
   "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
   "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
+  "vm-nic-settings": ({ uuid, mac }) => nicSettingsDialog(uuid, mac),
+  "nic-generate-mac": () => {
+    const input = dialogFields.querySelector('[name="newMac"]');
+    if (input) input.value = randomMac();
+  },
   "pool-add": () => poolDialog(),
   "docker-refresh": () => refreshDocker(),
   "docker-container": ({ id, do: action }) => containerAction(id, action),
