@@ -106,6 +106,10 @@ Controls:
   - **A preview reads the start of the backup** before its HMAC can be checked. It only reads: its files go through `docker compose config`, as a new stack's would, and nothing is written.
   - **The restored stack's files go through the same checks as a new stack's**, so ports that would be reachable from other networks must be accepted again.
   - **Verifying** writes nothing; it reads the backup as a restore would.
+- **Replacing a stack with its backup** (18f) is the one restore that writes over a workload, so it asks for the stack's name typed, as an owner (backups need the owner role), and it's in the audit log.
+  - **It writes only what the stack owns:** its files, its own Compose volumes, and the bind mounts it has now that could be backed up (the same checks as choosing them). A bind mount the backup names but the stack no longer has goes under its directory instead, so an old backup can't be used to write over a host path.
+  - **New data is written beside the live data** with the hostile-archive extractor, and swapped in by rename only once it's all written and checked. The swaps are recorded with the task, so a restart undoes them. A symbolic link where a bind mount was is refused.
+- **Rehearsals** (18f) restore as a new stack with every published port removed, and are refused if anything would still be reachable (host networking, say). They're deleted whether or not they pass, and after an agent restart.
 - **Database dumps** (18d) run fixed commands in the database's own container. Credentials come from that container's environment variables, never from a request, so a stack's settings can only choose which service and which profile. A dump runs with whatever the container's credentials allow. Stopping a stack for its backup always starts it again, including after an agent restart.
 - **Bind-mounted data in a stack's backup** (18c) is only what was chosen, from the stack's own bind mounts, and checked again at each backup. A Compose file can mount anything, so the choice is limited:
   - **Refused:**

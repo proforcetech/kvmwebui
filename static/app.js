@@ -28,7 +28,7 @@ import {
   specChanges, stackBody,
 } from "./containers.js";
 import {
-  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody, stackRestoreBody, stackRestorePreview, volumeRestoreBody,
+  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody, stackReplacePreview, stackRestoreBody, stackRestorePreview, volumeRestoreBody,
   scheduleBody, showDestinationKind, S3_PROVIDERS,
 } from "./backups.js";
 import {
@@ -1654,6 +1654,64 @@ async function backupRestoreStackDialog(destination, name) {
     done: () => "Restoring as a new stack. Progress shows on the Backups page.",
   });
   wideDialog();
+}
+
+function passphraseField(info, scope) {
+  return info.passphraseMatches ? "" : field({ scope, name: "passphrase", label: "Passphrase it was made with",
+    type: "password", wide: true, hint: "It was made with another passphrase than this host's." });
+}
+
+async function backupReplaceStackDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  const stack = info.backup.stack?.name || "the stack";
+  const passphrase = () => dialogFields.querySelector('[name="passphrase"]')?.value || "";
+  let seen = null;
+  backupDialog({
+    title: `Replace ${stack} with this backup`, submitLabel: "Preview",
+    body: `${passphraseField(info, "rp")}<div class="wide" data-replace-preview><p class="dialog-note">Preview first: it
+      shows what would be replaced, changing nothing.</p></div>`,
+    send: async () => {
+      if (!seen) {
+        seen = await sendBackups("replace-stack-preview", { destination, name, passphrase: passphrase() });
+        dialogFields.querySelector("[data-replace-preview]").innerHTML = stackReplacePreview(seen);
+        dialogSubmit.textContent = `Replace ${stack}`;
+        dialogSubmit.classList.add("danger");
+        dialogFields.querySelector('[name="confirm"]').focus();
+        return null;
+      }
+      return sendBackups("replace-stack", { destination, name, passphrase: passphrase(),
+        confirm: value(dialogFields, "confirm").trim(),
+        public: [...dialogFields.querySelectorAll('[name="restoreAccept"]:checked')].map(input => input.value),
+        start: Boolean(dialogFields.querySelector('[name="restoreStart"]')?.checked) });
+    },
+    done: () => `Replacing ${stack}. Progress shows on the Backups page.`,
+  });
+  wideDialog();
+}
+
+async function backupRehearseStackDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  backupDialog({
+    title: `Rehearse restoring ${info.backup.stack?.name || "a stack"}`, submitLabel: "Rehearse",
+    body: `<p class="wide">Restores this backup as a throwaway stack with no published ports, starts it, waits for its
+      containers to run (and be healthy, where they check), then deletes it and its volumes. The stack itself isn't
+      touched. It needs room for a copy of its volumes.</p>${passphraseField(info, "rh")}`,
+    send: () => sendBackups("rehearse-stack", { destination, name,
+      passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }),
+    done: () => "Rehearsing. The result shows on the Backups page.",
+  });
 }
 
 async function backupStackInfoDialog(destination, name) {
@@ -4637,6 +4695,8 @@ const actions = {
   "docker-stack-backup-settings": ({ name }) => saveStackBackupSettings(name),
   "backup-restore-volume": ({ destination, name }) => backupRestoreVolumeDialog(destination, name),
   "backup-restore-stack": ({ destination, name }) => backupRestoreStackDialog(destination, name),
+  "backup-replace-stack": ({ destination, name }) => backupReplaceStackDialog(destination, name),
+  "backup-rehearse-stack": ({ destination, name }) => backupRehearseStackDialog(destination, name),
   "backup-verify": ({ destination, name }) => backupVerifyDialog(destination, name),
   "audit-refresh": () => refreshAudit(),
   "audit-more": () => refreshAudit(true),

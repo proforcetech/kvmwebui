@@ -227,6 +227,13 @@ class Job(Task):
         if kind == "verify":
             title = f"Verify {extra.get('backup')} on {destination['name']}"
             locks = {f"destination:{destination['id']}": SHARED}
+        elif kind == "rehearse":
+            title = f"Rehearse restoring stack {extra.get('source')} from {destination['name']}"
+            locks = {f"stack-name:{vm['name']}": EXCLUSIVE, f"destination:{destination['id']}": SHARED}
+        elif workload == "stack" and kind == "restore" and extra.get("replace"):
+            title = f"Replace stack {vm['name']} with its backup from {destination['name']}"
+            locks = {f"stack:{vm['name']}": EXCLUSIVE, f"stack-name:{vm['name']}": EXCLUSIVE,
+                     f"destination:{destination['id']}": SHARED}
         elif workload == "stack" and kind == "restore":
             title = f"Restore stack {extra.get('source')} as {vm['name']} from {destination['name']}"
             locks = {f"stack-name:{vm['name']}": EXCLUSIVE, f"destination:{destination['id']}": SHARED}
@@ -768,8 +775,18 @@ class Backups:
                     notes.append(f"Volume {made} couldn't be deleted: delete it.")
         stack = info.get("createdStack")
         if isinstance(stack, str) and stackbackups.NAME.fullmatch(stack) and self.stacks():
+            if (self.stacks().directory / stack).is_dir():
+                try:  # A rehearsal's may be running.
+                    self.stacks().compose_now(stack, "down", "--volumes", "--remove-orphans")
+                except DockerError:
+                    pass
             shutil.rmtree(self.stacks().directory / stack, ignore_errors=True)
             notes.append(f"The stack {stack} it had begun restoring, and its volumes, were deleted.")
+        replacing = info.get("replacing")
+        if isinstance(replacing, dict) and isinstance(replacing.get("stack"), str) and self.stacks() and self.docker() \
+                and stackbackups.NAME.fullmatch(replacing["stack"]):
+            notes.append(f"It had begun replacing stack {replacing['stack']} with its backup.")
+            stackrestore.undo_replace(self, replacing, notes)
         made = info.get("createdVolume")
         if isinstance(made, str) and volumedata.VOLUME.fullmatch(made) and self.docker():
             try:
@@ -782,7 +799,7 @@ class Backups:
         else:
             notes.append("Start the restore again.")
         error = f"KVM Edge's agent stopped while it was {'waiting' if record.get('state') == 'queued' else 'running'}."
-        job = Job(record.get("kind") if record.get("kind") in ("backup", "restore", "verify") else "backup",
+        job = Job(record.get("kind") if record.get("kind") in ("backup", "restore", "verify", "rehearse") else "backup",
                   {"name": vm.get("name") or info.get("vm") or "?", "uuid": uuid},
                   {"name": info.get("destination") or "?", "id": info.get("destinationId")}, schedule=info.get("schedule"),
                   workload=info.get("workload") if info.get("workload") in ("stack", "volume") else None,
@@ -1919,6 +1936,15 @@ class Backups:
         self.enqueue(Job("verify", {"name": name}, destination, workload=workload, backup=name),
                      lambda job: stackrestore.verify_job(self, job, index, key, passphrase))
         return {"notes": [], "backups": self.state()}
+
+    def replace_stack_preview(self, destination_id, name, passphrase=""):
+        return stackrestore.replace_preview(self, destination_id, name, passphrase)
+
+    def replace_stack(self, destination_id, name, passphrase="", confirm="", public=None, start=False):
+        return stackrestore.replace(self, destination_id, name, passphrase, confirm, [] if public is None else public, start)
+
+    def rehearse_stack(self, destination_id, name, passphrase=""):
+        return stackrestore.rehearse(self, destination_id, name, passphrase)
 
     def restore_stack_preview(self, destination_id, name, new_name, passphrase="", ports=None):
         return stackrestore.preview(self, destination_id, name, new_name, passphrase, ports or {})

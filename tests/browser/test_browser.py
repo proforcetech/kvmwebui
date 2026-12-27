@@ -701,6 +701,50 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("127.0.0.1:18080:80/tcp", (copy / "compose.override.yaml").read_text())
         self.assertEqual(self.errors, [])
 
+    def test_a_stack_is_replaced_with_its_backup_and_rehearsed(self):
+        from unittest import mock
+        from kvmedge import backups, volumes
+        from tests.test_stacks import compose_with
+        engine = self.with_docker()
+        root = engine.path.parent
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        compose = compose_with({"web": {"image": "nginx:1.27"}})
+        self.agent.stacks.save("shop", compose, "TOKEN=one", True)
+        (root / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS", "path": str(root / "dest")})["id"]
+        self.agent.backups.run_stacks(["shop"], destination)
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.agent.stacks.save("shop", compose, "TOKEN=two", False)
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.page.click('[data-action="backup-replace-stack"]')
+        self.wait_for_text("#editor", "Preview first")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-replace-preview]", "Type shop to replace it")
+        self.assertEqual(self.page.inner_text("#dialog-submit"), "Replace shop")
+        self.page.fill("#f-rp-confirm", "shp")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#dialog-error", "Type the stack's name, shop")
+        self.errors.clear()  # The refusal's 400.
+        self.page.fill("#f-rp-confirm", "shop")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Replacing shop")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.assertEqual((root / "stacks" / "shop" / ".env").read_text(), "TOKEN=one\n")
+        self.page.click('[data-action="backup-rehearse-stack"]')
+        self.wait_for_text("#editor", "throwaway stack with no published ports")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Rehearsing")
+        self.assertEqual([job.kind for job in self.agent.backups.queue], ["rehearse"])
+        self.agent.backups.queue.clear()
+        self.assertEqual(self.errors, [])
+
     def test_a_stacks_backups_can_dump_its_database_and_stop_it(self):
         import json
         self.with_docker()
