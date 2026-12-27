@@ -178,7 +178,7 @@ class BackupTests(unittest.TestCase):
     def test_schedules_are_checked(self):
         destination = self.ready()
         for entry, message in [({"frequency": "hourly"}, "daily or weekly"), ({"time": "25:00"}, "time of day"),
-                               ({"keep": 0}, "between 1 and"), ({"all": False, "vms": []}, "Choose the VMs"),
+                               ({"keep": 0}, "between 1 and"), ({"all": False, "vms": []}, "Choose the VMs or stacks"),
                                ({"destination": "0" * 32}, "doesn't exist")]:
             schedule = {"name": "x", "destination": destination, "all": True, "frequency": "daily", "time": "03:00",
                         "keep": 3, **entry}
@@ -839,3 +839,163 @@ class FtpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeDockerForStacks:
+    """The two Docker requests a stack's backup makes: its containers, and their images' digests."""
+
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    def request(self, method, path, query=None, **_):
+        from kvmedge.docker import DockerError
+        if self.fail:
+            raise DockerError("Docker isn't running")
+        if path == "/containers/json":
+            assert json.loads(query["filters"]) == {"label": ["com.docker.compose.project=shop"]}
+            return [{"Image": "nginx:1.27", "ImageID": "sha256:abc", "Labels": {"com.docker.compose.service": "web"}}]
+        if path == "/images/sha256:abc/json":
+            return {"RepoDigests": ["nginx@sha256:0123"]}
+        raise AssertionError(path)
+
+
+@unittest.skipUnless(OPENSSL, "needs openssl")
+class StackBackupTests(unittest.TestCase):
+    setUp, make, drain, ready = BackupTests.setUp, BackupTests.make, BackupTests.drain, BackupTests.ready
+
+    def stack(self, docker=None):
+        from kvmedge.stacks import Stacks
+        from tests.test_stacks import FAKE_DOCKER, GOOD
+        fake = self.root / "docker"
+        fake.write_text(FAKE_DOCKER)
+        fake.chmod(0o755)
+        stacks = Stacks(self.root / "stacks", log=lambda _: None, docker=str(fake))
+        stacks.save("shop", GOOD, "TOKEN=sekrit-value", True)
+        settings = stacks.settings("shop")
+        settings["source"] = {"url": "https://git.example.test/shop.git", "ref": "main", "commit": "a" * 40,
+                              "token": "sealed-token-text"}
+        stacks.write_settings("shop", settings)
+        self.backups.stacks, self.backups.docker = (lambda: stacks), (lambda: docker or FakeDockerForStacks())
+        return stacks
+
+    def opened(self, name):
+        """The members of a backup, decrypted as anyone with the passphrase could."""
+        import subprocess
+        done = subprocess.run([OPENSSL, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "1000", "-md", "sha256",
+                               "-pass", f"pass:{PASSPHRASE}", "-in", str(self.root / "dest" / name)], capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with tarfile.open(fileobj=io.BytesIO(done.stdout)) as tar:
+            return {member.name: tar.extractfile(member).read().decode() for member in tar.getmembers()}
+
+    def test_a_stack_is_backed_up_with_its_files_and_the_images_it_runs(self):
+        destination = self.ready()
+        self.stack()
+        self.assertEqual(self.backups.state()["stacks"], ["shop"])
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error, job.describe()["workload"]), ("done", None, "stack"))
+        self.assertRegex(job.name, r"^shop\.stack\.[0-9]{8}T[0-9]{6}Z\.manual\.kvmbackup$")
+        data = (self.root / "dest" / job.name).read_bytes()
+        self.assertTrue(data.startswith(b"Salted__"))
+        self.assertNotIn(b"sekrit-value", data)
+        members = self.opened(job.name)
+        self.assertEqual(sorted(members), ["files/.env", "files/compose.yaml", "files/settings.json", "manifest.json"])
+        self.assertEqual(members["files/.env"], "TOKEN=sekrit-value\n")
+        self.assertNotIn("sealed-token-text", members["files/settings.json"])  # Only this host could unseal it.
+        manifest = json.loads(members["manifest.json"])
+        self.assertEqual((manifest["format"], manifest["type"], manifest["version"], manifest["consistency"]),
+                         ("kvm-edge-stack-backup/1", "stack", 1, "configuration"))
+        self.assertEqual(manifest["images"], [{"service": "web", "image": "nginx:1.27", "imageId": "sha256:abc",
+                                               "digests": ["nginx@sha256:0123"]}])
+        self.assertEqual(manifest["source"]["commit"], "a" * 40)
+        # In the catalog beside VMs' backups, with what it holds.
+        vm = self.backup(destination)
+        listing = self.backups.list(destination)["backups"]
+        self.assertEqual(sorted((item["workload"], item["stack"] if item["workload"] == "stack" else item["vm"])
+                                for item in listing), [("stack", "shop"), ("vm", "web")])
+        info = self.backups.info(destination, job.name)
+        self.assertTrue(info["passphraseMatches"])
+        self.assertEqual((info["backup"]["workload"], info["backup"]["stack"], info["backup"]["files"]),
+                         ("stack", {"name": "shop"}, [".env", "compose.yaml", "settings.json"]))
+        self.assertEqual(info["chain"], [])
+        self.assertEqual([item["workload"] for item in self.backups.state()["history"]], ["vm", "stack"])  # Newest first.
+        with self.assertRaisesRegex(VmError, "This is a stack's backup"):
+            self.backups.restore(destination, job.name, "x", "default", "")
+        self.backups.delete(destination, job.name)
+        self.assertEqual(sorted(os.listdir(self.root / "dest")), [vm.name, vm.name + ".json"])
+
+    def backup(self, destination):
+        self.backups.run_now([WEB], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        return job
+
+    def test_without_docker_the_files_are_still_backed_up(self):
+        destination = self.ready()
+        self.stack(FakeDockerForStacks(fail=True))
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        self.assertEqual(job.notes, ["Docker didn't answer (Docker isn't running), so the images it runs aren't recorded."])
+        self.assertEqual(json.loads(self.opened(job.name)["manifest.json"])["images"], [])
+
+    def test_schedules_back_up_stacks_keep_their_last_and_alert(self):
+        destination = self.ready()
+        stacks = self.stack()
+        stacks.save("blog", "services:\n  web:\n    image: nginx:1.27\n", "", True)
+        noon = datetime(2026, 12, 21, 12, 0).timestamp()
+        self.backups.clock = lambda: noon
+        schedule = self.backups.save_schedule({"name": "Nightly", "destination": destination, "all": False, "vms": [],
+                                               "allStacks": False, "stacks": ["shop"], "frequency": "daily",
+                                               "time": "03:30", "keep": 2})["id"]
+        self.assertEqual(self.backups.data["schedules"][schedule]["stacks"], ["shop"])
+        clock = iter(datetime(2026, 12, 22, 3, 31).timestamp() + minute * 60 for minute in range(100))
+        self.backups.clock = lambda: next(clock)
+        self.backups.due()
+        self.assertEqual([(job.workload, job.vm["name"]) for job in self.backups.queue], [("stack", "shop")])
+        made = self.drain()
+        for _ in range(2):
+            self.backups.enqueue_stack("shop", self.backups.destination(destination), schedule=schedule, keep=2)
+            made += self.drain()
+        names = sorted(name for name in os.listdir(self.root / "dest") if name.endswith(".kvmbackup"))
+        self.assertEqual(names, sorted(job.name for job in made[1:]))
+        self.assertIn(f"Deleted the older backup {made[0].name}.", made[2].notes)
+        # All stacks, including ones added later.
+        self.backups.save_schedule({"id": schedule, "name": "Nightly", "destination": destination, "all": False,
+                                    "allStacks": True, "frequency": "daily", "time": "03:30", "keep": 2})
+        self.backups.clock = lambda: datetime(2026, 12, 23, 3, 31).timestamp()
+        self.backups.due()
+        self.assertEqual(sorted(job.vm["name"] for job in self.backups.queue), ["blog", "shop"])
+        self.backups.queue.clear()
+        # A failed one alerts, naming the stack.
+        sent = []
+
+        class Recorder:
+            def send(self, settings, event, retries=()):
+                sent.append(event)
+                return {"webhook": None}
+        self.backups.alerts = Recorder()
+        self.backups.save_alerts({"webhook": {"format": "json", "url": "https://hooks.example.com/x"}})
+        shutil.rmtree(self.root / "dest")
+        self.backups.enqueue_stack("shop", self.backups.destination(destination), schedule=schedule, keep=2)
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.backups.notify(job).join()
+        self.assertEqual((sent[-1]["kind"], sent[-1]["vm"]), ("failed", "stack shop"))
+
+    def test_what_can_be_backed_up_is_checked(self):
+        destination = self.ready()
+        stacks = self.stack()
+        with self.assertRaisesRegex(VmError, "no stack named nope"):
+            self.backups.run_stacks(["nope"], destination)
+        with self.assertRaisesRegex(VmError, "Choose the stacks"):
+            self.backups.run_stacks([], destination)
+        with self.assertRaisesRegex(VmError, "stacks to back up by their names"):
+            self.backups.save_schedule({"name": "x", "destination": destination, "stacks": ["../etc"], "frequency": "daily",
+                                        "time": "03:30", "keep": 2})
+        # A stack busy with a job of its own isn't backed up meanwhile.
+        from kvmedge.tasks import EXCLUSIVE, Task
+        self.backups.tasks.add(Task("Updating stack shop", {"stack:shop": EXCLUSIVE}, {"type": "stack", "id": "shop"}))
+        with self.assertRaisesRegex(VmError, "Stack shop is busy"):
+            self.backups.run_stacks(["shop"], destination)
+        self.assertTrue(stacks.names())

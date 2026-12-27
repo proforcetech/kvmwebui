@@ -28,7 +28,7 @@ import {
   specChanges, stackBody,
 } from "./containers.js";
 import {
-  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
+  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody,
   scheduleBody, showDestinationKind, S3_PROVIDERS,
 } from "./backups.js";
 import {
@@ -1500,6 +1500,8 @@ function scheduleDialog(id) {
     send: () => sendBackups("schedules", { schedule: {
       id: existing?.id || null, name: value(dialogFields, "name"), destination: value(dialogFields, "destination"),
       all: checked(dialogFields, "all"), vms: [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value),
+      allStacks: checked(dialogFields, "allStacks"),
+      stacks: [...dialogFields.querySelectorAll('[name="stack"]:checked')].map(input => input.value),
       frequency: value(dialogFields, "frequency"), weekday: Number(value(dialogFields, "weekday")),
       time: value(dialogFields, "time"), keep: number(dialogFields, "keep"), fullEvery: number(dialogFields, "fullEvery"),
     } }),
@@ -1510,10 +1512,11 @@ function scheduleDialog(id) {
 
 function showScheduleFields() {
   dialogFields.querySelector("[data-vms]").hidden = checked(dialogFields, "all");
+  dialogFields.querySelector("[data-stacks]").hidden = checked(dialogFields, "allStacks");
   dialogFields.querySelector('[data-field="weekday"]').hidden = value(dialogFields, "frequency") !== "weekly";
 }
 
-async function runBackupDialog(uuid = null) {
+async function runBackupDialog(uuid = null, stack = null) {
   if (!store.backups) await refreshBackups();
   if (!store.vms) await refreshVms();
   if (!store.backups?.passphraseSet || !store.backups.destinations.length) {
@@ -1523,19 +1526,36 @@ async function runBackupDialog(uuid = null) {
   }
   const vms = (store.vms?.vms || []).filter(vm => vm.persistent);
   backupDialog({
-    title: uuid ? `Back up ${vmByUuid(uuid)?.name || "the VM"}` : "Back up now", submitLabel: "Back up",
-    body: runBody(selectField, vms, uuid ? [uuid] : []),
-    send: () => {
+    title: uuid ? `Back up ${vmByUuid(uuid)?.name || "the VM"}` : stack ? `Back up stack ${stack}` : "Back up now", submitLabel: "Back up",
+    body: runBody(selectField, vms, uuid ? [uuid] : stack ? [stack] : []),
+    send: async () => {
       const uuids = [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value);
-      if (!uuids.length) {
-        failure(dialogError, { message: "Choose at least one VM." }, false);
-        return Promise.resolve(null);
+      const stacks = [...dialogFields.querySelectorAll('[name="stack"]:checked')].map(input => input.value);
+      if (!uuids.length && !stacks.length) {
+        failure(dialogError, { message: "Choose at least one VM or stack." }, false);
+        return null;
       }
-      return sendBackups("run", { uuids, destination: value(dialogFields, "destination") });
+      const destination = value(dialogFields, "destination");
+      const answers = [];
+      if (uuids.length) answers.push(await sendBackups("run", { uuids, destination }));
+      if (stacks.length) answers.push(await sendBackups("run-stacks", { stacks, destination }));
+      return answers.at(-1);
     },
     done: () => (currentPage() === "backups" ? "Backing up. Progress shows below."
       : "Backing up. Follow it on the Backups page."),
   });
+}
+
+async function backupStackInfoDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  openDialog({ title: `Stack ${info.backup.stack.name}'s backup`, body: stackBackupBody(info) });
+  wideDialog();
 }
 
 async function backupRestoreDialog(destination, name) {
@@ -4494,7 +4514,8 @@ const actions = {
   "backup-schedule-remove": ({ id }) => sendBackups("schedules/remove", { id })
     .then(answer => { setNotice(["Removed the schedule.", ...answer.notes].join(" ")); render(); })
     .catch(error => showError(error)),
-  "backup-run": ({ uuid }) => runBackupDialog(uuid || null),
+  "backup-run": ({ uuid, stack }) => runBackupDialog(uuid || null, stack || null),
+  "backup-stack-info": ({ destination, name }) => backupStackInfoDialog(destination, name),
   "audit-refresh": () => refreshAudit(),
   "audit-more": () => refreshAudit(true),
   "audit-clear": () => filterAudit({}),

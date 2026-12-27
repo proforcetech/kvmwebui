@@ -1134,3 +1134,42 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - that acting on one service isn't a deployment;
   - health from status text;
   - a browser test: the health badge, scaling, and what an unscalable or pulled-only service offers.
+
+## Phase 18a: Stacks in the backup catalog (done)
+
+- **One catalog for VMs and stacks.** The backup engine has a second kind of workload, sharing everything else with VM backups:
+  - the passphrase, the encryption (openssl AES-256-CBC with PBKDF2 and the HMAC index), zstd and speed limits;
+  - destinations, the one-at-a-time worker, task locks, history, cancelling, recovery after a restart, and alerts.
+- **`Backups.send`** is factored out of the VM upload: it streams any archive through zstd and openssl to a destination, writes its index, and deletes it on failure. VM backups use it unchanged.
+- **New `kvmedge/stackbackups.py`:**
+  - **`collect`:**
+    - the stack's files (compose, override, `.env`, settings without the Git token);
+    - a manifest (`kvm-edge-stack-backup/1`, `type: stack`, `version: 1`, consistency "configuration"), with the profiles, project directory, latest revision and Git source;
+    - the images its containers run, with their registry digests. Without Docker, the files are backed up anyway, with a note.
+  - **Names:** `NAME.stack.STAMP.TAG.kvmbackup`, which VM backup names (whose second part is 8 hex digits) never match. Old catalogs and VM backups are unchanged.
+- **`Backups`:**
+  - **`run_stacks`** and **`backup_stack`**. A stack's backup job takes the stack's lock shared, so a stack busy with a job of its own is refused, as a VM being restored is.
+  - **Schedules** take `stacks` and `allStacks` beside `vms` and `all`.
+  - **Retention** keeps a schedule's last backups of each stack.
+  - **`list`, `info` and `delete`** handle stacks' backups, and jobs and history say which workload.
+  - **`restore`** refuses a stack's backup, saying restoring comes later.
+  - **Alerts** name "stack NAME".
+  - **The state** lists the host's stacks.
+- **The command:** `backup-run-stacks`, audited.
+- **The UI:**
+  - **Back up** on a stack's page.
+  - Stacks in Back up now and in schedules.
+  - "What" columns in jobs, history and the catalog.
+  - A Details dialog for a stack's backup: its files, revision, Git commit and image digests.
+- **Tests:**
+  - a stack's backup decrypted as anyone with the passphrase could, with its members, manifest, images and no Git token;
+  - the catalog beside a VM's backup, the details, the refused restore, and deleting it;
+  - without Docker;
+  - schedules for chosen and all stacks, with retention and an alert;
+  - the checks, and a busy stack refused;
+  - a browser test.
+- **Next:**
+  - named volumes (18b);
+  - bind data and an image archive (18c);
+  - consistency choices (18d);
+  - restore (18e).

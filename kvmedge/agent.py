@@ -124,6 +124,7 @@ COMMANDS = {
     "backup-schedule-save": ("schedule",),
     "backup-schedule-remove": ("id",),
     "backup-run": ("uuids", "destination"),
+    "backup-run-stacks": ("stacks", "destination"),
     "backup-cancel": ("job",),
     "backup-list": ("destination",),
     "backup-info": ("destination", "name"),
@@ -277,6 +278,8 @@ class Agent:
         self.registries = Registries(Path(agent_state).parent / "docker-config", lambda: self.docker)
         self.docker.auth = self.registries.auth_header
         self.stacks.engine = lambda: self.docker
+        # Read when used, so tests can swap the stacks and Docker in use.
+        self.backups.stacks, self.backups.docker = (lambda: self.stacks), (lambda: self.docker)
         # One registry for every module's tasks, so they can't race each other.
         for owner in (self.storage, self.backups, self.docker, self.stacks):
             owner.tasks = self.tasks
@@ -846,6 +849,9 @@ class Agent:
 
     def backup_run(self, uuids, destination):
         return self.backups.run_now(uuids, destination)
+
+    def backup_run_stacks(self, stacks, destination):
+        return self.backups.run_stacks(stacks, destination)
 
     def backup_cancel(self, job):
         return self.backups.cancel(job)

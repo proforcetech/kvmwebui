@@ -46,9 +46,10 @@ import urllib.parse
 import uuid as uuids
 from xml.etree import ElementTree as ET
 
-from . import alerts, destinations
+from . import alerts, destinations, stackbackups
 from .alerts import Alerts
 from .destinations import DestinationError
+from .stackbackups import STACK_FORMAT, parse_stack_backup_name, stack_backup_name
 from .machines import DISK_TARGET, INACTIVE, UUID, VM_NAME, VmError, libvirt_message, preserve_namespaces
 from .tasks import EXCLUSIVE, SHARED, Task, Tasks
 from .vms import parse_domain
@@ -217,8 +218,14 @@ def check_limit(value):
 
 
 class Job(Task):
+    """A backup or restore. vm is {name, uuid}; for a stack's backup (workload "stack"), {name} is the stack's."""
+
     def __init__(self, kind, vm, destination, **extra):
-        if kind == "restore":
+        workload = extra.get("workload") or "vm"
+        if workload == "stack":
+            title = f"Back up stack {vm['name']} to {destination['name']}"
+            locks = {f"stack:{vm['name']}": SHARED, f"destination:{destination['id']}": SHARED}
+        elif kind == "restore":
             title = f"Restore {vm['name']} {'over it' if extra.get('replace') else 'as ' + str(extra.get('restoreAs'))} " \
                     f"from {destination['name']}"
             locks = {f"destination:{destination['id']}": SHARED, f"pool:{extra.get('pool')}": SHARED,
@@ -227,7 +234,10 @@ class Job(Task):
         else:
             title = f"Back up {vm['name']} to {destination['name']}"
             locks = {f"vm:{vm.get('uuid')}": SHARED, f"destination:{destination['id']}": SHARED}
-        super().__init__(title, locks, {"type": "vm", "id": vm.get("uuid"), "name": vm["name"]}, state="queued")
+        resource = {"type": "stack", "id": vm["name"], "name": vm["name"]} if workload == "stack" \
+            else {"type": "vm", "id": vm.get("uuid"), "name": vm["name"]}
+        super().__init__(title, locks, resource, state="queued")
+        self.workload = workload
         self.kind, self.vm, self.destination = kind, vm, destination
         self.extra = extra
         self.phase = "Waiting"
@@ -235,10 +245,10 @@ class Job(Task):
         self.processes = []
         # What the Backups page's history needs, should a restart interrupt it.
         self.recovery = {"vm": vm["name"], "destination": destination["name"], "destinationId": destination["id"],
-                         "schedule": extra.get("schedule")}
+                         "schedule": extra.get("schedule"), "workload": workload}
 
     def describe(self):
-        return {"id": self.id, "kind": self.kind, "vm": self.vm["name"], "vmUuid": self.vm.get("uuid"),
+        return {"id": self.id, "kind": self.kind, "workload": self.workload, "vm": self.vm["name"], "vmUuid": self.vm.get("uuid"),
                 "destination": self.destination["name"], "destinationId": self.destination["id"],
                 "state": self.state, "phase": self.phase, "error": self.error, "notes": self.notes,
                 "done": self.done, "total": self.total, "name": self.name, "schedule": self.extra.get("schedule"),
@@ -262,6 +272,8 @@ class Backups:
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self.data = self.load()
+        # Callables giving the agent's Stacks and Docker client (or None), for stacks' backups.
+        self.stacks = self.docker = lambda: None
         self.threads = []
         if start_threads:
             self.start()
@@ -320,6 +332,7 @@ class Backups:
                 "tools": {"openssl": bool(self.tools.get("openssl")), "qemuImg": bool(self.tools.get("qemu-img")),
                           "zstd": bool(self.tools.get("zstd")), "ssh": bool(self.tools.get("ssh"))},
                 "destinations": [self.public_destination(item) for item in self.data["destinations"].values()],
+                "stacks": self.stacks().names() if self.stacks() else [],
                 "schedules": sorted(schedules, key=lambda item: item["name"].lower()),
                 "jobs": [job.describe() for job in self.jobs[-20:]][::-1],
                 "history": self.data["history"][-MAX_HISTORY:][::-1],
@@ -385,7 +398,8 @@ class Backups:
         if not wanted or not (settings["webhook"] or settings["email"]):
             return None
         schedule = self.data["schedules"].get(job.extra.get("schedule") or "")
-        event = {"kind": "failed" if job.state == "failed" else "done", "host": os.uname().nodename, "vm": job.vm["name"],
+        label = f"stack {job.vm['name']}" if job.workload == "stack" else job.vm["name"]
+        event = {"kind": "failed" if job.state == "failed" else "done", "host": os.uname().nodename, "vm": label,
                  "destination": job.destination["name"], "schedule": schedule["name"] if schedule else None,
                  "error": job.error, "time": iso(job.finished or self.clock()), "name": job.name, "size": job.done}
 
@@ -586,6 +600,8 @@ class Backups:
                      "destination": self.destination(entry.get("destination"))["id"],
                      "all": entry.get("all") is True,
                      "vms": [],
+                     "allStacks": entry.get("allStacks") is True,
+                     "stacks": [],
                      "frequency": entry.get("frequency"),
                      "weekday": entry.get("weekday") if entry.get("frequency") == "weekly" else 0,
                      "time": entry.get("time"),
@@ -593,11 +609,19 @@ class Backups:
                      "fullEvery": entry.get("fullEvery", 1),
                      "created": existing["created"] if existing else iso(self.clock())}
             if not clean["all"]:
-                chosen = entry.get("vms")
-                if not isinstance(chosen, list) or not chosen or len(chosen) > 256 or not all(
+                chosen = entry.get("vms", [])
+                if not isinstance(chosen, list) or len(chosen) > 256 or not all(
                         isinstance(item, str) and UUID.fullmatch(item) for item in chosen):
                     raise VmError("Choose the VMs to back up, or all of them.")
                 clean["vms"] = sorted(set(chosen))
+            if not clean["allStacks"]:
+                chosen = entry.get("stacks", [])
+                if not isinstance(chosen, list) or len(chosen) > 256 or not all(
+                        isinstance(item, str) and stackbackups.NAME.fullmatch(item) for item in chosen):
+                    raise VmError("Choose the stacks to back up by their names, or all of them.")
+                clean["stacks"] = sorted(set(chosen))
+            if not (clean["all"] or clean["vms"] or clean["allStacks"] or clean["stacks"]):
+                raise VmError("Choose the VMs or stacks to back up, or all of either.")
             if clean["frequency"] not in ("daily", "weekly"):
                 raise VmError("Choose daily or weekly.")
             if type(clean["weekday"]) is not int or not 0 <= clean["weekday"] <= 6:
@@ -717,7 +741,8 @@ class Backups:
         error = f"KVM Edge's agent stopped while it was {'waiting' if record.get('state') == 'queued' else 'running'}."
         job = Job(record.get("kind") if record.get("kind") in ("backup", "restore") else "backup",
                   {"name": vm.get("name") or info.get("vm") or "?", "uuid": uuid},
-                  {"name": info.get("destination") or "?", "id": info.get("destinationId")}, schedule=info.get("schedule"))
+                  {"name": info.get("destination") or "?", "id": info.get("destinationId")}, schedule=info.get("schedule"),
+                  workload="stack" if info.get("workload") == "stack" else None)
         job.id, job.state, job.phase, job.error, job.notes = record.get("id") or job.id, "interrupted", "Interrupted", error, notes
         job.finished = self.clock()
         self.add_history(job.describe(), 0)
@@ -763,6 +788,36 @@ class Backups:
             raise VmError(" ".join(refused))
         return {"notes": refused, "backups": self.state()}
 
+    def run_stacks(self, names, destination_id):
+        """Back up stacks' files and the images they run, now."""
+        if not self.data["passphrase"]:
+            raise VmError("Set the backup passphrase first.")
+        if not self.tools.get("openssl"):
+            raise VmError("This host has no openssl, which backups are encrypted with. Install it (apt install openssl).")
+        destination = self.destination(destination_id)
+        stacks = self.stacks()
+        known = stacks.names() if stacks else []
+        if not isinstance(names, list) or not names or len(names) > 256 or not all(isinstance(item, str) for item in names):
+            raise VmError("Choose the stacks to back up.")
+        missing = [item for item in names if item not in known]
+        if missing:
+            raise VmError(f"KVM Edge has no stack named {missing[0]}.")
+        refused = []
+        for name in dict.fromkeys(names):
+            try:
+                self.enqueue_stack(name, destination)
+            except VmError as error:
+                refused.append(str(error))
+        if refused and len(refused) == len(set(names)):
+            raise VmError(" ".join(refused))
+        return {"notes": refused, "backups": self.state()}
+
+    def enqueue_stack(self, name, destination, **extra):
+        return self.enqueue(Job("backup", {"name": name}, destination, workload="stack", **extra),
+                            lambda job: self.backup_stack(job),
+                            busy=f"Stack {name} is busy with another job, so it can't be backed up now. "
+                                 "Try again when it's done.")
+
     def scheduler(self):
         while not self.stopping.wait(30):
             try:
@@ -802,6 +857,15 @@ class Backups:
                                              fullEvery=schedule.get("fullEvery", 1)),
                                          lambda job: self.backup(job),
                                          busy=f"{vm['name']} is being restored, so it can't be backed up now.")
+                    except VmError as error:
+                        self.log(f"Backup schedule {schedule['name']}: {error}")
+                stacks = self.stacks()
+                known = stacks.names() if stacks else []
+                chosen = known if schedule.get("allStacks") else [item for item in schedule.get("stacks", []) if item in known]
+                for name in chosen:
+                    try:
+                        with self.tasks.acting(by):
+                            self.enqueue_stack(name, destination, schedule=schedule["id"], keep=schedule["keep"])
                     except VmError as error:
                         self.log(f"Backup schedule {schedule['name']}: {error}")
 
@@ -889,6 +953,40 @@ class Backups:
             shutil.rmtree(work, ignore_errors=True)
         if plan:
             self.chain_advance(job, vm, plan)
+        if job.extra.get("schedule"):
+            self.prune(job)
+
+    def backup_stack(self, job):
+        """A stack's files, settings and the images it runs, as one encrypted file (see stackbackups)."""
+        passphrase = self.data["passphrase"]
+        if not passphrase:
+            raise VmError("Set the backup passphrase first.")
+        stacks, name = self.stacks(), job.vm["name"]
+        if stacks is None or name not in stacks.names():
+            raise VmError(f"KVM Edge has no stack named {name} any more.")
+        job.phase = "Reading the stack"
+        try:
+            manifest, members, notes = stackbackups.collect(stacks, self.docker(), name)
+        except Exception as error:  # A DockerError or OSError reading its files.
+            raise VmError(f"Couldn't read stack {name}: {error}") from error
+        job.notes += notes
+        now = self.clock()
+        manifest.update({"created": iso(now), "host": os.uname().nodename})
+        job.total = sum(len(data) for data in members.values())
+        backup = stack_backup_name(name, stamp(now), job.extra["schedule"][:8] if job.extra.get("schedule") else "manual")
+
+        def write(archive):
+            with tarfile.open(fileobj=archive, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+                for member, data in [("manifest.json", json.dumps(manifest, indent=2).encode()), *sorted(members.items())]:
+                    info = tarfile.TarInfo(member)
+                    info.size, info.mode, info.mtime = len(data), 0o600, int(now)
+                    tar.addfile(info, _bytes_io(data))
+
+        self.send(job, backup, write, passphrase, {
+            **{key: manifest[key] for key in ("format", "type", "version", "stack", "created", "consistency", "files",
+                                              "profiles", "revision", "source", "images", "host")},
+            "name": backup, "schedule": job.extra.get("schedule")})
+        self.log(f"Backed up stack {name} to {job.destination['name']} as {backup} ({job.done} bytes)")
         if job.extra.get("schedule"):
             self.prune(job)
 
@@ -1051,25 +1149,35 @@ class Backups:
                 tpm if root.find("devices/tpm/backend[@type='emulator']") is not None and tpm.is_dir() else None)
 
     def upload(self, job, vm, xml, disks, work, consistency, passphrase, plan=None):
-        job.phase = "Encrypting and uploading"
-        destination = job.destination
-        target = self.open_destination(destination)
         now = self.clock()
         base = plan["base"] if plan else None
         tag = job.extra["schedule"][:8] + ("i" if base else "") if job.extra.get("schedule") else "manual"
         name = backup_name(vm["name"], vm["uuid"], now, tag)
-        job.name = name
         nvram, tpm = self.extras(vm, xml)
         manifest = {"format": FORMAT, "vm": {"name": vm["name"], "uuid": vm["uuid"]}, "created": iso(now),
                     "consistency": consistency, "host": os.uname().nodename,
                     "disks": [{"target": disk["target"], "size": os.path.getsize(work / f"{disk['target']}.qcow2")}
                               for disk in disks],
                     "nvram": nvram.name if nvram else None, "tpm": bool(tpm), "base": base}
+        self.send(job, name, lambda archive: self.write_archive(archive, manifest, xml, disks, work, nvram, tpm), passphrase,
+                  {"format": FORMAT, "name": name, "vm": manifest["vm"], "created": manifest["created"],
+                   "consistency": consistency, "disks": manifest["disks"], "schedule": job.extra.get("schedule"),
+                   "host": manifest["host"],
+                   # The backup this one holds the changes since, and the checkpoint it set on the VM.
+                   "base": base, "checkpoint": plan["checkpoint"] if plan else None})
+        self.log(f"Backed up {vm['name']} to {job.destination['name']} as {name} ({job.done} bytes)")
+
+    def send(self, job, name, write, passphrase, fields):
+        """Stream an archive (write(file) makes it) through zstd and openssl to the destination as name, then its
+        index: the fields, with the size, how it's encrypted and the HMAC of what was sent. A failure deletes it."""
+        job.phase = "Encrypting and uploading"
+        job.name = name
+        destination = job.destination
+        target = self.open_destination(destination)
         salt = secrets.token_bytes(16)
         key = derive(passphrase, salt)
         compression = "zstd" if self.tools.get("zstd") else None
-        reader, wait = self.encrypting(job, passphrase, compression,
-                                       lambda archive: self.write_archive(archive, manifest, xml, disks, work, nvram, tpm))
+        reader, wait = self.encrypting(job, passphrase, compression, write)
         hashed = HmacReader(limited(reader, destination), key, job)
         try:
             if isinstance(target, destinations.S3):
@@ -1077,13 +1185,9 @@ class Backups:
             else:
                 target.put(name, hashed)
             wait()
-            index = {"format": FORMAT, "name": name, "vm": manifest["vm"], "created": manifest["created"],
-                     "consistency": consistency, "size": hashed.count, "compression": compression,
+            index = {**fields, "size": hashed.count, "compression": compression,
                      "cipher": "aes-256-cbc/pbkdf2-sha256", "iterations": KDF_ITERATIONS, "salt": salt.hex(),
-                     "hmac": hashed.mac.hexdigest(), "keyCheck": key_check(key), "disks": manifest["disks"],
-                     "schedule": job.extra.get("schedule"), "host": manifest["host"],
-                     # The backup this one holds the changes since, and the checkpoint it set on the VM.
-                     "base": base, "checkpoint": plan["checkpoint"] if plan else None}
+                     "hmac": hashed.mac.hexdigest(), "keyCheck": key_check(key)}
             target.put_bytes(name + INDEX, json.dumps(index, indent=2).encode())
         except BaseException:
             for process in job.processes:
@@ -1096,7 +1200,6 @@ class Backups:
             raise
         finally:
             target.close()
-        self.log(f"Backed up {vm['name']} to {destination['name']} as {name} ({hashed.count} bytes)")
 
     def write_archive(self, archive, manifest, xml, disks, work, nvram, tpm):
         with tarfile.open(fileobj=archive, mode="w|", format=tarfile.PAX_FORMAT) as tar:
@@ -1172,10 +1275,15 @@ class Backups:
         target = self.open_destination(job.destination)
         try:
             names = target.list()
-            mine = sorted(name for name in names if (parsed := parse_backup_name(name))
-                          and parsed["uuid8"] == job.vm["uuid"][:8] and parsed["schedule8"] == job.extra["schedule"][:8])
+            if job.workload == "stack":
+                mine = sorted((name for name in names if (parsed := parse_stack_backup_name(name))
+                               and parsed["stack"] == job.vm["name"] and parsed["schedule8"] == job.extra["schedule"][:8]),
+                              key=lambda name: parse_stack_backup_name(name)["stamp"])
+            else:
+                mine = sorted(name for name in names if (parsed := parse_backup_name(name))
+                              and parsed["uuid8"] == job.vm["uuid"][:8] and parsed["schedule8"] == job.extra["schedule"][:8])
             needed = set(mine[-keep:])
-            for name in mine[-keep:]:  # And every backup they build on, back to a full one.
+            for name in mine[-keep:] if job.workload != "stack" else []:  # And every backup they build on, back to a full one.
                 while parse_backup_name(name)["incremental"]:
                     try:
                         name = self.index(target, name).get("base")
@@ -1213,16 +1321,23 @@ class Backups:
             parsed = parse_backup_name(name)
             if parsed:
                 when = datetime.strptime(parsed["stamp"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-                found.append({"name": name, "vm": parsed["vm"], "uuid8": parsed["uuid8"],
+                found.append({"name": name, "workload": "vm", "vm": parsed["vm"], "uuid8": parsed["uuid8"],
                               "created": when.isoformat().replace("+00:00", "Z"),
                               "schedule": None if parsed["tag"] == "manual" else parsed["schedule8"],
                               "incremental": parsed["incremental"],
                               "complete": name + INDEX in names})
+            elif parsed := parse_stack_backup_name(name):
+                when = datetime.strptime(parsed["stamp"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                found.append({"name": name, "workload": "stack", "stack": parsed["stack"], "vm": None,
+                              "created": when.isoformat().replace("+00:00", "Z"),
+                              "schedule": None if parsed["tag"] == "manual" else parsed["schedule8"],
+                              "incremental": False, "complete": name + INDEX in names})
         found.sort(key=lambda item: item["created"], reverse=True)
         return {"backups": found, "destination": destination_id, "notes": []}
 
     def index(self, target, name):
-        if not parse_backup_name(name):
+        stack = parse_stack_backup_name(name)
+        if not parse_backup_name(name) and not stack:
             raise VmError("That isn't a backup's name.")
         try:
             stream = target.get(name + INDEX)
@@ -1233,7 +1348,7 @@ class Backups:
             index = json.loads(text)
         except (DestinationError, ValueError) as error:
             raise VmError(f"Couldn't read {name}'s index: {error}. The backup may not have finished.") from error
-        if not isinstance(index, dict) or index.get("format") != FORMAT or index.get("name") != name:
+        if not isinstance(index, dict) or index.get("format") != (STACK_FORMAT if stack else FORMAT) or index.get("name") != name:
             raise VmError(f"{name} isn't a backup this version of KVM Edge can read.")
         return index
 
@@ -1262,7 +1377,7 @@ class Backups:
         try:
             index = self.index(target, name)
             try:
-                chain = self.chain(target, index)
+                chain = self.chain(target, index) if index["format"] == FORMAT else [index]
             except VmError as error:
                 problem = str(error)
         finally:
@@ -1270,20 +1385,23 @@ class Backups:
         passphrase = self.data["passphrase"]
         matches = bool(passphrase) and hmac.compare_digest(
             key_check(derive(passphrase, bytes.fromhex(index["salt"]))), index["keyCheck"])
-        return {"backup": {key: index.get(key) for key in ("name", "vm", "created", "consistency", "size",
-                                                           "compression", "disks", "host", "schedule", "base")},
+        shown = ("name", "vm", "created", "consistency", "size", "compression", "disks", "host", "schedule", "base") \
+            if index["format"] == FORMAT else ("name", "stack", "created", "consistency", "size", "compression", "host",
+                                               "schedule", "files", "profiles", "revision", "source", "images")
+        return {"backup": {"workload": "vm" if index["format"] == FORMAT else "stack", **{key: index.get(key) for key in shown}},
                 "chain": [{"name": item["name"], "created": item["created"], "size": item.get("size")} for item in chain[:-1]],
                 "chainProblem": problem, "passphraseMatches": matches, "notes": []}
 
     def delete(self, destination_id, name):
         destination = self.destination(destination_id)
-        if not parse_backup_name(name):
+        if not parse_backup_name(name) and not parse_stack_backup_name(name):
             raise VmError("That isn't a backup's name.")
         target = self.open_destination(destination)
         try:
             names = target.list()
             parsed = parse_backup_name(name)
-            for later in sorted(names, reverse=True):  # Newer changes-only backups of the same schedule may build on it.
+            # Newer changes-only backups of the same schedule may build on a VM's backup.
+            for later in sorted(names, reverse=True) if parsed else []:
                 other = parse_backup_name(later)
                 if other and other["incremental"] and other["uuid8"] == parsed["uuid8"] and \
                         other["schedule8"] == parsed["schedule8"] and other["stamp"] > parsed["stamp"] and \
@@ -1305,6 +1423,9 @@ class Backups:
     def restore(self, destination_id, name, vm_name, pool, passphrase, replace=False):
         """Restore a backup as a new VM, or with replace, over the VM it was made from."""
         destination = self.destination(destination_id)
+        if parse_stack_backup_name(name):
+            raise VmError("This is a stack's backup. Restoring stacks comes in a later version of KVM Edge; until then "
+                          "its files are in the archive, which openssl decrypts with the backup passphrase.")
         if not self.tools.get("openssl"):
             raise VmError("This host has no openssl, which backups are decrypted with. Install it (apt install openssl).")
         if type(replace) is not bool:
