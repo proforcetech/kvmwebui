@@ -295,6 +295,52 @@ class BrowserTests(unittest.TestCase):
         self.agent.stacks = Stacks(engine.path.parent / "stacks", log=lambda _: None, docker=str(fake), tasks=self.agent.tasks)
         return engine
 
+    def test_a_container_in_detail_and_a_new_one(self):
+        from tests.test_docker_engine import INSPECT, WEB as CONTAINER, Engine
+        self.with_docker()
+        Engine.state["containers"][CONTAINER]["inspect"] = INSPECT
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click(f'a[href="#containers/{CONTAINER}"]')
+        self.wait_for_text("#view", "unhealthy")
+        view = self.page.inner_text("#view")
+        for text in ["nginx:1.27", "Unless stopped by hand", "curl: (7) refused", "site_data", "/srv/site/conf", "512 MiB",
+                     "POSTGRES_PASSWORD", "--token •••"]:
+            self.assertIn(text, view)
+        self.assertNotIn("hunter2", view)
+        self.page.click('[data-action="docker-detail-reveal"]')
+        self.wait_for_text("#view", "hunter2")
+        self.page.click('[data-action="docker-detail-hide"]')
+        self.page.wait_for_function("() => !document.querySelector('#view').innerText.includes('hunter2')")
+        # A new container: its port is kept to this host unless opened, and opening one is asked about first.
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-container-new"]')
+        self.page.fill("#f-ct-image", "nginx:1.27")
+        self.page.fill("#f-ct-name", "app")
+        self.page.fill("#f-ct-ports", "0.0.0.0:8081:80")
+        self.page.fill("#f-ct-mounts", "app_data:/data\ntmpfs:/cache:32")
+        self.page.fill("#f-ct-env", "A=1")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-exposed]", "This container would be reachable from other networks")
+        self.page.click('[data-action="container-publish-locally"]')
+        self.assertEqual(self.page.input_value("#f-ct-ports"), "127.0.0.1:8081:80")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Created and started app.")
+        self.wait_for_text("#view", "Created in KVM Edge")
+        name, body = Engine.state["created"][0]
+        self.assertEqual((name, body["Env"], body["HostConfig"]["PortBindings"]),
+                         ("app", ["A=1"], {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8081"}]}))
+        self.assertEqual([mount["Type"] for mount in body["HostConfig"]["Mounts"]], ["volume", "tmpfs"])
+        # A line that doesn't parse is said so before anything is sent.
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-container-new"]')
+        self.page.fill("#f-ct-image", "nginx:1.27")
+        self.page.fill("#f-ct-name", "other")
+        self.page.fill("#f-ct-ports", "eighty")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#editor", "Line 1 of the ports")
+        self.assertEqual(len(Engine.state["created"]), 1)
+        self.assertEqual([error for error in self.errors if "409" not in error], [])  # Refused until accepted.
+
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()
         self.page.goto(f"{self.base}/#containers")

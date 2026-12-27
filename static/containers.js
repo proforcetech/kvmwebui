@@ -98,13 +98,13 @@ function keptPanel(docker) {
       <th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
-// What saving a stack would open to other networks, as the agent listed it, with what to do about it.
-export function exposedBody(exposed) {
-  return `<div class="callout warn"><p><strong>This stack would be reachable from other networks:</strong></p>
+// What saving a stack or creating a container would open to other networks, as the agent listed it, with what to do about it.
+export function exposedBody(exposed, what = "This stack", fix = "stack-publish-locally") {
+  return `<div class="callout warn"><p><strong>${esc(what)} would be reachable from other networks:</strong></p>
     <ul>${exposed.map(item => `<li>${esc(item.text)}</li>`).join("")}</ul>
     <p>Docker's rules for published ports come before KVM Edge's host firewall, so it doesn't stop them. To keep a port
       on this host, publish it on 127.0.0.1 and add a website for it, or reach it through an SSH tunnel.</p>
-    <div class="power-actions">${button("Publish ports on 127.0.0.1 instead", "stack-publish-locally", {}, "small")}</div>
+    <div class="power-actions">${button("Publish ports on 127.0.0.1 instead", fix, {}, "small")}</div>
     <label class="check-inline"><input type="checkbox" name="acceptExposed"> Save it with these open, as they are</label></div>`;
 }
 
@@ -244,7 +244,7 @@ function actions(container) {
 function containerRow(container) {
   const [tone, label] = STATES[container.state] || ["neutral", container.state];
   return `<tr>
-    <td><strong>${esc(container.name)}</strong>${container.service ? ` <small class="muted">${esc(container.service)}</small>` : ""}
+    <td><a class="row-link" href="#containers/${esc(container.id)}"><strong>${esc(container.name)}</strong></a>${container.service ? ` <small class="muted">${esc(container.service)}</small>` : ""}
       <br><small class="muted"><code>${esc(container.image)}</code></small></td>
     <td><span class="badge ${tone}">${esc(label)}</span><br><small class="muted">${esc(container.status)}</small></td>
     <td class="ports">${[networking(container), ...container.ports.map(portText)].filter(Boolean).join("<br>")
@@ -266,7 +266,8 @@ function containersPanel(docker) {
   const stopped = docker.containers.filter(item => ["exited", "created", "dead"].includes(item.state)).length;
   return `<section class="panel"><div class="panel-head"><div><h2>Containers</h2>
       <p>${docker.containers.length} container${docker.containers.length === 1 ? "" : "s"}, ${docker.containers.filter(item => item.state === "running").length} running.</p></div>
-      <div class="heading-actions">${stopped ? button("Remove stopped", "docker-prune", { what: "containers" }, "small") : ""}</div></div>
+      <div class="heading-actions">${button("New container", "docker-container-new", {}, "small")}
+        ${stopped ? button("Remove stopped", "docker-prune", { what: "containers" }, "small") : ""}</div></div>
     <div class="table-wrap"><table class="containers"><thead><tr><th scope="col">Container</th><th scope="col">State</th>
       <th scope="col">Published ports</th><th scope="col">Use</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>${rows || '<tr><td colspan="5">No containers.</td></tr>'}</tbody></table></div></section>`;
@@ -382,6 +383,7 @@ export function containersPage(argument = "") {
   if (!docker) return `${heading("Containers", intro)}<p>Loading…</p>`;
   const [id, sub] = argument.split("/");
   if (id && sub === "shell" && docker.available) return shellPage(id);
+  if (id && !sub && docker.available) return detailPage(id);
   if (!docker.available) {
     const missing = docker.reason === "missing";
     return `${heading("Containers", intro)}<section class="panel"><div class="panel-head"><div>
@@ -398,4 +400,245 @@ export function containersPage(argument = "") {
 
 export function logsBody(answer) {
   return `<pre class="wide container-logs" tabindex="0">${esc(answer.logs) || "No output."}</pre>`;
+}
+
+// ---------- one container in detail
+
+// Docker's times, or null for its "never" (year 1).
+function dockerTime(value) {
+  if (!value || value.startsWith("0001-")) return null;
+  return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function row(label, value) {
+  return value === null || value === undefined || value === "" ? "" : `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+}
+
+function argv(items) {
+  return items?.length ? `<code>${items.map(item => esc(/[\s"'$]/.test(item) ? JSON.stringify(item) : item)).join(" ")}</code>` : null;
+}
+
+const HEALTH = { healthy: "good", unhealthy: "bad", starting: "warning" };
+
+function seconds(value) {
+  if (!value) return null;
+  return value % 60 ? `${value} s` : `${value / 60} min`;
+}
+
+function overviewPanel(item) {
+  const state = item.state;
+  const restart = { no: "Never", always: "Always", "unless-stopped": "Unless stopped by hand",
+    "on-failure": `On failure${item.restart.maximumRetries ? `, up to ${item.restart.maximumRetries} times` : ""}` }[item.restart.policy]
+    || item.restart.policy;
+  const health = item.health ? `<span class="badge ${HEALTH[item.health.status] || "neutral"}">${esc(item.health.status)}</span>
+    ${item.health.failingStreak ? `<small class="muted">failed ${item.health.failingStreak} time${item.health.failingStreak === 1 ? "" : "s"} in a row</small>` : ""}
+    ${item.health.last?.output ? `<pre class="health-output">${esc(item.health.last.output.trim())}</pre>` : ""}` : null;
+  return `<section class="panel"><div class="panel-head"><div><h2>Overview</h2></div></div><dl class="details">
+    ${row("Image", `<code>${esc(item.image)}</code>`)}
+    ${row("Digest", item.digests.length ? item.digests.map(digest => `<code class="digest">${esc(digest)}</code>`).join("<br>")
+      : '<span class="muted">None: built here, or pulled without one</span>')}
+    ${row("Platform", item.platform && esc(item.platform))}
+    ${row("Created", dockerTime(item.created) && esc(dockerTime(item.created)))}
+    ${row(state.status === "running" ? "Started" : "Last started", dockerTime(state.startedAt) && esc(dockerTime(state.startedAt)))}
+    ${state.status !== "running" ? row("Stopped", dockerTime(state.finishedAt) && `${esc(dockerTime(state.finishedAt))}
+      <small class="muted">exit code ${esc(state.exitCode)}${state.oomKilled ? ", ended for using too much memory" : ""}</small>`) : ""}
+    ${row("Error", state.error && esc(state.error))}
+    ${row("Restart policy", `${esc(restart)}${state.restarts ? ` <small class="muted">restarted ${esc(state.restarts)} time${state.restarts === 1 ? "" : "s"}</small>` : ""}`)}
+    ${row("Health", health)}
+    ${row("Health check", item.healthcheck && `${item.healthcheck.test[0] === "CMD-SHELL"
+      ? `<code>${esc(item.healthcheck.test.slice(1).join(" "))}</code>` : argv(item.healthcheck.test.slice(1)) || ""} <small class="muted">${[
+      seconds(item.healthcheck.interval) && `every ${seconds(item.healthcheck.interval)}`,
+      seconds(item.healthcheck.timeout) && `timeout ${seconds(item.healthcheck.timeout)}`,
+      item.healthcheck.retries && `${item.healthcheck.retries} retries`].filter(Boolean).map(esc).join(", ")}</small>`)}
+    ${row("Compose", item.project && `${esc(item.project)}${item.service ? ` <small class="muted">service ${esc(item.service)}</small>` : ""}`)}
+  </dl></section>`;
+}
+
+function commandPanel(item) {
+  return `<section class="panel"><div class="panel-head"><div><h2>Command</h2>
+      <p>What runs in it.${item.redacted && !item.revealed ? " Arguments that look like secrets show as •••." : ""}</p></div></div>
+    <dl class="details">
+    ${row("Entry point", argv(item.entrypoint))}
+    ${row("Command", argv(item.command))}
+    ${row("Working directory", item.workdir && `<code>${esc(item.workdir)}</code>`)}
+    ${row("User", item.user && `<code>${esc(item.user)}</code>`)}
+    ${row("Terminal", item.tty ? "Yes" : null)}
+  </dl></section>`;
+}
+
+function portsPanel(item) {
+  const host = item.networkMode === "host";
+  return `<section class="panel"><div class="panel-head"><div><h2>Ports and networks</h2>
+      <p>${host ? "It uses the host's network: every port it listens on is open on the host's addresses." : "Published ports, and the Docker networks it's on."}</p></div></div>
+    ${item.ports.length ? `<div class="table-wrap"><table><thead><tr><th scope="col">Port</th><th scope="col">Reachable from</th></tr></thead><tbody>
+      ${item.ports.map(port => `<tr><td><code>${esc(port.private)}/${esc(port.protocol)}</code></td><td>${portText(port)}</td></tr>`).join("")}
+    </tbody></table></div>` : ""}
+    ${item.networks.length ? `<div class="table-wrap"><table><thead><tr><th scope="col">Network</th><th scope="col">Address</th>
+      <th scope="col">Also known as</th></tr></thead><tbody>
+      ${item.networks.map(net => `<tr><td><strong>${esc(net.name)}</strong></td>
+        <td>${[net.ipv4, net.ipv6].filter(Boolean).map(address => `<code>${esc(address)}</code>`).join("<br>") || '<span class="muted">None while stopped</span>'}
+          ${net.mac ? `<br><small class="muted">${esc(net.mac)}</small>` : ""}</td>
+        <td>${net.aliases.map(esc).join(", ") || '<span class="muted">—</span>'}</td></tr>`).join("")}
+    </tbody></table></div>` : `<p class="muted">Network: ${esc(item.networkMode || "none")}.</p>`}
+  </section>`;
+}
+
+function storagePanel(item) {
+  const kinds = { volume: "Volume", bind: "Host path", tmpfs: "tmpfs (memory)" };
+  return `<section class="panel"><div class="panel-head"><div><h2>Storage</h2>
+      <p>${item.mounts.length ? "What's mounted in it. Its own files go when it's removed; these stay." : "Nothing mounted: everything it writes goes with it when it's removed."}</p></div></div>
+    ${item.mounts.length ? `<div class="table-wrap"><table><thead><tr><th scope="col">In the container</th><th scope="col">From</th>
+      <th scope="col">Access</th></tr></thead><tbody>
+      ${item.mounts.map(mount => `<tr><td><code>${esc(mount.destination)}</code></td>
+        <td>${esc(kinds[mount.type] || mount.type)} ${mount.type === "volume" ? `<strong>${esc(mount.name || "")}</strong>`
+          : mount.source ? `<code>${esc(mount.source)}</code>` : ""}</td>
+        <td>${mount.readOnly ? "Read-only" : "Read and write"}</td></tr>`).join("")}
+    </tbody></table></div>` : ""}
+  </section>`;
+}
+
+function limitsPanel(item) {
+  const limits = item.limits;
+  const risky = [item.privileged && "Privileged: it has every power root has on the host",
+    item.capAdd.length && `Extra capabilities: ${item.capAdd.join(", ")}`,
+    item.devices && `${item.devices} host device${item.devices === 1 ? "" : "s"} passed through`].filter(Boolean);
+  return `<section class="panel"><div class="panel-head"><div><h2>Limits and privileges</h2></div></div><dl class="details">
+    ${row("Memory", limits.memory ? esc(formatBytes(limits.memory)) : '<span class="muted">No limit</span>')}
+    ${row("Memory reserved", limits.memoryReservation && esc(formatBytes(limits.memoryReservation)))}
+    ${row("CPUs", limits.cpus ? esc(String(Math.round(limits.cpus * 100) / 100)) : '<span class="muted">No limit</span>')}
+    ${row("CPU set", limits.cpuset && `<code>${esc(limits.cpuset)}</code>`)}
+    ${row("Processes", limits.pids && limits.pids > 0 ? esc(limits.pids) : null)}
+    ${row("Root file system", item.readOnlyRoot ? "Read-only" : null)}
+    ${risky.length ? row("Privileges", risky.map(text => `<span class="badge warning">${esc(text)}</span>`).join("<br>")) : ""}
+  </dl></section>`;
+}
+
+function environmentPanel(item) {
+  const reveal = item.redacted && !item.revealed;
+  const toggle = item.env.length || item.redacted
+    ? button(item.revealed ? "Hide values" : "Show values", item.revealed ? "docker-detail-hide" : "docker-detail-reveal", { id: item.id }, "small") : "";
+  return `<section class="panel"><div class="panel-head"><div><h2>Environment and labels</h2>
+      <p>${reveal ? "Values are hidden, as they often hold passwords. Showing them is noted in the audit log." : "Settings passed to it."}</p></div>
+      ${toggle ? `<div class="heading-actions">${toggle}</div>` : ""}</div>
+    ${item.env.length ? `<h3 class="sub-heading">Environment</h3><dl class="details env-list">${item.env.map(entry =>
+      `<div><dt><code>${esc(entry.name)}</code></dt><dd>${entry.value === null ? '<span class="muted">•••</span>' : `<code>${esc(entry.value)}</code>`}</dd></div>`).join("")}</dl>`
+      : '<p class="muted">No environment variables.</p>'}
+    ${item.labels.length ? `<details class="labels"><summary>${item.labels.length} label${item.labels.length === 1 ? "" : "s"}</summary>
+      <dl class="details env-list">${item.labels.map(label => `<div><dt><code>${esc(label.name)}</code></dt><dd><code>${esc(label.value)}</code></dd></div>`).join("")}</dl></details>` : ""}
+  </section>`;
+}
+
+function detailPage(id) {
+  const back = '<a class="back-link" href="#containers"><span aria-hidden="true">←</span> Containers</a>';
+  const summary = containerById(id);
+  const loaded = store.containerDetail?.id === id ? store.containerDetail : null;
+  if (!loaded || (!loaded.container && !loaded.error)) return `${back}<p>Loading the container…</p>`;
+  if (loaded.error) return `${back}${heading("Container not found", `${esc(loaded.error)} It may have been removed.`)}`;
+  const item = loaded.container;
+  const [tone, label] = STATES[item.state.status] || ["neutral", item.state.status];
+  return `${back}
+    <div class="page-heading"><div><h1>${esc(item.name)} <span class="badge ${tone}">${esc(label)}</span></h1>
+      <p><code>${esc(item.image)}</code> · ${esc(shortId(item.id))}${item.managed ? " · Created in KVM Edge" : ""}</p></div>
+      <div class="heading-actions power-actions">${summary ? actions(summary) : ""}${button("Refresh", "docker-detail-refresh", { id }, "small")}</div></div>
+    <div class="vm-detail">${overviewPanel(item)}${commandPanel(item)}${portsPanel(item)}${storagePanel(item)}${limitsPanel(item)}${environmentPanel(item)}</div>`;
+}
+
+// ---------- a new container
+
+const PORT_LINE = /^(?:(\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3}):)?(?:(\d*):)?(\d+)(?:\/(tcp|udp))?$/;
+
+// Ports, one a line as docker run -p takes them: "8080:80", "0.0.0.0:8080:80", "[::1]:53:53/udp", or "80" for any free host port.
+// Without an address a port is published on 127.0.0.1, this host only.
+export function parsePorts(text) {
+  return text.split("\n").map((raw, index) => [raw.trim(), index + 1]).filter(([line]) => line && !line.startsWith("#"))
+    .map(([line, number]) => {
+      const match = PORT_LINE.exec(line);
+      if (!match) throw new Error(`Line ${number} of the ports isn't like 8080:80, 0.0.0.0:8080:80 or 53/udp.`);
+      return { address: match[1] ? match[1].replace(/^\[|\]$/g, "") : "127.0.0.1", host: Number(match[2] || 0),
+        container: Number(match[3]), protocol: match[4] || "tcp" };
+    });
+}
+
+// The ports text with every port published on 127.0.0.1, and how many changed.
+export function portsLocally(text) {
+  let changed = 0;
+  const lines = text.split("\n").map(raw => {
+    const match = PORT_LINE.exec(raw.trim());
+    if (!match || !match[1] || ["127.0.0.1", "[::1]"].includes(match[1])) return raw;
+    changed += 1;
+    return `127.0.0.1:${match[2] || ""}:${match[3]}${match[4] ? `/${match[4]}` : ""}`;
+  });
+  return { text: lines.join("\n"), changed };
+}
+
+// Mounts, one a line: "data:/var/lib/app" (a named volume), "/srv/app:/config:ro" (a host path), or "tmpfs:/cache:64" (MiB).
+export function parseMounts(text) {
+  return text.split("\n").map((raw, index) => [raw.trim(), index + 1]).filter(([line]) => line && !line.startsWith("#"))
+    .map(([line, number]) => {
+      const parts = line.split(":");
+      const [source, target, option = ""] = parts;
+      const wrong = () => new Error(`Line ${number} of the mounts isn't like data:/var/lib/app, /srv/app:/config:ro or tmpfs:/cache.`);
+      if (parts.length < 2 || parts.length > 3 || !source || !target) throw wrong();
+      if (source === "tmpfs") {
+        if (option && !/^\d+$/.test(option)) throw wrong();
+        return { type: "tmpfs", target, ...(option ? { sizeMiB: Number(option) } : {}) };
+      }
+      if (option && !["ro", "rw"].includes(option)) throw wrong();
+      return { type: source.startsWith("/") ? "bind" : "volume", source, target, readonly: option === "ro" };
+    });
+}
+
+export function containerBody(docker) {
+  const images = docker.images.flatMap(image => image.tags);
+  const networks = (docker.networks || []).filter(net => !["host", "none"].includes(net.name));
+  const area = (name, label, rows, placeholder, hint, optional = true) => `<div class="field wide" data-field="${name}">
+      <label for="f-ct-${name}">${label}${optional ? ' <span class="optional">optional</span>' : ""}</label>
+      <textarea id="f-ct-${name}" name="${name}" class="code-editor" rows="${rows}" spellcheck="false" autocomplete="off"
+        placeholder="${placeholder}" aria-describedby="f-ct-${name}-hint"></textarea>
+      <small class="hint" id="f-ct-${name}-hint">${hint}</small></div>`;
+  return `<div class="field" data-field="image"><label for="f-ct-image">Image</label>
+      <input id="f-ct-image" name="image" list="f-ct-images" placeholder="nginx:1.27" data-required autocomplete="off" spellcheck="false"
+        aria-describedby="f-ct-image-hint">
+      <datalist id="f-ct-images">${images.map(tag => `<option value="${esc(tag)}">`).join("")}</datalist>
+      <small class="hint" id="f-ct-image-hint">One on this host. Pull others under Images first.</small></div>
+    <div class="field" data-field="name"><label for="f-ct-name">Name</label>
+      <input id="f-ct-name" name="name" maxlength="63" placeholder="web" data-required autocomplete="off" spellcheck="false"></div>
+    <div class="field wide" data-field="command"><label for="f-ct-command">Command <span class="optional">optional</span></label>
+      <input id="f-ct-command" name="command" placeholder="The image's own" autocomplete="off" spellcheck="false" aria-describedby="f-ct-command-hint">
+      <small class="hint" id="f-ct-command-hint">Instead of the image's command, quoted as a shell would. It isn't run by a shell.</small></div>
+    ${area("ports", "Published ports", 3, "8080:80&#10;127.0.0.1:5353:53/udp",
+      "One a line, <code>host:container</code>. Without an address they're on 127.0.0.1, this host only: add a website to reach them with HTTPS. <code>0.0.0.0:8080:80</code> opens one to every network.")}
+    ${area("mounts", "Storage", 3, "data:/var/lib/app&#10;/srv/app/config:/config:ro&#10;tmpfs:/cache:64",
+      "One a line: a named volume, a host path (<code>:ro</code> for read-only), or <code>tmpfs</code> with a size in MiB. Host system directories aren't offered.")}
+    ${area("env", "Environment", 3, "TZ=Europe/Berlin&#10;POSTGRES_PASSWORD=…", "One <code>NAME=value</code> a line. Anyone who can inspect the container can read them.")}
+    <div class="field" data-field="network"><label for="f-ct-network">Network</label>
+      <select id="f-ct-network" name="network">${networks.map(net => `<option value="${esc(net.name)}"${net.name === "bridge" ? " selected" : ""}>${esc(net.name)}${net.driver && net.driver !== "bridge" ? ` (${esc(net.driver)})` : ""}</option>`).join("")}
+        <option value="host">The host's network</option><option value="none">None</option></select></div>
+    <div class="field" data-field="restart"><label for="f-ct-restart">Restart</label>
+      <select id="f-ct-restart" name="restart"><option value="unless-stopped" selected>Unless stopped by hand</option>
+        <option value="always">Always</option><option value="on-failure">On failure</option><option value="no">Never</option></select></div>
+    <div class="field" data-field="memoryMiB"><label for="f-ct-memory">Memory limit <span class="optional">MiB, optional</span></label>
+      <input id="f-ct-memory" name="memoryMiB" type="number" min="6" step="1" placeholder="No limit"></div>
+    <div class="field" data-field="cpus"><label for="f-ct-cpus">CPU limit <span class="optional">CPUs, optional</span></label>
+      <input id="f-ct-cpus" name="cpus" type="number" min="0.01" step="0.01" placeholder="No limit"></div>
+    <div class="field" data-field="healthCommand"><label for="f-ct-health">Health check <span class="optional">optional</span></label>
+      <input id="f-ct-health" name="healthCommand" placeholder="curl -f http://localhost/ || exit 1" autocomplete="off" spellcheck="false"></div>
+    <div class="field" data-field="healthInterval"><label for="f-ct-interval">Check every <span class="optional">seconds</span></label>
+      <input id="f-ct-interval" name="healthInterval" type="number" min="1" step="1" value="30"></div>
+    <div class="wide" data-exposed></div>
+    <label class="check-inline wide"><input type="checkbox" name="start" checked> Start it once it's created</label>`;
+}
+
+// The spec the agent checks, from the dialog's fields. Throws, with words for the user, when a line doesn't parse.
+export function containerSpec(fields) {
+  const text = name => fields.querySelector(`[name="${name}"]`).value.trim();
+  const number = name => (text(name) === "" ? null : Number(text(name)));
+  const health = text("healthCommand");
+  return {
+    name: text("name"), image: text("image"), command: text("command"),
+    env: fields.querySelector('[name="env"]').value, ports: parsePorts(text("ports")), mounts: parseMounts(text("mounts")),
+    network: text("network"), restart: text("restart"), memoryMiB: number("memoryMiB"), cpus: number("cpus"),
+    health: health ? { command: health, interval: number("healthInterval") ?? 30 } : null,
+    start: fields.querySelector('[name="start"]').checked,
+  };
 }

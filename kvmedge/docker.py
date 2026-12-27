@@ -284,7 +284,8 @@ class Docker:
             version = self.request("GET", "/version", timeout=5)
             containers = self.request("GET", "/containers/json", {"all": "1"})
             images = self.request("GET", "/images/json")
-            drivers = {item.get("Name"): item.get("Driver") for item in self.request("GET", "/networks") or []}
+            networks = self.request("GET", "/networks") or []
+            drivers = {item.get("Name"): item.get("Driver") for item in networks}
         except DockerError as error:
             return {"available": False, "reason": str(error), "containers": [], "images": [], "jobs": self.describe_jobs()}
         used = {}
@@ -299,6 +300,8 @@ class Docker:
                                "size": item.get("Size"), "created": item.get("Created"),
                                "usedBy": used.get(item["Id"], [])} for item in images),
                              key=lambda item: (item["tags"] or ["~"])[0]),
+            "networks": sorted(({"name": name, "driver": driver} for name, driver in drivers.items() if name),
+                               key=lambda item: item["name"]),
             "jobs": self.describe_jobs(),
         }
 

@@ -102,8 +102,14 @@ Controls:
 - **Opening a stack to other networks needs acceptance.** Saving reads Compose's normalized configuration (`compose config --format json`). Any port on every address, a public address or a random port, `network_mode: host`, or a macvlan/ipvlan network must be accepted by name (`stacks.exposures`), or the save is refused. The UI offers to publish on 127.0.0.1 instead. Acceptances are kept per stack, so a new opening asks again. A Compose too old for `--format json` saves with a note that the ports weren't checked.
 - **Removing a stack keeps its data by default.** Its directory, with any bind-mounted data in it, is moved to `stacks/.removed/NAME.TIME`, and named volumes stay. Deleting either is asked for separately, and so is deleting a kept directory later. Both are reviewed, and the UI asks for the stack's name. Bind mounts outside the stack's directory are listed and never deleted. Kept IDs are matched against a fixed pattern, so a request can't name a path.
 - **Shells** open only in a running container, through a console ticket (section 2).
+- **Standalone containers** (Phase 14b) come from a typed spec that `kvmedge/containers.py` checks field by field.
+  - **No escape hatches:** unknown fields are refused, so privileged mode, capabilities and devices can't be asked for.
+  - **Host paths:** they must exist, and neither the path nor its resolved target may be a system directory, Docker's, containerd's or libvirt's data, or `/var/run` with Docker's socket.
+  - **Ports:** published on 127.0.0.1 by default. A port on every address or a public one, or the host's network, must be accepted by key, as for stacks.
+  - **Why it still matters:** a host path outside those trees can still hold anything the administrator points at.
+- **A container's detail** leaves environment values out, and masks secret-looking labels and arguments. Values come only from a separate agent command behind its own path, which the audit log records (`container.reveal`).
 
-The review changed nothing here. Phase 14j/15d then added the exposure classes, acceptance of open stacks, and data kept on removal.
+The review changed nothing here. Phase 14j/15d then added the exposure classes, acceptance of open stacks, and data kept on removal. Phase 14a/14b added the container detail's redaction and checked standalone containers.
 
 ## Accepted risks
 

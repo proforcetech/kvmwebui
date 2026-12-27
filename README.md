@@ -442,6 +442,22 @@ Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` and its `.json` in
 
 When Docker is installed (Ubuntu's or Debian's `docker.io`, or Docker's own `docker-ce`), as the installer does if it's missing, the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, read their logs, or open a **Shell** in a running one: bash when the image has it, sh otherwise, in a terminal that resizes with the window. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
 
+**A container's page.** Click a container's name to see it in detail:
+- **Overview:** its image, the image's digest and platform, when it was created and started, its restart policy and how often it restarted, and its health with the last check's output.
+- **Command:** its entry point, command, working directory and user.
+- **Ports and networks:** who can reach each published port, and its addresses and aliases on each Docker network.
+- **Storage:** volumes, host paths and tmpfs mounted in it, and whether each is read-only.
+- **Limits and privileges:** memory, CPUs and processes, and a warning for privileged containers, extra capabilities and passed-through devices.
+- **Environment and labels:** names are shown, values aren't, as they often hold passwords. **Show values** shows them, and the audit log records who did. Labels and command-line arguments that look like secrets (`--password=…`, `API_KEY=…`, a password in a URL) show as •••.
+
+**New container** creates a standalone container from an image on this host:
+- **What runs:** its name, and a command instead of the image's own.
+- **Published ports:** one a line, as `docker run -p` takes them. Without an address a port is published on 127.0.0.1, this host only, to reach with a website or an SSH tunnel. A port on every address or a public one, or the host's network, is created only once you accept it, as for a stack; **Publish ports on 127.0.0.1 instead** rewrites them.
+- **Storage:** named volumes, host paths (`:ro` for read-only) and tmpfs. A host path has to exist, and the host's system directories, Docker's and libvirt's data, and `/var/run` with Docker's socket aren't offered.
+- **The rest:** environment variables, a network, memory and CPU limits, a health check, and a restart policy (unless stopped by hand, by default).
+
+KVM Edge labels the containers it creates `kvm-edge.managed=1`.
+
 **Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
 
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.

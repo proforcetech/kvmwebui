@@ -1,5 +1,6 @@
 """Docker containers and images: the agent's client against a fake engine on a real unix socket."""
 
+import hashlib
 from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
@@ -13,7 +14,7 @@ import unittest
 import unittest.mock
 from urllib.parse import parse_qs, urlsplit
 
-from kvmedge import docker
+from kvmedge import containers, docker
 from kvmedge.docker import Docker, DockerError, cpu_percent, demultiplex, memory_used, split_reference
 
 
@@ -91,13 +92,21 @@ class Engine(BaseHTTPRequestHandler):
         if path == "/networks":
             return self.reply(200, self.state.get("networks", [{"Name": "bridge", "Driver": "bridge"},
                                                                {"Name": "site_default", "Driver": "bridge"}]))
+        if path.startswith("/images/") and path.endswith("/json"):
+            wanted = path[len("/images/"):-len("/json")]
+            image = next((item for item in self.state["images"] if wanted == item["Id"] or wanted in item["RepoTags"]), None)
+            if image is None:
+                return self.reply(404, {"message": f"No such image: {wanted}"})
+            return self.reply(200, {"Id": image["Id"], "RepoTags": image["RepoTags"], "RepoDigests": image.get("RepoDigests", []),
+                                    "Os": "linux", "Architecture": "amd64"})
         container = self.find(path)
         if container is None:
             return self.reply(404, {"message": "No such container"})
         if path.endswith("/json"):
-            return self.reply(200, {"Name": "/" + container["summary"]["Names"][0].lstrip("/"),
+            return self.reply(200, {"Id": container["summary"]["Id"], "Name": "/" + container["summary"]["Names"][0].lstrip("/"),
+                                    "Image": container["summary"]["ImageID"],
                                     "State": {"Running": container["summary"]["State"] == "running"},
-                                    "Config": {"Tty": container.get("tty", False)}})
+                                    "Config": {"Tty": container.get("tty", False)}} | container.get("inspect", {}))
         if path.endswith("/logs"):
             lines = [f"2026-12-20T10:00:0{i}Z line {i}\n".encode() for i in range(5)][-int(query["tail"][0]):]
             if container.get("tty"):
@@ -130,6 +139,8 @@ class Engine(BaseHTTPRequestHandler):
             return self.reply(200, chunks=[json.dumps(event).encode() + b"\r\n" for event in events])
         if path == "/images/prune":
             return self.reply(200, {"ImagesDeleted": [{"Deleted": OLD}], "SpaceReclaimed": 50 * 2 ** 20})
+        if path == "/containers/create":
+            return self.create(query["name"][0], json.loads(body))
         if path == "/containers/prune":
             return self.reply(200, {"ContainersDeleted": [DB], "SpaceReclaimed": 0})
         container = self.find(path)
@@ -144,6 +155,19 @@ class Engine(BaseHTTPRequestHandler):
                                          "unpause": "running", "kill": "exited"}[action]
         self.state["actions"].append((path.split("/")[2], action))
         return self.reply(204)
+
+    def create(self, name, body):
+        if any(item["summary"]["Names"] == ["/" + name] for item in self.state["containers"].values()):
+            return self.reply(409, {"message": f'Conflict. The container name "/{name}" is already in use by container.'})
+        new = hashlib.sha256(name.encode()).hexdigest()
+        image = next(item["Id"] for item in self.state["images"] if body["Image"] in [item["Id"], *item["RepoTags"]])
+        self.state["containers"][new] = {
+            "summary": {"Id": new, "Names": ["/" + name], "Image": body["Image"], "ImageID": image, "State": "created",
+                        "Status": "Created", "Created": 3, "Labels": body.get("Labels") or {}, "Ports": []},
+            "inspect": {"Config": {key: body.get(key) for key in ("Image", "Cmd", "Env", "Labels", "Healthcheck")},
+                        "HostConfig": body["HostConfig"]}}
+        self.state["created"].append((name, body))
+        return self.reply(201, {"Id": new, "Warnings": []})
 
     def exec(self, path, query, body):
         _, _, exec_id, verb = path.split("/")
@@ -215,7 +239,7 @@ class EngineCase(unittest.TestCase):
             },
             "images": [{"Id": NGINX, "RepoTags": ["nginx:1.27"], "Size": 190 * 2 ** 20, "Created": 1},
                        {"Id": OLD, "RepoTags": ["<none>:<none>"], "Size": 400 * 2 ** 20, "Created": 1}],
-            "actions": [], "pulled": [], "execs": {}, "api": "1.49", "minimum": "1.24", "versions": [],
+            "actions": [], "pulled": [], "execs": {}, "created": [], "api": "1.49", "minimum": "1.24", "versions": [],
         }
         self.server = Server(str(self.path), Engine)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -349,6 +373,157 @@ class DockerTests(EngineCase):
             self.docker.prune("volumes")
 
 
+INSPECT = {
+    "Created": "2026-12-20T10:00:00Z", "RestartCount": 2,
+    "Config": {"Image": "nginx:1.27", "Cmd": ["nginx", "--token", "abc123", "--port=80", "API_KEY=zzz", "https://u:pw@db/x"],
+               "Entrypoint": ["/docker-entrypoint.sh"], "Env": ["PATH=/usr/bin", "POSTGRES_PASSWORD=hunter2"],
+               "Labels": {"com.docker.compose.project": "site", "traefik.auth.basic": "admin:$apr1$x",
+                          "backup.url": "s3://key:secret@bucket/"},
+               "WorkingDir": "/srv", "User": "101",
+               "Healthcheck": {"Test": ["CMD-SHELL", "curl -f http://localhost/"], "Interval": 30 * 10 ** 9,
+                               "Timeout": 5 * 10 ** 9, "Retries": 3}},
+    "State": {"Status": "running", "Running": True, "StartedAt": "2026-12-20T10:00:01Z", "ExitCode": 0,
+              "Health": {"Status": "unhealthy", "FailingStreak": 4,
+                         "Log": [{"ExitCode": 7, "End": "2026-12-20T10:05:00Z", "Output": "curl: (7) refused"}]}},
+    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}, "NetworkMode": "site_default", "Memory": 512 * 2 ** 20,
+                   "NanoCpus": 1_500_000_000, "PidsLimit": 200,
+                   "PortBindings": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}],
+                                    "443/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8443"}]}},
+    "Mounts": [{"Type": "volume", "Name": "site_data", "Source": "/var/lib/docker/volumes/site_data/_data",
+                "Destination": "/data", "RW": True},
+               {"Type": "bind", "Source": "/srv/site/conf", "Destination": "/etc/nginx/conf.d", "RW": False}],
+    "NetworkSettings": {"Networks": {"site_default": {"IPAddress": "172.18.0.2", "Gateway": "172.18.0.1",
+                                                      "MacAddress": "02:42:ac:12:00:02", "Aliases": ["web", WEB[:12]]}},
+                        "Ports": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"},
+                                             {"HostIp": "::", "HostPort": "8080"}], "9000/tcp": None}},
+}
+
+
+class ContainerTests(EngineCase):
+    """One container in detail, and new ones from a checked spec."""
+
+    def setUp(self):
+        super().setUp()
+        Engine.state["containers"][WEB]["inspect"] = INSPECT
+        Engine.state["images"][0]["RepoDigests"] = ["nginx@sha256:" + "9" * 64]
+        Engine.state["networks"] = [{"Name": "bridge", "Driver": "bridge"}, {"Name": "site_default", "Driver": "bridge"}]
+        data = tempfile.TemporaryDirectory()
+        self.addCleanup(data.cleanup)
+        self.data = data.name
+        # The temporary directory is under /tmp, which containers don't get: let it through for these tests.
+        patch = unittest.mock.patch.object(containers, "SYSTEM_TREES", tuple(tree for tree in containers.SYSTEM_TREES
+                                                                             if tree != "/tmp"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_detail_hides_secrets_until_asked(self):
+        shown = containers.inspect(self.docker, WEB)["container"]
+        self.assertEqual((shown["name"], shown["image"], shown["digests"], shown["platform"]),
+                         ("web", "nginx:1.27", ["nginx@sha256:" + "9" * 64], "linux/amd64"))
+        self.assertEqual(shown["env"], [{"name": "PATH", "value": None}, {"name": "POSTGRES_PASSWORD", "value": None}])
+        self.assertEqual(shown["command"], ["nginx", "--token", "•••", "--port=80", "API_KEY=•••", "https://u:•••@db/x"])
+        self.assertEqual({item["name"]: item["value"] for item in shown["labels"]},
+                         {"backup.url": "s3://key:•••@bucket/", "com.docker.compose.project": "site", "traefik.auth.basic": "•••"})
+        self.assertTrue(shown["redacted"])
+        self.assertEqual(shown["health"], {"status": "unhealthy", "failingStreak": 4,
+                                           "last": {"exitCode": 7, "end": "2026-12-20T10:05:00Z", "output": "curl: (7) refused"}})
+        self.assertEqual(shown["healthcheck"], {"test": ["CMD-SHELL", "curl -f http://localhost/"], "interval": 30,
+                                                "timeout": 5, "retries": 3, "startPeriod": None})
+        self.assertEqual((shown["restart"], shown["state"]["restarts"]), ({"policy": "unless-stopped", "maximumRetries": 0}, 2))
+        self.assertEqual(shown["ports"], [
+            {"address": "127.0.0.1", "public": "8443", "private": "443", "protocol": "tcp", "exposure": "local", "families": ["IPv4"]},
+            {"address": "0.0.0.0", "public": "8080", "private": "80", "protocol": "tcp", "exposure": "everywhere",
+             "families": ["IPv4", "IPv6"]},
+            {"address": None, "public": None, "private": "9000", "protocol": "tcp", "exposure": "internal"}])
+        self.assertEqual([(m["type"], m["destination"], m["readOnly"]) for m in shown["mounts"]],
+                         [("volume", "/data", False), ("bind", "/etc/nginx/conf.d", True)])
+        self.assertEqual(shown["networks"], [{"name": "site_default", "ipv4": "172.18.0.2", "ipv6": None,
+                                              "mac": "02:42:ac:12:00:02", "gateway": "172.18.0.1", "aliases": ["web"]}])
+        self.assertEqual(shown["limits"], {"memory": 512 * 2 ** 20, "memoryReservation": None, "cpus": 1.5, "cpuShares": None,
+                                           "pids": 200, "cpuset": None})
+        revealed = containers.inspect(self.docker, WEB, reveal=True)["container"]
+        self.assertEqual(revealed["env"][1], {"name": "POSTGRES_PASSWORD", "value": "hunter2"})
+        self.assertEqual(revealed["command"], INSPECT["Config"]["Cmd"])
+        # A container whose image went: the rest still shows.
+        Engine.state["images"] = Engine.state["images"][1:]
+        self.assertEqual(containers.inspect(self.docker, WEB)["container"]["digests"], [])
+        with self.assertRaisesRegex(DockerError, "Say whether"):
+            containers.inspect(self.docker, WEB, reveal="yes")
+
+    def spec(self, **changes):
+        return {"name": "app", "image": "nginx:1.27", "command": "nginx -g 'daemon off;'", "env": "# Settings\nA=1\nB=two words\n",
+                "ports": [{"container": 80, "host": 8081}, {"address": "::1", "container": 53, "protocol": "udp"}],
+                "mounts": [{"type": "volume", "source": "app_data", "target": "/data"},
+                           {"type": "bind", "source": self.data, "target": "/conf", "readonly": True},
+                           {"type": "tmpfs", "target": "/run/cache", "sizeMiB": 64}],
+                "network": "site_default", "memoryMiB": 256, "cpus": 0.5, "restart": "on-failure",
+                "health": {"command": "curl -f http://localhost/", "interval": 15}, **changes}
+
+    def test_a_container_is_created_from_a_checked_spec_and_started(self):
+        answer = containers.create(self.docker, self.spec(), [])
+        self.assertEqual(answer["message"], "Created and started app.")
+        self.assertIn("volume app_data if missing", answer["notes"][0])
+        name, body = Engine.state["created"][0]
+        self.assertEqual((name, body["Image"], body["Cmd"], body["Env"]), ("app", "nginx:1.27", ["nginx", "-g", "daemon off;"],
+                                                                         ["A=1", "B=two words"]))
+        host = body["HostConfig"]
+        self.assertEqual(host["PortBindings"], {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8081"}],
+                                                "53/udp": [{"HostIp": "::1", "HostPort": ""}]})
+        self.assertEqual(host["Mounts"], [{"Type": "volume", "Target": "/data", "ReadOnly": False, "Source": "app_data"},
+                                          {"Type": "bind", "Target": "/conf", "ReadOnly": True, "Source": self.data},
+                                          {"Type": "tmpfs", "Target": "/run/cache", "TmpfsOptions": {"SizeBytes": 64 * 2 ** 20}}])
+        self.assertEqual((host["RestartPolicy"], host["Memory"], host["NanoCpus"], host["NetworkMode"]),
+                         ({"Name": "on-failure"}, 256 * 2 ** 20, 500_000_000, "site_default"))
+        self.assertEqual(body["NetworkingConfig"], {"EndpointsConfig": {"site_default": {}}})
+        self.assertEqual(body["Healthcheck"], {"Test": ["CMD-SHELL", "curl -f http://localhost/"], "Interval": 15 * 10 ** 9,
+                                               "Timeout": 10 * 10 ** 9, "Retries": 3, "StartPeriod": 0})
+        self.assertEqual(body["Labels"], {"kvm-edge.managed": "1"})
+        new = answer["id"]
+        self.assertIn((new, "start"), Engine.state["actions"])
+        self.assertTrue(containers.inspect(self.docker, new)["container"]["managed"])
+        # The same name again: Docker's answer.
+        with self.assertRaisesRegex(DockerError, "already in use"):
+            containers.create(self.docker, self.spec(start=False), [])
+
+    def test_open_ports_and_the_host_network_are_accepted_by_name(self):
+        spec = self.spec(ports=[{"address": "0.0.0.0", "container": 80, "host": 80}], mounts=[])
+        with self.assertRaises(containers.Exposed) as caught:
+            containers.create(self.docker, spec, [])
+        self.assertEqual([item["key"] for item in caught.exception.exposures], ["0.0.0.0:80->80/tcp"])
+        self.assertIn("This container would be reachable", str(caught.exception))
+        self.assertEqual(Engine.state["created"], [])
+        containers.create(self.docker, spec, ["0.0.0.0:80->80/tcp"])
+        with self.assertRaises(containers.Exposed) as caught:
+            containers.create(self.docker, self.spec(name="other", ports=[], mounts=[], network="host"), [])
+        self.assertEqual(caught.exception.exposures[0]["key"], "host-network")
+        # A LAN address is the user's choice, without a question.
+        containers.create(self.docker, self.spec(name="lan", ports=[{"address": "192.168.1.5", "container": 80}], mounts=[]), [])
+
+    def test_specs_that_are_refused(self):
+        for changes, message in [
+            ({"name": "-x"}, "Name the container"), ({"image": "Bad Image"}, "image"), ({"command": "echo 'open"}, "doesn't parse"),
+            ({"env": "not a pair"}, "Line 1 of the environment"), ({"env": "A=1\nA=2"}, "A is set twice"),
+            ({"ports": [{"container": 0}]}, "container port"), ({"ports": [{"address": "localhost", "container": 80}]}, "isn't an IP"),
+            ({"ports": [{"container": 80, "host": 81}, {"container": 90, "host": 81}]}, "published twice"),
+            ({"ports": [{"container": 80, "protocol": "sctp"}]}, "tcp or udp"),
+            ({"mounts": [{"type": "bind", "source": "/etc", "target": "/x"}]}, "/etc is in /etc"),
+            ({"mounts": [{"type": "bind", "source": "/var/run/docker.sock", "target": "/x"}]}, "which containers don't get"),
+            ({"mounts": [{"type": "bind", "source": "/home", "target": "/x"}]}, "too broad"),
+            ({"mounts": [{"type": "bind", "source": "/srv/../etc", "target": "/x"}]}, "absolute path"),
+            ({"mounts": [{"type": "bind", "source": f"{self.data}/missing", "target": "/x"}]}, "doesn't exist"),
+            ({"mounts": [{"type": "volume", "source": "v", "target": "/"}]}, "whole file system"),
+            ({"mounts": [{"type": "volume", "source": "v", "target": "/a"}, {"type": "tmpfs", "target": "/a"}]}, "Two mounts"),
+            ({"mounts": [{"type": "nfs", "target": "/a"}]}, "named volume, a host path or tmpfs"),
+            ({"network": "nowhere"}, "no Docker network nowhere"), ({"network": "none"}, "doesn't publish ports"),
+            ({"restart": "sometimes"}, "restart policy"), ({"memoryMiB": 2}, "memory limit"), ({"cpus": True}, "CPU limit"),
+            ({"health": {"command": ""}}, "health check's command"), ({"privileged": True}, "Unknown setting: privileged"),
+            ({"image": "redis:7"}, "redis:7 isn't on this host yet"),
+        ]:
+            with self.subTest(changes), self.assertRaisesRegex(DockerError, message):
+                containers.create(self.docker, self.spec(**changes), [])
+        self.assertEqual(Engine.state["created"], [])
+
+
 class ShellTests(EngineCase):
     def test_a_shell_is_a_socket_straight_into_the_container(self):
         info, fd = self.docker.shell(WEB, 100, 30)
@@ -417,6 +592,32 @@ class ApiTests(EngineCase):
         self.assertIn("Choose one of", answer)
         status, _ = self.api.call("POST", "/api/docker/container", {"id": WEB, "action": "stop", "cmd": "sh"})
         self.assertNotEqual(status, 200)
+
+    def test_detail_and_create_through_the_agent(self):
+        from kvmedge.audit import Audit
+        self.api.server.audit = Audit(self.path.parent / "audit.jsonl")
+        Engine.state["containers"][WEB]["inspect"] = INSPECT
+        status, answer = self.api.call("POST", "/api/docker/inspect", {"id": WEB})
+        self.assertEqual(status, 200, answer)
+        self.assertIsNone(json.loads(answer)["container"]["env"][1]["value"])
+        # Values are shown only by their own request, which the audit log records.
+        status, answer = self.api.call("POST", "/api/docker/inspect", {"id": WEB, "reveal": True})
+        self.assertNotEqual(status, 200)
+        status, answer = self.api.call("POST", "/api/docker/inspect-reveal", {"id": WEB})
+        self.assertEqual(json.loads(answer)["container"]["env"][1]["value"], "hunter2")
+        spec = {"name": "app", "image": "nginx:1.27", "ports": [{"address": "0.0.0.0", "container": 80, "host": 80}]}
+        status, answer = self.api.call("POST", "/api/docker/container-create", {"spec": spec})
+        self.assertEqual(status, 409, answer)
+        self.assertEqual(json.loads(answer)["exposed"][0]["key"], "0.0.0.0:80->80/tcp")
+        status, answer = self.api.call("POST", "/api/docker/container-create", {"spec": spec, "public": ["0.0.0.0:80->80/tcp"]})
+        self.assertEqual(status, 200, answer)
+        answer = json.loads(answer)
+        self.assertEqual(answer["message"], "Created and started app.")
+        self.assertIn("app", [item["name"] for item in answer["docker"]["containers"]])
+        events = {event["action"]: event for event in self.api.server.audit.events()}
+        self.assertEqual(events["container.reveal"]["resource"]["id"], WEB)
+        self.assertEqual(events["container.create"]["resource"]["name"], "app")
+        self.assertNotIn("env", str(events["container.create"]))
 
     def test_stacks_through_the_agent(self):
         status, answer = self.api.call("POST", "/api/docker/stack-save", {"name": "site", "compose": "services: {}\n",

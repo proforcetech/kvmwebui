@@ -692,3 +692,15 @@ body.popout .console-screen { height: calc(100vh - 112px); min-height: 200px; }
   border: 1px solid var(--line); border-radius: 8px; background: #fbfcff; }
 .boot-list label { display: flex; align-items: center; gap: 8px; flex: 1; }
 .boot-list .text-button { font-size: 16px; padding: 0 6px; }
+
+/* A container's detail page. */
+.row-link { color: inherit; text-decoration: none; }
+.row-link:hover strong, .row-link:focus-visible strong { text-decoration: underline; }
+.sub-heading { margin: 4px 18px 6px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.env-list dd code, .env-list dt code { word-break: break-all; }
+.details code.digest { word-break: break-all; font-size: 12px; }
+.health-output { margin: 6px 0 0; padding: 6px 8px; max-height: 120px; overflow: auto; white-space: pre-wrap;
+  background: #f6f7fb; border-radius: 6px; font-size: 12px; text-align: left; }
+details.labels { margin: 10px 18px 16px; }
+details.labels summary { cursor: pointer; color: var(--muted); }
+.panel > p.muted { padding: 0 18px 16px; margin: 0; }

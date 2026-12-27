@@ -23,7 +23,7 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  containerById, containersPage, exposedBody, logsBody, pullsRunning, publishLocally, shellHeading, shellKey, shellTarget,
+  containerBody, containerById, containerSpec, containersPage, exposedBody, portsLocally, logsBody, pullsRunning, publishLocally, shellHeading, shellKey, shellTarget,
   stackBody, openOutputs,
 } from "./containers.js";
 import {
@@ -324,6 +324,7 @@ function reserveVm(uuid, mac) {
 let dockerTimer = null;
 let statsTimer = null;
 let loadingDocker = false;
+let loadingDetail = null;  // The container whose detail is being read.
 let shownDocker = "";
 
 // Background tasks, followed closely on the Tasks page while any run.
@@ -443,7 +444,28 @@ async function refreshStats() {
   statsTimer = currentPage() === "containers" && !pageArgument() && !document.hidden ? setTimeout(refreshStats, 5000) : null;
 }
 
+// A container's detail: Docker's inspect, with the environment's values left out unless reveal.
+async function loadContainerDetail(id, reveal = false) {
+  if (loadingDetail === id) return;
+  loadingDetail = id;
+  store.containerDetail = { id, container: store.containerDetail?.id === id ? store.containerDetail.container : null };
+  try {
+    store.containerDetail = { id, container: (await sendJSON(`/api/docker/${reveal ? "inspect-reveal" : "inspect"}`, "POST", { id })).container };
+  } catch (error) {
+    store.containerDetail = { id, error: error.message };
+  } finally {
+    loadingDetail = null;
+  }
+  if (currentPage() === "containers" && pageArgument() === id && !dialog.open && safeToRender()) render();
+}
+
 function showDocker() {
+  // The detail is read again once the container's state changes, by an action here or elsewhere.
+  const detail = store.containerDetail;
+  const now = detail?.container && containerById(detail.id);
+  if (now && now.state !== detail.container.state.status && currentPage() === "containers" && pageArgument() === detail.id) {
+    loadContainerDetail(detail.id, detail.container.revealed);
+  }
   const shown = JSON.stringify([store.docker, store.dockerStats]);
   if (shown !== shownDocker && currentPage() === "containers" && !dialog.open && safeToRender()) {
     shownDocker = shown;
@@ -540,6 +562,48 @@ function pullDialog() {
       .then(answer => ({ ...answer, message: `Pulling ${answer.job.reference}. Its progress shows under Images.` })),
   });
   active.context.freeText = true;
+}
+
+function containerCreateDialog() {
+  if (!store.docker?.available) return;
+  dockerDialog({
+    title: "New container", submitLabel: "Create",
+    body: containerBody(store.docker),
+    send: async () => {
+      const spec = containerSpec(dialogFields);
+      // Ports open to other networks, or the host's network, are created only once accepted, each by name.
+      const accepted = checked(dialogFields, "acceptExposed") ? (active.context.exposed || []).map(item => item.key) : [];
+      let created;
+      try {
+        created = await sendDocker("container-create", { spec, public: accepted });
+      } catch (error) {
+        if (!error.answer?.exposed) throw error;
+        active.context.exposed = error.answer.exposed;
+        const box = dialogFields.querySelector("[data-exposed]");
+        box.innerHTML = exposedBody(error.answer.exposed, "This container", "container-publish-locally");
+        box.scrollIntoView({ block: "nearest" });
+        return null;
+      }
+      keepNotice = true;  // The notice says what was created, on its page.
+      location.hash = `#containers/${created.id}`;
+      return created;
+    },
+  });
+  active.context.freeText = true;
+  dialog.classList.add("wide-dialog");
+  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
+}
+
+function containerPublishLocally() {
+  const area = dialogFields.querySelector('[name="ports"]');
+  const { text, changed } = portsLocally(area.value);
+  area.value = text;
+  active.context.exposed = null;
+  const host = dialogFields.querySelector('[name="network"]').value === "host";
+  dialogFields.querySelector("[data-exposed]").innerHTML = `<div class="callout${changed && !host ? "" : " warn"}">${changed
+    ? `${changed} port${changed === 1 ? " is" : "s are"} now published on 127.0.0.1.` : "No ports to change."}
+    ${host ? " The host's network can't be kept to this host: choose another network." : " Create it to check again."}</div>`;
+  area.focus();
 }
 
 async function stackDialog(name = null) {
@@ -2194,6 +2258,7 @@ function render() {
       : machine === NEW_VM ? `${pages[page]} / New VM`
         : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : VM_TABS[sub] ? ` / ${VM_TABS[sub]}` : ""}`
           : onShell ? `${pages[page]} / ${containerById(containerId)?.name || "Container"} / Shell`
+            : containerId ? `${pages[page]} / ${containerById(containerId)?.name || store.containerDetail?.container?.name || "Container"}`
             : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
@@ -2244,6 +2309,9 @@ function render() {
   else if (storageShown && !storageTimer) scheduleStorage();
   renderedVms = vmShape();
   if (page === "guests" && machine && machine !== NEW_VM && !onConsole && !store.snapshots[machine]) loadSnapshots(machine);
+  if (containerId && !containerSub && store.docker?.available && store.containerDetail?.id !== containerId) {
+    loadContainerDetail(containerId);
+  }
   if (page === "backups" || (page === "guests" && machine && machine !== NEW_VM)) {
     if (!store.backups && !loadingBackups) refreshBackups();
     else if (page === "backups" && !backupsTimer) scheduleBackups();
@@ -3734,6 +3802,11 @@ const actions = {
   "docker-refresh": () => refreshDocker(),
   "docker-container": ({ id, do: action }) => containerAction(id, action),
   "docker-logs": ({ id }) => logsDialog(id),
+  "docker-container-new": () => containerCreateDialog(),
+  "container-publish-locally": () => containerPublishLocally(),
+  "docker-detail-refresh": ({ id }) => loadContainerDetail(id, store.containerDetail?.container?.revealed),
+  "docker-detail-reveal": ({ id }) => loadContainerDetail(id, true),
+  "docker-detail-hide": ({ id }) => loadContainerDetail(id),
   "docker-pull": () => pullDialog(),
   "docker-image-remove": ({ image, label }) => dockerDialog({
     title: `Remove ${label}?`, submitLabel: "Remove", danger: true,
@@ -4233,6 +4306,7 @@ view.addEventListener("submit", async event => {
 window.addEventListener("hashchange", () => {
   if (!store.saved) return;
   store.vmDefinitions = {};  // Read again when next asked for: the VM may have changed.
+  store.containerDetail = null;  // Likewise a container's detail, with any values shown hidden again.
   if (pageArgument() !== "new") newNetwork = null;
   if (keepNotice) keepNotice = false;
   else setNotice();
