@@ -34,7 +34,7 @@ from .volumes import Storage
 from .backups import Backups
 from .destinations import DestinationError
 from .docker import Docker, DockerError
-from .stacks import Stacks
+from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
 from .origincerts import OriginCertificates, OriginError, wanted
@@ -129,9 +129,11 @@ COMMANDS = {
     "docker-shell": ("id", "cols", "rows"),
     "docker-shell-resize": ("exec", "cols", "rows"),
     "docker-stack-get": ("name",),
-    "docker-stack-save": ("name", "compose", "env", "create"),
+    "docker-stack-save": ("name", "compose", "env", "create", "public"),
     "docker-stack-action": ("name", "action"),
-    "docker-stack-remove": ("name", "volumes"),
+    "docker-stack-remove": ("name", "volumes", "files"),
+    "docker-stack-restore": ("id",),
+    "docker-stack-delete-kept": ("id",),
 }
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
@@ -288,6 +290,8 @@ class Agent:
             if started:
                 reply["taskIds"] = started
             return reply
+        except Exposed as error:
+            return {"ok": False, "error": str(error), "exposed": error.exposures, **self.status()}
         except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError,
                 OriginError, TaskError, AuditError) as error:
             return {"ok": False, "error": str(error), **self.status()}
@@ -571,15 +575,26 @@ class Agent:
     def docker_stack_get(self, name):
         return {"stack": self.stacks.get(name)}
 
-    def docker_stack_save(self, name, compose, env, create):
-        projects = {item["project"] for item in self.docker.state()["containers"] if item.get("project")} if create else ()
-        return self.stacks.save(name, compose, env, create, projects)
+    def projects(self):
+        """Compose projects with containers on this host, KVM Edge's or not."""
+        return {item["project"] for item in self.docker.state()["containers"] if item.get("project")}
+
+    def docker_stack_save(self, name, compose, env, create, public):
+        if not isinstance(public, list):
+            raise DockerError("Say which public ports to accept, as a list of their keys.")
+        return self.stacks.save(name, compose, env, create, self.projects() if create else (), public)
 
     def docker_stack_action(self, name, action):
         return self.stacks.act(name, action)
 
-    def docker_stack_remove(self, name, volumes):
-        return self.stacks.remove(name, volumes)
+    def docker_stack_remove(self, name, volumes, files):
+        return self.stacks.remove(name, volumes, files)
+
+    def docker_stack_restore(self, id):
+        return self.stacks.restore(id, self.projects())
+
+    def docker_stack_delete_kept(self, id):
+        return self.stacks.delete_kept(id)
 
     # ---------- backups
 

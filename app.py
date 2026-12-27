@@ -117,9 +117,12 @@ DOCKER_ACTIONS = {
     "/api/docker/prune": ("docker-prune", {"what": None}),
     "/api/docker/shell-resize": ("docker-shell-resize", {"exec": None, "cols": None, "rows": None}),
     "/api/docker/stack": ("docker-stack-get", {"name": None}),
-    "/api/docker/stack-save": ("docker-stack-save", {"name": None, "compose": None, "env": "", "create": False}),
+    "/api/docker/stack-save": ("docker-stack-save", {"name": None, "compose": None, "env": "", "create": False,
+                                                      "public": []}),
     "/api/docker/stack-action": ("docker-stack-action", {"name": None, "action": None}),
-    "/api/docker/stack-remove": ("docker-stack-remove", {"name": None, "volumes": False}),
+    "/api/docker/stack-remove": ("docker-stack-remove", {"name": None, "volumes": False, "files": False}),
+    "/api/docker/stack-restore": ("docker-stack-restore", {"id": None}),
+    "/api/docker/stack-delete-kept": ("docker-stack-delete-kept", {"id": None}),
 }
 VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firmware": "bios", "disk": None,
                            "install": None, "network": None, "mac": None, "autostart": False, "start": True})
@@ -206,9 +209,11 @@ AUDITED = {
     "/api/docker/prune": audited("docker.prune", keep=("what",)),
     "/api/docker/shell-resize": None,
     "/api/docker/stack": None,
-    "/api/docker/stack-save": audited("stack.save", "stack", "name", "name", ("create",)),
+    "/api/docker/stack-save": audited("stack.save", "stack", "name", "name", ("create", "public")),
     "/api/docker/stack-action": audited("stack.action", "stack", "name", "name", ("action",)),
-    "/api/docker/stack-remove": audited("stack.remove", "stack", "name", "name", ("volumes",)),
+    "/api/docker/stack-remove": audited("stack.remove", "stack", "name", "name", ("volumes", "files")),
+    "/api/docker/stack-restore": audited("stack.restore", "stack", "id", "id"),
+    "/api/docker/stack-delete-kept": audited("stack.delete-kept", "stack", "id", "id"),
     "/api/vms/create": audited("vm.create", "vm", "name", "name",
                                ("vcpus", "memoryMiB", "firmware", "network", "autostart", "start")),
     "/api/tasks/cancel": audited("task.cancel", "task", "id"),
@@ -236,8 +241,8 @@ FIELD_TYPES = {
     "name": TEXT, "network": TEXT, "passphrase": TEXT, "path": TEXT, "pool": TEXT, "reference": TEXT, "sha256": TEXT,
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
-    "autostart": BOOL, "create": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
-    "disks": LIST, "uuids": LIST,
+    "autostart": BOOL, "create": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
+    "disks": LIST, "public": LIST, "uuids": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
@@ -1361,7 +1366,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         except AgentRefused as error:
             changed = bool(error.status.get("changed"))
-            self.send_json(HTTPStatus.CONFLICT, {"error": str(error), **({"review": True} if changed else {})})
+            exposed = error.status.get("exposed")
+            self.send_json(HTTPStatus.CONFLICT, {"error": str(error), **({"review": True} if changed else {}),
+                                                 **({"exposed": exposed} if isinstance(exposed, list) else {})})
             return None
         if self.audit_event is not None and isinstance(reply.get("taskIds"), list):
             self.audit_event["tasks"] += [item for item in reply["taskIds"] if isinstance(item, str)]
@@ -1410,7 +1417,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         answer = {key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS}
         if command in ("docker-container", "docker-pull", "docker-image-remove", "docker-prune", "docker-stack-save",
-                       "docker-stack-action", "docker-stack-remove"):
+                       "docker-stack-action", "docker-stack-remove", "docker-stack-restore", "docker-stack-delete-kept"):
             try:
                 answer["docker"] = self.server.agent.call("docker-state")["docker"]
             except (AgentUnavailable, AgentRefused):

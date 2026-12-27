@@ -378,13 +378,34 @@ Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` and its `.json` in
 
 When Docker is installed (Ubuntu's or Debian's `docker.io`, or Docker's own `docker-ce`), as the installer does if it's missing, the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, read their logs, or open a **Shell** in a running one: bash when the image has it, sh otherwise, in a terminal that resizes with the window. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
 
-**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Removing a stack deletes that directory, and its named volumes if you ask. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
+**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
 
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
 
 KVM Edge's agent talks to Docker through its socket, which only root can use; the UI asks the agent for one of a fixed set of things, the same way it changes VMs. Anything that can run containers, including a compose file, can do what root can, such as mount the host's files: KVM Edge's sign-in guards this as it guards the VMs. The agent can't read `/root`, so Docker's client settings, such as registry logins for private images, are in `/var/lib/kvm-edge-agent/docker-config` (`sudo DOCKER_CONFIG=/var/lib/kvm-edge-agent/docker-config docker login REGISTRY`).
 
-**Published ports skip the host firewall.** Docker forwards a published port with rules of its own, before the host firewall sees the traffic, so a port published on every address (`-p 8080:80`) is open to anyone who can reach the host, even with **Firewall** turned on. The page warns about these. To keep a port private, publish it on 127.0.0.1 (`-p 127.0.0.1:8080:80`) and give it a website, or reach it through an SSH tunnel.
+**Removing a stack keeps its data** unless you ask otherwise. Its containers and networks go, and:
+
+- named volumes stay in Docker;
+- its compose file, `.env` and directory, with anything bind-mounted from it such as `./data`, are set aside in `/var/lib/kvm-edge-agent/stacks/.removed/NAME.TIME`;
+- they're listed under **Kept from removed stacks**, to **Restore** (stopped, as it was) or **Delete** later, after a review and typing the stack's name.
+
+To delete its named volumes, its directory, or both when removing it, tick them and type the stack's name. The review lists every bind mount: those from the stack's directory go with it, and those from anywhere else, such as `/srv/media`, are never deleted. Before this, **Remove** deleted the stack's directory and everything in it, so stacks removed with an older release aren't kept.
+
+**Published ports skip the host firewall.** Docker forwards a published port with rules of its own, before the host firewall sees the traffic, so a port published on every address (`-p 8080:80`) is open to anyone who can reach the host, even with **Firewall** turned on. Each port on the Containers page is marked by who can reach it:
+
+- **Public:** every address of this host (IPv4 and IPv6), or a public address;
+- **LAN:** a private address, such as 192.168.1.5;
+- **Local:** 127.0.0.1 or ::1 only.
+
+Containers on the **host network** listen on the host's own addresses: the host firewall does apply to them. Containers with an address of their own on a **macvlan or ipvlan** network are open on the LAN, and neither Docker's port publishing nor KVM Edge's firewall controls them. The page warns about all of these.
+
+Saving a stack that would be open to other networks asks first. That covers a port on every address or a public one, a random port, the host network, or a macvlan/ipvlan network. The dialog lists each, and offers:
+
+- **Publish ports on 127.0.0.1 instead:** rewrites short-form ports such as `8080:80` to `127.0.0.1:8080:80`;
+- **Save it with these open:** accepts them as they are.
+
+What's accepted is remembered for that stack (`.kvm-edge.json` beside its compose file), so only something newly opened asks again. To keep a port private, publish it on 127.0.0.1 and give it a website, or reach it through an SSH tunnel.
 
 ### How VM changes are made
 

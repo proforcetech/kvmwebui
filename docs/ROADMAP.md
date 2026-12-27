@@ -559,3 +559,35 @@ Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-founda
     - `sudo kvm-edge status`, which lists only what needs a look.
 - **Tests:** `tests/test_checks.py` (the update checks, maintenance, health); service, updater and endpoint tests for waiting, refusals and health; a browser test for maintenance on the Overview and Tasks pages.
 - **Left for later:** maintenance that outlives a restart, health history and alerting on it (19b), and host-level maintenance and reboots (17g).
+
+## Phase 14j/15d: Docker exposure and safe stack removal (done)
+
+First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#first-actionable-implementation-backlog-ordered-prs), pulled forward as the backlog asks.
+
+- **Who can reach a published port (`docker.reach`).**
+  - **The kinds:** `everywhere` (no address, `0.0.0.0` or `::`), `local` (loopback), `lan` (RFC 1918, 100.64/10, link-local, fc00::/7), `public` (any other address), and `address` when it can't be told.
+  - **Families:** a port Docker lists on both `0.0.0.0` and `::` is shown once, with both families.
+  - **Containers reached other ways:** those on the host network (`HostConfig.NetworkMode`), and those with addresses of their own on macvlan/ipvlan networks (from `GET /networks`).
+  - **On the page:** Public, LAN and Local badges, and a notice for each way a container is open.
+- **Opening a stack to other networks is accepted by name.**
+  - **The check:** saving reads `compose config --format json` and lists each port, `network_mode: host` and macvlan/ipvlan network (`stacks.exposures`). Anything open to other networks must be named in `public`, or the save is refused with the list (`Exposed`, passed to the browser as `exposed`).
+  - **Remembered:** acceptances are kept in the stack's `.kvm-edge.json`, so only something new asks again, and a port taken away is forgotten.
+  - **Ports on a LAN address** are allowed, with a note.
+  - **Older Compose:** a Compose without `--format json` falls back to `--quiet`, with a note.
+  - **Publish on 127.0.0.1 instead:** rewrites short-form ports (`8080:80`, `0.0.0.0:…`, `[::]:…`, a bare `80`, and flow lists) in the editor. Checked against Compose 2.40's reading of the result.
+- **Removing a stack keeps its data by default.**
+  - **Without asking:** `docker-stack-remove` takes `volumes` and `files`. Without them, it runs `down --remove-orphans` and moves the directory to `stacks/.removed/NAME.YYYYMMDDTHHMMSSZ`.
+  - **Kept stacks:** listed as `keptStacks`, restored with `docker-stack-restore` (if the name is free and no project of that name was started elsewhere), or deleted with `docker-stack-delete-kept`, which is reviewed.
+  - **The review:**
+    - lists containers, networks and named volumes;
+    - lists bind mounts from the stack's directory, which go with it, and from elsewhere, which are never deleted;
+    - warns when data would be deleted.
+  - **Typing the name:** the UI asks for the stack's name before deleting data.
+- **Audit:** `stack.save` keeps the accepted keys; `stack.remove` keeps `volumes` and `files`; `stack.restore` and `stack.delete-kept` are new.
+- **Tests:**
+  - stack tests: exposure kinds, acceptance, removal, kept stacks;
+  - preview tests: removal with bind mounts inside and outside;
+  - engine tests: reach, host network, macvlan;
+  - an API test: `exposed` reaches the browser;
+  - a browser test: exposure prompt, publish locally, accept, remove with data kept, restore.
+- **Left for later:** a default bind address for containers KVM Edge creates (14b), rewriting long-form ports, and deleting volumes left by removed stacks (14f).

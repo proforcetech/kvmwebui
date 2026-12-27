@@ -79,11 +79,18 @@ class Engine(BaseHTTPRequestHandler):
         if path == "/version":
             return self.reply(200, {"Version": "28.1.1", "ApiVersion": "1.49"})
         if path == "/containers/json":
-            running = "filters" in query
+            filters = json.loads(query["filters"][0]) if "filters" in query else {}
+            labels = dict(item.split("=", 1) for item in filters.get("label", []))
             return self.reply(200, [c["summary"] for c in containers.values()
-                                    if not running or c["summary"]["State"] == "running"])
+                                    if ("status" not in filters or c["summary"]["State"] in filters["status"])
+                                    and all((c["summary"].get("Labels") or {}).get(k) == v for k, v in labels.items())])
+        if path == "/volumes":
+            return self.reply(200, {"Volumes": self.state.get("volumes", [])})
         if path == "/images/json":
             return self.reply(200, self.state["images"])
+        if path == "/networks":
+            return self.reply(200, self.state.get("networks", [{"Name": "bridge", "Driver": "bridge"},
+                                                               {"Name": "site_default", "Driver": "bridge"}]))
         container = self.find(path)
         if container is None:
             return self.reply(404, {"message": "No such container"})
@@ -226,10 +233,30 @@ class DockerTests(EngineCase):
         self.assertEqual((web["name"], web["project"], web["networks"]), ("web", "site", ["site_default"]))
         self.assertEqual([(port["public"], port["exposure"]) for port in web["ports"]],
                          [(None, "internal"), (8080, "everywhere"), (8443, "local")])  # 0.0.0.0 and :: listed once.
+        self.assertEqual(web["ports"][1]["families"], ["IPv4", "IPv6"])
+        self.assertEqual((web["hostNetwork"], web["ownAddresses"]), (False, []))
         self.assertEqual(db["state"], "exited")
         images = {image["id"]: image for image in state["images"]}
         self.assertEqual(images[NGINX]["usedBy"], ["web"])
         self.assertEqual(images[OLD]["tags"], [])
+
+    def test_who_can_reach_a_port_is_told_by_its_address(self):
+        for address, kind in [(None, "everywhere"), ("0.0.0.0", "everywhere"), ("::", "everywhere"), ("[::]", "everywhere"),
+                              ("127.0.0.1", "local"), ("127.0.0.53", "local"), ("::1", "local"),
+                              ("192.168.1.5", "lan"), ("10.0.0.2", "lan"), ("fd00::5", "lan"), ("fe80::1", "lan"),
+                              ("203.0.113.9", "public"), ("2001:4860::1", "public"), ("host.example", "address")]:
+            with self.subTest(address=address):
+                self.assertEqual(docker.reach(address), kind)
+
+    def test_host_networking_and_addresses_of_their_own_are_shown(self):
+        Engine.state["networks"] = [{"Name": "lan", "Driver": "macvlan"}, {"Name": "bridge", "Driver": "bridge"}]
+        Engine.state["containers"][DB]["summary"].update(
+            HostConfig={"NetworkMode": "host"}, NetworkSettings={"Networks": {"host": {}}})
+        Engine.state["containers"][WEB]["summary"]["NetworkSettings"] = {
+            "Networks": {"lan": {"IPAddress": "192.168.1.40"}, "bridge": {"IPAddress": "172.17.0.2"}}}
+        web, db = self.docker.state()["containers"]
+        self.assertTrue(db["hostNetwork"])
+        self.assertEqual(web["ownAddresses"], [{"network": "lan", "driver": "macvlan", "address": "192.168.1.40"}])
 
     def test_the_api_version_is_agreed_with_docker(self):
         # Docker's own version, once per Docker.
@@ -408,6 +435,19 @@ class ApiTests(EngineCase):
         self.assertEqual(json.loads(answer)["job"]["action"], "up")
         status, answer = self.api.call("POST", "/api/docker/stack-action", {"name": "demo", "action": "up", "file": "/x"})
         self.assertEqual(status, 422, answer)
+        # A stack open to every network says what, so the page can offer to publish on 127.0.0.1 instead.
+        config = {"services": {"web": {"ports": [{"target": 80, "published": "8080", "protocol": "tcp"}]}}}
+        compose = f"services:\n  web:\n    image: nginx\n# config: {json.dumps(config)}\n"
+        status, answer = self.api.call("POST", "/api/docker/stack-save", {"name": "open", "compose": compose, "create": True})
+        self.assertEqual(status, 409, answer)
+        self.assertEqual([item["key"] for item in json.loads(answer)["exposed"]], ["web *:8080->80/tcp"])
+        status, answer = self.api.call("POST", "/api/docker/stack-save", {"name": "open", "compose": compose, "create": True,
+                                                                          "public": ["web *:8080->80/tcp"]})
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(json.loads(answer)["exposures"][0]["kind"], "everywhere")
+        # Removing needs a review, and keeps the files by default.
+        status, answer = self.api.call("POST", "/api/docker/stack-remove", {"name": "demo"})
+        self.assertEqual(status, 428, answer)
 
 
     def test_a_shell_through_the_ui_and_its_websocket(self):
