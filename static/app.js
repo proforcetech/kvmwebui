@@ -2161,9 +2161,17 @@ function render() {
     activeConsole.stop();
     activeConsole = null;
   }
+  // A search box keeps its focus and cursor through redraws, so typing in it isn't cut off.
+  const typing = view.contains(document.activeElement) && document.activeElement.matches("[data-keep-focus]")
+    ? { id: document.activeElement.id, start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd } : null;
   if (keep) {
     view.querySelector(".console-heading").outerHTML = onShell ? shellHeading(shellContainer) : consoleHeading(consoleVm, mode);
   } else view.innerHTML = renderers[page]();
+  if (typing) {
+    const again = document.getElementById(typing.id);
+    again?.focus();
+    again?.setSelectionRange?.(typing.start, typing.end);
+  }
   const panel = !keep && view.querySelector("[data-console]");
   if (panel) activeConsole = new ConsoleSession(panel, onShell ? shellTarget(shellContainer) : consoleVm, mode);
   // Bar widths come from script: the page's security policy refuses inline styles.

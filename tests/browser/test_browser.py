@@ -278,12 +278,22 @@ class BrowserTests(unittest.TestCase):
         # The library: filter by name or kind, and check a download against its publisher's checksum.
         self.page.goto(f"{self.base}/#storage")
         self.wait_for_text("#view", "rescue.iso")
+        shown = "n => document.querySelectorAll('tr[data-volume]:not([hidden])').length === n"
         self.page.fill("#volume-filter", "virtio")
+        self.page.wait_for_function(shown, arg=1)
         self.assertEqual(self.page.locator("tr[data-volume]:visible").all_inner_texts()[0].split()[0], "virtio-win.iso")
-        self.assertEqual(self.page.locator("tr[data-volume]:visible").count(), 1)
         self.page.fill("#volume-filter", "")
+        self.page.wait_for_function(shown, arg=5)
+        # Typing survives the page redrawing itself, as it does every few seconds.
+        self.page.type("#volume-filter", "res")
+        self.page.evaluate("window.dispatchEvent(new HashChangeEvent('hashchange'))")
+        self.page.keyboard.type("cue")
+        self.assertEqual(self.page.input_value("#volume-filter"), "rescue")
+        self.page.wait_for_function(shown, arg=1)
+        self.page.fill("#volume-filter", "")
+        self.page.wait_for_function(shown, arg=5)
         self.page.check("#volume-filter-isos")
-        self.assertEqual(self.page.locator("tr[data-volume]:visible").count(), 3)
+        self.page.wait_for_function(shown, arg=3)
         self.page.click('[data-action="volume-checksum"][data-name="debian.iso"]')
         self.page.wait_for_selector('[data-action="volume-checksum-show"][data-name="debian.iso"]')
         self.assertTrue(self.page.locator("#volume-filter-isos").is_checked())  # Kept across the refresh.

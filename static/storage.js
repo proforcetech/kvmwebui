@@ -153,7 +153,7 @@ export function storagePage() {
     ${missingPools()}
     ${volumes > 4 ? `<div class="library-filter" role="search">
       <label class="sr-only" for="volume-filter">Find a volume</label>
-      <input id="volume-filter" type="search" placeholder="Find a volume by name" value="${esc(volumeFilter.text)}" autocomplete="off">
+      <input id="volume-filter" type="search" placeholder="Find a volume by name" value="${esc(volumeFilter.text)}" autocomplete="off" data-keep-focus>
       <label class="check"><input id="volume-filter-isos" type="checkbox"${volumeFilter.isos ? " checked" : ""}> ISOs only</label>
     </div>` : ""}
     ${jobs.length ? `<section class="panel jobs"><div class="panel-head"><div><h2>Downloads, uploads and checksums</h2></div></div>
