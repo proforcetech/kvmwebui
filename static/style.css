@@ -168,6 +168,7 @@ dialog .form-grid p { font-size: 14px; line-height: 1.55; }
 .badge.bad { background: #fff0ee; color: #8e2530; }
 .badge.neutral { background: #f1f4f9; color: #4a5a72; }
 .capabilities td:first-child { white-space: nowrap; }
+.panel-note { padding: 0 18px 15px; }
 .capability-fix { margin: 4px 0 0; color: #4a5a72; }
 .pill.web { background: #f1ebff; color: #6237aa; }
 

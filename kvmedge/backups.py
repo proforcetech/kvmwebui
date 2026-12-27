@@ -771,7 +771,10 @@ class Backups:
                 self.log(f"Backup scheduler: {error}")
 
     def due(self):
-        """Queue the backups any schedule asks for now, once, also after the host was off at that time."""
+        """Queue the backups any schedule asks for now, once, also after the host was off at that time.
+        During maintenance they wait, and run when it's over, as after the host was off."""
+        if self.tasks.paused():
+            return
         now = self.clock()
         with self.lock:
             for schedule in list(self.data["schedules"].values()):

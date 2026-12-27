@@ -29,6 +29,7 @@ const ACTIONS = {
   "container.action": "Change a container", "container.shell": "Open a shell in a container",
   "image.pull": "Pull an image", "image.remove": "Remove an image", "docker.prune": "Prune Docker",
   "stack.save": "Save a stack", "stack.action": "Change a stack", "stack.remove": "Remove a stack",
+  "agent.maintenance": "Hold new tasks back, or let them start",
   "vm.create": "Create a VM", "vm.power": "Start or stop a VM", "vm.settings": "Change a VM's settings",
   "vm.delete": "Delete a VM", "vm.disk-add": "Add a disk", "vm.disk-resize": "Resize a disk", "vm.disk-detach": "Detach a disk",
   "vm.cdrom": "Change a CD-ROM", "vm.nic-add": "Add a network card", "vm.nic-remove": "Remove a network card",

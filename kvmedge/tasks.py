@@ -92,6 +92,9 @@ class Tasks:
         self.history = []  # Finished tasks' records, oldest first.
         self.left = []  # Records of tasks that were queued or running when the agent stopped.
         self.recoverers = {}
+        # Maintenance, as before an update or restart: {"reason", "since", "until"}. New tasks are refused
+        # until it ends, or until "until", so a command that stopped waiting can't leave the agent idle forever.
+        self.maintenance = None
         self.load()
 
     # ---------- the file
@@ -169,9 +172,12 @@ class Tasks:
     # ---------- a task's life
 
     def add(self, task, error=TaskError, busy=None):
-        """Take on a task, unless what it needs is held. Its state is queued or running."""
+        """Take on a task, unless what it needs is held, or maintenance is under way. Its state is queued or running."""
         actor, request, started = getattr(self.context, "current", None) or (None, None, [])
         with self.lock:
+            paused = self.paused()
+            if paused:
+                raise error(f"{paused['reason']} New tasks can start once that's done.")
             other = self.holder(task.locks)
             if other:
                 raise error(busy or f"{other.title} is using what this needs. Let it finish, or cancel it on the Tasks page.")
@@ -257,6 +263,35 @@ class Tasks:
         self.audit.record(f"task.{summary.get('kind')}", summary.get("state"), summary.get("actor") or AGENT,
                           summary.get("resource"), error=error, request=summary.get("request"), task=summary.get("id"),
                           details={"title": summary.get("title"), "notes": summary.get("notes") or []})
+
+    # ---------- maintenance
+
+    def pause(self, reason, seconds):
+        """Refuse new tasks for up to seconds; what's queued or running carries on."""
+        now = self.clock()
+        with self.lock:
+            since = self.maintenance["since"] if self.maintenance else now
+            self.maintenance = {"reason": reason, "since": since, "until": now + seconds}
+            return self.paused()
+
+    def resume(self):
+        with self.lock:
+            self.maintenance = None
+
+    def paused(self):
+        """The maintenance under way, or None: {"reason", "since", "until"} as ISO times."""
+        with self.lock:
+            if self.maintenance and self.clock() >= self.maintenance["until"]:
+                self.maintenance = None
+            if not self.maintenance:
+                return None
+            return {"reason": self.maintenance["reason"], "since": iso(self.maintenance["since"]),
+                    "until": iso(self.maintenance["until"])}
+
+    def busy(self):
+        """Titles of the tasks queued or running."""
+        with self.lock:
+            return [task.title for task in self.active if task.state in ACTIVE]
 
     # ---------- the list
 

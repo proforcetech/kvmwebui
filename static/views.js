@@ -434,8 +434,25 @@ function attentionItems() {
     });
   }
   items.unshift(...routerAttention(config));
+  items.unshift(...healthAttention());
   if (!config.network.ingressAddress) {
     items.unshift({ text: "Set the ingress IPv4 address before adding port forwards or domains.", label: "Ingress settings", href: "#network" });
+  }
+  return items;
+}
+
+// How KVM Edge is: maintenance first, then problems before warnings, as the Host page lists them.
+function healthAttention() {
+  const health = store.health;
+  if (!health) return [];
+  const worst = { problem: 0, warning: 1 };
+  const items = health.checks.filter(item => item.status in worst)
+    .sort((a, b) => worst[a.status] - worst[b.status])
+    .map(item => ({ label: item.label, href: "#host", text: item.fix && item.status === "problem"
+      ? `${item.detail} ${item.fix.startsWith("sudo ") ? `Run: ${item.fix}` : item.fix}` : item.detail }));
+  if (health.maintenance) {
+    items.unshift({ label: "Maintenance", href: "#tasks",
+      text: `${health.maintenance.reason} New tasks and applies wait until it's done.` });
   }
   return items;
 }

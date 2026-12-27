@@ -4,6 +4,7 @@ import { esc, store } from "./api.js";
 import { heading } from "./views.js";
 import { actorLabel } from "./audit.js";
 import { formatBytes } from "./vms.js";
+import { maintenanceNote } from "./host.js";
 
 const KINDS = {
   pull: ["Image pull", "#containers"], stack: ["Stack", "#containers"], download: ["Download", "#storage"],
@@ -96,6 +97,7 @@ export function tasksPage() {
   const interrupted = finished.filter(task => task.state === "interrupted"
     && Date.now() - Date.parse(task.finished) < 86_400_000).length;
   return `${title}
+    ${maintenanceNote(store.health)}
     ${interrupted ? `<div class="callout warn">${interrupted === 1 ? "A task was" : `${interrupted} tasks were`} interrupted when `
       + "KVM Edge's agent stopped. Each says what was cleaned up, and what to do next.</div>" : ""}
     ${runningPanel(running)}

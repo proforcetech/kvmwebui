@@ -4,13 +4,15 @@
 #
 #   sudo ./install.sh [--port 8080] [--no-kvm] [--no-docker] [--no-caddy] [--no-packages]
 #   sudo ./install.sh --check        show what it finds and would install, change nothing
+#   sudo ./install.sh --skip-checks  install even if the release's checks of this host find a problem
 #   sudo ./install.sh --uninstall
 #
 # Anything missing is installed: KVM (QEMU and libvirt), Docker with Compose, and Caddy.
 # What's already here, from any source, is left as it is. Rerunning it updates KVM Edge
 # with the same choices (so does "sudo kvm-edge update"); --with-kvm, --with-docker and
-# --with-caddy undo an earlier --no-... Your configuration is kept, and the previous
-# version comes back if the new one doesn't start.
+# --with-caddy undo an earlier --no-... Before changing anything, it checks that this
+# release can read your configuration and records, and that the disks have room. Your
+# configuration is kept, and the previous version comes back if the new one doesn't start.
 
 set -euo pipefail
 
@@ -39,11 +41,11 @@ SOURCE=$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)
 export DEBIAN_FRONTEND=noninteractive
 
 original_arguments=("$@")
-flag_port='' flag_kvm='' flag_docker='' flag_caddy='' flag_packages=''
+flag_port='' flag_kvm='' flag_docker='' flag_caddy='' flag_packages='' skip_checks=no
 action=install
 
 usage() {
-    sed -n '2,13s/^# \{0,1\}//p' "$SOURCE/install.sh" 2>/dev/null || true
+    sed -n '2,15s/^# \{0,1\}//p' "$SOURCE/install.sh" 2>/dev/null || true
     exit "${1:-0}"
 }
 
@@ -62,6 +64,7 @@ while [ $# -gt 0 ]; do
         --with-caddy) flag_caddy=yes; shift ;;
         --no-packages) flag_packages=no; shift ;;
         --check) action=check; shift ;;
+        --skip-checks) skip_checks=yes; shift ;;
         --uninstall) action=uninstall; shift ;;
         -h|--help) usage ;;
         *) warn "Unknown option: $1"; usage 1 ;;
@@ -311,6 +314,17 @@ source_version() {
     printf '%s\n' "$version"
 }
 
+run_checks() {
+    # This release reads KVM Edge's files the way it will once installed, and checks the disks have room.
+    say "Checking this host and KVM Edge's data"
+    if python3 -I "$SOURCE/kvm-edge.py" check; then return 0; fi
+    if [ "$skip_checks" = yes ]; then
+        warn "Installing anyway, as --skip-checks asks."
+        return 0
+    fi
+    die "Nothing was changed. Fix the problems above, or install anyway with --skip-checks."
+}
+
 backup_state() {
     # Before an update: KVM Edge's configuration and records, small files only (not stacks' data).
     local file path paths=()
@@ -550,6 +564,7 @@ if [ "$action" = check ]; then
     command -v python3 >/dev/null || die "Checking needs python3."
     status=0
     plan_packages /dev/null || status=$?
+    python3 -I "$SOURCE/kvm-edge.py" check || status=1
     exit "$status"
 fi
 
@@ -563,6 +578,7 @@ if [ -f "$PREFIX/VERSION" ]; then
 elif [ -d "$PREFIX" ]; then
     previous_version=unknown
 fi
+run_checks
 
 if [ "$with_packages" = yes ]; then
     say "Updating the package lists"

@@ -235,6 +235,49 @@ class AppTests(unittest.TestCase):
         self.assertEqual((body["available"], body["items"], body["features"]), (False, [], {}))
         self.assertTrue(body["reason"])
 
+    def test_how_kvm_edge_is(self):
+        from kvmedge import agent as agent_module
+        from kvmedge.volumes import Storage
+        from tests.fakes import FakeLibvirt
+
+        storage = self.agent.storage
+        self.agent.storage = Storage(FakeLibvirt().run, Path(self.handle.name) / "uploads", log=lambda _: None)
+        self.addCleanup(setattr, self.agent, "storage", storage)
+        status, body = self.call("GET", "/api/health")
+        self.assertEqual(status, 200)
+        ids = [item["id"] for item in body["checks"]]
+        self.assertEqual(ids[:2], ["agent", "space-ui-own"])
+        self.assertIn("space-agent", ids)
+        self.assertNotIn("space-ui", ids)  # The agent's check of the UI's directory isn't listed twice.
+        self.assertEqual(body["version"], body["agentVersion"])
+        self.assertIsNone(body["maintenance"])
+        # The agent runs another release, as after an update that restarted only one of them.
+        with mock.patch.object(agent_module, "VERSION_FILE", Path(self.handle.name) / "OLD"):
+            (Path(self.handle.name) / "OLD").write_text("0.9.0\n")
+            body = self.call("GET", "/api/health")[1]
+        mismatch = next(item for item in body["checks"] if item["id"] == "versions")
+        self.assertEqual(mismatch["status"], "problem")
+        self.assertIn("the agent 0.9.0", mismatch["detail"])
+        self.assertEqual(mismatch["fix"], "sudo kvm-edge restart")
+        # Maintenance shows, and so does what's still under way.
+        self.agent.handle({"command": "maintenance", "on": True, "reason": "KVM Edge is about to update.", "minutes": 5})
+        try:
+            body = self.call("GET", "/api/health")[1]
+            self.assertEqual(body["maintenance"]["reason"], "KVM Edge is about to update.")
+            self.assertEqual(self.call("GET", "/api/deploy")[1]["maintenance"]["reason"], "KVM Edge is about to update.")
+        finally:
+            self.agent.tasks.resume()
+        # Without the agent, the UI still checks its own directory.
+        client = self.server.agent
+        self.server.agent = app.AgentClient(Path(self.handle.name) / "missing.sock")
+        try:
+            body = self.call("GET", "/api/health")[1]
+        finally:
+            self.server.agent = client
+        self.assertEqual([item["id"] for item in body["checks"]], ["agent", "space-ui-own"])
+        self.assertEqual(body["checks"][0]["status"], "warning")
+        self.assertEqual(body["checks"][0]["fix"], "sudo kvm-edge start")
+
     def test_tasks_are_listed_and_cancelled_through_the_agent(self):
         from kvmedge.tasks import Task
 
