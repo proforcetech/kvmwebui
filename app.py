@@ -1059,6 +1059,11 @@ class Handler(BaseHTTPRequestHandler):
                 if disks is None:
                     return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
                 return self.send_json(HTTPStatus.OK, {"disks": disks})
+            if vm and vm.group(2) == "definition":
+                found = self.server.vms.definition(vm.group(1))
+                if found is None:
+                    return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
+                return self.send_json(HTTPStatus.OK, found)
             if vm and vm.group(2) == "snapshots":
                 found = self.snapshot_list(vm.group(1))
                 if found is None:

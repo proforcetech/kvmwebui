@@ -133,7 +133,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_a_revert_reviewed_before_a_new_snapshot_is_reviewed_again(self):
         self.snapshot("s1")
-        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.page.goto(f"{self.base}/#guests/{WEB}/snapshots")
         self.page.click('[data-action="snapshot-revert"]')
         self.page.wait_for_selector("[data-impact] .impact-group")
         self.assertIn("go back to snapshot s1", self.text("[data-impact]"))
@@ -163,7 +163,7 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_the_audit_log_shows_what_was_done(self):
-        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.page.goto(f"{self.base}/#guests/{WEB}/snapshots")
         self.page.click('[data-action="snapshot-create"]')
         self.page.fill('#dialog-fields [name="snapshot"]', "before-upgrade")
         self.page.click("#dialog-submit")
@@ -242,6 +242,26 @@ class BrowserTests(unittest.TestCase):
         self.page.wait_for_function("() => !document.querySelector('#view').innerText.includes('Kept from removed stacks')")
         self.assertTrue((self.agent.stacks.directory / "demo" / "compose.yaml").is_file())
         self.assertEqual([error for error in self.errors if "409" not in error], [])  # Refused until accepted.
+
+    def test_a_vms_hardware_and_what_waits_for_a_restart(self):
+        self.libvirt.domains[WEB]["state"] = "running"
+        # Saved for the next start: more vCPUs and a watchdog; the running VM has neither.
+        saved = self.libvirt.domains[WEB]["xml"]
+        self.libvirt.domains[WEB]["xml"] = saved.replace("<vcpu placement='static'>2</vcpu>", "<vcpu placement='static'>4</vcpu>") \
+            .replace("</devices>", "<watchdog model='itco' action='reset'/></devices>")
+        self.libvirt.domains[WEB]["live"] = saved.replace("</devices>", "<memballoon model='virtio'/></devices>")
+        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.wait_for_text("#view", "Restart needed")
+        self.assertIn("vCPUs: 2 now, 4 at next start", self.text("#view"))
+        self.page.click('.vm-tabs a[href$="/hardware"]')
+        self.wait_for_text("#view", "Memory balloon")
+        self.assertIn("Watchdog: added at next start", self.text("#view"))
+        self.assertIn("Also added at next start: Watchdog", self.text("#view"))
+        self.assertIn("Virtual machines / web / Hardware", self.text("#breadcrumb"))
+        self.page.click('[data-action="vm-definition"]')
+        self.wait_for_text("#view", "Saved, for its next start")
+        self.assertIn("<name>web</name>", self.text("#view"))
+        self.assertEqual(self.errors, [])
 
 
 if __name__ == "__main__":
