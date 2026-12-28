@@ -496,6 +496,14 @@ KVM Edge doesn't browse a volume's files: reach them through a container that mo
 
 Each shows what goes before anything does.
 
+**Registries.** Under **Registries**, **Add login** signs in to a private registry, such as `ghcr.io`, a cloud registry or your own:
+- **The login:** a user name, and a password or (better) an access token with only the rights needed.
+- **Where it's kept:** Docker checks the login with the registry first. KVM Edge keeps it where Docker's client and Compose look for it, root's only, so pulls of private images work for containers and stacks alike.
+- **What the browser sees:** registries and user names. Passwords and tokens stay on the host, and the audit log never records them.
+- **Each login:** **Test** checks it again; **Sign out** deletes it.
+- **Browse tags** lists a repository's tags, on Docker Hub or a registry with a login, and pulls the one you choose.
+- **Push** on a tagged image sends it to the registry its name starts with. Tag it with a registry's name first to push it there.
+
 **Logs, processes and shells.**
 - **Logs** shows a container's last 100 to 2000 lines:
   - errors (stderr) are marked in red, and can be shown alone, or only the output (stdout);

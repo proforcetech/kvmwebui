@@ -23,7 +23,7 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  connectBody, containerBody, containerById, containerSpec, containersPage, exposedBody, imageBody, logLines, logsBody, networkBody,
+  connectBody, containerBody, containerById, containerSpec, containersPage, exposedBody, imageBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
   openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
   specChanges, stackBody,
 } from "./containers.js";
@@ -612,6 +612,78 @@ function imageTagDialog(image, label) {
     body: field({ scope: "it", name: "reference", label: "New name", wide: true, placeholder: "registry.example.com/team/app:2.1",
       maxlength: 255, hint: "Another name for the same image: to push it to a registry, or keep this version under a name of its own." }),
     send: () => sendDocker("image-tag", { image, reference: value(dialogFields, "reference").trim() }),
+  });
+}
+
+function pushDialog(id) {
+  const image = store.docker.images.find(item => item.id === id);
+  dockerDialog({
+    title: "Push an image", submitLabel: "Push",
+    body: `<div class="field wide"><label for="f-push-reference">Name to push</label>
+        <select id="f-push-reference" name="reference">${image.tags.map(tag => `<option>${esc(tag)}</option>`).join("")}</select>
+        <small class="hint">The registry is the name's first part, or Docker Hub. To push somewhere else, <strong>Tag</strong> it with that
+          registry's name first. A registry that needs a login needs one under <strong>Registries</strong>.</small></div>`,
+    send: async () => {
+      const reference = dialogFields.querySelector("[name=reference]").value;
+      await sendDocker("push", { reference });
+      return { message: `Pushing ${reference}. Its progress shows under Images.` };
+    },
+  });
+}
+
+function registryLoginDialog() {
+  dockerDialog({
+    title: "Add a registry login", submitLabel: "Sign in",
+    body: `${field({ scope: "rg", name: "server", label: "Registry", placeholder: "ghcr.io, or registry.example.com:5000", maxlength: 255,
+        hint: "Its host name, with the port if it has one. docker.io for Docker Hub." })}
+      ${field({ scope: "rg", name: "username", label: "User name", maxlength: 255 })}
+      ${field({ scope: "rg", name: "password", label: "Password or access token", type: "password", wide: true, maxlength: 4096,
+        hint: "An access token with only pull (and push, if needed) rights is safer than a password. Docker checks it with the registry before it's kept." })}`,
+    send: () => sendDocker("registry-login", { server: value(dialogFields, "server").trim(), username: value(dialogFields, "username").trim(),
+      password: dialogFields.querySelector("[name=password]").value }),
+  });
+}
+
+function registryLogoutDialog(server) {
+  dockerDialog({
+    title: `Sign out of ${server}?`, submitLabel: "Sign out", danger: true,
+    body: `<p class="wide">The login is deleted from this host. Pulls of private images from ${esc(server)}, by containers and stacks alike, fail until one is added again.</p>`,
+    send: () => sendDocker("registry-logout", { server }),
+  });
+}
+
+function registryTagsDialog(server) {
+  openDialog({ title: "Browse a registry's tags", submitLabel: "Close", body: registryTagsBody(store.docker, server), submit: () => true });
+  wideDialog();
+  const list = async () => {
+    const shown = dialogFields.querySelector("[data-registry-tags]");
+    shown.innerHTML = '<p class="muted">Asking the registry…</p>';
+    try {
+      shown.innerHTML = registryTagList(await sendDocker("registry-tags", { server: dialogFields.querySelector("[name=server]").value,
+        repository: dialogFields.querySelector("[name=repository]").value.trim() }));
+    } catch (error) {
+      shown.innerHTML = `<p class="callout bad">${esc(error.message)}</p>`;
+    }
+  };
+  dialogFields.querySelector("[data-registry-list]").addEventListener("click", list);
+  dialogFields.querySelector("[name=repository]").addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      list();
+    }
+  });
+  dialogFields.querySelector("[data-registry-tags]").addEventListener("click", async event => {
+    const reference = event.target.closest("[data-registry-pull]")?.dataset.registryPull;
+    if (!reference) return;
+    try {
+      await sendDocker("pull", { reference });
+      dialog.close();
+      setNotice(`Pulling ${reference}. Its progress shows under Images.`);
+      render();
+      refreshDocker();
+    } catch (error) {
+      showError(error);
+    }
   });
 }
 
@@ -4075,6 +4147,12 @@ const actions = {
   "docker-image-detail": ({ image }) => imageDetailDialog(image),
   "docker-image-tag": ({ image, label }) => imageTagDialog(image, label),
   "docker-image-updates": () => checkImageUpdates(),
+  "docker-push": ({ image }) => pushDialog(image),
+  "docker-registry-login": () => registryLoginDialog(),
+  "docker-registry-logout": ({ server }) => registryLogoutDialog(server),
+  "docker-registry-tags": ({ server }) => registryTagsDialog(server),
+  "docker-registry-test": ({ server }) => sendDocker("registry-test", { server })
+    .then(answer => setNotice(answer.message)).catch(showError),
   "docker-pull-update": ({ reference }) => sendDocker("pull", { reference })
     .then(() => { setNotice(`Pulling ${reference}. Its progress shows under Images.`); delete store.dockerUpdates?.[reference]; render(); refreshDocker(); })
     .catch(showError),

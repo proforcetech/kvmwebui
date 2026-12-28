@@ -1,6 +1,8 @@
 """Docker containers and images: the agent's client against a fake engine on a real unix socket."""
 
+import base64
 import hashlib
+import io
 import ipaddress
 from http.server import BaseHTTPRequestHandler
 import json
@@ -8,16 +10,19 @@ from pathlib import Path
 import re
 import socket
 import socketserver
+import stat
 import struct
 import tempfile
 import threading
 import time
 import unittest
 import unittest.mock
+import urllib.error
 import urllib.parse
 from urllib.parse import parse_qs, urlsplit
 
 from kvmedge import containers, docker, dockerobjects, images
+from kvmedge.registries import Registries
 from kvmedge.docker import Docker, DockerError, cpu_percent, demultiplex, memory_used, split_reference
 
 
@@ -197,8 +202,24 @@ class Engine(BaseHTTPRequestHandler):
             return self.objects("POST", path, json.loads(body or b"{}"))
         if path.startswith("/exec/"):
             return self.exec(path, query, body)
+        if path == "/auth":
+            login = json.loads(body)
+            self.state.setdefault("logins", []).append(login["serveraddress"])
+            if login["password"] != "right":
+                return self.reply(401, {"message": "Get \"https://ghcr.io/v2/\": unauthorized: bad credentials"})
+            return self.reply(200, {"Status": "Login Succeeded"})
+        if path.startswith("/images/") and path.endswith("/push"):
+            reference = urllib.parse.unquote(path[len("/images/"):-len("/push")]) + ":" + query["tag"][0]
+            self.state.setdefault("pushed", []).append((reference, self.headers.get("X-Registry-Auth")))
+            events = [{"status": "The push refers to repository [ghcr.io/team/web]"},
+                      {"status": "Pushing", "id": "l1", "progressDetail": {"current": 50, "total": 100}},
+                      {"status": "Pushed", "id": "l1"}]
+            if "denied" in reference:
+                events.append({"errorDetail": {"message": "denied: permission_denied"}, "error": "denied"})
+            return self.reply(200, chunks=[json.dumps(event).encode() + b"\r\n" for event in events])
         if path == "/images/create":
             reference = query["fromImage"][0] + ":" + query.get("tag", [""])[0]
+            self.state.setdefault("pull_auths", []).append(self.headers.get("X-Registry-Auth"))
             if "missing" in reference:
                 return self.reply(404, {"message": f"pull access denied for {query['fromImage'][0]}"})
             events = [{"status": "Pulling from library/nginx", "id": "1.27"},
@@ -930,6 +951,146 @@ class ImageTests(EngineCase):
         self.assertEqual(cache["changes"][0]["text"], "1 build cache entry, about 300 MiB")
 
 
+class Answer:
+    """What the fake registry's opener answers."""
+
+    def __init__(self, status, body=b"", headers=None):
+        self.status, self.body, self.headers = status, body, headers or {}
+
+    def read(self, limit=-1):
+        return self.body[:limit] if limit >= 0 else self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class Registry:
+    """A registry that wants a bearer token, as Docker Hub and ghcr.io do, from its own auth server."""
+
+    def __init__(self):
+        self.asked = []
+
+    def open(self, request, timeout):
+        url, authorization = request.full_url, request.get_header("Authorization")
+        self.asked.append((url, authorization))
+        if url.startswith("https://auth.example.com/token?"):
+            if authorization not in (None, "Basic " + base64.b64encode(b"robot:right").decode()):
+                return self.refuse(url, 401)
+            return Answer(200, json.dumps({"token": "t0ken" if authorization else "anon"}).encode())
+        if "/v2/team/private/" in url and authorization != "Bearer t0ken":
+            challenge = ('Bearer realm="https://auth.example.com/token",'
+                         'service="registry.example.com",scope="repository:team/private:pull"')
+            return self.refuse(url, 401, {"WWW-Authenticate": challenge})
+        if authorization is None:
+            return self.refuse(url, 401, {"WWW-Authenticate": 'Bearer realm="https://auth.example.com/token",service="hub"'})
+        if "/v2/team/gone/" in url:
+            return self.refuse(url, 404)
+        return Answer(200, json.dumps({"name": "x", "tags": ["1.0", "2.0", "latest"]}).encode())
+
+    @staticmethod
+    def refuse(url, status, headers=None):
+        raise urllib.error.HTTPError(url, status, "no", headers or {}, io.BytesIO(b"{}"))
+
+
+class RegistryTests(EngineCase):
+    """Logins to registries, kept where Docker's client and Compose look, and sent with pulls and pushes."""
+
+    def setUp(self):
+        super().setUp()
+        self.registry = Registry()
+        self.registries = Registries(self.path.parent / "docker-config", lambda: self.docker, log=lambda _: None,
+                                     opener=self.registry)
+        self.docker.auth = self.registries.auth_header
+
+    def test_a_login_is_checked_kept_privately_and_removed(self):
+        with self.assertRaisesRegex(DockerError, "bad credentials"):
+            self.registries.login("ghcr.io", "robot", "wrong")
+        self.assertFalse(self.registries.path().exists())
+        answer = self.registries.login("ghcr.io", "robot", "right")
+        self.assertEqual((answer["message"], answer["registries"]), ("Signed in to ghcr.io as robot.",
+                                                                     [{"server": "ghcr.io", "username": "robot"}]))
+        self.assertNotIn("right", json.dumps(answer))
+        self.assertEqual(stat.S_IMODE(self.registries.path().stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.registries.directory.stat().st_mode), 0o700)
+        self.registries.login("docker.io", "me", "right")
+        config = json.loads(self.registries.path().read_text())
+        # As `docker login` keeps them, so Compose finds them.
+        self.assertEqual(set(config["auths"]), {"ghcr.io", "https://index.docker.io/v1/"})
+        self.assertEqual(base64.b64decode(config["auths"]["ghcr.io"]["auth"]), b"robot:right")
+        self.assertEqual(self.registries.test("ghcr.io")["message"], "The login for ghcr.io works: Login Succeeded.")
+        self.assertEqual(self.registries.logout("ghcr.io")["registries"], [{"server": "docker.io", "username": "me"}])
+        for call, message in [(lambda: self.registries.test("ghcr.io"), "no login kept"),
+                              (lambda: self.registries.login("bad host", "a", "b"), "host name"),
+                              (lambda: self.registries.login("ghcr.io", "a b", "b"), "user name"),
+                              (lambda: self.registries.login("ghcr.io", "a", ""), "password")]:
+            with self.subTest(message), self.assertRaisesRegex(DockerError, message):
+                call()
+
+    def test_other_settings_in_dockers_config_are_kept(self):
+        self.registries.directory.mkdir(parents=True)
+        self.registries.path().write_text(json.dumps({"credHelpers": {"123.dkr.ecr.aws": "ecr-login"}, "detachKeys": "ctrl-x"}))
+        self.registries.login("ghcr.io", "robot", "right")
+        config = json.loads(self.registries.path().read_text())
+        self.assertEqual((config["credHelpers"], config["detachKeys"]), ({"123.dkr.ecr.aws": "ecr-login"}, "ctrl-x"))
+        self.assertEqual(self.registries.list()["helpers"], ["123.dkr.ecr.aws"])
+
+    def test_pulls_and_pushes_carry_the_login_for_their_registry(self):
+        self.registries.login("ghcr.io", "robot", "right")
+        self.docker.pull("ghcr.io/team/web:2")
+        self.docker.pull("nginx:1.27")
+        self.wait_for_jobs()
+        # The two pulls run side by side, in either order; Docker Hub has no login here.
+        sent = sorted(base64.urlsafe_b64decode(value).decode() for value in Engine.state["pull_auths"])
+        self.assertEqual(sent, ['{"username": "robot", "password": "right", "serveraddress": "ghcr.io"}', "{}"])
+        images.tag(self.docker, "nginx:1.27", "ghcr.io/team/web:2")
+        self.docker.pull("ghcr.io/team/web:2", kind="push")
+        self.wait_for_jobs()
+        reference, auth = Engine.state["pushed"][0]
+        self.assertEqual((reference, json.loads(base64.urlsafe_b64decode(auth))["username"]), ("ghcr.io/team/web:2", "robot"))
+        job = next(job for job in self.docker.jobs if job.kind == "push")
+        self.assertEqual((job.state, job.status, job.describe()["kind"]), ("done", "Pushed", "push"))
+        with self.assertRaisesRegex(DockerError, "no image ghcr.io/team/other:1 on this host"):
+            self.docker.pull("ghcr.io/team/other:1", kind="push")
+
+    def test_a_refused_push_says_why(self):
+        images.tag(self.docker, "nginx:1.27", "ghcr.io/team/denied:1")
+        self.docker.pull("ghcr.io/team/denied:1", kind="push")
+        self.wait_for_jobs()
+        job = next(job for job in self.docker.jobs if job.kind == "push")
+        self.assertEqual((job.state, job.error), ("failed", "denied: permission_denied"))
+
+    def test_tags_are_listed_signing_in_as_the_registry_asks(self):
+        found = self.registries.tags("docker.io", "nginx")
+        self.assertEqual((found["repository"], found["reference"], found["tags"]),
+                         ("library/nginx", "nginx", ["latest", "2.0", "1.0"]))
+        self.assertEqual(self.registry.asked[1][0],
+                         "https://auth.example.com/token?service=hub&scope=repository%3Alibrary%2Fnginx%3Apull")
+        with self.assertRaisesRegex(DockerError, "sign in to it with an account that can read team/private"):
+            self.registries.tags("registry.example.com", "team/private")
+        self.registry.asked.clear()
+        self.registries.login("registry.example.com", "robot", "right")
+        found = self.registries.tags("registry.example.com", "team/private")
+        self.assertEqual(found["reference"], "registry.example.com/team/private")
+        # The login goes to the auth server the registry names, and only a token to the registry.
+        self.assertEqual([authorization.split()[0] for _, authorization in self.registry.asked[1:]], ["Basic", "Bearer"])
+        with self.assertRaisesRegex(DockerError, "has no repository team/gone"):
+            self.registries.tags("registry.example.com", "team/gone")
+        with self.assertRaisesRegex(DockerError, "lowercase"):
+            self.registries.tags("docker.io", "Team/App")
+
+    def test_redirects_are_not_followed(self):
+        from kvmedge.registries import Unfollowed
+        self.assertIsNone(Unfollowed().redirect_request(None, None, 302, "Found", {}, "http://elsewhere/"))
+
+    def wait_for_jobs(self):
+        deadline = time.monotonic() + 10
+        while any(job.state == "running" for job in self.docker.jobs) and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+
 class ShellTests(EngineCase):
     def test_a_shell_is_a_socket_straight_into_the_container(self):
         info, fd = self.docker.shell(WEB, 100, 30)
@@ -1034,6 +1195,28 @@ class ApiTests(EngineCase):
         self.assertEqual(events["container.reveal"]["resource"]["id"], WEB)
         self.assertEqual(events["container.create"]["resource"]["name"], "app")
         self.assertNotIn("env", str(events["container.create"]))
+
+    def test_registry_logins_through_the_agent_keep_their_secret(self):
+        from kvmedge.audit import Audit
+        self.api.server.audit = Audit(self.path.parent / "audit.jsonl")
+        self.docker.auth = self.api.agent.registries.auth_header
+        login = {"server": "ghcr.io", "username": "robot", "password": "right"}
+        status, answer = self.api.call("POST", "/api/docker/registry-login", login)
+        self.assertEqual(status, 200, answer)
+        self.assertNotIn("right", answer)
+        status, answer = self.api.call("GET", "/api/docker")
+        self.assertEqual(json.loads(answer)["docker"]["registries"]["registries"], [{"server": "ghcr.io", "username": "robot"}])
+        self.assertNotIn("right", answer)
+        status, answer = self.api.call("POST", "/api/docker/push", {"reference": "nginx:1.27"})
+        self.assertEqual(status, 200, answer)
+        status, answer = self.api.call("POST", "/api/docker/registry-logout", {"server": "ghcr.io"})
+        self.assertEqual((status, json.loads(answer)["registries"]), (200, []))
+        events = {event["action"]: event for event in self.api.server.audit.events()}
+        self.assertEqual(events["registry.login"]["resource"]["name"], "ghcr.io")
+        self.assertIn("robot", str(events["registry.login"]))
+        self.assertEqual(events["image.push"]["resource"]["name"], "nginx:1.27")
+        self.assertIn("registry.logout", events)
+        self.assertNotIn("right", self.api.server.audit.path.read_text())
 
     def test_networks_and_volumes_through_the_agent(self):
         Engine.state["volumes"] = [{"Name": "old", "Driver": "local", "Labels": {}}]

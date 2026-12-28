@@ -726,3 +726,6 @@ table.processes td code { white-space: pre-wrap; word-break: break-all; }
 .shell-options { margin-top: 12px; font-size: 13px; }
 .shell-options summary { cursor: pointer; font-weight: 700; color: var(--muted); }
 table.layers td code { white-space: pre-wrap; word-break: break-word; font-size: 11px; }
+.registry-tags { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; columns: 2; }
+.registry-tags li { display: flex; gap: 8px; align-items: center; padding: 3px 0; break-inside: avoid; }
+@media (max-width: 700px) { .registry-tags { columns: 1; } }

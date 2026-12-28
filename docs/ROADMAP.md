@@ -926,3 +926,32 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
 - **Left for later:**
   - saving images to a tar file and loading them, which need a file transfer path through the agent;
   - architecture lists of multi-platform images.
+
+## Phase 14h: Registry logins, pushes and tags (done)
+
+- **`kvmedge/registries.py`:** logins kept in `config.json` of the agent's Docker client settings (`/var/lib/kvm-edge-agent/docker-config`), which Compose already used. The directory is `0700`, and the file `0600`, written through a temporary file. Docker Hub is kept under Docker's own key, so a login there works as `docker login` would. Other settings in the file, such as credential helpers, are kept as they are, and listed.
+  - **Commands:**
+    - **`docker-registry-login`:** checks the login through Docker's `/auth` before keeping it.
+    - **`docker-registry-test`** and **`docker-registry-logout`**.
+    - **`docker-registries`:** lists registries and user names; the Docker state carries them too.
+  - **`docker-registry-tags`:** the registry's v2 `tags/list` over HTTPS.
+    - **Signing in:** as its 401 challenge asks. That's a bearer token from the auth server it names (HTTPS only, sent the login, if one is kept), or basic auth.
+    - **Redirects** aren't followed, so the Authorization header goes nowhere else.
+    - **Limits:** answers are capped at 1 MiB, and at 500 tags.
+- **Pulls and pushes:**
+  - **Credentials:** pulls, pushes and update checks send `X-Registry-Auth` with the login for the reference's registry.
+  - **Pushes:** `docker-push` runs as a background job like a pull (`Job` with kind `push`), with progress, cancelling, failures from Docker's stream (`denied: …`), and recovery after a restart.
+- **The audit log** keeps `registry.login` (registry and user name), `registry.logout` and `image.push`. The password or token is never kept.
+- **The UI:**
+  - **Registries panel:** logins with Browse, Test and Sign out, plus Add login and Browse tags (Docker Hub and every login).
+  - **Images:** Push on tagged images, and push jobs under Images.
+- **Tests:**
+  - **Fake engine:** it answers `/auth` and push.
+  - **Fake registry:** with a bearer challenge.
+  - **Unit tests:** logins checked, kept `0600` and removed; other settings kept; credentials on pulls and pushes; a refused push; tags signed in for; redirects not followed.
+  - **API:** the secret is kept out of replies and the audit log.
+  - **Browser:** the full flow.
+- **Left for later:**
+  - credential helpers (`credHelpers`, `credsStore`), which KVM Edge leaves alone;
+  - registry certificates of a private CA, which Docker reads from `/etc/docker/certs.d`;
+  - deleting tags in a registry.
