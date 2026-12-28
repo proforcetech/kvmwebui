@@ -9,8 +9,21 @@ and removing run in the background, with their output kept for the UI.
 
 Compose files can do anything Docker can, such as mount the host's files, which
 is as much as root can: the same trust as the rest of KVM Edge's agent.
+
+Saving reads what the file publishes, from `compose config --format json`. A
+port open to every network (or a public address), the host's network, or a
+macvlan/ipvlan network has to be accepted once, by name, and the acceptance is
+kept beside the stack (.kvm-edge.json); a new one asks again.
+
+Removing a stack takes its containers and networks down, and by default keeps
+its data: named volumes stay, and its directory (compose file, .env, and
+anything bind-mounted from it) is set aside in stacks/.removed/NAME.TIME, from
+where it can be restored or, separately, deleted. Deleting data at removal is
+asked for explicitly. Before Phase 14j/15d, removing also deleted the directory.
 """
 
+import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -20,13 +33,22 @@ import tempfile
 import threading
 import time
 
-from .docker import DockerError
+from .docker import DockerError, reach
 from .tasks import EXCLUSIVE, Task, Tasks
 
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 COMPOSE_FILE = "compose.yaml"
 ENV_FILE = ".env"
+SETTINGS_FILE = ".kvm-edge.json"  # What KVM Edge was told about the stack: the public exposures accepted.
+KEPT = ".removed"  # Stacks removed with their data kept, as NAME.YYYYMMDDTHHMMSSZ.
+KEPT_ID = re.compile(r"([a-z0-9][a-z0-9_-]{0,62})\.([0-9]{8}T[0-9]{6}Z)(?:-[0-9]{1,3})?")
+REMOVALS = {
+    # action: (delete named volumes, delete the directory)
+    "remove": (False, False), "remove-volumes": (True, False), "remove-files": (False, True), "remove-all": (True, True),
+}
+OPEN = ("everywhere", "public", "host", "own-address")  # Exposures that are accepted by name before saving.
+MAX_ACCEPTED = 200
 MAX_COMPOSE = 256 * 1024
 MAX_ENV = 64 * 1024
 MAX_OUTPUT_LINES = 400
@@ -50,6 +72,73 @@ def check_name(name):
     return name
 
 
+class Exposed(DockerError):
+    """A stack publishes something to more than this host, and it hasn't been accepted yet."""
+
+    def __init__(self, exposures):
+        self.exposures = exposures
+        names = "; ".join(item["text"] for item in exposures[:5])
+        super().__init__(f"This stack would be reachable from other networks: {names}"
+                         + (f"; and {len(exposures) - 5} more" if len(exposures) > 5 else "")
+                         + ". Publish on 127.0.0.1 instead, or accept each to save it as it is.")
+
+
+def where(address):
+    kind = reach(address)
+    if kind == "everywhere":
+        return kind, "on every address of this host"
+    if kind == "local":
+        return kind, "on this host only"
+    if kind == "lan":
+        return kind, f"on {address}, a LAN address"
+    if kind == "public":
+        return kind, f"on {address}, a public address"
+    return kind, f"on {address}"
+
+
+def exposures(config):
+    """What a stack makes reachable, from `compose config --format json`, sorted. Each has a key, by which
+    an open one is accepted, a kind (as docker.reach gives, or host / own-address / internal) and a text."""
+    services = config.get("services") if isinstance(config, dict) else None
+    networks = config.get("networks") if isinstance(config, dict) else None
+    networks = networks if isinstance(networks, dict) else {}
+    found = []
+    for service, spec in sorted((services or {}).items()):
+        if not isinstance(spec, dict):
+            continue
+        if spec.get("network_mode") == "host":
+            found.append({"key": f"{service} host-network", "kind": "host", "service": service,
+                          "text": f"{service} uses the host's network: every port it listens on is open on the "
+                                  "host's addresses"})
+        for port in spec.get("ports") or []:
+            if not isinstance(port, dict):
+                continue
+            address = str(port.get("host_ip") or "")
+            published = str(port.get("published") or "")
+            target, protocol = port.get("target"), port.get("protocol") or "tcp"
+            kind, text = where(address)
+            what = f"{published} → {target}/{protocol}" if published else f"{target}/{protocol} on a random port"
+            found.append({"key": f"{service} {address or '*'}:{published or 'random'}->{target}/{protocol}",
+                          "kind": kind, "service": service, "address": address or None,
+                          "published": published or None, "target": target, "protocol": protocol,
+                          "text": f"{service} publishes {what}, {text}"})
+        joined = spec.get("networks") or {}
+        for network in sorted(joined if isinstance(joined, dict) else joined if isinstance(joined, list) else []):
+            driver = (networks.get(network) or {}).get("driver") if isinstance(networks.get(network), dict) else None
+            if driver in ("macvlan", "ipvlan"):
+                found.append({"key": f"{service} {network}", "kind": "own-address", "service": service,
+                              "text": f"{service} joins {network} ({driver}): it has an address of its own on the "
+                                      "LAN, and every port it listens on is open there"})
+    return found
+
+
+def check_accepted(accepted):
+    if (not isinstance(accepted, list) or len(accepted) > MAX_ACCEPTED
+            or not all(isinstance(item, str) and 0 < len(item) <= 300 for item in accepted)):
+        raise DockerError("Say which public ports to accept, as a list of their keys.")
+    return set(accepted)
+
+
 def check_text(text, limit, what):
     if not isinstance(text, str) or "\0" in text:
         raise DockerError(f"The {what} has to be text.")
@@ -61,11 +150,13 @@ def check_text(text, limit, what):
 class StackJob(Task):
     kind = "stack"
 
-    def __init__(self, stack, action):
-        doing = "Removing" if action.startswith("remove") else ACTIONS[action][0]
-        super().__init__(f"{doing} stack {stack}", {f"stack:{stack}": EXCLUSIVE},
-                         {"type": "stack", "id": stack, "name": stack})
-        self.stack, self.action = stack, action
+    def __init__(self, stack, action, kept=None):
+        if action == "delete-kept":
+            title = f"Deleting what was kept of stack {stack}"
+        else:
+            title = f"{'Removing' if action in REMOVALS else ACTIONS[action][0]} stack {stack}"
+        super().__init__(title, {f"stack:{stack}": EXCLUSIVE}, {"type": "stack", "id": stack, "name": stack})
+        self.stack, self.action, self.kept = stack, action, kept
         self.output = []
         self.process = None
 
@@ -160,7 +251,39 @@ class Stacks:
         for name, members in sorted(projects.items()):
             stacks.append({"name": name, "managed": False, "directory": members[0].get("projectDirectory"),
                            "containers": len(members), "running": sum(item["state"] == "running" for item in members)})
-        return {"compose": found[1] if found else None, "stacks": stacks, "stackJobs": self.describe_jobs()}
+        return {"compose": found[1] if found else None, "stacks": stacks, "keptStacks": self.kept(),
+                "stackJobs": self.describe_jobs()}
+
+    def kept(self):
+        """Stacks removed with their data kept, newest first."""
+        place = self.directory / KEPT
+        if not place.is_dir():
+            return []
+        found = []
+        for path in place.iterdir():
+            match = KEPT_ID.fullmatch(path.name)
+            if not match or not path.is_dir() or path.is_symlink():
+                continue
+            stamp = match.group(2)
+            found.append({"id": path.name, "name": match.group(1), "directory": str(path),
+                          "removed": f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}T{stamp[9:11]}:{stamp[11:13]}:{stamp[13:15]}Z",
+                          "files": sorted(item.name for item in path.iterdir())})
+        return sorted(found, key=lambda item: (item["removed"], item["id"]), reverse=True)
+
+    def kept_path(self, kept_id):
+        if not isinstance(kept_id, str) or not KEPT_ID.fullmatch(kept_id):
+            raise DockerError("Choose a removed stack that was kept.")
+        path = self.directory / KEPT / kept_id
+        if not path.is_dir() or path.is_symlink():
+            raise DockerError("There's no kept stack by that name. It may have been restored or deleted.")
+        return path, KEPT_ID.fullmatch(kept_id).group(1)
+
+    def accepted(self, name):
+        try:
+            data = json.loads((self.directory / name / SETTINGS_FILE).read_text())
+            return {item for item in data.get("public") or [] if isinstance(item, str)}
+        except (OSError, ValueError, AttributeError):
+            return set()
 
     def get(self, name):
         check_name(name)
@@ -173,11 +296,13 @@ class Stacks:
 
     # ---------- changing
 
-    def save(self, name, compose, env, create, projects=()):
-        """Write a stack's files after Compose has read them without complaint."""
+    def save(self, name, compose, env, create, projects=(), public=None):
+        """Write a stack's files after Compose has read them without complaint, and anything it opens to
+        other networks has been accepted: `public` names what's accepted now, as exposures() keys them."""
         check_name(name)
         compose = check_text(compose, MAX_COMPOSE, "compose file")
         env = check_text(env, MAX_ENV, ".env file")
+        public = check_accepted([] if public is None else public)
         if not compose.strip():
             raise DockerError("The compose file is empty.")
         if type(create) is not bool:
@@ -198,19 +323,50 @@ class Stacks:
             draft.write_text(compose)
             env_draft = Path(scratch) / ENV_FILE
             env_draft.write_text(env)
-            try:
-                done = self.run(self.argv(name, "config", "--quiet", directory=Path(scratch), file=draft),
-                                capture_output=True, text=True, timeout=60, env=self.environment(), cwd=scratch)
-            except subprocess.TimeoutExpired as error:
-                raise DockerError("Compose took too long to read the file.") from error
-            if done.returncode != 0:
-                problem = (done.stderr or done.stdout).strip().replace(str(draft), COMPOSE_FILE).replace(scratch, str(directory))
-                raise DockerError(f"Compose can't use this file: {problem[-1500:] or 'it gave no reason'}")
+            config, notes = self.read_config(name, scratch, draft, directory)
+            found = exposures(config) if config is not None else []
+            accepted = (self.accepted(name) if exists else set()) | public
+            missing = [item for item in found if item["kind"] in OPEN and item["key"] not in accepted]
+            if missing:
+                raise Exposed(missing)
             for source, target in ((draft, COMPOSE_FILE), (env_draft, ENV_FILE)):
                 os.chmod(source, 0o600)
                 os.replace(source, directory / target)
+        opened = sorted(item["key"] for item in found if item["kind"] in OPEN)
+        settings = directory / SETTINGS_FILE
+        if opened or settings.exists():
+            draft = directory / f".{SETTINGS_FILE}.new"
+            draft.write_text(json.dumps({"public": opened}, indent=2) + "\n")
+            os.chmod(draft, 0o600)
+            os.replace(draft, settings)
         self.log(f"Docker stack {name}: {'created' if create else 'saved'}")
-        return {"notes": [], "message": f"{'Created' if create else 'Saved'} stack {name}."}
+        lan = [item["text"] for item in found if item["kind"] == "lan"]
+        if lan:
+            notes.append("Reachable from your LAN: " + "; ".join(lan) + ".")
+        return {"notes": notes, "exposures": found, "message": f"{'Created' if create else 'Saved'} stack {name}."}
+
+    def read_config(self, name, scratch, draft, directory):
+        """Compose's own reading of the draft, as JSON, or (None, notes) from a Compose too old to give it.
+        DockerError if Compose can't use the file."""
+        def ask(*arguments):
+            try:
+                return self.run(self.argv(name, "config", *arguments, directory=Path(scratch), file=draft),
+                                capture_output=True, text=True, timeout=60, env=self.environment(), cwd=scratch)
+            except subprocess.TimeoutExpired as error:
+                raise DockerError("Compose took too long to read the file.") from error
+        done = ask("--format", "json")
+        old = done.returncode != 0 and "unknown flag" in (done.stderr or "")
+        if old:
+            done = ask("--quiet")
+        if done.returncode != 0:
+            problem = (done.stderr or done.stdout).strip().replace(str(draft), COMPOSE_FILE).replace(scratch, str(directory))
+            raise DockerError(f"Compose can't use this file: {problem[-1500:] or 'it gave no reason'}")
+        if old:
+            return None, ["This Compose can't say which ports the stack publishes, so they weren't checked."]
+        try:
+            return json.loads(done.stdout), []
+        except ValueError:
+            return None, ["Compose's reading of the file couldn't be understood, so its ports weren't checked."]
 
     def act(self, name, action):
         check_name(name)
@@ -222,24 +378,58 @@ class Stacks:
         job = self.enqueue(name, action)
         return {"notes": [], "job": job.describe(), "message": f"{ACTIONS[action][0]} {name}."}
 
-    def remove(self, name, volumes):
-        self.remove_plan(name, volumes)
-        job = self.enqueue(name, "remove-volumes" if volumes else "remove")
+    def remove(self, name, volumes, files):
+        self.remove_plan(name, volumes, files)
+        action = next(key for key, value in REMOVALS.items() if value == (volumes, files))
+        job = self.enqueue(name, action)
         return {"notes": [], "job": job.describe(), "message": f"Removing {name}."}
 
-    def remove_plan(self, name, volumes):
+    def remove_plan(self, name, volumes, files):
         """The stack's directory and what's in it, sorted, if remove() can go ahead. DockerError says why not."""
         check_name(name)
         if type(volumes) is not bool:
             raise DockerError("Say whether to delete the stack's volumes too.")
+        if type(files) is not bool:
+            raise DockerError("Say whether to delete the stack's files too.")
         directory = self.directory / name
         if not (directory / COMPOSE_FILE).is_file():
             raise DockerError(f"KVM Edge has no stack named {name}.")
         self.need_compose()
         return directory, sorted(item.name for item in directory.iterdir())
 
-    def enqueue(self, name, action):
-        job = StackJob(name, action)
+    def restore(self, kept_id, projects=()):
+        """Put a kept stack back where it was, stopped. Its named volumes, if kept, are found again by name."""
+        path, name = self.kept_path(kept_id)
+        if (self.directory / name).exists():
+            raise DockerError(f"There's a stack named {name} again. Remove it first, or keep this one where it is.")
+        if name in projects:
+            raise DockerError(f"Compose project {name} was started elsewhere since. Stop it first.")
+        if not (path / COMPOSE_FILE).is_file():
+            raise DockerError(f"What was kept of {name} has no compose file.")
+        self.tasks.check({f"stack:{name}": EXCLUSIVE}, error=DockerError, doing=f"restore {name}")
+        os.replace(path, self.directory / name)
+        self.log(f"Docker stack {name}: restored from {kept_id}")
+        return {"notes": [], "message": f"Restored {name}. Start it when you're ready."}
+
+    def delete_kept(self, kept_id):
+        path, name = self.kept_path(kept_id)
+        job = self.enqueue(name, "delete-kept", kept=kept_id)
+        return {"notes": [], "job": job.describe(), "message": f"Deleting what was kept of {name}."}
+
+    def set_aside(self, name):
+        """Move a removed stack's directory out of the way, keeping it whole."""
+        place = self.directory / KEPT
+        place.mkdir(mode=0o700, exist_ok=True)
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        target = place / f"{name}.{stamp}"
+        count = 1
+        while target.exists():
+            target, count = place / f"{name}.{stamp}-{count}", count + 1
+        os.replace(self.directory / name, target)
+        return target
+
+    def enqueue(self, name, action, kept=None):
+        job = StackJob(name, action, kept)
         job.canceller = self.cancel
         with self.lock:
             self.tasks.add(job, error=DockerError, busy=f"{name} is busy. Wait for it to finish.")
@@ -264,10 +454,13 @@ class Stacks:
         name = job.stack
         state, error = "failed", "It stopped unexpectedly."
         try:
-            if job.action == "update":
+            volumes, files = REMOVALS.get(job.action, (False, False))
+            if job.action == "delete-kept":
+                steps = []
+            elif job.action == "update":
                 steps = [["pull"], ACTIONS["up"][1]]
-            elif job.action in ("remove", "remove-volumes"):
-                steps = [["down", "--remove-orphans", *(["--volumes"] if job.action == "remove-volumes" else [])]]
+            elif job.action in REMOVALS:
+                steps = [["down", "--remove-orphans", *(["--volumes"] if volumes else [])]]
             else:
                 steps = [ACTIONS[job.action][1]]
             for arguments in steps:
@@ -276,9 +469,17 @@ class Stacks:
                 self.execute(job, self.argv(name, *arguments))
             if job.cancelled.is_set():
                 raise DockerError("Cancelled.")
-            if job.action in ("remove", "remove-volumes"):
-                # Bind-mounted data in the stack's directory goes with it; named volumes only if asked.
+            if job.action == "delete-kept":
+                job.add(f"Deleting {self.directory / KEPT / job.kept}")
+                shutil.rmtree(self.directory / KEPT / job.kept)
+            elif job.action in REMOVALS and files:
+                # The compose file, .env and anything bind-mounted from the directory, as asked.
+                job.add(f"Deleting {self.directory / name}")
                 shutil.rmtree(self.directory / name)
+            elif job.action in REMOVALS:
+                kept = self.set_aside(name)
+                job.add(f"Kept its files in {kept}")
+                job.notes.append(f"Its files are kept in {kept}.")
             state, error = "done", None
             self.log(f"Docker stack {name}: {job.action} done")
         except DockerError as failure:

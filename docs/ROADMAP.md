@@ -518,3 +518,76 @@ Planned in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#phase-12--platform-founda
   - signed releases;
   - real-host integration runs (libvirt, Docker, nftables) in CI, which need self-hosted runners;
   - keyboard and accessibility checks in the browser tests.
+
+### 12f: Upgrade checks, health and task-aware maintenance (done)
+
+- **Checks before an update (`kvmedge/checks.py`, `kvm-edge check`).** Run by the installer before it changes anything, with the new release's own code. Read-only, and it doesn't follow links.
+  - **Reads every file KVM Edge keeps, as the new release will:**
+    - the configuration and its revisions (upgraded and validated, as `Store` does);
+    - `auth.json` and `dns-provider.json`;
+    - the agent's `state.json`, with its applied and pending revisions;
+    - `backups.json`: destination kinds, schedules and the passphrase;
+    - `tasks.json` and stacks.
+  - **Checks the host:** Python 3.10 or later, and room for the release, the state backup and KVM Edge's records.
+  - **Problems stop the install** with "Nothing was changed": a file this release can't read, too old a Python, or too little room. A file root alone can read is a warning when run without root.
+  - **Warnings don't stop it:** a pending change or unfinished tasks, which the restart interrupts, and old revisions that can't be restored.
+  - **Overrides:** `install.sh --check` runs the checks alone, and `--skip-checks` (`install.sh` or `kvm-edge update`) installs anyway.
+- **Maintenance in the agent (`Tasks.pause`, the agent's `maintenance` command).**
+  - **While it lasts:** new tasks and applies are refused, saying why, and scheduled backups wait, then run once it ends.
+  - **Ending:** it's in memory, ends by itself after the time given (at most a day), and a restart clears it.
+  - **Audit:** turning it on or off is recorded as `agent.maintenance`. The `kvm-edge` command now names itself as the actor ("kvm-edge command", via the command line).
+- **Task-aware stop, restart and update.** `--wait [MINUTES]` (default 60) and `--force` are mutually exclusive.
+  - **`--wait`:** holds new tasks back, polls the agent every 10 seconds, and lists what's left whenever that changes.
+  - **Timeout:** nothing changes, and new tasks may start again.
+  - **Older agents:** one without the command is waited for without holding new tasks back.
+  - **`update`:**
+    - refuses while work is under way, as `restart` does;
+    - with `--wait`, it downloads first so the wait is as short as possible, and checks for room before downloading;
+    - a failed install ends the maintenance it started.
+- **Health (the agent's `health` command, `GET /api/health`).**
+  - **What's checked:**
+    - the agent answers;
+    - the UI and agent run the same release;
+    - free space for KVM Edge's records, each running directory/fs/NFS storage pool, the backup work directory, and local backup destinations.
+  - **How free space is judged:**
+    - KVM Edge's records by amount: below 512 MiB is a warning and below 64 MiB a problem;
+    - pools and backups by share (below 10%/3%), except that 50 GiB free is always fine and under 1 GiB always a problem.
+  - **Where it shows:**
+    - the Host page, in a new KVM Edge section;
+    - the Overview's attention list, which also shows maintenance;
+    - the Tasks page (maintenance);
+    - `sudo kvm-edge status`, which lists only what needs a look.
+- **Tests:** `tests/test_checks.py` (the update checks, maintenance, health); service, updater and endpoint tests for waiting, refusals and health; a browser test for maintenance on the Overview and Tasks pages.
+- **Left for later:** maintenance that outlives a restart, health history and alerting on it (19b), and host-level maintenance and reboots (17g).
+
+## Phase 14j/15d: Docker exposure and safe stack removal (done)
+
+First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#first-actionable-implementation-backlog-ordered-prs), pulled forward as the backlog asks.
+
+- **Who can reach a published port (`docker.reach`).**
+  - **The kinds:** `everywhere` (no address, `0.0.0.0` or `::`), `local` (loopback), `lan` (RFC 1918, 100.64/10, link-local, fc00::/7), `public` (any other address), and `address` when it can't be told.
+  - **Families:** a port Docker lists on both `0.0.0.0` and `::` is shown once, with both families.
+  - **Containers reached other ways:** those on the host network (`HostConfig.NetworkMode`), and those with addresses of their own on macvlan/ipvlan networks (from `GET /networks`).
+  - **On the page:** Public, LAN and Local badges, and a notice for each way a container is open.
+- **Opening a stack to other networks is accepted by name.**
+  - **The check:** saving reads `compose config --format json` and lists each port, `network_mode: host` and macvlan/ipvlan network (`stacks.exposures`). Anything open to other networks must be named in `public`, or the save is refused with the list (`Exposed`, passed to the browser as `exposed`).
+  - **Remembered:** acceptances are kept in the stack's `.kvm-edge.json`, so only something new asks again, and a port taken away is forgotten.
+  - **Ports on a LAN address** are allowed, with a note.
+  - **Older Compose:** a Compose without `--format json` falls back to `--quiet`, with a note.
+  - **Publish on 127.0.0.1 instead:** rewrites short-form ports (`8080:80`, `0.0.0.0:…`, `[::]:…`, a bare `80`, and flow lists) in the editor. Checked against Compose 2.40's reading of the result.
+- **Removing a stack keeps its data by default.**
+  - **Without asking:** `docker-stack-remove` takes `volumes` and `files`. Without them, it runs `down --remove-orphans` and moves the directory to `stacks/.removed/NAME.YYYYMMDDTHHMMSSZ`.
+  - **Kept stacks:** listed as `keptStacks`, restored with `docker-stack-restore` (if the name is free and no project of that name was started elsewhere), or deleted with `docker-stack-delete-kept`, which is reviewed.
+  - **The review:**
+    - lists containers, networks and named volumes;
+    - lists bind mounts from the stack's directory, which go with it, and from elsewhere, which are never deleted;
+    - warns when data would be deleted.
+  - **Typing the name:** the UI asks for the stack's name before deleting data.
+- **Audit:** `stack.save` keeps the accepted keys; `stack.remove` keeps `volumes` and `files`; `stack.restore` and `stack.delete-kept` are new.
+- **Tests:**
+  - stack tests: exposure kinds, acceptance, removal, kept stacks;
+  - preview tests: removal with bind mounts inside and outside;
+  - engine tests: reach, host network, macvlan;
+  - an API test: `exposed` reaches the browser;
+  - a browser test: exposure prompt, publish locally, accept, remove with data kept, restore.
+- **Left for later:** a default bind address for containers KVM Edge creates (14b), rewriting long-form ports, and deleting volumes left by removed stacks (14f).

@@ -205,20 +205,46 @@ class AgentPreviewTests(unittest.TestCase):
 
         def request(method, path, query=None, **_):
             assert "com.docker.compose.project=web" in query["filters"]
-            return {"/containers/json": [{"Id": "c1", "Names": ["/web-app-1"]}],
+            mounts = [{"Type": "bind", "Source": str(stack / "data"), "Destination": "/data"},
+                      {"Type": "bind", "Source": "/srv/media", "Destination": "/media"},
+                      {"Type": "volume", "Name": "web_db", "Source": "/var/lib/docker/volumes/web_db/_data"}]
+            return {"/containers/json": [{"Id": "c1", "Names": ["/web-app-1"], "Mounts": mounts}],
                     "/volumes": {"Volumes": [{"Name": "web_db"}]}}[path]
 
         with mock.patch.object(self.agent.docker, "request", request), \
                 mock.patch.object(self.agent.stacks, "need_compose", lambda: None):
-            kept = self.preview("docker-stack-remove", name="web", volumes=False)
-            gone = self.preview("docker-stack-remove", name="web", volumes=True)
-            self.assertEqual(self.preview("docker-stack-remove", name="nope", volumes=False)["blockers"],
+            kept = self.preview("docker-stack-remove", name="web", volumes=False, files=False)
+            gone = self.preview("docker-stack-remove", name="web", volumes=True, files=True)
+            self.assertEqual(self.preview("docker-stack-remove", name="nope", volumes=False, files=False)["blockers"],
                              ["KVM Edge has no stack named nope."])
+        # By default only containers and networks go: data is kept.
         self.assertEqual(self.changes(kept), [
             ("delete", "Container web-app-1"), ("delete", "Its networks"),
-            ("delete", f"Its directory {stack}, with compose.yaml, data"), ("keep", "Volume web_db")])
-        self.assertEqual(self.changes(gone)[-1], ("delete", "Volume web_db"))
+            ("keep", f"Its compose file, .env and directory (compose.yaml, data), set aside in {stack.parent / '.removed'}, "
+                     "to restore or delete later"),
+            ("keep", "Data bind-mounted from ./data, in its directory"),
+            ("keep", "Data bind-mounted from /srv/media: KVM Edge never deletes files outside the stack's directory"),
+            ("keep", "Volume web_db")])
+        self.assertEqual(kept["impact"]["warnings"], [])
+        self.assertEqual(self.changes(gone), [
+            ("delete", "Container web-app-1"), ("delete", "Its networks"),
+            ("delete", f"Its directory {stack}, with compose.yaml, data"),
+            ("delete", "Data bind-mounted from ./data, in its directory"),
+            ("keep", "Data bind-mounted from /srv/media: KVM Edge never deletes files outside the stack's directory"),
+            ("delete", "Volume web_db")])
+        self.assertIn("can't be got back", gone["impact"]["warnings"][0])
         self.assertNotEqual(kept["digest"], gone["digest"])
+
+    def test_deleting_what_was_kept_of_a_stack(self):
+        kept = self.root / "stacks" / ".removed" / "web.20261227T101500Z"
+        (kept / "data").mkdir(parents=True)
+        (kept / "compose.yaml").write_text("services: {}\n")
+        self.agent.stacks.directory = self.root / "stacks"
+        found = self.preview("docker-stack-delete-kept", id="web.20261227T101500Z")
+        self.assertEqual(self.changes(found), [("delete", f"{kept}, with compose.yaml, data")])
+        for bad in ("../x", "web", "web.20261227T101500Z/..", 5):
+            with self.subTest(bad=bad):
+                self.assertTrue(self.preview("docker-stack-delete-kept", id=bad)["blockers"])
 
     def test_bad_requests(self):
         for request in ({"action": "vm-power", "arguments": {"uuid": WEB, "action": "start"}},

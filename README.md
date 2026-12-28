@@ -59,8 +59,10 @@ If you used KVM Edge from a checkout before, the installer copies your `state/` 
 
 ```sh
 sudo kvm-edge update            # install the newest release
+sudo kvm-edge update --wait     # let what's under way finish first
 sudo kvm-edge update --check    # only say whether there's one
 sudo kvm-edge update --version v1.2.0
+sudo kvm-edge check             # can this release run here, and read KVM Edge's data?
 kvm-edge version
 ```
 
@@ -68,27 +70,39 @@ An update downloads the release from GitHub and runs its installer with the choi
 
 Each update:
 
+- checks first, with the new release's own code, and changes nothing if a check fails (see below);
 - backs up KVM Edge's configuration and records to `/var/backups/kvm-edge/` (the five newest are kept);
 - installs anything new the release needs;
 - restarts the services, then waits up to 30 seconds for them and the UI to answer.
 
 If they don't, the previous version and its configuration are put back, and the failed one is kept in `/opt/kvm-edge.failed` for a look.
 
-The restart interrupts anything the agent is doing, so update when nothing is in progress:
+The restart would interrupt anything the agent is doing, so `update` refuses while work is under way, as [`restart`](#starting-and-stopping) does, and lists it:
 
-- a task that's running or waiting is interrupted, and cleaned up after when the agent starts again (see [Tasks](#tasks)); a scheduled backup runs again next time;
-- an apply waiting for confirmation rolls back;
-- consoles and shells disconnect.
+- a task that's running or waiting would be interrupted, and cleaned up after when the agent starts again (see [Tasks](#tasks));
+- an apply waiting for confirmation would roll back.
+
+`--wait` downloads the release, then lets that work finish before installing. Meanwhile new tasks and applies are refused, and scheduled backups wait and run once the update is done. It waits up to 60 minutes, or as many as you give (`--wait 120`). If the work hasn't finished by then, or the update fails, nothing is installed and new tasks can start again. `--force` updates at once, interrupting whatever is under way; it also reinstalls the release that's installed. To reinstall without interrupting anything, name the installed release: `sudo kvm-edge update --version v1.2.0 --wait`. Consoles and shells disconnect either way.
+
+#### Checks before an update
+
+Before it changes anything, the installer runs the new release's `kvm-edge check`. It reads, without changing them, every file KVM Edge keeps, the way the new release will:
+
+- the configuration, and the earlier revisions you can restore;
+- the account, the DNS provider settings, the agent's applied and pending changes, backup settings, tasks and stacks.
+
+It also checks that the host's Python is new enough, and that there's room for the new release, the backup of your data, and the records KVM Edge writes. A file this release can't read, as after going back to an older release, stops the install: nothing is changed, and the check says what's wrong and where the backups are. Work that a restart would interrupt, and old revisions that can't be restored, are only warnings. `kvm-edge check` checks the installed release. To check a new one before updating, run `sudo ./install.sh --check` in its unpacked directory, which also lists the packages it would install. `--skip-checks` (for `update` or `install.sh`) installs anyway.
 
 KVM, Docker and Caddy themselves are updated by apt, as usual.
 
 ### Starting and stopping
 
 ```sh
-kvm-edge status                 # running? answering? doing anything?
+kvm-edge status                 # running? answering? doing anything? healthy?
 sudo kvm-edge stop
 sudo kvm-edge start
 sudo kvm-edge restart
+sudo kvm-edge restart --wait    # once what's under way has finished
 ```
 
 These start and stop the agent and the web UI only. VMs, containers and websites carry on, and so do port forwards and KVM Edge's firewall rules: `kvm-edge-firewall` stays loaded, and a restart leaves it alone. Stopped services start again at boot.
@@ -98,7 +112,7 @@ Stopping or restarting interrupts the agent, as an update does. So `stop` and `r
 - a [task](#tasks) running or waiting: a backup or restore, a download or upload into a storage pool, an image pull or a stack action;
 - a change waiting to be confirmed, which would roll back.
 
-Add `--force` to go ahead anyway. Consoles and shells disconnect either way. `start` and `restart` wait up to 30 seconds for the UI to answer, and say where to look if it doesn't. `status` exits 0 when KVM Edge is running and answering, and 3 when it isn't. Without root it can't open the agent's socket, so it doesn't show what the agent is doing.
+Add `--force` to go ahead anyway, or `--wait` to let the work finish first, holding new tasks back meanwhile, as [an update](#updating) does. Consoles and shells disconnect either way. `start` and `restart` wait up to 30 seconds for the UI to answer, and say where to look if it doesn't. `status` exits 0 when KVM Edge is running and answering, and 3 when it isn't. As root it also shows the [health checks](#what-this-host-can-do) that need a look, and whether new tasks are being held back. Without root it can't open the agent's socket, so it doesn't show what the agent is doing.
 
 ## Open the UI
 
@@ -208,7 +222,15 @@ The UI keeps its events in `audit.jsonl` in its state directory, and the agent i
 
 ## What this host can do
 
-The **Host** page lists what KVM Edge relies on, with each version and, for anything missing, the command that installs it:
+The **Host** page starts with how KVM Edge itself is:
+
+- whether the agent answers, and whether it runs the same release as the web UI (after an update that restarted only one of them, it doesn't);
+- room on the disks KVM Edge writes to: its own records, each running storage pool kept in a directory or on NFS, the backup work directory, and each backup destination on this host. KVM Edge's records need a few hundred MiB; for pools and backups it's judged by share and amount, so a large disk with plenty free isn't flagged;
+- while an update, stop or restart is waiting for work to finish, that new tasks and applies are held back, and what it's waiting for. This also shows on the Tasks page.
+
+Problems and warnings show on the Overview, under **Needs attention**, and in `sudo kvm-edge status`.
+
+It then lists what KVM Edge relies on, with each version and, for anything missing, the command that installs it:
 
 - **Virtualization:**
   - KVM acceleration, libvirt and QEMU;
@@ -356,13 +378,34 @@ Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` and its `.json` in
 
 When Docker is installed (Ubuntu's or Debian's `docker.io`, or Docker's own `docker-ce`), as the installer does if it's missing, the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, read their logs, or open a **Shell** in a running one: bash when the image has it, sh otherwise, in a terminal that resizes with the window. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
 
-**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Removing a stack deletes that directory, and its named volumes if you ask. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
+**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
 
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
 
 KVM Edge's agent talks to Docker through its socket, which only root can use; the UI asks the agent for one of a fixed set of things, the same way it changes VMs. Anything that can run containers, including a compose file, can do what root can, such as mount the host's files: KVM Edge's sign-in guards this as it guards the VMs. The agent can't read `/root`, so Docker's client settings, such as registry logins for private images, are in `/var/lib/kvm-edge-agent/docker-config` (`sudo DOCKER_CONFIG=/var/lib/kvm-edge-agent/docker-config docker login REGISTRY`).
 
-**Published ports skip the host firewall.** Docker forwards a published port with rules of its own, before the host firewall sees the traffic, so a port published on every address (`-p 8080:80`) is open to anyone who can reach the host, even with **Firewall** turned on. The page warns about these. To keep a port private, publish it on 127.0.0.1 (`-p 127.0.0.1:8080:80`) and give it a website, or reach it through an SSH tunnel.
+**Removing a stack keeps its data** unless you ask otherwise. Its containers and networks go, and:
+
+- named volumes stay in Docker;
+- its compose file, `.env` and directory, with anything bind-mounted from it such as `./data`, are set aside in `/var/lib/kvm-edge-agent/stacks/.removed/NAME.TIME`;
+- they're listed under **Kept from removed stacks**, to **Restore** (stopped, as it was) or **Delete** later, after a review and typing the stack's name.
+
+To delete its named volumes, its directory, or both when removing it, tick them and type the stack's name. The review lists every bind mount: those from the stack's directory go with it, and those from anywhere else, such as `/srv/media`, are never deleted. Before this, **Remove** deleted the stack's directory and everything in it, so stacks removed with an older release aren't kept.
+
+**Published ports skip the host firewall.** Docker forwards a published port with rules of its own, before the host firewall sees the traffic, so a port published on every address (`-p 8080:80`) is open to anyone who can reach the host, even with **Firewall** turned on. Each port on the Containers page is marked by who can reach it:
+
+- **Public:** every address of this host (IPv4 and IPv6), or a public address;
+- **LAN:** a private address, such as 192.168.1.5;
+- **Local:** 127.0.0.1 or ::1 only.
+
+Containers on the **host network** listen on the host's own addresses: the host firewall does apply to them. Containers with an address of their own on a **macvlan or ipvlan** network are open on the LAN, and neither Docker's port publishing nor KVM Edge's firewall controls them. The page warns about all of these.
+
+Saving a stack that would be open to other networks asks first. That covers a port on every address or a public one, a random port, the host network, or a macvlan/ipvlan network. The dialog lists each, and offers:
+
+- **Publish ports on 127.0.0.1 instead:** rewrites short-form ports such as `8080:80` to `127.0.0.1:8080:80`;
+- **Save it with these open:** accepts them as they are.
+
+What's accepted is remembered for that stack (`.kvm-edge.json` beside its compose file), so only something newly opened asks again. To keep a port private, publish it on 127.0.0.1 and give it a website, or reach it through an SSH tunnel.
 
 ### How VM changes are made
 

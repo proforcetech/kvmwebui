@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, audit as auditing, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
+from kvmedge import agent as agent_protocol, audit as auditing, checks, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
 from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
 from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
@@ -117,9 +117,12 @@ DOCKER_ACTIONS = {
     "/api/docker/prune": ("docker-prune", {"what": None}),
     "/api/docker/shell-resize": ("docker-shell-resize", {"exec": None, "cols": None, "rows": None}),
     "/api/docker/stack": ("docker-stack-get", {"name": None}),
-    "/api/docker/stack-save": ("docker-stack-save", {"name": None, "compose": None, "env": "", "create": False}),
+    "/api/docker/stack-save": ("docker-stack-save", {"name": None, "compose": None, "env": "", "create": False,
+                                                      "public": []}),
     "/api/docker/stack-action": ("docker-stack-action", {"name": None, "action": None}),
-    "/api/docker/stack-remove": ("docker-stack-remove", {"name": None, "volumes": False}),
+    "/api/docker/stack-remove": ("docker-stack-remove", {"name": None, "volumes": False, "files": False}),
+    "/api/docker/stack-restore": ("docker-stack-restore", {"id": None}),
+    "/api/docker/stack-delete-kept": ("docker-stack-delete-kept", {"id": None}),
 }
 VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firmware": "bios", "disk": None,
                            "install": None, "network": None, "mac": None, "autostart": False, "start": True})
@@ -206,9 +209,11 @@ AUDITED = {
     "/api/docker/prune": audited("docker.prune", keep=("what",)),
     "/api/docker/shell-resize": None,
     "/api/docker/stack": None,
-    "/api/docker/stack-save": audited("stack.save", "stack", "name", "name", ("create",)),
+    "/api/docker/stack-save": audited("stack.save", "stack", "name", "name", ("create", "public")),
     "/api/docker/stack-action": audited("stack.action", "stack", "name", "name", ("action",)),
-    "/api/docker/stack-remove": audited("stack.remove", "stack", "name", "name", ("volumes",)),
+    "/api/docker/stack-remove": audited("stack.remove", "stack", "name", "name", ("volumes", "files")),
+    "/api/docker/stack-restore": audited("stack.restore", "stack", "id", "id"),
+    "/api/docker/stack-delete-kept": audited("stack.delete-kept", "stack", "id", "id"),
     "/api/vms/create": audited("vm.create", "vm", "name", "name",
                                ("vcpus", "memoryMiB", "firmware", "network", "autostart", "start")),
     "/api/tasks/cancel": audited("task.cancel", "task", "id"),
@@ -236,8 +241,8 @@ FIELD_TYPES = {
     "name": TEXT, "network": TEXT, "passphrase": TEXT, "path": TEXT, "pool": TEXT, "reference": TEXT, "sha256": TEXT,
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
-    "autostart": BOOL, "create": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
-    "disks": LIST, "uuids": LIST,
+    "autostart": BOOL, "create": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
+    "disks": LIST, "public": LIST, "uuids": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
@@ -369,6 +374,7 @@ def public_status(status):
         "pending": status.get("pending"),
         "lastResult": status.get("lastResult"),
         "confirmSeconds": status.get("confirmSeconds"),
+        "maintenance": status.get("maintenance"),
     }
 
 
@@ -606,6 +612,42 @@ def capabilities_state(agent, refresh=False):
         return {"available": True, **agent.call("capabilities", refresh=refresh)["capabilities"]}
     except (AgentUnavailable, AgentRefused) as error:
         return {"available": False, "reason": str(error), "items": [], "features": {}}
+
+
+def installed_version():
+    try:
+        return (ROOT / "VERSION").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def health_state(server):
+    """How KVM Edge is: the agent, whether it runs the same release as the web UI, maintenance,
+    and room on the disks it writes to. Each check is as checks.check makes them."""
+    version = installed_version()
+    found = [checks.own_space("space-ui-own", "The web UI's records", server.store.directory)]
+    state = {"version": version, "agentVersion": None, "maintenance": None, "busy": [], "checks": found}
+    try:
+        reply = server.agent.call("health")
+    except AgentUnavailable as error:
+        found.insert(0, checks.check("agent", "KVM Edge", "The agent", "warning",
+                                     f"{error} Without it, changes can't be applied, and its checks can't run.",
+                                     "sudo kvm-edge start"))
+        return state
+    except AgentRefused:
+        found.insert(0, checks.check("agent", "KVM Edge", "The agent", "warning",
+                                     "The agent is from an older release, and can't report how it is.",
+                                     "sudo kvm-edge restart"))
+        return state
+    state.update(agentVersion=reply.get("version"), maintenance=reply.get("maintenance"), busy=reply.get("busy") or [])
+    found.insert(0, checks.check("agent", "KVM Edge", "The agent", "ok", "Answering."))
+    if version and reply.get("version") and reply["version"] != version:
+        found.insert(1, checks.check("versions", "KVM Edge", "Release", "problem",
+                                     f"The web UI runs {version} and the agent {reply['version']}, as after an update "
+                                     "that restarted only one of them.", "sudo kvm-edge restart"))
+    # The agent checks the UI's directory too, as root: the UI's own check is enough.
+    found += [item for item in reply.get("checks") or [] if item.get("id") != "space-ui"]
+    return state
 
 
 def tasks_state(agent):
@@ -987,6 +1029,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, firewall_state(self.server.agent))
             if path == "/api/router":
                 return self.send_json(HTTPStatus.OK, self.server.watcher.state())
+            if path == "/api/health":
+                return self.send_json(HTTPStatus.OK, health_state(self.server))
             if path == "/api/capabilities":
                 return self.send_json(HTTPStatus.OK, capabilities_state(self.server.agent, "refresh" in query))
             if path == "/api/tasks":
@@ -1322,7 +1366,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         except AgentRefused as error:
             changed = bool(error.status.get("changed"))
-            self.send_json(HTTPStatus.CONFLICT, {"error": str(error), **({"review": True} if changed else {})})
+            exposed = error.status.get("exposed")
+            self.send_json(HTTPStatus.CONFLICT, {"error": str(error), **({"review": True} if changed else {}),
+                                                 **({"exposed": exposed} if isinstance(exposed, list) else {})})
             return None
         if self.audit_event is not None and isinstance(reply.get("taskIds"), list):
             self.audit_event["tasks"] += [item for item in reply["taskIds"] if isinstance(item, str)]
@@ -1371,7 +1417,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         answer = {key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS}
         if command in ("docker-container", "docker-pull", "docker-image-remove", "docker-prune", "docker-stack-save",
-                       "docker-stack-action", "docker-stack-remove"):
+                       "docker-stack-action", "docker-stack-remove", "docker-stack-restore", "docker-stack-delete-kept"):
             try:
                 answer["docker"] = self.server.agent.call("docker-state")["docker"]
             except (AgentUnavailable, AgentRefused):

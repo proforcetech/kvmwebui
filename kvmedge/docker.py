@@ -22,6 +22,7 @@ the oldest spoken; Docker 29 refuses anything older than 1.44.
 
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -153,14 +154,35 @@ def memory_used(stats):
     return max(usage - cache, 0), memory.get("limit")
 
 
-def exposure(port):
-    """Who can reach a published port: Docker's NAT rules skip the host's input firewall."""
-    address = port.get("IP") or "0.0.0.0"
-    if address in ("127.0.0.1", "::1"):
-        return "local"
-    if address in ("0.0.0.0", "::"):
+# Addresses that only a LAN reaches: RFC 1918, shared (CGNAT), link-local, and IPv6 unique local and link-local.
+LAN = tuple(ipaddress.ip_network(network) for network in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10"))
+
+
+def reach(address):
+    """Who can reach a port published on an address. Docker's NAT rules come before the host's
+    input firewall, so it's the address alone that decides: "everywhere" (every address of the
+    host, IPv4 and IPv6), "local" (loopback), "lan" (a private or link-local address), "public"
+    (any other address of the host), or "address" if it can't be told."""
+    address = (address or "").strip("[]")
+    if address in ("", "0.0.0.0", "::"):
         return "everywhere"
-    return "address"
+    try:
+        found = ipaddress.ip_address(address)
+    except ValueError:
+        return "address"
+    if found.is_loopback:
+        return "local"
+    if any(found in network for network in LAN if network.version == found.version):
+        return "lan"
+    return "public"
+
+
+def exposure(port):
+    return reach(port.get("IP"))
+
+
+OWN_ADDRESS_DRIVERS = ("macvlan", "ipvlan")
 
 
 class Job(Task):
@@ -262,6 +284,7 @@ class Docker:
             version = self.request("GET", "/version", timeout=5)
             containers = self.request("GET", "/containers/json", {"all": "1"})
             images = self.request("GET", "/images/json")
+            drivers = {item.get("Name"): item.get("Driver") for item in self.request("GET", "/networks") or []}
         except DockerError as error:
             return {"available": False, "reason": str(error), "containers": [], "images": [], "jobs": self.describe_jobs()}
         used = {}
@@ -270,7 +293,7 @@ class Docker:
         return {
             "available": True,
             "version": version.get("Version"), "apiVersion": version.get("ApiVersion"),
-            "containers": sorted((self.container(item) for item in containers),
+            "containers": sorted((self.container(item, drivers) for item in containers),
                                  key=lambda item: (item["project"] or "~", item["name"])),
             "images": sorted(({"id": item["Id"], "tags": [tag for tag in item.get("RepoTags") or [] if tag != "<none>:<none>"],
                                "size": item.get("Size"), "created": item.get("Created"),
@@ -284,20 +307,35 @@ class Docker:
         names = container.get("Names") or []
         return names[0].lstrip("/") if names else container["Id"][:12]
 
-    def container(self, item):
+    def container(self, item, drivers=None):
         labels = item.get("Labels") or {}
-        ports = []
+        ports = {}
         for port in item.get("Ports") or []:
             if port.get("PublicPort"):
-                ports.append({"address": port.get("IP") or "0.0.0.0", "public": port["PublicPort"],
-                              "private": port.get("PrivatePort"), "protocol": port.get("Type", "tcp"),
-                              "exposure": exposure(port)})
+                address = port.get("IP") or "0.0.0.0"
+                entry = {"address": address, "public": port["PublicPort"], "private": port.get("PrivatePort"),
+                         "protocol": port.get("Type", "tcp"), "exposure": exposure(port), "families": []}
             else:
-                ports.append({"address": None, "public": None, "private": port.get("PrivatePort"),
-                              "protocol": port.get("Type", "tcp"), "exposure": "internal"})
-        # Docker lists a port published on both 0.0.0.0 and :: twice.
-        unique = list({(port["public"], port["private"], port["protocol"], port["exposure"]): port for port in ports}.values())
+                entry = {"address": None, "public": None, "private": port.get("PrivatePort"),
+                         "protocol": port.get("Type", "tcp"), "exposure": "internal", "families": []}
+            # Docker lists a port published on both 0.0.0.0 and :: twice: once, with both families.
+            key = (entry["public"], entry["private"], entry["protocol"], entry["exposure"],
+                   None if entry["exposure"] == "everywhere" else entry["address"])
+            entry = ports.setdefault(key, entry)
+            if entry["address"]:
+                family = "IPv6" if ":" in (port.get("IP") or "0.0.0.0") else "IPv4"
+                if family not in entry["families"]:
+                    entry["families"] = sorted(entry["families"] + [family])
+        unique = list(ports.values())
+        settings = item.get("NetworkSettings") or {}
+        joined = settings.get("Networks") or {}
+        drivers = drivers or {}
+        own = sorted(({"network": name, "driver": drivers.get(name), "address": (value or {}).get("IPAddress") or None}
+                      for name, value in joined.items() if drivers.get(name) in OWN_ADDRESS_DRIVERS),
+                     key=lambda entry: entry["network"])
         return {
+            "hostNetwork": (item.get("HostConfig") or {}).get("NetworkMode") == "host",
+            "ownAddresses": own,
             "id": item["Id"], "name": self.name(item), "image": item.get("Image"), "imageId": item.get("ImageID"),
             "state": item.get("State"), "status": item.get("Status"), "created": item.get("Created"),
             "ports": sorted(unique, key=lambda port: (port["public"] or 0, port["private"] or 0)),

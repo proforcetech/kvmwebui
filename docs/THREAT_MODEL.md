@@ -38,6 +38,10 @@ Controls:
 The review changed:
 - **Malformed values no longer crash the agent.** A list or an object where text was expected raised a Python error inside the agent instead of an error reply. That happened for the command name, a VM's power action, backup destination and schedule IDs, a webhook's format, an email server's security setting, an SFTP or FTP directory, and an S3 region and prefix. The connection was dropped and nothing changed, but those checks relied on the UI. Each now refuses the value.
 - **New test** [tests/test_hostile_requests.py](../tests/test_hostile_requests.py). It sends every command about 2,500 malformed requests, plus about 1,800 with the fields inside objects malformed one at a time: destinations, schedules, alerts, a new VM's disk and installer, audit filters and previews. Every one must get an error reply, or an ordinary answer, and nothing on the host may change.
+- **Since the review (12f):**
+  - **`health` only reports.** It reads free space for KVM Edge's directories, running pools and local backup destinations, and the release's version. It takes no arguments.
+  - **`maintenance` can hold new tasks and applies back for up to a day.** Anyone who can do that can do far more through the agent, so the risk is only to availability. It's in memory, so a restart ends it. Each change is in the audit log as `agent.maintenance`, with the actor, and the Overview shows it while it lasts. The UI doesn't offer it; only the `kvm-edge` command uses it.
+  - **`kvm-edge check` runs as root and reads every file KVM Edge keeps.** It only reads them. It opens them with `O_NOFOLLOW` and reads regular files of up to 64 MiB. It prints what's wrong with each file, and a summary such as the account's user name, but never a password, token or passphrase.
 
 ## 2. Browser access, sessions and console tickets
 
@@ -93,11 +97,13 @@ The review changed nothing here.
 At stake: services published to the internet, and the host, through containers.
 
 Controls:
-- **Published ports.** Each port shows who can reach it: `local`, a specific `address`, or `everywhere` (`docker.exposure`). This matters because Docker's NAT rules skip the host's input firewall. KVM Edge's own rules in Docker's `DOCKER-USER` chain only let VM traffic through.
+- **Published ports.** Each port shows who can reach it (`docker.reach`): `local`, `lan` (RFC 1918, CGNAT, link-local and unique local addresses), `public` (any other address), or `everywhere`. This matters because Docker's NAT rules skip the host's input firewall. KVM Edge's own rules in Docker's `DOCKER-USER` chain only let VM traffic through. Containers on the host network and on macvlan/ipvlan networks are shown too.
 - **Stacks** run `docker compose` with a fixed set of subcommands, always naming the project, its directory and its file. Compose files are checked with `compose config` before they're saved, and kept readable by root only. Projects started outside KVM Edge are listed but never changed.
+- **Opening a stack to other networks needs acceptance.** Saving reads Compose's normalized configuration (`compose config --format json`). Any port on every address, a public address or a random port, `network_mode: host`, or a macvlan/ipvlan network must be accepted by name (`stacks.exposures`), or the save is refused. The UI offers to publish on 127.0.0.1 instead. Acceptances are kept per stack, so a new opening asks again. A Compose too old for `--format json` saves with a note that the ports weren't checked.
+- **Removing a stack keeps its data by default.** Its directory, with any bind-mounted data in it, is moved to `stacks/.removed/NAME.TIME`, and named volumes stay. Deleting either is asked for separately, and so is deleting a kept directory later. Both are reviewed, and the UI asks for the stack's name. Bind mounts outside the stack's directory are listed and never deleted. Kept IDs are matched against a fixed pattern, so a request can't name a path.
 - **Shells** open only in a running container, through a console ticket (section 2).
 
-The review changed nothing here. Default bindings and clearer exposure warnings are Phase 14j and 15d.
+The review changed nothing here. Phase 14j/15d then added the exposure classes, acceptance of open stacks, and data kept on removal.
 
 ## Accepted risks
 

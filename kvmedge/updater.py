@@ -1,16 +1,24 @@
 """`kvm-edge`: the installed command for KVM Edge's version, updates and services.
 
     kvm-edge version
-    kvm-edge update [--check] [--version vX.Y.Z] [--force]
-    kvm-edge status | start | stop [--force] | restart [--force]   (see service.py)
+    kvm-edge update [--check] [--version vX.Y.Z] [--force | --wait [MINUTES]] [--skip-checks]
+    kvm-edge check                                                   (see checks.py)
+    kvm-edge status | start | stop [--force | --wait] | restart [--force | --wait]   (see service.py)
 
 An update downloads a tagged release from GitHub (the newest, unless --version
 names one), unpacks it into /var/lib/kvm-edge-update, and runs its install.sh. The
 installer reuses the choices saved at install time, backs up KVM Edge's state,
-and puts the previous version back if the services don't come up.
+and puts the previous version back if the services don't come up. Before it changes
+anything, the installer runs the release's own `kvm-edge check`, which reads every
+file KVM Edge keeps the way the new release will, and checks for disk space.
+
+An update restarts the agent, so like `kvm-edge restart` it refuses while a task is
+under way or a change waits for confirmation, unless --force; --wait lets them finish
+first, with new tasks held back meanwhile.
 
 Standalone, with no imports from the rest of KVM Edge but service.py (standalone
-too), so it keeps working whatever else an update changes.
+too), so it keeps working whatever else an update changes. `check` is the exception:
+it imports the release's own code, which is the point of it.
 """
 
 import argparse
@@ -26,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 
-from kvmedge.service import Service, ServiceError
+from kvmedge.service import WAIT_MINUTES, Service, ServiceError
 
 
 REPOSITORY = "proforcetech/kvmwebui"
@@ -35,6 +43,7 @@ PREFIX = Path("/opt/kvm-edge")
 SETTINGS = Path("/etc/kvm-edge/install.conf")
 WORK = Path("/var/lib/kvm-edge-update")
 MAX_DOWNLOAD = 200 * 1024 * 1024
+DOWNLOAD_ROOM = 64 * 1024 * 1024  # A release is a few MiB, unpacked next to its archive.
 VERSION = re.compile(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?")
 REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -68,8 +77,9 @@ def read_settings(path):
 
 class Updater:
     def __init__(self, prefix=PREFIX, settings=SETTINGS, work=WORK, api=API, opener=None, run=subprocess.run,
-                 out=sys.stdout):
+                 out=sys.stdout, service=None):
         self.prefix, self.work, self.api, self.out = Path(prefix), Path(work), api.rstrip("/"), out
+        self.service = service or Service(out=out)
         self.opener = opener or urllib.request.build_opener()
         self.run = run
         repository = read_settings(settings).get("UPDATE_REPO", REPOSITORY)
@@ -173,7 +183,26 @@ class Updater:
         except (tarfile.TarError, EOFError, OSError) as error:
             raise UpdateError(f"Couldn't unpack the release: {error}") from None
 
-    def update(self, tag=None, check=False, force=False):
+    def room(self):
+        """Refuse to start a download that can't fit."""
+        place = self.work
+        while not place.exists() and place != place.parent:
+            place = place.parent
+        try:
+            left = shutil.disk_usage(place).free
+        except OSError:
+            return
+        if left < DOWNLOAD_ROOM:
+            raise UpdateError(f"There's only {left // (1024 * 1024)} MiB free for {self.work}, and an update needs "
+                              f"{DOWNLOAD_ROOM // (1024 * 1024)} MiB. Free up space on that disk first.")
+
+    def idle(self, force, wait):
+        try:
+            return self.service.check_idle("update", force, wait)
+        except ServiceError as error:
+            raise UpdateError(str(error)) from None
+
+    def update(self, tag=None, check=False, force=False, wait=None, skip_checks=False):
         current = self.installed()
         release = self.release(tag)
         newer = version_key(release["tag"]) > (version_key(current) or (-1,))
@@ -186,10 +215,21 @@ class Updater:
             return 0
         if os.geteuid() != 0:
             raise UpdateError("Run updates as root: sudo kvm-edge update")
-        self.say(f"Downloading KVM Edge {release['tag']} (installed: {current})")
-        source = self.download(release)
-        self.say(f"Running {release['tag']}'s installer")
-        code = self.run(["bash", str(source / "install.sh")], cwd=str(source)).returncode
+        self.room()
+        # Refused at once if something's under way; with --wait, the download comes first, so the wait is shorter.
+        paused = self.idle(force, None) if wait is None else False
+        code = 1
+        try:
+            self.say(f"Downloading KVM Edge {release['tag']} (installed: {current})")
+            source = self.download(release)
+            if wait is not None:
+                paused = self.idle(force, wait)
+            self.say(f"Running {release['tag']}'s installer")
+            code = self.run(["bash", str(source / "install.sh"), *(["--skip-checks"] if skip_checks else [])],
+                            cwd=str(source)).returncode
+        finally:
+            if paused and code != 0:
+                self.service.resume()  # The installer stopped before restarting the agent, or it's back as it was.
         if code == 0:
             for old in self.work.iterdir():  # Keep only what was just installed.
                 if old != source:
@@ -204,20 +244,33 @@ def main(arguments=None, updater=None, service=None):
     update = commands.add_parser("update", help="Install the newest release.")
     update.add_argument("--check", action="store_true", help="Only say whether there's a newer release.")
     update.add_argument("--version", dest="tag", help="Install this release, such as v1.2.0, even if it's older.")
-    update.add_argument("--force", action="store_true", help="Reinstall the newest release even if it's installed.")
-    commands.add_parser("status", help="Show whether KVM Edge is running, and what it's doing.")
+    update.add_argument("--skip-checks", action="store_true",
+                        help="Install even if the release's checks of this host and its data find a problem.")
+    commands.add_parser("check", help="Check that this release can run on this host and read its data, "
+                                      "as the installer does before an update.")
+    commands.add_parser("status", help="Show whether KVM Edge is running, what it's doing, and its health.")
     commands.add_parser("start", help="Start KVM Edge's agent and web UI.")
-    for name, verb in (("stop", "Stop"), ("restart", "Restart")):
-        command = commands.add_parser(name, help=f"{verb} KVM Edge's agent and web UI. VMs, containers, websites "
-                                                 "and port forwards carry on.")
-        command.add_argument("--force", action="store_true",
-                             help=f"{verb} even if it interrupts a backup, download or pull, or an unconfirmed change.")
+    for name, verb in (("stop", "Stop"), ("restart", "Restart"), ("update", "Update")):
+        command = update if name == "update" else commands.add_parser(
+            name, help=f"{verb} KVM Edge's agent and web UI. VMs, containers, websites and port forwards carry on.")
+        how = command.add_mutually_exclusive_group()
+        how.add_argument("--force", action="store_true",
+                         help=f"{verb} even if it interrupts a backup, download or pull, or an unconfirmed change"
+                              + (", or reinstall the release that's installed." if name == "update" else "."))
+        how.add_argument("--wait", nargs="?", type=int, const=WAIT_MINUTES, metavar="MINUTES",
+                         help="Let what's under way finish first, holding new tasks back meanwhile, for up to "
+                              f"MINUTES ({WAIT_MINUTES} if not given).")
     options = parser.parse_args(arguments)
+    if getattr(options, "wait", None) is not None and not 1 <= options.wait <= 24 * 60:
+        parser.error("--wait takes from 1 to 1440 minutes.")
+    if options.command == "check":
+        from kvmedge import checks
+        return checks.main()
     if options.command in ("status", "start", "stop", "restart"):
         try:
             service = service or Service()
             if options.command in ("stop", "restart"):
-                return getattr(service, options.command)(force=options.force)
+                return getattr(service, options.command)(force=options.force, wait=options.wait)
             return getattr(service, options.command)()
         except ServiceError as error:
             print(f"Error: {error}", file=sys.stderr)
@@ -227,7 +280,8 @@ def main(arguments=None, updater=None, service=None):
         if options.command == "version":
             updater.say(updater.installed())
             return 0
-        return updater.update(options.tag, check=options.check, force=options.force)
+        return updater.update(options.tag, check=options.check, force=options.force, wait=options.wait,
+                              skip_checks=options.skip_checks)
     except UpdateError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

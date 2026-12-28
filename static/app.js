@@ -21,8 +21,8 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  containerById, containersPage, logsBody, pullsRunning, shellHeading, shellKey, shellTarget, stackBody,
-  openOutputs,
+  containerById, containersPage, exposedBody, logsBody, pullsRunning, publishLocally, shellHeading, shellKey, shellTarget,
+  stackBody, openOutputs,
 } from "./containers.js";
 import {
   alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
@@ -373,6 +373,22 @@ function filterAudit(filters) {
   refreshAudit();
 }
 
+// How KVM Edge is: read with live status, and whenever the Host page opens. Problems show on the Overview.
+let loadingHealth = false;
+
+async function refreshHealth() {
+  if (loadingHealth) return;
+  loadingHealth = true;
+  try {
+    store.health = await getJSON("/api/health");
+  } catch {
+    store.health = null;
+  } finally {
+    loadingHealth = false;
+  }
+  if (["overview", "host"].includes(currentPage()) && safeToRender()) render();
+}
+
 // What this host can do. The pages it gates redraw once it's known, unless a form is being filled in.
 const GATED_PAGES = ["host", "guests", "storage", "backups"];
 let loadingCapabilities = false;
@@ -537,10 +553,22 @@ async function stackDialog(name = null) {
     send: async () => {
       const stackName = name || dialogFields.querySelector('[name="name"]').value.trim();
       const start = checked(dialogFields, "start");
-      const saved = await sendDocker("stack-save", {
-        name: stackName, compose: dialogFields.querySelector('[name="compose"]').value,
-        env: dialogFields.querySelector('[name="env"]').value, create: !name,
-      });
+      // Ports and networks open to other networks are saved only once accepted, each by name.
+      const accepted = checked(dialogFields, "acceptExposed") ? (active.context.exposed || []).map(item => item.key) : [];
+      let saved;
+      try {
+        saved = await sendDocker("stack-save", {
+          name: stackName, compose: dialogFields.querySelector('[name="compose"]').value,
+          env: dialogFields.querySelector('[name="env"]').value, create: !name, public: accepted,
+        });
+      } catch (error) {
+        if (!error.answer?.exposed) throw error;
+        active.context.exposed = error.answer.exposed;
+        const box = dialogFields.querySelector("[data-exposed]");
+        box.innerHTML = exposedBody(error.answer.exposed);
+        box.scrollIntoView({ block: "nearest" });
+        return null;
+      }
       if (!start) return saved;
       try {
         await sendDocker("stack-action", { name: stackName, action: "up" });
@@ -563,16 +591,58 @@ view.addEventListener("toggle", event => {
   else openOutputs.delete(job);
 }, true);
 
+// Publish the stack being edited on 127.0.0.1, where its short-form ports allow it.
+function stackPublishLocally() {
+  const area = dialogFields.querySelector('[name="compose"]');
+  const { text, changed } = publishLocally(area.value);
+  area.value = text;
+  active.context.exposed = null;
+  const box = dialogFields.querySelector("[data-exposed]");
+  box.innerHTML = `<div class="callout${changed ? "" : " warn"}">${changed
+    ? `${changed} port${changed === 1 ? " is" : "s are"} now published on 127.0.0.1. Save to check the file again.`
+    : "No short-form ports to change. Add <code>host_ip: 127.0.0.1</code> to long-form ports yourself."}
+    Host networking and macvlan networks can't be changed this way.</div>`;
+  area.focus();
+}
+
 function stackRemoveDialog(name) {
+  const fields = () => ({ name, volumes: checked(dialogFields, "volumes"), files: checked(dialogFields, "files") });
   dockerDialog({
     title: `Remove ${name}?`, submitLabel: "Remove", danger: true,
-    body: `<p class="wide">Its containers and networks are removed, then its compose file, its .env, and anything kept in
-        its directory, such as <code>./data</code> folders.</p>
+    body: `<p class="wide">Its containers and networks are removed. Its data is kept unless you choose otherwise: named
+        volumes stay in Docker, and its compose file, .env and directory, with any <code>./data</code> folders, are set
+        aside under <strong>Kept from removed stacks</strong>, to restore or delete later.</p>
       <label class="check-inline wide"><input type="checkbox" name="volumes"> Also delete its named volumes, and the data in them</label>
+      <label class="check-inline wide"><input type="checkbox" name="files"> Also delete its directory, and the data bind-mounted from it</label>
+      <div class="field wide" data-field="confirmName" hidden><label for="f-st-confirm">Type <strong>${esc(name)}</strong> to delete its data</label>
+        <input id="f-st-confirm" name="confirmName" autocomplete="off" spellcheck="false"></div>
       ${REVIEW_LOADING}`,
-    send: () => sendDocker("stack-remove", reviewed({ name, volumes: checked(dialogFields, "volumes") })),
+    send: () => {
+      const wanted = fields();
+      if ((wanted.volumes || wanted.files) && value(dialogFields, "confirmName") !== name) {
+        throw new Error(`Type ${name} to delete its data, or untick what's to be deleted.`);
+      }
+      return sendDocker("stack-remove", reviewed(wanted));
+    },
   });
-  startReview("/api/docker/stack-remove", () => ({ name, volumes: checked(dialogFields, "volumes") }));
+  active.context.stackRemove = true;
+  startReview("/api/docker/stack-remove", fields);
+}
+
+function stackDeleteKeptDialog(id, name) {
+  dockerDialog({
+    title: `Delete what was kept of ${name}?`, submitLabel: "Delete", danger: true,
+    body: `<p class="wide">Its compose file, .env and directory are deleted, with any data that was bind-mounted from it.
+        Named volumes it left aren't touched.</p>
+      <div class="field wide"><label for="f-kept-confirm">Type <strong>${esc(name)}</strong> to delete it</label>
+        <input id="f-kept-confirm" name="confirmName" autocomplete="off" spellcheck="false"></div>
+      ${REVIEW_LOADING}`,
+    send: () => {
+      if (value(dialogFields, "confirmName") !== name) throw new Error(`Type ${name} to delete it.`);
+      return sendDocker("stack-delete-kept", reviewed({ id }));
+    },
+  });
+  startReview("/api/docker/stack-delete-kept", () => ({ id }));
 }
 
 // ---------- backups
@@ -1610,6 +1680,7 @@ async function refreshStatus(force = false) {
   }
   checkingStatus = true;
   clearTimeout(statusTimer);
+  refreshHealth();
   try {
     store.status = await getJSON(`/api/status${force ? "?refresh=1" : ""}`);
   } catch {
@@ -2015,6 +2086,7 @@ function render() {
   if (page === "containers" && !dockerTimer && !loadingDocker) refreshDocker();
   if (page === "tasks" && !tasksTimer && !loadingTasks) refreshTasks();
   if (page === "audit" && !store.audit && !loadingAudit) refreshAudit();
+  if (page === "host" && !store.health && !loadingHealth) refreshHealth();
   if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
     listBackups(pageArgument());
   }
@@ -3535,6 +3607,13 @@ const actions = {
   "docker-stack-new": () => stackDialog(),
   "docker-stack-edit": ({ name }) => stackDialog(name),
   "docker-stack-remove": ({ name }) => stackRemoveDialog(name),
+  "docker-stack-delete-kept": ({ id, name }) => stackDeleteKeptDialog(id, name),
+  "docker-stack-restore": ({ id }) => {
+    sendDocker("stack-restore", { id })
+      .then(answer => { setNotice(answer.message); render(); refreshDocker(); })
+      .catch(error => showError(error));
+  },
+  "stack-publish-locally": () => stackPublishLocally(),
   "docker-stack-action": ({ name, do: action }) => {
     if (action === "stop") {
       dockerDialog({
@@ -3619,7 +3698,7 @@ const actions = {
   "capabilities-refresh": async () => {
     store.capabilities = null;
     render();
-    await refreshCapabilities(true);
+    await Promise.allSettled([refreshCapabilities(true), refreshHealth()]);
   },
   "dns-refresh": async () => {
     try {
@@ -3724,6 +3803,10 @@ dialogFields.addEventListener("change", event => {
   // An option that changes what a reviewed change does: preview it again.
   const review = active?.context?.review;
   if (review && JSON.stringify(review.payload()) !== review.last) runReview();
+  if (active?.context?.stackRemove && ["volumes", "files"].includes(event.target.name)) {
+    dialogFields.querySelector('[data-field="confirmName"]').hidden = !checked(dialogFields, "volumes")
+      && !checked(dialogFields, "files");
+  }
   if (active?.context?.pool && event.target.name === "kind") showPoolKind(dialogFields);
   if (active?.context?.backupDestination && event.target.name === "kind") showDestinationKind(dialogFields);
   if (active?.context?.backupDestination && event.target.name === "provider") {

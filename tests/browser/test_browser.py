@@ -175,6 +175,74 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("Done", row)
         self.assertEqual(self.errors, [])
 
+    def test_maintenance_and_health_show_where_theyre_seen(self):
+        self.page.goto(f"{self.base}/#host")
+        self.wait_for_text("#view", "The agent")
+        self.assertIn("Answering.", self.text("#view"))
+        self.assertIn("The web UI's records", self.text("#view"))
+        reply = self.agent.handle({"command": "maintenance", "on": True, "reason": "KVM Edge is about to update.",
+                                   "minutes": 5})
+        self.assertTrue(reply["ok"], reply)
+        self.page.click('nav a[data-page="overview"]')
+        with self.page.expect_response(lambda response: "/api/status?refresh=1" in response.url):
+            self.page.click('[data-action="status-refresh"]')
+        self.wait_for_text("#view", "New tasks and applies wait until it's done")
+        self.page.click('nav a[data-page="tasks"]')
+        self.wait_for_text("#view", "KVM Edge is about to update. New tasks and applies wait")
+        self.assertEqual(self.errors, [])
+
+    def with_docker(self):
+        """The fake Docker engine of the engine tests, and Compose as in the stack tests."""
+        from kvmedge.stacks import Stacks
+        from tests.test_docker_engine import EngineCase
+        from tests.test_stacks import FAKE_DOCKER
+        engine = EngineCase("setUp")
+        engine.setUp()
+        self.addCleanup(engine.doCleanups)
+        fake = engine.path.parent / "docker"
+        fake.write_text(FAKE_DOCKER)
+        fake.chmod(0o755)
+        self.agent.docker = engine.docker
+        self.agent.stacks = Stacks(engine.path.parent / "stacks", log=lambda _: None, docker=str(fake), tasks=self.agent.tasks)
+        return engine
+
+    def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
+        self.with_docker()
+        self.page.goto(f"{self.base}/#containers")
+        self.wait_for_text("#view", "publishes ports to every network")
+        # A stack that would publish on every address: saved only once accepted, or published locally.
+        self.page.click('[data-action="docker-stack-new"]')
+        self.page.fill('#editor [name="name"]', "demo")
+        self.page.uncheck('#editor [name="start"]')
+        config = '{"services": {"web": {"ports": [{"target": 80, "published": "8080", "protocol": "tcp"}]}}}'
+        self.page.fill('#editor [name="compose"]', f"services:\n  web:\n    image: nginx\n    ports:\n      - 8080:80\n"
+                                                   f"# config: {config}\n")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#editor", "web publishes 8080 → 80/tcp, on every address of this host")
+        self.page.click('#editor [data-action="stack-publish-locally"]')
+        self.assertIn('- "127.0.0.1:8080:80"', self.page.input_value('#editor [name="compose"]'))
+        self.wait_for_text("#editor", "1 port is now published on 127.0.0.1")
+        self.page.click("#dialog-submit")  # The fake Compose still reads the port as public.
+        self.wait_for_text("#editor", "Save it with these open")
+        self.page.check('#editor [name="acceptExposed"]')
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "Created stack demo.")
+        # Removing keeps the data by default; deleting it is asked for by name.
+        self.page.click('[data-action="docker-stack-remove"][data-name="demo"]')
+        self.wait_for_text("#editor [data-impact]", "set aside in")
+        self.page.check('#editor [name="files"]')
+        self.wait_for_text("#editor [data-impact]", "Deleted data can't be got back")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#editor", "Type demo to delete its data")
+        self.page.uncheck('#editor [name="files"]')
+        self.page.wait_for_function("() => !document.querySelector('#dialog-submit').disabled")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#view", "Kept from removed stacks")
+        self.page.click('[data-action="docker-stack-restore"]')
+        self.page.wait_for_function("() => !document.querySelector('#view').innerText.includes('Kept from removed stacks')")
+        self.assertTrue((self.agent.stacks.directory / "demo" / "compose.yaml").is_file())
+        self.assertEqual([error for error in self.errors if "409" not in error], [])  # Refused until accepted.
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from kvmedge import updater
+from kvmedge.service import ServiceError
 from kvmedge.updater import UpdateError, Updater, version_key
 
 
@@ -81,6 +82,22 @@ class FakeGitHub(BaseHTTPRequestHandler):
         pass
 
 
+class FakeService:
+    """What the updater asks of service.Service: whether the agent is busy, and maintenance."""
+
+    def __init__(self, busy=()):
+        self.busy, self.calls = list(busy), []
+
+    def check_idle(self, command, force, wait=None):
+        self.calls.append(("check_idle", command, force, wait))
+        if self.busy and not force and wait is None:
+            raise ServiceError("Updating KVM Edge now would interrupt:\n  - " + "\n  - ".join(self.busy))
+        return wait is not None
+
+    def resume(self):
+        self.calls.append(("resume",))
+
+
 class UpdaterTests(unittest.TestCase):
     def setUp(self):
         FakeGitHub.releases, FakeGitHub.latest, FakeGitHub.requests, FakeGitHub.limited = {}, None, [], False
@@ -100,7 +117,8 @@ class UpdaterTests(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.make = lambda: Updater(prefix=self.root / "opt", settings=self.root / "install.conf",  # noqa: E731
                                     work=self.root / "work", api=f"http://127.0.0.1:{server.server_port}",
-                                    run=self.run_installer, out=self.out)
+                                    run=self.run_installer, out=self.out, service=self.service)
+        self.service = FakeService()
 
     def run_installer(self, arguments, cwd):
         self.ran.append((arguments, cwd, Path(arguments[1]).read_bytes()))
@@ -190,6 +208,48 @@ class UpdaterTests(unittest.TestCase):
         (self.root / "install.conf").write_text("UPDATE_REPO=../../evil\n")
         with self.assertRaisesRegex(UpdateError, "isn't a GitHub repository"):
             self.make()
+
+    def test_an_update_doesnt_interrupt_work_unless_forced(self):
+        FakeGitHub.latest = "v1.2.0"
+        FakeGitHub.releases["v1.2.0"] = tarball(RELEASE)
+        self.service.busy = ["Back up web1 to NAS (running)"]
+        with self.assertRaisesRegex(UpdateError, "would interrupt:\n  - Back up web1 to NAS"):
+            self.make().update()
+        self.assertEqual((self.ran, FakeGitHub.requests[-1][0]), ([], "/repos/proforcetech/kvmwebui/releases/latest"))
+        self.assertEqual(self.make().update(force=True), 0)
+        self.assertEqual(len(self.ran), 1)
+
+    def test_waiting_downloads_first_then_lets_work_finish(self):
+        FakeGitHub.latest = "v1.2.0"
+        FakeGitHub.releases["v1.2.0"] = tarball(RELEASE)
+        order = []
+        self.service.check_idle = lambda command, force, wait: order.append(("idle", wait)) or True
+        self.run_installer = lambda arguments, cwd: order.append(("install", arguments[2:])) \
+            or subprocess.CompletedProcess(arguments, 0)
+        self.assertEqual(self.make().update(wait=30), 0)
+        self.assertEqual(order, [("idle", 30), ("install", [])])
+        self.assertTrue(any(path.startswith("/codeload/") for path, _ in FakeGitHub.requests))
+        self.assertNotIn(("resume",), self.service.calls)  # The installer restarted the agent: nothing to end.
+
+    def test_a_failed_install_ends_the_maintenance_it_started(self):
+        FakeGitHub.latest = "v1.2.0"
+        FakeGitHub.releases["v1.2.0"] = tarball(RELEASE)
+        self.run_installer = lambda arguments, cwd: subprocess.CompletedProcess(arguments, 1)
+        self.assertEqual(self.make().update(wait=30), 1)
+        self.assertEqual(self.service.calls[-1], ("resume",))
+
+    def test_the_installers_checks_can_be_skipped(self):
+        FakeGitHub.latest = "v1.2.0"
+        FakeGitHub.releases["v1.2.0"] = tarball(RELEASE)
+        self.assertEqual(self.make().update(skip_checks=True), 0)
+        self.assertEqual(self.ran[0][0][2:], ["--skip-checks"])
+
+    def test_there_must_be_room_for_the_download(self):
+        FakeGitHub.latest = "v1.2.0"
+        with mock.patch.object(updater.shutil, "disk_usage", return_value=mock.Mock(free=10 * 1024 * 1024)), \
+                self.assertRaisesRegex(UpdateError, "only 10 MiB free"):
+            self.make().update()
+        self.assertEqual(self.service.calls, [])
 
     def test_the_command(self):
         (self.root / "opt" / "VERSION").write_text("1.1.0+git.d03cc51\n")

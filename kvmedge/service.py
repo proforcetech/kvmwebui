@@ -2,8 +2,8 @@
 
     kvm-edge status
     kvm-edge start
-    kvm-edge stop [--force]
-    kvm-edge restart [--force]
+    kvm-edge stop [--force | --wait [MINUTES]]
+    kvm-edge restart [--force | --wait [MINUTES]]
 
 KVM Edge is two services: the agent (root, which applies changes) and the web
 UI. Stopping them stops only KVM Edge. VMs, containers and websites carry on, and
@@ -14,7 +14,10 @@ it's only ever started here. Stopped services start again at boot.
 Stopping or restarting interrupts what the agent is doing: a backup or restore,
 a download, an image pull, a stack being brought up, and the wait for a change
 to be confirmed, which is then rolled back when the agent starts again. These
-are listed and the stop refused, unless --force.
+are listed and the stop refused, unless --force. With --wait, the agent is put in
+maintenance instead: it refuses new tasks and applies and holds scheduled backups
+back, and the stop waits for what's under way to finish, up to MINUTES (60 by
+default). Maintenance ends when the agent restarts, or by itself after that.
 
 Standalone, like the updater: it reads the agent's socket and calls systemctl,
 but imports nothing else from KVM Edge.
@@ -36,6 +39,10 @@ AGENT_SOCKET = Path("/run/kvm-edge/agent.sock")
 DEFAULTS = Path("/etc/default/kvm-edge")
 DEFAULT_PORT = 8080
 HEALTHY_SECONDS = 30
+WAIT_MINUTES = 60
+POLL_SECONDS = 10
+DOING = {"stop": ("Stopping", "stopped", "stop"), "restart": ("Restarting", "restarted", "restart"),
+         "update": ("Updating", "updated", "update")}
 
 
 class ServiceError(Exception):
@@ -54,12 +61,19 @@ def read_port(path=DEFAULTS):
     return DEFAULT_PORT
 
 
-def ask_agent(path, command, timeout=10):
+# Who's asking, for the agent's audit log: someone on the host itself, with this command.
+ACTOR = {"kind": "local", "name": "kvm-edge command", "via": "command line", "address": None, "session": None}
+
+
+def ask_agent(path, command, timeout=10, arguments=None):
     """One request to the agent, as the UI makes them: a line of JSON each way."""
+    request = {"command": command, **(arguments or {})}
+    if arguments is not None:
+        request["context"] = {"actor": ACTOR}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(timeout)
         connection.connect(str(path))
-        connection.sendall(json.dumps({"command": command}).encode() + b"\n")
+        connection.sendall(json.dumps(request).encode() + b"\n")
         reply = b""
         while not reply.endswith(b"\n") and len(reply) < 16 * 1024 * 1024:
             chunk = connection.recv(65536)
@@ -158,14 +172,59 @@ class Service:
                 found.append(f"stack {job.get('stack')}: {job.get('action')}")
         return found
 
-    def check_idle(self, command, force):
+    def check_idle(self, command, force, wait=None):
+        """Refuse to interrupt work under way, unless forced; with wait, let it finish first.
+        True when the agent was put in maintenance, which the caller ends with resume() if it stops short."""
+        if wait is not None and not force:
+            return self.drain(command, wait)
         found = self.busy()
         if found and not force:
-            doing = {"stop": "Stopping", "restart": "Restarting"}[command]
+            doing, _done, verb = DOING[command]
             raise ServiceError(f"{doing} KVM Edge now would interrupt:\n" + "".join(f"  - {item}\n" for item in found)
-                               + f"Wait for them to finish, or {command} anyway with --force.")
+                               + f"Wait for them to finish, which --wait does, or {verb} anyway with --force.")
         for item in found or []:
             self.say(f"Interrupting: {item}")
+        return False
+
+    def drain(self, command, minutes):
+        """Put the agent in maintenance and wait up to minutes for what's under way."""
+        doing, done, verb = DOING[command]
+        reason = f"KVM Edge is about to {verb}."
+        try:
+            reply = self.ask(self.agent, "maintenance",
+                             arguments={"on": True, "reason": reason, "minutes": minutes + 15})
+        except (OSError, ValueError, AttributeError):
+            return False  # The agent isn't running, or can't be asked: there's nothing to wait for.
+        paused = reply.get("ok") is not False
+        if not paused:  # An agent from before maintenance: it can't hold new work back.
+            self.say("This agent can't hold new tasks back, so waiting only for what's under way now.")
+        deadline, reported = self.clock() + minutes * 60, None
+        while True:
+            found = self.busy()
+            if not found:
+                if reported:
+                    self.say("Everything under way has finished.")
+                return paused
+            if self.clock() >= deadline:
+                if paused:
+                    self.resume()
+                raise ServiceError(f"After {minutes} minutes, these are still under way:\n"
+                                   + "".join(f"  - {item}\n" for item in found)
+                                   + f"KVM Edge wasn't {done}, and takes on new tasks again. Wait longer with "
+                                     f"--wait MINUTES, or {verb} anyway with --force.")
+            if found != reported:
+                self.say(f"Waiting{' (new tasks wait too)' if paused else ''} for:")
+                for item in found:
+                    self.say(f"  - {item}")
+                reported = found
+            self.sleep(POLL_SECONDS)
+
+    def resume(self):
+        """End maintenance, as when a stop or update didn't go ahead after all."""
+        try:
+            self.ask(self.agent, "maintenance", arguments={"on": False, "reason": None, "minutes": None})
+        except (OSError, ValueError, AttributeError):
+            pass
 
     # ---------- commands
 
@@ -197,29 +256,51 @@ class Service:
         self.started("started")
         return 0
 
-    def stop(self, force=False):
+    def stop(self, force=False, wait=None):
         self.need_root("stop")
         if not self.active(AGENT) and not self.active(UI):
             self.say("KVM Edge isn't running.")
             return 0
-        self.check_idle("stop", force)
+        paused = self.check_idle("stop", force, wait)
         result = self.systemctl("stop", UI, AGENT)
         if result.returncode != 0:
+            if paused:
+                self.resume()
             raise ServiceError(f"systemctl couldn't stop KVM Edge: {result.stderr.strip() or 'no reason given'}.")
         self.say("KVM Edge is stopped. VMs, containers, websites and port forwards carry on.\n"
                  "It starts again at boot, or now with: sudo kvm-edge start")
         return 0
 
-    def restart(self, force=False):
+    def restart(self, force=False, wait=None):
         self.need_root("restart")
-        self.check_idle("restart", force)
+        paused = self.check_idle("restart", force, wait)
         # Not the firewall unit: restarting it would take KVM Edge's rules away and back.
         result = self.systemctl("restart", AGENT, UI)
         if result.returncode != 0:
+            if paused:
+                self.resume()
             raise ServiceError(f"systemctl couldn't restart KVM Edge: {result.stderr.strip() or 'no reason given'}. "
                                "Check: journalctl -u kvm-edge-agent -u kvm-edge-ui -n 50")
         self.started("restarted")
         return 0
+
+    def health(self):
+        """Maintenance, and the agent's health checks that aren't ok, if it has them."""
+        try:
+            reply = self.ask(self.agent, "health")
+        except (OSError, ValueError, AttributeError):
+            return
+        if reply.get("ok") is False:
+            return  # An agent from before health checks.
+        maintenance = reply.get("maintenance")
+        if maintenance:
+            self.say(f"  Paused:    {maintenance.get('reason')} New tasks wait, until {maintenance.get('until')} at the latest.")
+        wrong = [item for item in reply.get("checks") or [] if item.get("status") in ("warning", "problem")]
+        for index, item in enumerate(wrong):
+            self.say(f"  {'Health:' if index == 0 else '':<10} {'Problem' if item['status'] == 'problem' else 'Warning'}: "
+                     f"{item.get('label')}: {item.get('detail')}")
+        if not wrong:
+            self.say("  Health:    no problems found")
 
     def status(self):
         """Exits 0 when KVM Edge is running and answering, 3 when it isn't (as systemctl status does)."""
@@ -238,9 +319,11 @@ class Service:
         if agent:
             found = self.busy()
             if found is None:
-                self.say("  Working:   (run as root to see what the agent is doing)")
+                self.say("  Working:   (run as root to see what the agent is doing and how it is)")
             for index, item in enumerate(found or []):
                 self.say(f"  {'Working:' if index == 0 else '':<10} {item}")
+            if found is not None:
+                self.health()
         if not (agent and ui):
             self.say("Start it with: sudo kvm-edge start")
         return 0 if agent and answering else 3
