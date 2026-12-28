@@ -54,6 +54,62 @@ function healthSection() {
       <tbody>${rows.map(healthRow).join("")}</tbody></table></div></section>`;
 }
 
+// ---------- the host as a system: release, uptime, load, memory, temperatures, services, and restarting it
+
+function duration(seconds) {
+  const days = Math.floor(seconds / 86400), hours = Math.floor((seconds % 86400) / 3600), minutes = Math.floor((seconds % 3600) / 60);
+  return days ? `${days} day${days === 1 ? "" : "s"}, ${hours} h` : hours ? `${hours} h ${minutes} min` : `${minutes} min`;
+}
+
+function serviceRow(service) {
+  const running = service.active === "active";
+  const tone = running ? "good" : service.active === "failed" ? "bad" : "neutral";
+  const label = running ? "Running" : service.active === "failed" ? "Failed" : "Stopped";
+  const boot = { enabled: "Starts at boot", disabled: "Not at boot", static: "Started by others", masked: "Masked" }[service.enabled]
+    || esc(service.enabled || "—");
+  return `<tr data-service="${esc(service.name)}"><td><code>${esc(service.name)}</code></td>
+    <td><span class="badge ${tone}">${label}</span></td><td>${boot}</td><td>${esc(service.purpose)}</td></tr>`;
+}
+
+function systemSection() {
+  const info = store.system;
+  if (!info) return '<section class="panel"><div class="panel-head"><div><h2>System</h2><p>Reading…</p></div></div></section>';
+  if (info.error) return `<div class="callout warn">The system can't be read: ${esc(info.error)}</div>`;
+  const system = info.system;
+  const memory = system.memory;
+  const used = memory.total && memory.available != null ? memory.total - memory.available : null;
+  const row = (label, value) => value ? `<div><dt>${label}</dt><dd>${value}</dd></div>` : "";
+  const updates = system.updates
+    ? `${system.updates.total} waiting${system.updates.security ? `, ${system.updates.security} for security` : ""}` : null;
+  const restart = system.rebootRequired
+    ? `<div class="panel-note"><div class="callout warn" data-reboot-required>This host needs a restart to finish installing updates${
+      system.rebootPackages.length ? ` (${system.rebootPackages.map(esc).join(", ")})` : ""}.</div></div>` : "";
+  const temperatures = info.temperatures.length ? `<div class="table-wrap"><table class="hardware">
+      <thead><tr><th scope="col">Sensor</th><th scope="col">Temperature</th><th scope="col">High</th></tr></thead>
+      <tbody>${info.temperatures.map(item => `<tr data-sensor="${esc(`${item.sensor}/${item.label}`)}"><td>${esc(item.sensor)} <span class="muted">${esc(item.label)}</span></td>
+        <td>${item.hot ? '<span class="badge bad">Hot</span> ' : ""}${item.celsius} °C</td>
+        <td>${item.high ?? item.critical ?? '<span class="muted">—</span>'}${item.high ?? item.critical ? " °C" : ""}</td></tr>`).join("")}</tbody></table></div>` : "";
+  const services = info.available ? `<div class="table-wrap"><table class="hardware">
+      <thead><tr><th scope="col">Service</th><th scope="col">Now</th><th scope="col">At boot</th><th scope="col">What it's for</th></tr></thead>
+      <tbody>${info.services.map(serviceRow).join("")}</tbody></table></div>`
+    : '<p class="panel-note muted">systemd didn\'t answer, so services aren\'t shown.</p>';
+  const versions = info.packages.length
+    ? `<p class="panel-note muted">Packages: ${info.packages.map(item => `${esc(item.name)} <code>${esc(item.version)}</code>`).join(" · ")}</p>` : "";
+  return `<section class="panel" data-system>
+    <div class="panel-head"><div><h2>${esc(system.hostname)}</h2><p>${esc([system.os, system.kernel && `Linux ${system.kernel}`, system.arch].filter(Boolean).join(" · "))}</p></div>
+      <div class="heading-actions">${button("Restart…", "host-power", { power: "reboot" })}${button("Shut down…", "host-power", { power: "poweroff" }, "danger")}</div></div>
+    ${restart}
+    <dl class="details">
+      ${row("Up for", system.uptimeSeconds != null && esc(duration(system.uptimeSeconds)))}
+      ${row("Load", system.load && `${system.load.map(value => value.toFixed(2)).join(" · ")} <small class="muted">over 1, 5 and 15 minutes, on ${system.cpus} CPUs</small>`)}
+      ${row("CPU", system.cpuModel && esc(system.cpuModel))}
+      ${row("Memory", used != null && `${formatBytes(used)} of ${formatBytes(memory.total)} in use`)}
+      ${row("Swap", memory.swapTotal ? `${formatBytes(memory.swapTotal - (memory.swapFree || 0))} of ${formatBytes(memory.swapTotal)} in use` : "None")}
+      ${row("Updates", updates && esc(updates))}
+    </dl>
+    ${temperatures}${services}${versions}</section>`;
+}
+
 function itemRow(item) {
   const [tone, label] = BADGES[item.status] || BADGES.unknown;
   return `<tr>
@@ -117,7 +173,9 @@ function nicRow(nic) {
   return `<tr data-nic="${esc(nic.name)}">
     <td><strong>${esc(nic.name)}</strong>${nic.master ? `<br><span class="muted">in ${esc(nic.master)}</span>` : ""}${ports}</td>
     <td>${kind}</td><td>${nic.mac ? `<code>${esc(nic.mac)}</code>` : ""}${nic.addresses.length ? `<br>${nic.addresses.map(esc).join("<br>")}` : ""}</td>
-    <td>${state}</td><td>${useCell(nic)}</td></tr>`;
+    <td>${state}${nic.traffic ? `<br><span class="muted">↓ ${formatBytes(nic.traffic.rxBytes || 0)} ↑ ${formatBytes(nic.traffic.txBytes || 0)}${
+      nic.traffic.errors || nic.traffic.dropped ? `, ${nic.traffic.errors} errors, ${nic.traffic.dropped} dropped` : ""}</span>` : ""}</td>
+    <td>${useCell(nic)}</td></tr>`;
 }
 
 function pciRow(device) {
@@ -237,9 +295,9 @@ export function hostPage(tab = "") {
   const refresh = button("Check again", "capabilities-refresh");
   const title = `${heading("Host", "How KVM Edge is, and what this host can do: the software KVM Edge relies on, and what to install for what's missing.",
     report?.available ? refresh : "")}${hostTabs(chosen)}`;
-  if (!report) return `${title}${healthSection()}<p class="state-line muted">Checking the host…</p>`;
+  if (!report) return `${title}${systemSection()}${healthSection()}<p class="state-line muted">Checking the host…</p>`;
   if (!report.available) {
-    return `${title}${healthSection()}<div class="callout warn">The host can't be checked without KVM Edge's agent: ${esc(report.reason)}</div>`;
+    return `${title}${systemSection()}${healthSection()}<div class="callout warn">The host can't be checked without KVM Edge's agent: ${esc(report.reason)}</div>`;
   }
   const problems = report.items.filter(item => item.status === "missing" || item.status === "limited").length;
   const sections = AREAS.map(area => {
@@ -250,6 +308,7 @@ export function hostPage(tab = "") {
       <tbody>${items.map(itemRow).join("")}</tbody></table></div></section>`;
   }).join("");
   return `${title}
+    ${systemSection()}
     ${healthSection()}
     <p class="state-line">${problems ? `${problems} thing${problems === 1 ? "" : "s"} to look at.` : "Everything KVM Edge uses is here."}
       <span class="muted">Checked ${esc(new Date(report.checkedAt).toLocaleString())}.</span></p>

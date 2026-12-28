@@ -31,7 +31,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from kvmedge import agent as agent_protocol, audit as auditing, checks, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
-from kvmedge import topology
+from kvmedge import hostinfo, topology
 from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
 from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
@@ -198,6 +198,8 @@ VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firm
                            "install": None, "network": None, "mac": None, "autostart": False, "start": True})
 MAX_UPLOAD = 64 * 1024 ** 3
 UPLOAD_CHUNK = 1024 * 1024
+# The host itself: restarting or shutting it down, reviewed first.
+HOST_ACTIONS = {"/api/host/power": ("host-power", {"action": None, "hostname": ""})}
 AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
     "/api/apply": ("apply", True),
     "/api/confirm": ("confirm", True),
@@ -347,6 +349,7 @@ AUDITED = {
                                ("vcpus", "memoryMiB", "firmware", "network", "autostart", "start")),
     "/api/tasks/cancel": audited("task.cancel", "task", "id"),
     "/api/preview": None,
+    "/api/host/power": audited("host.power", "host", None, "hostname", keep=("action",)),
     "restore": audited("config.restore", "config", reply=("revision",)),  # /api/revisions/<n>/restore
     "shell": audited("container.shell", "container", keep=("shell", "user", "workDir")),  # /api/docker/containers/<id>/shell
     "/api/bundle": audited("config.export", "config"),  # GET
@@ -369,7 +372,8 @@ AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
 # the values. One table, since a field means the same everywhere, and every field must be in it.
 TEXT, NUMBER, BOOL, LIST, OBJECT = (str,), (int,), (bool,), (list,), (dict,)
 FIELD_TYPES = {
-    "action": TEXT, "bus": TEXT, "cache": TEXT, "discard": TEXT, "io": TEXT, "serial": TEXT, "link": TEXT, "model": TEXT,
+    "action": TEXT, "hostname": TEXT,
+    "bus": TEXT, "cache": TEXT, "discard": TEXT, "io": TEXT, "serial": TEXT, "link": TEXT, "model": TEXT,
     "key": TEXT, "machine": TEXT,
     "newMac": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
     "firmware": TEXT, "format": TEXT, "host": TEXT, "id": TEXT, "image": TEXT, "job": TEXT, "kind": TEXT, "mac": TEXT,
@@ -1197,6 +1201,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, health_state(self.server))
             if path == "/api/capabilities":
                 return self.send_json(HTTPStatus.OK, capabilities_state(self.server.agent, "refresh" in query))
+            if path == "/api/system":
+                return self.send_json(HTTPStatus.OK, hostinfo.gather())
             if path == "/api/topology":
                 return self.send_json(HTTPStatus.OK, topology_state(self.server, refresh="refresh" in query))
             if path == "/api/hardware":
@@ -1392,7 +1398,7 @@ class Handler(BaseHTTPRequestHandler):
         vm = vm if vm and (vm.group(2) in VM_ACTIONS or vm.group(2) == "console") else None
         shell = SHELL_PATH.fullmatch(path)
         known = shell or (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
-                 or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS
+                 or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS or path in HOST_ACTIONS
                  or path in ("/api/validate", "/api/vms/create", "/api/tasks/cancel", "/api/storage/upload",
                              "/api/preview")
                  or restore or vm)
@@ -1432,6 +1438,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.backup_action(*BACKUP_ACTIONS[path], payload)
         if path in DOCKER_ACTIONS:
             return self.docker_action(*DOCKER_ACTIONS[path], payload)
+        if path in HOST_ACTIONS:
+            reply = self.call_agent(*HOST_ACTIONS[path], payload)
+            if reply is not None:
+                self.send_json(HTTPStatus.OK, {key: value for key, value in reply.items()
+                                               if key not in agent_protocol.STATUS_KEYS})
+            return None
         if path == "/api/vms/create":
             return self.vm_create(payload)
         if path == "/api/preview":
@@ -1579,7 +1591,7 @@ class Handler(BaseHTTPRequestHandler):
             fixed = {"uuid": vm.group(1)}
         else:
             command, defaults = (STORAGE_ACTIONS.get(path) or BACKUP_ACTIONS.get(path) or DOCKER_ACTIONS.get(path)
-                                 or (None, None))
+                                 or HOST_ACTIONS.get(path) or (None, None))
             fixed = {}
         return (command, defaults, fixed) if command in PREVIEWED else None
 

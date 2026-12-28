@@ -402,6 +402,47 @@ let loadingCapabilities = false;
 let loadingHardware = false;
 
 let loadingTopology = false;
+let loadingSystem = false;
+
+// The host as a system, read by the UI itself: on the Host page's first tab, and again on request.
+async function refreshSystem() {
+  if (loadingSystem) return;
+  loadingSystem = true;
+  try {
+    store.system = await getJSON("/api/system");
+  } catch (error) {
+    store.system = { error: error.message };
+  } finally {
+    loadingSystem = false;
+  }
+  if (currentPage() === "host" && !pageArgument() && safeToRender()) render();
+}
+
+// Restart or shut down the host: what stops is reviewed, and its name typed to confirm.
+function hostPowerDialog(action) {
+  const name = store.system?.system?.hostname || "this host";
+  const restart = action === "reboot";
+  openDialog({
+    title: `${restart ? "Restart" : "Shut down"} ${name}?`, submitLabel: restart ? "Restart" : "Shut down", danger: true,
+    body: `<p class="wide">${restart ? "The host restarts, and KVM Edge with it. Reconnect once it's back."
+      : "The host shuts down. KVM Edge can't start it again: that takes the machine's power button or its management controller."}</p>
+      ${field({ scope: "hp", name: "hostname", label: `Type <code>${esc(name)}</code> to confirm`, wide: true, maxlength: 253 })}
+      ${REVIEW_LOADING}`,
+    context: { hostPower: true },
+    submit: async () => {
+      try {
+        const answer = await sendJSON("/api/host/power", "POST", reviewed({ action, hostname: dialogFields.querySelector("#f-hp-hostname").value }));
+        setNotice(answer.message);
+        render();
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+  startReview("/api/host/power", () => ({ action, hostname: dialogFields.querySelector("#f-hp-hostname")?.value || "" }));
+}
 
 // The host's networks, read when their tab is opened, and again on request.
 async function refreshTopology(force = false) {
@@ -3092,7 +3133,7 @@ function render() {
             : containerId === "stack" && containerSub ? `${pages[page]} / Stacks / ${containerSub}`
             : containerId ? `${pages[page]} / ${containerById(containerId)?.name || store.containerDetail?.container?.name || "Container"}`
             : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic`
-              : page === "host" && HOST_TABS[pageArgument()] ? `${pages[page]} / ${HOST_TABS[pageArgument()]}` : pages[page];
+              : page === "host" && pageArgument() && HOST_TABS[pageArgument()] ? `${pages[page]} / ${HOST_TABS[pageArgument()]}` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -3139,6 +3180,7 @@ function render() {
   for (const element of view.querySelectorAll("[data-width]")) element.style.width = `${element.dataset.width}%`;
   if (page === "host" && pageArgument() === "hardware" && !store.hardware) refreshHardware();
   if (page === "host" && pageArgument() === "network" && !store.topology) refreshTopology();
+  if (page === "host" && !pageArgument() && !store.system) refreshSystem();
   const storageShown = page === "storage" || machine === NEW_VM;
   if (storageShown && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
   else if (storageShown && !storageTimer) scheduleStorage();
@@ -4905,6 +4947,7 @@ const actions = {
     await Promise.allSettled([refreshDns(true), refreshStatus(true)]);
     if (safeToRender()) render();
   },
+  "host-power": ({ power }) => hostPowerDialog(power),
   "topology-refresh": async () => {
     store.topology = null;
     const reading = refreshTopology(true);  // Started first, so the redraw doesn't start one without refresh.
@@ -4917,6 +4960,7 @@ const actions = {
     await refreshHardware();
   },
   "capabilities-refresh": async () => {
+    store.system = null;
     store.capabilities = null;
     render();
     await Promise.allSettled([refreshCapabilities(true), refreshHealth()]);
@@ -5050,6 +5094,17 @@ function websiteOption(input) {
     if (input.checked) fields.querySelector("input").focus();
   }
 }
+
+// Typing the host's name to restart it: reviewed again a moment after typing stops.
+let reviewTyping = null;
+dialogFields.addEventListener("input", event => {
+  if (!active?.context?.hostPower || event.target.name !== "hostname") return;
+  clearTimeout(reviewTyping);
+  reviewTyping = setTimeout(() => {
+    const review = active?.context?.review;
+    if (review && JSON.stringify(review.payload()) !== review.last) runReview();
+  }, 300);
+});
 
 dialogFields.addEventListener("change", event => {
   // An option that changes what a reviewed change does: preview it again.

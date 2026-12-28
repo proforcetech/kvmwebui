@@ -407,6 +407,20 @@ def nic_kind(tree, name):
     return "virtual"
 
 
+def traffic(tree, base):
+    """An interface's counters since boot: {"rxBytes", "txBytes", "errors", "dropped"}, or None."""
+    def counter(name):
+        value = tree.read(f"{base}/statistics/{name}")
+        return int(value) if value and value.isdigit() else None
+
+    received, sent = counter("rx_bytes"), counter("tx_bytes")
+    if received is None and sent is None:
+        return None
+    return {"rxBytes": received, "txBytes": sent,
+            "errors": sum(counter(name) or 0 for name in ("rx_errors", "tx_errors")),
+            "dropped": sum(counter(name) or 0 for name in ("rx_dropped", "tx_dropped"))}
+
+
 def nics(tree, used, run=None):
     names = [name for name in tree.names("/sys/class/net") if tree.exists(f"/sys/class/net/{name}/address")
              or name == "lo"]
@@ -443,6 +457,7 @@ def nics(tree, used, run=None):
             "speedMbps": int(speed) if speed and speed.isdigit() and int(speed) > 0 else None,
             "driver": tree.link_name(f"{base}/device/driver"), "pci": pci, "sysfs": device or None,
             "master": tree.link_name(f"{base}/master"), "ports": lower[name], "addresses": found.get(name, []),
+            "traffic": traffic(tree, base),
             "owner": "Docker" if name == "docker0" or re.fullmatch(r"br-[0-9a-f]{12}", name) else
             "libvirt" if re.fullmatch(r"virbr\d+(-nic)?", name) else None,
             "host": host, "vms": vms,

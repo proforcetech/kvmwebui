@@ -222,7 +222,24 @@ The UI keeps its events in `audit.jsonl` in its state directory, and the agent i
 
 ## What this host can do
 
-The **Host** page starts with how KVM Edge itself is:
+The **Host** page starts with the host as a system:
+- its name, release, kernel, uptime, load, CPU, memory and swap;
+- updates waiting, on Ubuntu, and whether it needs a restart to finish installing them, with the packages that asked;
+- its temperature sensors, with those within 5 °C of their limit marked **Hot**;
+- the services KVM Edge works with (its own, libvirt, libvirt-guests, Docker, Caddy, nftables and SSH): running or not, and whether each starts at boot;
+- the versions of their packages.
+
+The UI reads this itself, from `/proc`, `/sys`, `systemctl show` and `dpkg-query`.
+
+**Restart…** and **Shut down…** are reviewed first. The review lists what stops, and what comes back by itself:
+- **Running VMs:**
+  - With libvirt-guests enabled, each VM is saved to disk or shut down, as its settings say, and started again if it's set to.
+  - Without libvirt-guests, VMs lose power, and the review says how to enable it.
+- **Running containers:** each says whether its restart policy brings it back.
+
+To go ahead, type the host's name. The change is refused while a task is running, or while an applied network change is waiting to be confirmed. It's checked again just before it's made. A shut-down host can only be started again at the machine, or through its management controller.
+
+It then shows how KVM Edge itself is:
 
 - whether the agent answers, and whether it runs the same release as the web UI (after an update that restarted only one of them, it doesn't);
 - room on the disks KVM Edge writes to: its own records, each running storage pool kept in a directory or on NFS, the backup work directory, and each backup destination on this host. KVM Edge's records need a few hundred MiB; for pools and backups it's judged by share and amount, so a large disk with plenty free isn't flagged;
@@ -254,7 +271,7 @@ Anything that can't be told, for example without the agent, is offered as before
 The Host page's **Hardware** tab lists what's in the host, and what uses each part. It only reads: nothing on it changes the host.
 
 - **Disks and their partitions:** type (SSD, HDD, NVMe, USB), size, model and serial, filesystem, and the stable name to give a VM, from `/dev/disk/by-id`. That name stays the same when disks are added, unlike `sdb`.
-- **Network interfaces:** physical ports, bridges, bonds and VLANs, taps and Docker's and libvirt's bridges, with their MAC, addresses, driver and link state.
+- **Network interfaces:** physical ports, bridges, bonds and VLANs, taps and Docker's and libvirt's bridges, with their MAC, addresses, driver, link state, and traffic and errors since boot.
 - **PCI devices:** each with its vendor and device, driver, and IOMMU group, and whether the IOMMU is on, with how to turn it on if not.
 - **USB devices:** with their vendor and product IDs, and what kind of device each is.
 

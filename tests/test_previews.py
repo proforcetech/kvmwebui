@@ -4,6 +4,7 @@ import grp
 from http.client import HTTPConnection
 import json
 import os
+import socket
 from pathlib import Path
 import tempfile
 import threading
@@ -84,7 +85,8 @@ class FieldTypeTests(unittest.TestCase):
 
     def test_every_previewed_command_has_a_path(self):
         found = {app.Handler.previewable(path)[0] for path in
-                 [*app.STORAGE_ACTIONS, *app.DOCKER_ACTIONS, *(f"/api/vms/{WEB}/{ending}" for ending in app.VM_ACTIONS)]
+                 [*app.STORAGE_ACTIONS, *app.DOCKER_ACTIONS, *app.HOST_ACTIONS,
+                  *(f"/api/vms/{WEB}/{ending}" for ending in app.VM_ACTIONS)]
                  if app.Handler.previewable(path)}
         self.assertEqual(found, set(previews.PREVIEWED))
         for command in previews.PREVIEWED:
@@ -257,6 +259,88 @@ class AgentPreviewTests(unittest.TestCase):
         self.assertEqual(self.libvirt.domains[WEB]["state"], "shut off")
 
 
+class HostPowerTests(unittest.TestCase):
+    """Restarting or shutting down the host: what stops, what comes back, and what holds it back."""
+    changes = AgentPreviewTests.changes
+
+    def preview(self, _, power, hostname):
+        reply = self.agent.handle({"command": "preview", "action": "host-power",
+                                   "arguments": {"action": power, "hostname": hostname}})
+        self.assertTrue(reply["ok"], reply)
+        return reply
+
+    def setUp(self):
+        AgentPreviewTests.setUp(self)
+        from kvmedge.docker import Docker
+        from kvmedge.hardware import Tree
+        self.switched = []
+        self.agent.power_switch = self.switched.append
+        self.agent.docker = Docker(self.root / "no-docker.sock", log=lambda _: None)
+        self.guests = {"libvirt-guests": True}
+        self.agent.unit_enabled = lambda unit: self.guests.get(unit, False)
+        (self.root / "host" / "etc" / "default").mkdir(parents=True)
+        self.agent.host_tree = Tree(self.root / "host")
+        self.name = socket.gethostname()
+        self.libvirt.add("db", "22222222-2222-3333-4444-555555555555", state="running", autostart=True)
+        self.libvirt.add("lab", "33333333-2222-3333-4444-555555555555", state="running")
+
+    def test_what_a_restart_stops_and_brings_back(self):
+        reply = self.preview("host-power", power="reboot", hostname=self.name)
+        self.assertEqual(reply["impact"]["title"], f"Restart {self.name}")
+        changes = self.changes(reply)
+        self.assertIn("restarts. KVM Edge, its web UI and SSH are unavailable until it's back", changes[0][1])
+        # libvirt-guests' own defaults: suspended to disk, and resumed.
+        self.assertIn(("change", "VM db is saved to disk with its memory, and carries on where it was when the host is back"),
+                      changes)
+        self.assertNotIn("VM web", " ".join(text for _, text in changes))  # Shut off already.
+        self.assertEqual(reply["impact"]["warnings"], [])
+        # Configured to shut VMs down, and start only those set to start with the host.
+        (self.root / "host" / "etc" / "default" / "libvirt-guests").write_text("ON_SHUTDOWN=shutdown\nON_BOOT=ignore\n")
+        changes = self.changes(self.preview("host-power", power="poweroff", hostname=self.name))
+        self.assertIn(("change", "VM db is shut down from inside, as with its power button, and started again when the "
+                                 "host is next started"), changes)
+        self.assertIn(("change", "VM lab is shut down from inside, as with its power button, and stays off"), changes)
+        self.assertIn("unavailable until it's powered on again", changes[0][1])
+
+    def test_without_libvirt_guests_vms_lose_power(self):
+        self.guests["libvirt-guests"] = False
+        reply = self.preview("host-power", power="reboot", hostname=self.name)
+        self.assertIn(("change", "VM lab is stopped without shutting down, like pulling its plug, and stays off"),
+                      self.changes(reply))
+        self.assertIn("as it starts with the host", " ".join(text for _, text in self.changes(reply)))
+        self.assertIn("sudo systemctl enable --now libvirt-guests", reply["impact"]["warnings"][0])
+
+    def test_what_holds_it_back(self):
+        for arguments, message in (({"power": "halt", "hostname": self.name}, "restarted (reboot) or shut down"),
+                                   ({"power": "reboot", "hostname": "other"}, f"Type this host's name, {self.name}")):
+            with self.subTest(arguments=arguments):
+                reply = self.preview("host-power", **arguments)
+                self.assertIsNone(reply["digest"])
+                self.assertIn(message, reply["blockers"][0])
+        from kvmedge.tasks import Task
+        task = Task("Backing up web", {"vm:x": "exclusive"}, {"type": "vm", "id": "x", "name": "web"})
+        self.agent.tasks.add(task)
+        self.assertIn("Wait for Backing up web to finish", self.preview("host-power", power="reboot",
+                                                                       hostname=self.name)["blockers"][0])
+        refused = self.agent.handle({"command": "host-power", "action": "reboot", "hostname": self.name})
+        self.assertFalse(refused["ok"])
+        self.assertEqual(self.switched, [])
+
+    def test_it_happens_as_reviewed(self):
+        reply = self.preview("host-power", power="reboot", hostname=self.name)
+        done = self.agent.handle({"command": "host-power", "action": "reboot", "hostname": self.name,
+                                  "context": {"expect": reply["digest"]}})
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(self.switched, ["reboot"])
+        self.assertIn("restarts in a few seconds", done["message"])
+        # A VM started since the review: it's reviewed again.
+        self.libvirt.domains[WEB]["state"] = "running"
+        changed = self.agent.handle({"command": "host-power", "action": "reboot", "hostname": self.name,
+                                     "context": {"expect": reply["digest"]}})
+        self.assertEqual((changed["ok"], changed.get("changed")), (False, True))
+        self.assertEqual(self.switched, ["reboot"])
+
+
 class EndpointTests(unittest.TestCase):
     def setUp(self):
         handle = tempfile.TemporaryDirectory()
@@ -325,6 +409,22 @@ class EndpointTests(unittest.TestCase):
         status, review = self.call("POST", "/api/preview", {"path": path, "payload": {"disks": ["vda"]}})
         self.assertEqual((status, review["confirm"]), (200, None))
         self.assertIn("Shut down web", review["blockers"][0])
+
+    def test_the_host_restarts_only_as_reviewed(self):
+        switched = []
+        self.agent.power_switch = switched.append
+        self.agent.unit_enabled = lambda unit: True
+        body = {"action": "reboot", "hostname": socket.gethostname()}
+        status, answer = self.call("POST", "/api/host/power", body)
+        self.assertEqual((status, answer["review"]), (428, True))
+        status, review = self.call("POST", "/api/preview", {"path": "/api/host/power", "payload": body})
+        self.assertEqual((status, review["blockers"]), (200, []))
+        status, answer = self.call("POST", "/api/host/power", {**body, "confirm": review["confirm"]})
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(switched, ["reboot"])
+        [event] = [event for event in self.server.audit.search()
+                   if event["action"] == "host.power" and event["details"].get("reviewed")]
+        self.assertEqual(event["details"]["action"], "reboot")
 
     def test_previews_are_checked(self):
         for body, message in (({"path": "/api/vms/x/delete"}, "Send a JSON object with: path, payload."),

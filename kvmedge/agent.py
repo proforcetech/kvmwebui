@@ -40,7 +40,7 @@ from .registries import Registries
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
-from . import hardware as host_hardware
+from . import hardware as host_hardware, hostinfo
 from .origincerts import OriginCertificates, OriginError, wanted
 from .renderers import DEFAULT_UI_PORT
 from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
@@ -69,6 +69,7 @@ COMMANDS = {
     "firewall-counters": (),
     "capabilities": ("refresh",),
     "host-hardware": (),
+    "host-power": ("action", "hostname"),
     # Background work of every kind: pulls, stack actions, downloads and uploads, backups and restores.
     "task-list": (),
     "task-cancel": ("id",),
@@ -198,6 +199,9 @@ COMMANDS = {
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
 # Keys of every reply that the UI keeps to itself: the agent's status, and the tasks a request started.
+# Restarting or shutting down the host: systemctl's verb, and how it's said.
+POWER = {"reboot": "restarts", "poweroff": "shuts down"}
+POWER_DELAY = 3  # Seconds, so the answer, and its audit record, get out first.
 STATUS_KEYS = ("ok", "applied", "pending", "lastResult", "confirmSeconds", "maintenance", "taskIds")
 MAX_MAINTENANCE_MINUTES = 24 * 60
 VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
@@ -303,6 +307,11 @@ class Agent:
             docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
         # The host's disks, interfaces, PCI and USB devices, and what uses each: read, never changed.
         self.hardware = hardware or (lambda: host_hardware.gather(definitions=self.machines.definitions, run=run))
+        # Restarting or shutting down the host, a few seconds after answering; tests replace it.
+        self.power_switch = lambda action: threading.Timer(POWER_DELAY, lambda: applier.host.run(
+            "systemctl", action, check=False)).start()
+        self.host_tree = host_hardware.Tree()
+        self.unit_enabled = lambda unit: (hostinfo.command("systemctl", "is-enabled", unit) or "").strip() == "enabled"
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -401,6 +410,13 @@ class Agent:
 
     def host_hardware(self):
         return {"hardware": self.hardware()}
+
+    def host_power(self, action, hostname):
+        """Restart or shut down the host. It's previewed: the review lists what stops, and what comes back."""
+        self.previews.host_power(action, hostname)  # Its checks, again, even without a review.
+        self.power_switch(action)
+        return {"message": f"This host {POWER[action]} in a few seconds."
+                + (" Reconnect when it's back." if action == "reboot" else "")}
 
     def task_list(self):
         return self.tasks.list()
