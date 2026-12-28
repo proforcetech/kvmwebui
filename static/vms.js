@@ -1,7 +1,7 @@
 // Virtual machines as libvirt runs them: power, settings, disks, interfaces, and
 // live use. Every value from libvirt passes through esc().
 
-import { esc, store } from "./api.js";
+import { esc, feature, store } from "./api.js";
 import { button, heading } from "./views.js";
 
 const STATE_BADGES = {
@@ -36,7 +36,8 @@ function rate(bytes) {
 
 export function stateBadge(vm) {
   const [label, tone] = STATE_BADGES[vm.state] || STATE_BADGES.unknown;
-  return `<span class="badge ${tone}">${label}</span>`;
+  return `<span class="badge ${tone}">${label}</span>${vm.restartNeeded
+    ? ' <span class="badge warning" title="Some changes take effect when it\'s shut down and started again">Restart needed</span>' : ""}`;
 }
 
 export function vmByUuid(uuid) {
@@ -224,63 +225,323 @@ function diskSource(disk) {
   return `<code>${esc(source.path)}</code>`;
 }
 
+// The VM page's tabs: #guests/<uuid>, then /hardware or /snapshots.
+export const VM_TABS = { "": "Overview", hardware: "Hardware", snapshots: "Snapshots and backups" };
+
+function vmTabs(vm, tab) {
+  const link = ([key, label]) => `<a role="tab" href="#guests/${esc(vm.uuid)}${key ? `/${key}` : ""}"
+    aria-selected="${key === tab}"${key === tab ? ' aria-current="page"' : ""}>${label}${key === "hardware" && vm.pending?.length
+      ? ` <span class="tab-count" title="Changes waiting for a restart">${vm.pending.length}</span>` : ""}</a>`;
+  return `<nav class="console-tabs vm-tabs" role="tablist" aria-label="${esc(vm.name)}">${Object.entries(VM_TABS).map(link).join("")}</nav>`;
+}
+
+// Changes saved in libvirt that the running VM doesn't have yet, and devices it has only until it stops.
+function restartNotice(vm, tab) {
+  if (!vm.pending?.length) return "";
+  const shown = tab === "hardware" ? vm.pending : vm.pending.slice(0, 4);
+  return `<div class="callout warn" role="status"><p><strong>Restart needed.</strong> ${esc(vm.name)} runs with settings
+      that differ from those saved in libvirt. They take effect when it's shut down and started again; a reboot from inside
+      the guest isn't enough.</p>
+    <ul>${shown.map(item => `<li>${esc(item.text)}</li>`).join("")}</ul>
+    ${shown.length < vm.pending.length ? `<p><a href="#guests/${esc(vm.uuid)}/hardware">${vm.pending.length - shown.length} more on the Hardware tab</a></p>` : ""}</div>`;
+}
+
+const ORDINALS = ["1st", "2nd", "3rd"];
+
+// The boot sequence as device keys. A definition that boots by kind (<os><boot dev>) is expanded:
+// "hd" means its disks, "cdrom" its drives, and "network" its interfaces, each in definition order.
+export function bootKeys(vm) {
+  const kinds = { hd: vm.disks.filter(disk => disk.device === "disk").map(disk => `disk:${disk.target}`),
+    cdrom: vm.disks.filter(disk => disk.device === "cdrom").map(disk => `disk:${disk.target}`),
+    network: vm.interfaces.map(nic => `nic:${nic.mac}`) };
+  return (vm.boot || []).flatMap(key => key.startsWith("dev:") ? kinds[key.slice(4)] || [] : [key]);
+}
+
+// The drive the VM starts from first, when that's a CD-ROM with a disc in it.
+export function installerFirst(vm) {
+  const first = bootKeys(vm)[0];
+  const drive = vm.disks.find(disk => `disk:${disk.target}` === first);
+  return drive?.device === "cdrom" && drive.source.path ? drive : null;
+}
+
+// While a VM starts from an installer: say so, and offer the disk once the system is installed.
+function installNotice(vm) {
+  const drive = installerFirst(vm);
+  const disk = vm.disks.find(item => item.device === "disk");
+  if (!drive || !vm.persistent) return "";
+  const name = drive.source.path.split("/").at(-1);
+  return `<div class="callout install-boot"><p><strong>Starts from the installer.</strong> ${esc(vm.name)} boots from
+      <code>${esc(name)}</code> in ${esc(drive.target)} first. Once the system is installed, start it from its disk instead,
+      and eject the disc.</p>
+    ${disk ? `<p>${button("Boot from the disk first", "vm-boot-first", { uuid: vm.uuid, key: `disk:${disk.target}` }, "small")}</p>` : ""}
+  </div>`;
+}
+
+// A VM made from an installer boots from its disk first, and reaches the disc only while the disk has no system.
+function fallbackNote(vm) {
+  if (installerFirst(vm)) return "";
+  const keys = bootKeys(vm);
+  const drive = vm.disks.find(disk => disk.device === "cdrom" && disk.source.path && keys.includes(`disk:${disk.target}`));
+  if (!drive || keys[0] === `disk:${drive.target}`) return "";
+  return `<p class="hint panel-note">It starts from ${esc(keys[0].startsWith("nic:") ? "the network" : keys[0].slice(5))} first, and from
+    <code>${esc(drive.source.path.split("/").at(-1))}</code> only when that has nothing to boot. <strong>Boot from it</strong> to start
+    the installer again.</p>`;
+}
+
+function bootPosition(vm, key) {
+  const index = bootKeys(vm).indexOf(key);
+  return index < 0 ? "" : ` <span class="badge neutral" title="Boot order">Boots ${ORDINALS[index] || `${index + 1}th`}</span>`;
+}
+
+function pendingMark(vm, key) {
+  const items = (vm.pending || []).filter(item => item.key === key);
+  return items.length ? ` <span class="badge warning" title="${esc(items.map(item => item.text).join("; "))}">At next start</span>` : "";
+}
+
+function nicDetail(nic) {
+  const guest = store.saved.config.guests.find(item => item.mac === nic.mac);
+  const where = nic.network ? `Network <code>${esc(nic.network)}</code>` : nic.bridge ? `Bridge <code>${esc(nic.bridge)}</code>` : esc(nic.type);
+  const address = guest ? ` · KVM Edge address <a href="#guests"><strong>${esc(guest.name)}</strong></a> <code>${esc(guest.ip)}</code>` : "";
+  const tuned = [nic.mtu && `MTU ${nic.mtu}`, nic.inboundKBps && `down ${mbps(nic.inboundKBps)} Mbit/s`,
+    nic.outboundKBps && `up ${mbps(nic.outboundKBps)} Mbit/s`].filter(Boolean);
+  return `${where}${address}
+    ${nic.link === "down" ? ' <span class="badge neutral" title="The virtual cable is unplugged">Unplugged</span>' : ""}
+    ${tuned.length ? `<br><small class="muted">${tuned.map(esc).join(" · ")}</small>` : ""}`;
+}
+
+// libvirt keeps bandwidth in kilobytes a second; KVM Edge shows and takes Mbit/s.
+const mbps = kilobytes => +(kilobytes * 8 / 1000).toFixed(2);
+
+export const NIC_MODELS = { virtio: "VirtIO, fastest; the guest needs its driver", e1000e: "Intel e1000e, which Windows installers know",
+  e1000: "Intel e1000, for older systems", rtl8139: "Realtek RTL8139, for very old systems" };
+
+export function nicSettingsBody(vm, nic, field, selectField, checkField) {
+  const running = vm.state !== "shut-off" && vm.state !== "crashed";
+  const config = store.saved.config;
+  const guest = config.guests.find(item => item.mac === nic.mac);
+  const reached = guest ? [
+    ...config.forwards.filter(rule => rule.guestId === guest.id).map(rule => `${rule.protocol.toUpperCase()} port ${rule.externalPort}`),
+    ...config.routes.filter(route => route.guestId === guest.id).map(route => route.domain)] : [];
+  return `${selectField({ scope: "nc", name: "model", label: "Model", wide: true, value: nic.model || "virtio",
+      options: (running ? [nic.model || "virtio"] : Object.keys(NIC_MODELS)).map(model => [model, NIC_MODELS[model] || model]),
+      hint: running ? `Shut ${esc(vm.name)} down to change the model.` : "The guest sees a new network card, and may name it differently (eth0, enp1s0)." })}
+    ${checkField({ scope: "nc", name: "link", label: "Cable plugged in", checked: nic.link !== "down",
+      hint: `Unplugged, the guest keeps its network card but sees no network${reached.length
+        ? `, so ${esc(reached.join(", "))} stop${reached.length === 1 ? "s" : ""} reaching it` : ""}.` })}
+    ${field({ scope: "nc", name: "newMac", label: "MAC address", value: nic.mac, wide: true, maxlength: 17, readonly: running,
+      after: running ? "" : '<button class="button small" type="button" data-action="nic-generate-mac">New</button>',
+      hint: running ? `Shut ${esc(vm.name)} down to change it.` : guest
+        ? `Its KVM Edge address (<code>${esc(guest.ip)}</code>) follows the new MAC address, saved as a revision for you to apply.`
+        : "52:54:00 addresses are QEMU's own, so they never clash with real hardware." })}
+    ${field({ scope: "nc", name: "inbound", label: "Download limit, Mbit/s", type: "number", optional: true, min: 1, max: 100000,
+      value: nic.inboundKBps ? mbps(nic.inboundKBps) : "", hint: "Traffic to the VM. Empty for none." })}
+    ${field({ scope: "nc", name: "outbound", label: "Upload limit, Mbit/s", type: "number", optional: true, min: 1, max: 100000,
+      value: nic.outboundKBps ? mbps(nic.outboundKBps) : "", hint: "Traffic from the VM. Empty for none." })}
+    ${["network", "bridge"].includes(nic.type) ? field({ scope: "nc", name: "mtu", label: "MTU", type: "number", optional: true,
+      min: 576, max: 9216, value: nic.mtu || "", hint: "Empty for the network's own (usually 1500). Larger needs the network to carry it." }) : ""}
+    <p class="wide dialog-note">VLAN tags aren't offered: libvirt applies them only on Open vSwitch bridges, and KVM Edge's networks are Linux bridges.</p>
+    ${running ? `<p class="wide dialog-note">${esc(vm.name)} is running: the cable and limits change at once, and the MTU when it's
+      shut down and started again.</p>` : ""}`;
+}
+
+function nicActions(vm, nic) {
+  const guest = store.saved.config.guests.find(item => item.mac === nic.mac);
+  const reserve = !guest && store.saved.config.networks.length
+    ? `<button class="text-button" type="button" data-action="vm-reserve" data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Give it an address</button>` : "";
+  return `${reserve}${vm.persistent && nic.mac ? `<button class="text-button" type="button" data-action="vm-nic-settings"
+    data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Settings</button>
+    <button class="text-button" type="button" data-action="vm-nic-move"
+    data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Move</button>
+    <button class="text-button remove" type="button" data-action="vm-nic-remove" data-uuid="${esc(vm.uuid)}"
+    data-mac="${esc(nic.mac)}">Remove</button>` : ""}`;
+}
+
+// A disk's settings that differ from the defaults, in a few words.
+function tuning(disk) {
+  const parts = [disk.cache && `cache ${disk.cache}`, disk.io && `${disk.io} I/O`, disk.discard === "unmap" && "discard",
+    disk.serial && `serial ${disk.serial}`, disk.iops && `${disk.iops} IOPS`,
+    disk.bytesPerSec && `${Math.round(disk.bytesPerSec / 1024 ** 2)} MiB/s`].filter(Boolean);
+  return parts.length ? `<br><small class="muted">${parts.map(esc).join(" · ")}</small>` : "";
+}
+
+export const DISK_BUSES = { virtio: "VirtIO, fastest; the guest needs its driver", scsi: "SCSI (virtio-scsi), for many disks or discard on old guests",
+  sata: "SATA, which every installer knows", ide: "IDE, for very old systems" };
+
+export function diskSettingsBody(vm, disk, field, selectField, checkField) {
+  const running = vm.state !== "shut-off" && vm.state !== "crashed";
+  const q35 = (vm.machine || "").includes("q35");
+  const buses = (disk.device === "cdrom" ? ["sata", "scsi"] : ["virtio", "scsi", "sata"]).concat(q35 ? [] : ["ide"]);
+  return `${selectField({ scope: "dk", name: "bus", label: "Bus", wide: true, value: disk.bus,
+      options: (running ? [disk.bus] : buses).map(bus => [bus, DISK_BUSES[bus] || bus]),
+      hint: running ? `Shut ${esc(vm.name)} down to move it to another bus.`
+        : "A new bus gives the disk a new name (vda becomes sda). The guest needs a driver for it, and has to find its file systems by UUID or label: Windows has no VirtIO driver until you install one." })}
+    ${selectField({ scope: "dk", name: "cache", label: "Cache", value: disk.cache || "default", options: [
+      ["default", "Default (libvirt's choice)"], ["none", "None: straight to disk, safest with migration"],
+      ["writeback", "Write-back: fastest, uses host memory"], ["writethrough", "Write-through: reads cached"],
+      ["directsync", "Direct sync: slowest, safest"]] })}
+    ${selectField({ scope: "dk", name: "io", label: "I/O mode", value: disk.io || "default", options: [
+      ["default", "Default"], ["threads", "Threads"], ["native", "Native (cache none or direct sync)"], ["io_uring", "io_uring"]] })}
+    ${selectField({ scope: "dk", name: "discard", label: "Freed space", value: disk.discard || "default", options: [
+      ["default", "Default"], ["unmap", "Return it to the host (discard)"], ["ignore", "Keep it allocated"]],
+      hint: "With discard, space the guest frees (fstrim) shrinks the file on the host." })}
+    ${field({ scope: "dk", name: "serial", label: "Serial", value: disk.serial || "", optional: true, maxlength: 20,
+      hint: "Shown to the guest, as in <code>/dev/disk/by-id</code>. Up to 20 letters, numbers, dots, hyphens or underscores." })}
+    ${disk.device === "cdrom" ? "" : checkField({ scope: "dk", name: "readonly", label: "Read-only", checked: disk.readonly,
+      hint: "The guest can read the disk but not change it." })}
+    ${disk.otherLimits?.length ? `<p class="wide dialog-note">${esc(disk.target)} has I/O limits KVM Edge doesn't edit
+      (${esc(disk.otherLimits.join(", "))}), so they stay as they are.</p>`
+      : `${field({ scope: "dk", name: "iops", label: "IOPS limit", type: "number", value: disk.iops || "", optional: true, min: 1, max: 1000000,
+          hint: "Reads and writes a second, together. Empty for none." })}
+        ${field({ scope: "dk", name: "mbps", label: "Throughput limit, MiB/s", type: "number", value: disk.bytesPerSec
+          ? Math.round(disk.bytesPerSec / 1024 ** 2) : "", optional: true, min: 1, max: 100000, hint: "Empty for none." })}`}
+    ${running ? `<p class="wide dialog-note">${esc(vm.name)} is running: new I/O limits apply at once, and the rest when it's
+      shut down and started again.</p>` : ""}`;
+}
+
+const DISK_KINDS = { disk: "Disk", cdrom: "CD-ROM drive", floppy: "Floppy drive", lun: "LUN" };
+
+// Every device in one table: disks and drives, network interfaces, then the rest, which KVM Edge shows but doesn't edit yet.
+function hardwarePanel(vm) {
+  const off = vm.state === "shut-off" || vm.state === "crashed";
+  const actions = vm.persistent ? `${button("Boot order", "vm-boot-order", { uuid: vm.uuid }, "small")}
+    ${off ? button("Start once from…", "vm-boot-once", { uuid: vm.uuid }, "small") : ""}
+    ${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
+    ${off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}
+    ${button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small")}` : "";
+  const disks = vm.disks.map(disk => `<tr>
+    <td><strong>${esc(DISK_KINDS[disk.device] || disk.device)}</strong> <code>${esc(disk.target)}</code>${bootPosition(vm, `disk:${disk.target}`)}${pendingMark(vm, `disk:${disk.target}`)}</td>
+    <td>${diskSource(disk)}${disk.capacity ? `<br><small class="muted">${esc(formatBytes(disk.capacity))}${disk.allocation !== undefined
+      && disk.device === "disk" ? `, ${esc(formatBytes(disk.allocation))} used on the host` : ""}</small>` : ""}</td>
+    <td>${esc(disk.bus || "")}${disk.format ? ` <small class="muted">${esc(disk.format)}</small>` : ""}${disk.readonly
+      && disk.device !== "cdrom" ? " <small>read-only</small>" : ""}${tuning(disk)}</td>
+    <td class="row-actions">${diskActions(vm, disk)}</td></tr>`);
+  const nics = vm.interfaces.map(nic => `<tr>
+    <td><strong>Network interface</strong> <code>${esc(nic.mac)}</code>${bootPosition(vm, `nic:${nic.mac}`)}${pendingMark(vm, `nic:${nic.mac}`)}</td>
+    <td>${nicDetail(nic)}</td><td>${esc(nic.model || "")}</td><td class="row-actions">${nicActions(vm, nic)}</td></tr>`);
+  const others = (vm.devices || []).map(item => `<tr>
+    <td><strong>${esc(item.label)}</strong>${pendingMark(vm, item.key)}</td><td>${esc(item.detail) || '<span class="muted">—</span>'}</td>
+    <td></td><td class="row-actions">${item.clipboard !== undefined && vm.persistent ? `<button class="text-button remove" type="button"
+      data-action="vm-clipboard" data-uuid="${esc(vm.uuid)}" data-enabled="false">Remove</button>` : ""}</td></tr>`);
+  const upcoming = (vm.pending || []).filter(item => / added at next start$/.test(item.text) && !item.key.startsWith("disk:")
+    && !item.key.startsWith("nic:"));
+  return `<section class="panel"><div class="panel-head"><div><h2>Hardware</h2>
+      <p>${vm.persistent ? "What the VM runs with. Disks come from your storage pools."
+        : "This VM only exists while it runs, so libvirt keeps no settings for it."}
+        ${!off && vm.persistent ? " Shut it down to add or remove a CD-ROM drive." : ""}</p></div>
+      <div class="heading-actions">${actions}</div></div>
+    <div class="table-wrap"><table class="hardware"><thead><tr><th scope="col">Device</th><th scope="col">Details</th>
+      <th scope="col">Bus or model</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${[...disks, ...nics, ...others].join("") || '<tr><td colspan="4">No devices.</td></tr>'}</tbody></table></div>
+    ${fallbackNote(vm)}
+    ${upcoming.length ? `<p class="hint panel-note">Also added at next start: ${upcoming.map(item => esc(item.text.replace(/: added at next start$/, ""))).join(", ")}.</p>` : ""}
+  </section>`;
+}
+
+// The VM's libvirt definition, read-only, as libvirt's read-only socket gives it: without passwords.
+function definitionPanel(vm) {
+  const found = store.vmDefinitions?.[vm.uuid];
+  const body = !found ? `<p class="panel-note">${button("Show the definition", "vm-definition", { uuid: vm.uuid }, "small")}</p>`
+    : found.error ? `<div class="panel-note"><div class="callout bad">${esc(found.error)}</div></div>`
+      : `<div class="panel-note"><h3 class="small-heading">${found.saved ? "Running now" : "Running and saved"}</h3>
+          <pre class="container-logs definition" tabindex="0">${esc(found.live)}</pre>
+          ${found.saved ? `<h3 class="small-heading">Saved, for its next start</h3><pre class="container-logs definition" tabindex="0">${esc(found.saved)}</pre>` : ""}</div>`;
+  return `<section class="panel"><div class="panel-head"><div><h2>Definition</h2>
+      <p>libvirt's XML for this VM, for reference. KVM Edge changes it only through the actions above; passwords are left out.</p></div></div>
+    ${body}</section>`;
+}
+
 function diskActions(vm, disk) {
   if (!vm.persistent) return "";
   const data = `data-uuid="${esc(vm.uuid)}" data-target="${esc(disk.target)}"`;
   if (disk.device === "cdrom") {
-    return `<button class="text-button" type="button" data-action="vm-cdrom" ${data}>${disk.source.path ? "Change" : "Insert"}</button>
-      ${disk.source.path ? `<button class="text-button" type="button" data-action="vm-eject" ${data}>Eject</button>` : ""}`;
+    const off = vm.state === "shut-off" || vm.state === "crashed";
+    const first = bootKeys(vm)[0] === `disk:${disk.target}`;
+    return `${disk.source.path && !first ? `<button class="text-button" type="button" data-action="vm-boot-first" data-uuid="${esc(vm.uuid)}"
+        data-key="disk:${esc(disk.target)}">Boot from it</button>` : ""}
+      <button class="text-button" type="button" data-action="vm-cdrom" ${data}>${disk.source.path ? "Change" : "Insert"}</button>
+      ${disk.source.path ? `<button class="text-button" type="button" data-action="vm-eject" ${data}>Eject</button>` : ""}
+      ${off ? `<button class="text-button remove" type="button" data-action="vm-cdrom-remove" ${data}>Remove</button>` : ""}`;
   }
   if (disk.device !== "disk") return "";
-  return `<button class="text-button" type="button" data-action="vm-disk-resize" ${data}>Grow</button>
+  return `<button class="text-button" type="button" data-action="vm-disk-settings" ${data}>Settings</button>
+    <button class="text-button" type="button" data-action="vm-disk-resize" ${data}>Grow</button>
     <button class="text-button remove" type="button" data-action="vm-disk-detach" ${data}>Detach</button>`;
 }
 
-function disksPanel(vm) {
-  const kinds = { disk: "Disk", cdrom: "CD-ROM", floppy: "Floppy", lun: "LUN" };
-  const off = vm.state === "shut-off" || vm.state === "crashed";
-  const hasDrive = vm.disks.some(disk => disk.device === "cdrom");
-  const actions = vm.persistent ? `${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
-    ${!hasDrive && off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}` : "";
-  const rows = vm.disks.map(disk => `<tr>
-    <td><code>${esc(disk.target)}</code></td>
-    <td>${esc(kinds[disk.device] || disk.device)}${disk.readonly && disk.device !== "cdrom" ? " (read-only)" : ""}</td>
-    <td>${diskSource(disk)}</td>
-    <td>${disk.capacity ? `${esc(formatBytes(disk.capacity))}${disk.allocation !== undefined && disk.device === "disk"
-      ? `<br><small class="muted">${esc(formatBytes(disk.allocation))} used on the host</small>` : ""}` : '<span class="muted">—</span>'}</td>
-    <td>${esc(disk.bus || "")}${disk.format ? ` <small class="muted">${esc(disk.format)}</small>` : ""}</td>
-    <td class="row-actions">${diskActions(vm, disk)}</td>
-  </tr>`).join("");
-  return `<section class="panel"><div class="panel-head"><div><h2>Disks</h2>
-      <p>${!hasDrive && !off && vm.persistent ? "Shut the VM down to add a CD-ROM drive." : "Disks come from your storage pools."}</p></div>
-      <div class="heading-actions">${actions}</div></div>
-    <div class="table-wrap"><table><thead><tr><th scope="col">Device</th><th scope="col">Kind</th><th scope="col">Source</th>
-      <th scope="col">Size</th><th scope="col">Bus</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="6">No disks.</td></tr>'}</tbody></table></div></section>`;
+// Every disk, drive and interface the VM could boot from, with a label for each.
+export function bootDevices(vm) {
+  const kinds = { disk: "Disk", cdrom: "CD-ROM drive" };
+  return [...vm.disks.filter(disk => kinds[disk.device]).map(disk => ({ key: `disk:${disk.target}`,
+    label: `${kinds[disk.device]} ${disk.target}`, detail: disk.source.path?.split("/").at(-1)
+      || disk.source.volume || (disk.device === "cdrom" ? "empty" : "") })),
+  ...vm.interfaces.filter(nic => nic.mac).map(nic => ({ key: `nic:${nic.mac}`, label: `Network ${nic.mac}`,
+    detail: nic.network || nic.bridge || "" }))];
 }
 
-function interfacesPanel(vm) {
-  const guests = store.saved.config.guests;
-  const rows = vm.interfaces.map(nic => {
-    const guest = guests.find(item => item.mac === nic.mac);
-    return `<tr>
-      <td><code>${esc(nic.mac)}</code></td>
-      <td>${nic.network ? `Network <code>${esc(nic.network)}</code>` : nic.bridge ? `Bridge <code>${esc(nic.bridge)}</code>` : esc(nic.type)}</td>
-      <td>${guest ? `<a href="#guests"><strong>${esc(guest.name)}</strong></a> <code>${esc(guest.ip)}</code>`
-        : store.saved.config.networks.length ? `<button class="text-button" type="button" data-action="vm-reserve" data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Give it an address</button>` : "—"}</td>
-      <td>${esc(nic.model || "")}</td>
-      <td class="row-actions">${vm.persistent && nic.mac ? `<button class="text-button" type="button" data-action="vm-nic-move"
-        data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Move</button>
-        <button class="text-button remove" type="button" data-action="vm-nic-remove" data-uuid="${esc(vm.uuid)}"
-        data-mac="${esc(nic.mac)}">Remove</button>` : ""}</td>
-    </tr>`;
-  }).join("");
-  return `<section class="panel"><div class="panel-head"><div><h2>Network interfaces</h2>
-      <p>A KVM Edge address gives an interface a fixed IP, port forwards, and websites.</p></div>
-      <div class="heading-actions">${vm.persistent ? button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small") : ""}</div></div>
-    <div class="table-wrap"><table><thead><tr><th scope="col">MAC address</th><th scope="col">Connected to</th>
-      <th scope="col">KVM Edge address</th><th scope="col">Model</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="5">No network interfaces.</td></tr>'}</tbody></table></div></section>`;
+export function bootOrderBody(vm) {
+  const order = bootKeys(vm);
+  const devices = bootDevices(vm).sort((a, b) => {
+    const [x, y] = [order.indexOf(a.key), order.indexOf(b.key)];
+    return (x < 0 ? 99 : x) - (y < 0 ? 99 : y);
+  });
+  return `<ol class="boot-list wide" data-boot-list>${devices.map(item => `<li data-boot-item="${esc(item.key)}">
+      <label><input type="checkbox" data-boot-key="${esc(item.key)}"${order.includes(item.key) ? " checked" : ""}>
+        <strong>${esc(item.label)}</strong> <small class="muted">${esc(item.detail)}</small></label>
+      <span><button class="text-button" type="button" data-action="boot-move" data-key="${esc(item.key)}" data-by="-1" aria-label="Earlier">↑</button>
+        <button class="text-button" type="button" data-action="boot-move" data-key="${esc(item.key)}" data-by="1" aria-label="Later">↓</button></span>
+    </li>`).join("")}</ol>
+    <p class="wide dialog-note">Ticked devices are tried from the top. A network interface boots over PXE when the network offers it.
+      ${vm.state === "shut-off" || vm.state === "crashed" ? "" : `${esc(vm.name)} gets the new order when it next starts.`}</p>`;
+}
+
+export function firmwarePanel(vm) {
+  const off = vm.state === "shut-off" || vm.state === "crashed";
+  return `<section class="panel"><div class="panel-head"><div><h2>Firmware and machine</h2>
+      <p>How the VM starts, before its operating system.${off || !vm.persistent ? "" : " Shut it down to change these."}</p></div>
+      ${off && vm.persistent ? `<div class="heading-actions">${button("Change", "vm-firmware", { uuid: vm.uuid }, "small")}</div>` : ""}</div>
+    <dl class="details">
+      <div><dt>Firmware</dt><dd>${esc(vm.firmware)}${vm.firmware === "UEFI" ? `, Secure Boot ${vm.secureBoot ? "on" : "off"}` : ""}</dd></div>
+      ${vm.machine ? `<div><dt>Machine type</dt><dd><code>${esc(vm.machine)}</code></dd></div>` : ""}
+      ${vm.nvram ? `<div><dt>Firmware variables</dt><dd><code>${esc(vm.nvram)}</code> <small class="muted">boot entries and Secure Boot keys</small></dd></div>` : ""}
+      <div><dt>TPM</dt><dd>${vm.tpm ? "Emulated TPM 2.0 <small class=\"muted\">keys such as BitLocker's are kept in it, and go when the VM is deleted</small>" : "None"}</dd></div>
+    </dl></section>`;
+}
+
+export function firmwareBody(vm) {
+  const uefi = feature("vm.uefi").available !== false;
+  const secure = feature("vm.secureBoot").available !== false;
+  const q35 = (vm.machine || "").includes("q35");
+  return `<div class="field wide"><label for="f-fw-firmware">Firmware</label>
+      <select id="f-fw-firmware" name="firmware">
+        <option value="bios"${vm.firmware === "BIOS" ? " selected" : ""}>BIOS</option>
+        <option value="uefi"${vm.firmware === "UEFI" ? " selected" : ""}${uefi ? "" : " disabled"}>UEFI${uefi ? "" : " (not on this host)"}</option>
+      </select></div>
+    <div class="field check wide"><label for="f-fw-secure"><input id="f-fw-secure" name="secureBoot" type="checkbox"${vm.secureBoot ? " checked" : ""}
+      ${secure && q35 ? "" : " disabled"}><span>Secure Boot</span></label>
+      <small class="hint">${!q35 ? "Needs a q35 machine type." : !secure ? esc(feature("vm.secureBoot").reason || "") : "Only signed boot loaders start, as Windows 11 expects. UEFI only."}</small></div>
+    <div class="field check wide"><label for="f-fw-machine"><input id="f-fw-machine" name="machine" type="checkbox">
+      <span>Update the machine type to the newest ${q35 ? "q35" : "i440fx (pc)"} version</span></label>
+      <small class="hint">Now <code>${esc(vm.machine || "unknown")}</code>. Newer versions fix bugs and add features; Windows may ask to be activated again.</small></div>
+    <div class="wide callout warn" data-firmware-warning hidden><p>A system installed with ${esc(vm.firmware)} won't start with other firmware:
+      it boots the way it was installed. Change it back to start it again.</p></div>
+    ${vm.nvram ? `<p class="wide dialog-note">New firmware, or Secure Boot turned on or off, starts with fresh firmware variables: the old
+      file is kept beside it, renamed. Boot entries the installer made are rebuilt from the disk at the next start.</p>` : ""}
+    ${vm.tpm ? `<p class="wide dialog-note">${esc(vm.name)} has a TPM. Disk encryption tied to it, such as BitLocker, may ask for its
+      recovery key after a firmware change: have it to hand.</p>` : ""}`;
+}
+
+// On the Overview tab: the hardware at a glance, with the full table a tab away.
+function summaryPanel(vm) {
+  const drives = vm.disks.filter(disk => disk.device === "cdrom");
+  const disks = vm.disks.filter(disk => disk.device === "disk");
+  const size = disks.reduce((total, disk) => total + (disk.capacity || 0), 0);
+  return `<section class="panel"><div class="panel-head"><div><h2>Hardware</h2>
+      <p>${disks.length} disk${disks.length === 1 ? "" : "s"}${size ? `, ${esc(formatBytes(size))} in all` : ""} ·
+        ${vm.interfaces.length} network interface${vm.interfaces.length === 1 ? "" : "s"}
+        ${drives.length ? ` · CD-ROM: ${drives.map(disk => disk.source.path ? `<code>${esc(disk.source.path.split("/").at(-1))}</code>` : "empty").join(", ")}` : ""}</p></div>
+      <a class="button small" href="#guests/${esc(vm.uuid)}/hardware">All hardware</a></div>
+    ${vm.interfaces.length ? `<dl class="details">${vm.interfaces.map(nic => `<div><dt><code>${esc(nic.mac)}</code></dt><dd>${nicDetail(nic)}</dd></div>`).join("")}</dl>` : ""}
+  </section>`;
 }
 
 function stalledNotice(vm) {
@@ -290,27 +551,31 @@ function stalledNotice(vm) {
     ${button("Force off", "vm-power", { uuid: vm.uuid, power: "forceoff" }, "danger small")}</div>` : "";
 }
 
-export function vmPage(uuid) {
+export function vmPage(uuid, tab = "") {
   const back = '<a class="back-link" href="#guests"><span aria-hidden="true">←</span> Virtual machines</a>';
   if (!store.vms) return `${back}<p>Loading the VM…</p>`;
   const vm = vmByUuid(uuid);
   if (!vm) {
     return `${back}${heading("VM not found", "It may have been deleted or renamed outside KVM Edge.")}`;
   }
+  const chosen = Object.hasOwn(VM_TABS, tab) ? tab : "";
   const subtitle = [vm.title, `${vm.vcpus} vCPU${vm.vcpus === 1 ? "" : "s"}`, formatMemory(vm.memoryMiB), vm.firmware]
     .filter(Boolean).map(esc).join(" · ");
-  return `${back}
+  const top = `${back}
     <div class="page-heading vm-heading"><div><h1>${esc(vm.name)} ${stateBadge(vm)}</h1><p>${subtitle}</p></div>
       <div class="heading-actions power-actions">${["running", "paused", "shutting-down"].includes(vm.state)
         ? `<a class="button" href="#guests/${esc(vm.uuid)}/console">Console</a>` : ""}${powerButtons(vm)}</div></div>
+    ${vmTabs(vm, chosen)}
     ${stalledNotice(vm)}
+    ${restartNotice(vm, chosen)}
+    ${chosen === "snapshots" ? "" : installNotice(vm)}`;
+  if (chosen === "hardware") return `${top}<div class="vm-detail single">${hardwarePanel(vm)}${firmwarePanel(vm)}${definitionPanel(vm)}</div>`;
+  if (chosen === "snapshots") return `${top}<div class="vm-detail single">${snapshotsPanel(vm)}${backupsPanel(vm)}</div>`;
+  return `${top}
     <div class="vm-detail">
       ${usagePanel(vm)}
       ${settingsPanel(vm)}
-      ${disksPanel(vm)}
-      ${interfacesPanel(vm)}
-      ${snapshotsPanel(vm)}
-      ${backupsPanel(vm)}
+      ${summaryPanel(vm)}
       ${vm.persistent ? `<section class="panel danger-zone"><div class="panel-head"><div><h2>Delete this VM</h2>
         <p>${vm.state === "shut-off" || vm.state === "crashed" ? "Removes it from libvirt. You choose which of its disks go too."
           : "Shut it down first."}</p></div>
@@ -401,7 +666,9 @@ export function deleteBody(vm, disks, guests) {
   const removable = disks.filter(disk => disk.removable);
   const kept = disks.filter(disk => !disk.removable);
   return `<div class="wide"><p>This removes <strong>${esc(vm.name)}</strong> from libvirt, with its firmware variables,
-      saved state, and snapshot list. It can't be undone.</p></div>
+      ${vm.tpm ? "its emulated TPM, " : ""}saved state, and snapshot list. It can't be undone.</p>
+      ${vm.tpm ? `<p class="callout warn">Keys kept in its TPM go too, such as BitLocker's: a disk you keep and attach elsewhere
+        will ask for its recovery key.</p>` : ""}</div>
     ${removable.length ? `<fieldset class="wide disk-choices"><legend>Also delete these disks</legend>
       ${removable.map(disk => `<label class="check-row"><input type="checkbox" name="disk" value="${esc(disk.target)}">
         <span><code>${esc(disk.target)}</code> ${esc(disk.path)}${disk.capacity ? ` · ${esc(formatBytes(disk.capacity))}` : ""}</span></label>`).join("")}

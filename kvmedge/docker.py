@@ -63,6 +63,10 @@ MAX_JOBS = 10
 EXEC_ID = re.compile(r"[0-9a-f]{64}")
 # bash where the image has it, sh otherwise. Images without a shell (distroless ones) can't have one.
 SHELL = ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash; fi; exec /bin/sh"]
+SHELLS = ("auto", "bash", "sh", "ash", "zsh")
+USER = re.compile(r"(?:[a-z_][a-z0-9_.-]{0,31}|[0-9]{1,10})(?::(?:[a-z_][a-z0-9_.-]{0,31}|[0-9]{1,10}))?")
+WORKDIR = re.compile(r"/[A-Za-z0-9._@+/ -]{0,254}")
+STREAMS = ("both", "out", "err")
 MAX_HEADER = 16384
 
 
@@ -70,6 +74,12 @@ def api_key(version):
     """(1, 44) for "1.44", or None."""
     match = re.fullmatch(r"(\d+)\.(\d+)", str(version or "").strip())
     return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def health_of(status):
+    """healthy, unhealthy or starting, from Docker's status text ("Up 2 hours (healthy)"), or None."""
+    match = re.search(r"\((healthy|unhealthy|health: starting)\)", status or "")
+    return match and match.group(1).removeprefix("health: ")
 
 
 class DockerError(RuntimeError):
@@ -121,6 +131,34 @@ def split_reference(reference):
         image, tag = reference.rsplit(":", 1)
         return image, tag
     return reference, "latest"
+
+
+def frames(data):
+    """[(stream, bytes)] of a non-TTY container's logs, which Docker frames with 8-byte headers: 1 is stdout, 2 stderr.
+    None if they aren't framed."""
+    out, offset = [], 0
+    while offset + 8 <= len(data):
+        kind, size = data[offset], struct.unpack(">I", data[offset + 4:offset + 8])[0]
+        if kind not in (0, 1, 2) or data[offset + 1:offset + 4] != b"\0\0\0":
+            return None
+        out.append((kind, data[offset + 8:offset + 8 + size]))
+        offset += 8 + size
+    return out
+
+
+def log_lines(data, tty):
+    """[{"stream": "out" or "err", "text"}], a line each, from the logs Docker sent."""
+    found = None if tty else frames(data)
+    lines, partial = [], {}
+    for kind, chunk in found if found is not None else [(1, data)]:
+        stream = "err" if kind == 2 else "out"
+        text = partial.pop(stream, "") + chunk.decode(errors="replace")
+        *whole, rest = text.split("\n")
+        lines += [{"stream": stream, "text": line.rstrip("\r")} for line in whole]
+        if rest:
+            partial[stream] = rest
+    lines += [{"stream": stream, "text": rest} for stream, rest in partial.items()]
+    return lines
 
 
 def demultiplex(data):
@@ -183,14 +221,69 @@ def exposure(port):
 
 
 OWN_ADDRESS_DRIVERS = ("macvlan", "ipvlan")
+BUILTIN_NETWORKS = ("bridge", "host", "none")
+
+
+def short_name(container):
+    names = container.get("Names") or []
+    return names[0].lstrip("/") if names else container["Id"][:12]
+
+
+# ---------- what there is
+
+def list_networks(found, containers):
+    """Docker's networks, with their subnets and who's on them."""
+    joined = {}
+    for container in containers:
+        for name in ((container.get("NetworkSettings") or {}).get("Networks") or {}):
+            joined.setdefault(name, []).append(short_name(container))
+    listed = []
+    for item in found:
+        name = item.get("Name")
+        if not name:
+            continue
+        labels = item.get("Labels") or {}
+        listed.append({
+            "name": name, "id": item.get("Id"), "driver": item.get("Driver"), "scope": item.get("Scope"),
+            "internal": bool(item.get("Internal")), "builtin": name in BUILTIN_NETWORKS,
+            "subnets": [{"subnet": config.get("Subnet"), "gateway": config.get("Gateway") or None}
+                        for config in (item.get("IPAM") or {}).get("Config") or [] if config.get("Subnet")],
+            "containers": sorted(joined.get(name, [])), "project": labels.get("com.docker.compose.project"),
+        })
+    return sorted(listed, key=lambda item: (not item["builtin"], item["name"]))
+
+
+def list_volumes(found, containers):
+    """Docker's volumes, with the containers that mount them; those nothing mounts are orphans."""
+    users = {}
+    for container in containers:
+        for mount in container.get("Mounts") or []:
+            if mount.get("Type") == "volume" and mount.get("Name"):
+                users.setdefault(mount["Name"], []).append({"container": short_name(container),
+                                                            "destination": mount.get("Destination"),
+                                                            "readOnly": not mount.get("RW", True),
+                                                            "running": container.get("State") == "running"})
+    listed = []
+    for item in found:
+        labels = item.get("Labels") or {}
+        used = sorted(users.get(item.get("Name"), []), key=lambda entry: entry["container"])
+        listed.append({"name": item.get("Name"), "driver": item.get("Driver"), "created": item.get("CreatedAt"),
+                       "project": labels.get("com.docker.compose.project"),
+                       "anonymous": labels.get("com.docker.volume.anonymous") is not None
+                       or (len(item.get("Name") or "") == 64 and all(c in "0123456789abcdef" for c in item["Name"])),
+                       "usedBy": used, "orphan": not used})
+    return sorted(listed, key=lambda item: (item["orphan"], item["name"] or ""))
 
 
 class Job(Task):
+    """Pulling an image, or pushing one, in the background."""
+
     kind = "pull"
 
-    def __init__(self, reference):
-        super().__init__(f"Pull {reference}", {f"image:{reference}": EXCLUSIVE},
+    def __init__(self, reference, kind="pull"):
+        super().__init__(f"{'Push' if kind == 'push' else 'Pull'} {reference}", {f"image:{reference}": EXCLUSIVE},
                          {"type": "image", "id": reference, "name": reference})
+        self.kind = kind
         self.reference = reference
         self.status = "Starting"
         self.layers = {}
@@ -202,7 +295,7 @@ class Job(Task):
 
     def describe(self):
         _, done, total = self.progress()
-        return {"id": self.id, "kind": "pull", "reference": self.reference, "state": self.state, "error": self.error,
+        return {"id": self.id, "kind": self.kind, "reference": self.reference, "state": self.state, "error": self.error,
                 "status": self.status, "done": done, "total": total, "started": round(self.started),
                 "finished": round(self.finished) if self.finished else None}
 
@@ -214,6 +307,7 @@ class Docker:
         self.tasks = tasks or Tasks()
         self.jobs = []
         self.shells = []  # Exec IDs of shells opened here, which the UI may resize.
+        self.auth = None  # reference -> X-Registry-Auth for it, from the registry logins kept (registries.py).
         self.lock = threading.Lock()
         self.agreed = None  # The API version agreed with Docker, until Docker restarts or refuses it.
 
@@ -237,16 +331,100 @@ class Docker:
         self.agreed = f"{chosen[0]}.{chosen[1]}"
         return self.agreed
 
-    def send(self, method, url, body=None, timeout=30):
+    def send(self, method, url, body=None, timeout=30, headers=None):
         connection = UnixConnection(self.socket_path, timeout)
         try:
-            headers = {"Content-Type": "application/json"} if body is not None else {}
+            headers = {**({"Content-Type": "application/json"} if body is not None else {}), **(headers or {})}
             connection.request(method, url, body=json.dumps(body) if body is not None else None, headers=headers)
             response = connection.getresponse()
             return response.status, response.headers, response.read()
         except (OSError, http.client.HTTPException) as error:
             self.agreed = None  # Docker may have restarted as another version.
             raise DockerError(f"Couldn't reach Docker: {error}.") from error
+        finally:
+            connection.close()
+
+    def run_to_file(self, container_id, argv, target, timeout=3600):
+        """Run a command in a running container, without a terminal, its output written to a file as it comes
+        (such as a database dump). Returns (exit code, the end of what it wrote to stderr, bytes written)."""
+        if not isinstance(container_id, str) or not CONTAINER_ID.fullmatch(container_id):
+            raise DockerError("That isn't a container's ID.")
+        created = self.request("POST", f"/containers/{container_id}/exec", body={
+            "Cmd": argv, "AttachStdin": False, "AttachStdout": True, "AttachStderr": True, "Tty": False})
+        exec_id = created["Id"]
+        connection = UnixConnection(self.socket_path, timeout)
+        errors, size = b"", 0
+        try:
+            connection.request("POST", f"/v{self.api()}/exec/{exec_id}/start", body=json.dumps({"Detach": False, "Tty": False}),
+                               headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            if response.status >= 400:
+                raise DockerError(self.message(response.status, response.read()))
+            while header := response.read(8):
+                if len(header) < 8 or header[0] not in (0, 1, 2) or header[1:4] != b"\0\0\0":
+                    raise DockerError("Docker's answer to the command wasn't the stream it should be.")
+                left = struct.unpack(">I", header[4:])[0]
+                while left:
+                    chunk = response.read(min(left, 1024 * 1024))
+                    if not chunk:
+                        raise DockerError("The command's output stopped part-way.")
+                    left -= len(chunk)
+                    if header[0] == 2:
+                        errors = (errors + chunk)[-8192:]
+                    else:
+                        target.write(chunk)
+                        size += len(chunk)
+        except (OSError, http.client.HTTPException) as error:
+            raise DockerError(f"Couldn't run the command: {error}.") from error
+        finally:
+            connection.close()
+        code = (self.request("GET", f"/exec/{exec_id}/json") or {}).get("ExitCode")
+        return code, errors.decode(errors="replace").strip(), size
+
+    def upload(self, path, source, size, timeout=3600):
+        """POST a file (such as an image archive to /images/load) as it's read; returns Docker's last message."""
+        if not os.path.exists(self.socket_path):
+            raise DockerError("Docker isn't running on this host.")
+        connection = UnixConnection(self.socket_path, timeout)
+        try:
+            connection.request("POST", f"/v{self.api()}{path}", body=source,
+                               headers={"Content-Type": "application/x-tar", "Content-Length": str(size)})
+            response = connection.getresponse()
+            if response.status >= 400:
+                raise DockerError(self.message(response.status, response.read()))
+            last = ""
+            for line in response:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                failed = (event.get("errorDetail") or {}).get("message") or event.get("error")
+                if failed:
+                    raise DockerError(failed)
+                last = (event.get("stream") or event.get("status") or last).strip()
+            return last
+        except (OSError, http.client.HTTPException) as error:
+            raise DockerError(f"Couldn't send it to Docker: {error}.") from error
+        finally:
+            connection.close()
+
+    def download(self, path, query, target, timeout=600):
+        """Stream a GET's reply (such as `docker save`'s tar) into a file; returns its size."""
+        if not os.path.exists(self.socket_path):
+            raise DockerError("Docker isn't running on this host.")
+        connection = UnixConnection(self.socket_path, timeout)
+        try:
+            connection.request("GET", f"/v{self.api()}{path}?{urllib.parse.urlencode(query, doseq=True)}")
+            response = connection.getresponse()
+            if response.status >= 400:
+                raise DockerError(self.message(response.status, response.read()))
+            size = 0
+            while chunk := response.read(1024 * 1024):
+                target.write(chunk)
+                size += len(chunk)
+            return size
+        except (OSError, http.client.HTTPException) as error:
+            raise DockerError(f"Couldn't read from Docker: {error}.") from error
         finally:
             connection.close()
 
@@ -258,17 +436,17 @@ class Docker:
             message = data.decode(errors="replace").strip()
         return message or f"Docker answered {status}."
 
-    def request(self, method, path, query=None, body=None, timeout=30, raw=False):
+    def request(self, method, path, query=None, body=None, timeout=30, raw=False, headers=None):
         if not os.path.exists(self.socket_path):
             raise DockerError("Docker isn't running on this host.")
         suffix = path + (f"?{urllib.parse.urlencode(query)}" if query else "")
-        status, _, data = self.send(method, f"/v{self.api()}{suffix}", body, timeout)
+        status, _, data = self.send(method, f"/v{self.api()}{suffix}", body, timeout, headers)
         if status == 400:
             message = self.message(status, data)
             if VERSION_REFUSED.search(message):  # Docker changed since the version was agreed: agree again, once.
                 minimum = MINIMUM_API.search(message)
                 self.agreed = None
-                status, _, data = self.send(method, f"/v{self.api(minimum and minimum.group(1))}{suffix}", body, timeout)
+                status, _, data = self.send(method, f"/v{self.api(minimum and minimum.group(1))}{suffix}", body, timeout, headers)
         if status >= 400:
             raise DockerError(self.message(status, data))
         if raw:
@@ -284,7 +462,9 @@ class Docker:
             version = self.request("GET", "/version", timeout=5)
             containers = self.request("GET", "/containers/json", {"all": "1"})
             images = self.request("GET", "/images/json")
-            drivers = {item.get("Name"): item.get("Driver") for item in self.request("GET", "/networks") or []}
+            networks = self.request("GET", "/networks") or []
+            volumes = (self.request("GET", "/volumes") or {}).get("Volumes") or []
+            drivers = {item.get("Name"): item.get("Driver") for item in networks}
         except DockerError as error:
             return {"available": False, "reason": str(error), "containers": [], "images": [], "jobs": self.describe_jobs()}
         used = {}
@@ -299,6 +479,8 @@ class Docker:
                                "size": item.get("Size"), "created": item.get("Created"),
                                "usedBy": used.get(item["Id"], [])} for item in images),
                              key=lambda item: (item["tags"] or ["~"])[0]),
+            "networks": list_networks(networks, containers),
+            "volumes": list_volumes(volumes, containers),
             "jobs": self.describe_jobs(),
         }
 
@@ -338,6 +520,7 @@ class Docker:
             "ownAddresses": own,
             "id": item["Id"], "name": self.name(item), "image": item.get("Image"), "imageId": item.get("ImageID"),
             "state": item.get("State"), "status": item.get("Status"), "created": item.get("Created"),
+            "health": health_of(item.get("Status")),
             "ports": sorted(unique, key=lambda port: (port["public"] or 0, port["private"] or 0)),
             "project": labels.get("com.docker.compose.project"), "service": labels.get("com.docker.compose.service"),
             "projectDirectory": labels.get("com.docker.compose.project.working_dir"),
@@ -359,24 +542,52 @@ class Docker:
         with ThreadPoolExecutor(max_workers=8) as pool:
             return {"stats": {key: value for key, value in pool.map(measure, containers[:64]) if value}}
 
-    def logs(self, container_id, tail):
+    def logs(self, container_id, tail, stream="both"):
+        """The last lines a container wrote, each marked stdout or stderr (one stream only with a terminal), with
+        Docker's timestamps."""
         check_container(container_id)
         if type(tail) is not int or not 1 <= tail <= MAX_LOG_LINES:
             raise DockerError(f"Ask for 1 to {MAX_LOG_LINES} lines.")
+        if stream not in STREAMS:
+            raise DockerError("Choose both streams, stdout or stderr.")
         inspect = self.request("GET", f"/containers/{container_id}/json")
         data = self.request("GET", f"/containers/{container_id}/logs",
-                            {"stdout": "1", "stderr": "1", "tail": str(tail), "timestamps": "1"}, raw=True)
-        if not (inspect.get("Config") or {}).get("Tty"):
-            data = demultiplex(data)
-        text = data[-MAX_LOG_BYTES:].decode(errors="replace")
-        return {"name": inspect.get("Name", "").lstrip("/"), "logs": text}
+                            {"stdout": "0" if stream == "err" else "1", "stderr": "0" if stream == "out" else "1",
+                             "tail": str(tail), "timestamps": "1"}, raw=True)
+        tty = bool((inspect.get("Config") or {}).get("Tty"))
+        lines, size = [], 0
+        for line in reversed(log_lines(data, tty)):  # The newest, up to the size limit.
+            size += len(line["text"]) + 1
+            if size > MAX_LOG_BYTES:
+                break
+            lines.append(line)
+        lines.reverse()
+        return {"name": inspect.get("Name", "").lstrip("/"), "tty": tty, "lines": lines,
+                "logs": "".join(f"{line['text']}\n" for line in lines)}
+
+    def processes(self, container_id):
+        """What runs in a container, as ps shows it."""
+        check_container(container_id)
+        inspect = self.request("GET", f"/containers/{container_id}/json")
+        name = inspect.get("Name", "").lstrip("/") or container_id[:12]
+        if not (inspect.get("State") or {}).get("Running"):
+            raise DockerError(f"{name} isn't running, so nothing runs in it.")
+        found = self.request("GET", f"/containers/{container_id}/top")
+        return {"name": name, "titles": found.get("Titles") or [], "processes": (found.get("Processes") or [])[:500]}
 
     # ---------- shells
 
-    def shell(self, container_id, cols, rows):
-        """({"name", "exec"}, fd): a shell in a running container, on a socket the caller owns."""
+    def shell(self, container_id, cols, rows, shell="auto", user="", workDir=""):
+        """({"name", "exec"}, fd): a shell in a running container, on a socket the caller owns: bash if the image has
+        it, or the one chosen, as the container's user or another, in its working directory or another."""
         check_container(container_id)
         check_size(cols, rows)
+        if shell not in SHELLS:
+            raise DockerError(f"Choose a shell: {', '.join(SHELLS)}.")
+        if not isinstance(user, str) or (user and not USER.fullmatch(user)):
+            raise DockerError("Give the user as a name or number, optionally with :group, or leave it empty.")
+        if not isinstance(workDir, str) or (workDir and (not WORKDIR.fullmatch(workDir) or "/.." in workDir)):
+            raise DockerError("Give the working directory as an absolute path, or leave it empty.")
         inspect = self.request("GET", f"/containers/{container_id}/json")
         name = inspect.get("Name", "").lstrip("/") or container_id[:12]
         state = inspect.get("State") or {}
@@ -386,7 +597,8 @@ class Docker:
             raise DockerError(f"{name} isn't running. Start it to open a shell.")
         created = self.request("POST", f"/containers/{container_id}/exec", body={
             "AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": True,
-            "Env": ["TERM=xterm"], "Cmd": SHELL,
+            "Env": ["TERM=xterm"], "Cmd": SHELL if shell == "auto" else [shell],
+            **({"User": user} if user else {}), **({"WorkingDir": workDir} if workDir else {}),
         })
         exec_id = created["Id"]
         connection = self.upgrade(f"/v{self.api()}/exec/{exec_id}/start", {"Detach": False, "Tty": True})
@@ -399,7 +611,8 @@ class Docker:
         except BaseException:
             connection.close()
             raise
-        self.log(f"Docker container {name} ({container_id[:12]}): shell opened")
+        self.log(f"Docker container {name} ({container_id[:12]}): shell opened"
+                 f"{f' ({shell})' if shell != 'auto' else ''}{f' as {user}' if user else ''}")
         return {"name": name, "exec": exec_id}, connection.detach()
 
     def upgrade(self, path, body):
@@ -480,24 +693,39 @@ class Docker:
             answer = self.request("POST", "/images/prune", {"filters": json.dumps({"dangling": ["true"]})}, timeout=300)
             count = len(answer.get("ImagesDeleted") or [])
             noun = "unnamed image layer"
+        elif what == "unused-images":
+            answer = self.request("POST", "/images/prune", {"filters": json.dumps({"dangling": ["false"]})}, timeout=300)
+            count = len(answer.get("ImagesDeleted") or [])
+            noun = "image layer"
+        elif what == "build-cache":
+            answer = self.request("POST", "/build/prune", timeout=300)
+            count = len(answer.get("CachesDeleted") or [])
+            noun = "build cache entr"
         elif what == "containers":
             answer = self.request("POST", "/containers/prune", timeout=120)
             count = len(answer.get("ContainersDeleted") or [])
             noun = "stopped container"
         else:
-            raise DockerError("Choose images or containers to clean up.")
+            raise DockerError("Choose what to clean up: images, unused-images, build-cache or containers.")
         freed = answer.get("SpaceReclaimed") or 0
         self.log(f"Docker prune {what}: {count} removed, {freed} bytes")
-        return {"notes": [], "message": f"Removed {count} {noun}{'' if count == 1 else 's'}, freeing {freed // 1024 ** 2} MiB."}
+        plural = ("y" if count == 1 else "ies") if noun.endswith("entr") else ("" if count == 1 else "s")
+        return {"notes": [], "message": f"Removed {count} {noun}{plural}, freeing {freed // 1024 ** 2} MiB."}
 
-    def pull(self, reference):
+    def pull(self, reference, kind="pull"):
         check_image(reference)
         if IMAGE_ID.fullmatch(reference):
-            raise DockerError("Pull an image by its name, such as nginx:1.27.")
-        job = Job(reference)
+            raise DockerError(f"{kind.capitalize()} an image by its name, such as nginx:1.27.")
+        if kind == "push":
+            try:
+                self.request("GET", f"/images/{urllib.parse.quote(reference, safe=':@/')}/json")
+            except DockerError:
+                raise DockerError(f"There's no image {reference} on this host to push. Tag one with that name first.") from None
+        job = Job(reference, kind)
         job.canceller = self.cancel_pull
         with self.lock:
-            self.tasks.add(job, error=DockerError, busy=f"{reference} is already being pulled.")
+            doing = "pushed" if kind == "push" else "pulled"
+            self.tasks.add(job, error=DockerError, busy=f"{reference} is already being {doing}.")
             self.jobs = (self.jobs + [job])[-MAX_JOBS:]
         threading.Thread(target=self.pulling, args=(job,), daemon=True).start()
         return {"notes": [], "job": job.describe()}
@@ -514,15 +742,22 @@ class Docker:
                 pass  # It closed meanwhile.
 
     def pulling(self, job):
+        """A pull or push, its progress read from Docker's stream of events."""
         image, tag = split_reference(job.reference)
-        query = {"fromImage": image, **({"tag": tag} if tag else {})}
+        if job.kind == "push":
+            url = f"/images/{urllib.parse.quote(image, safe=':@/')}/push?{urllib.parse.urlencode({'tag': tag or 'latest'})}"
+        else:
+            url = f"/images/create?{urllib.parse.urlencode({'fromImage': image, **({'tag': tag} if tag else {})})}"
+        # The registry login for it, if one is kept; Docker wants the header for every push.
+        auth = self.auth(job.reference) if self.auth else None
+        headers = {"X-Registry-Auth": auth} if auth else ({"X-Registry-Auth": "e30="} if job.kind == "push" else {})
         connection = UnixConnection(self.socket_path, 600)
         job.connection = connection
         state, error = "failed", "It stopped unexpectedly."
         try:
             if job.cancelled.is_set():
                 raise DockerError("Cancelled.")
-            connection.request("POST", f"/v{self.api()}/images/create?{urllib.parse.urlencode(query)}")
+            connection.request("POST", f"/v{self.api()}{url}", headers=headers)
             response = connection.getresponse()
             if response.status >= 400:
                 raise DockerError(self.message(response.status, response.read()))
@@ -545,8 +780,8 @@ class Docker:
                 job.status = event.get("status") or job.status
             if job.cancelled.is_set():
                 raise DockerError("Cancelled.")
-            state, error, job.status = "done", None, "Pulled"
-            self.log(f"Docker image {job.reference} pulled")
+            state, error, job.status = "done", None, "Pushed" if job.kind == "push" else "Pulled"
+            self.log(f"Docker image {job.reference} {job.status.lower()}")
         except (DockerError, OSError, http.client.HTTPException) as failure:
             error = str(failure)
         finally:
@@ -560,7 +795,8 @@ class Docker:
     @staticmethod
     def recover(record):
         """After a restart: Docker stopped the pull when the agent did."""
-        return f"Docker stopped pulling {(record.get('resource') or {}).get('name', 'the image')} then. Pull it again."
+        doing = "pushing" if record.get("kind") == "push" else "pulling"
+        return f"Docker stopped {doing} {(record.get('resource') or {}).get('name', 'the image')} then. Try again."
 
     def describe_jobs(self):
         return [job.describe() for job in self.jobs][::-1]

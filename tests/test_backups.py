@@ -178,7 +178,7 @@ class BackupTests(unittest.TestCase):
     def test_schedules_are_checked(self):
         destination = self.ready()
         for entry, message in [({"frequency": "hourly"}, "daily or weekly"), ({"time": "25:00"}, "time of day"),
-                               ({"keep": 0}, "between 1 and"), ({"all": False, "vms": []}, "Choose the VMs"),
+                               ({"keep": 0}, "between 1 and"), ({"all": False, "vms": []}, "Choose the VMs or stacks"),
                                ({"destination": "0" * 32}, "doesn't exist")]:
             schedule = {"name": "x", "destination": destination, "all": True, "frequency": "daily", "time": "03:00",
                         "keep": 3, **entry}
@@ -839,3 +839,772 @@ class FtpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeDockerForStacks:
+    """What a stack's or volume's backup asks Docker: containers, images' digests, and volumes in directories here."""
+
+    def __init__(self, fail=False, root=None):
+        self.fail, self.root = fail, root
+        self.volumes = {}   # name -> labels
+        self.users = {}     # volume -> [(container, running)]
+        self.containers = [{"Id": "c" * 64, "Names": ["/shop-web-1"], "State": "exited", "Image": "nginx:1.27",
+                            "ImageID": "sha256:abc", "Labels": {"com.docker.compose.project": "shop",
+                                                               "com.docker.compose.service": "web"}}]
+        self.actions, self.ran = [], []
+
+    def add_volume(self, name, labels=None):
+        (self.root / "volumes" / name / "_data").mkdir(parents=True)
+        self.volumes[name] = labels or {}
+        return self.root / "volumes" / name / "_data"
+
+    def run_to_file(self, container, argv, target):
+        self.ran.append((container, argv))
+        if "fail" in self.containers[-1]["Names"][0]:
+            return 1, "pg_dumpall: error: connection refused", 0
+        target.write(b"-- PostgreSQL database cluster dump\n")
+        return 0, "", 36
+
+    def upload(self, path, source, size):
+        self.loaded = (path, source.read(), size)
+        return "Loaded image: nginx:1.27"
+
+    def download(self, path, query, target):
+        assert path == "/images/get" and "nginx:1.27" in query["names"], (path, query)
+        target.write(b"docker save of nginx:1.27")
+        return 25
+
+    def request(self, method, path, query=None, body=None, **_):
+        from kvmedge.docker import DockerError
+        if self.fail:
+            raise DockerError("Docker isn't running")
+        filters = json.loads((query or {}).get("filters") or "{}")
+        if path == "/containers/json" and "volume" in filters:
+            states = {item["Names"][0].lstrip("/"): item["State"] for item in self.containers}
+            return [{"Names": [f"/{name}"], "State": states.get(name, "running" if running else "exited")}
+                    for name, running in self.users.get(filters["volume"][0], [])]
+        if path == "/containers/json" and not filters:  # Everything, for the ports and projects in use.
+            return [dict(item) for item in self.containers] + getattr(self, "others", [])
+        if path == "/containers/json":
+            [label] = filters["label"]
+            project = label.removeprefix("com.docker.compose.project=")
+            return [dict(item) for item in self.containers if item["State"] in filters.get("status", [item["State"]])
+                    and item["Labels"].get("com.docker.compose.project") == project]
+        if path.startswith("/containers/") and method == "POST":
+            _, _, container, verb = path.split("/")
+            self.actions.append((verb, container[:1]))
+            if verb == "stop" and getattr(self, "refuse_stop", False):
+                raise DockerError("cannot stop container: permission denied")
+            for item in self.containers:
+                if item["Id"] == container:
+                    item["State"] = "running" if verb == "start" else "exited"
+            return None
+        if path == "/images/sha256:abc/json":
+            return {"RepoDigests": ["nginx@sha256:0123"], "Size": 1000}
+        if path == "/volumes" and method == "GET":
+            wanted = dict(item.split("=", 1) for item in filters.get("label", []))
+            return {"Volumes": [{"Name": name, "Driver": "local", "Labels": labels} for name, labels in self.volumes.items()
+                                if all(labels.get(key) == value for key, value in wanted.items())]}
+        if path == "/volumes/create":
+            self.add_volume(body["Name"], body["Labels"])
+            return {"Name": body["Name"]}
+        if path.startswith("/volumes/") and method == "DELETE":
+            name = path.split("/")[2]
+            shutil.rmtree(self.root / "volumes" / name)
+            del self.volumes[name]
+            return None
+        if path.startswith("/volumes/"):
+            name = path.split("/")[2]
+            if name not in self.volumes:
+                raise DockerError(f"get {name}: no such volume")
+            return {"Name": name, "Driver": "local", "Labels": self.volumes[name], "Options": None,
+                    "Mountpoint": str(self.root / "volumes" / name / "_data")}
+        raise AssertionError(path)
+
+
+@unittest.skipUnless(OPENSSL, "needs openssl")
+class StackBackupTests(unittest.TestCase):
+    setUp, make, drain, ready = BackupTests.setUp, BackupTests.make, BackupTests.drain, BackupTests.ready
+
+    def stack(self, docker=None):
+        from kvmedge.stacks import Stacks
+        from tests.test_stacks import FAKE_DOCKER, GOOD
+        fake = self.root / "docker"
+        fake.write_text(FAKE_DOCKER)
+        fake.chmod(0o755)
+        stacks = Stacks(self.root / "stacks", log=lambda _: None, docker=str(fake))
+        stacks.save("shop", GOOD, "TOKEN=sekrit-value", True)
+        settings = stacks.settings("shop")
+        settings["source"] = {"url": "https://git.example.test/shop.git", "ref": "main", "commit": "a" * 40,
+                              "token": "sealed-token-text"}
+        stacks.write_settings("shop", settings)
+        self.engine = docker or FakeDockerForStacks(root=self.root)
+        self.backups.stacks, self.backups.docker = (lambda: stacks), (lambda: self.engine)
+        return stacks
+
+    def opened(self, name):
+        """The members of a backup, decrypted as anyone with the passphrase could."""
+        import subprocess
+        done = subprocess.run([OPENSSL, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "1000", "-md", "sha256",
+                               "-pass", f"pass:{PASSPHRASE}", "-in", str(self.root / "dest" / name)], capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with tarfile.open(fileobj=io.BytesIO(done.stdout)) as tar:
+            return {member.name: tar.extractfile(member).read().decode() for member in tar.getmembers() if member.isreg()}
+
+    def test_a_stack_is_backed_up_with_its_files_and_the_images_it_runs(self):
+        destination = self.ready()
+        self.stack()
+        self.assertEqual(self.backups.state()["stacks"], ["shop"])
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error, job.describe()["workload"]), ("done", None, "stack"))
+        self.assertRegex(job.name, r"^shop\.stack\.[0-9]{8}T[0-9]{6}Z\.manual\.kvmbackup$")
+        data = (self.root / "dest" / job.name).read_bytes()
+        self.assertTrue(data.startswith(b"Salted__"))
+        self.assertNotIn(b"sekrit-value", data)
+        members = self.opened(job.name)
+        self.assertEqual(sorted(members), ["files/.env", "files/compose.yaml", "files/settings.json", "history/revisions.json",
+                                           "manifest.json"])
+        [revision] = json.loads(members["history/revisions.json"])
+        self.assertEqual((revision["id"], revision["envKeys"]), (1, ["TOKEN"]))
+        self.assertNotIn("sekrit-value", members["history/revisions.json"])  # Old .env values stay sealed here.
+        self.assertEqual(members["files/.env"], "TOKEN=sekrit-value\n")
+        self.assertNotIn("sealed-token-text", members["files/settings.json"])  # Only this host could unseal it.
+        manifest = json.loads(members["manifest.json"])
+        self.assertEqual((manifest["format"], manifest["type"], manifest["version"], manifest["consistency"]),
+                         ("kvm-edge-stack-backup/1", "stack", 1, "configuration"))
+        self.assertEqual(manifest["images"], [{"service": "web", "image": "nginx:1.27", "imageId": "sha256:abc",
+                                               "digests": ["nginx@sha256:0123"]}])
+        self.assertEqual(manifest["source"]["commit"], "a" * 40)
+        # In the catalog beside VMs' backups, with what it holds.
+        vm = self.backup(destination)
+        listing = self.backups.list(destination)["backups"]
+        self.assertEqual(sorted((item["workload"], item["stack"] if item["workload"] == "stack" else item["vm"])
+                                for item in listing), [("stack", "shop"), ("vm", "web")])
+        info = self.backups.info(destination, job.name)
+        self.assertTrue(info["passphraseMatches"])
+        self.assertEqual((info["backup"]["workload"], info["backup"]["stack"], info["backup"]["files"]),
+                         ("stack", {"name": "shop"}, [".env", "compose.yaml", "settings.json"]))
+        self.assertEqual(info["chain"], [])
+        self.assertEqual([item["workload"] for item in self.backups.state()["history"]], ["vm", "stack"])  # Newest first.
+        with self.assertRaisesRegex(VmError, "This backup isn't a VM's"):
+            self.backups.restore(destination, job.name, "x", "default", "")
+        self.backups.delete(destination, job.name)
+        self.assertEqual(sorted(os.listdir(self.root / "dest")), [vm.name, vm.name + ".json"])
+
+    def backup(self, destination):
+        self.backups.run_now([WEB], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        return job
+
+    def test_without_docker_the_files_are_still_backed_up(self):
+        destination = self.ready()
+        self.stack(FakeDockerForStacks(fail=True, root=self.root))
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        self.assertEqual(job.notes, ["Docker didn't answer (Docker isn't running), so the images it runs aren't recorded.",
+                                     "Docker didn't answer (Docker isn't running), so the stack's volumes aren't in the backup."])
+        self.assertEqual(json.loads(self.opened(job.name)["manifest.json"])["images"], [])
+
+    def test_schedules_back_up_stacks_keep_their_last_and_alert(self):
+        destination = self.ready()
+        stacks = self.stack()
+        stacks.save("blog", "services:\n  web:\n    image: nginx:1.27\n", "", True)
+        noon = datetime(2026, 12, 21, 12, 0).timestamp()
+        self.backups.clock = lambda: noon
+        schedule = self.backups.save_schedule({"name": "Nightly", "destination": destination, "all": False, "vms": [],
+                                               "allStacks": False, "stacks": ["shop"], "frequency": "daily",
+                                               "time": "03:30", "keep": 2})["id"]
+        self.assertEqual(self.backups.data["schedules"][schedule]["stacks"], ["shop"])
+        clock = iter(datetime(2026, 12, 22, 3, 31).timestamp() + minute * 60 for minute in range(100))
+        self.backups.clock = lambda: next(clock)
+        self.backups.due()
+        self.assertEqual([(job.workload, job.vm["name"]) for job in self.backups.queue], [("stack", "shop")])
+        made = self.drain()
+        for _ in range(2):
+            self.backups.enqueue_stack("shop", self.backups.destination(destination), schedule=schedule, keep=2)
+            made += self.drain()
+        names = sorted(name for name in os.listdir(self.root / "dest") if name.endswith(".kvmbackup"))
+        self.assertEqual(names, sorted(job.name for job in made[1:]))
+        self.assertIn(f"Deleted the older backup {made[0].name}.", made[2].notes)
+        # All stacks, including ones added later.
+        self.backups.save_schedule({"id": schedule, "name": "Nightly", "destination": destination, "all": False,
+                                    "allStacks": True, "frequency": "daily", "time": "03:30", "keep": 2})
+        self.backups.clock = lambda: datetime(2026, 12, 23, 3, 31).timestamp()
+        self.backups.due()
+        self.assertEqual(sorted(job.vm["name"] for job in self.backups.queue), ["blog", "shop"])
+        self.backups.queue.clear()
+        # A failed one alerts, naming the stack.
+        sent = []
+
+        class Recorder:
+            def send(self, settings, event, retries=()):
+                sent.append(event)
+                return {"webhook": None}
+        self.backups.alerts = Recorder()
+        self.backups.save_alerts({"webhook": {"format": "json", "url": "https://hooks.example.com/x"}})
+        shutil.rmtree(self.root / "dest")
+        self.backups.enqueue_stack("shop", self.backups.destination(destination), schedule=schedule, keep=2)
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.backups.notify(job).join()
+        self.assertEqual((sent[-1]["kind"], sent[-1]["vm"]), ("failed", "stack shop"))
+
+    def test_what_can_be_backed_up_is_checked(self):
+        destination = self.ready()
+        stacks = self.stack()
+        with self.assertRaisesRegex(VmError, "no stack named nope"):
+            self.backups.run_stacks(["nope"], destination)
+        with self.assertRaisesRegex(VmError, "Choose the stacks"):
+            self.backups.run_stacks([], destination)
+        with self.assertRaisesRegex(VmError, "stacks to back up by their names"):
+            self.backups.save_schedule({"name": "x", "destination": destination, "stacks": ["../etc"], "frequency": "daily",
+                                        "time": "03:30", "keep": 2})
+        # A stack busy with a job of its own isn't backed up meanwhile.
+        from kvmedge.tasks import EXCLUSIVE, Task
+        self.backups.tasks.add(Task("Updating stack shop", {"stack:shop": EXCLUSIVE}, {"type": "stack", "id": "shop"}))
+        with self.assertRaisesRegex(VmError, "Stack shop is busy"):
+            self.backups.run_stacks(["shop"], destination)
+        self.assertTrue(stacks.names())
+
+    # ---------- volumes
+
+    def fill(self, root):
+        (root / "pgdata").mkdir(mode=0o700)
+        (root / "pgdata" / "PG_VERSION").write_text("16\n")
+        (root / "pgdata" / "base.bin").write_bytes(os.urandom(200_000))
+        os.chmod(root / "pgdata" / "PG_VERSION", 0o600)
+        (root / "current").symlink_to("pgdata/PG_VERSION")
+        (root / "outside").symlink_to("/etc/passwd")  # Data, never followed.
+        os.mkfifo(root / "pipe")
+
+    def restored(self, destination, name, volume, new_name="restored", passphrase=""):
+        self.backups.restore_volume(destination, name, volume, new_name, passphrase)
+        [job] = self.drain()
+        return job
+
+    def test_a_volume_is_backed_up_and_restored_as_a_new_one_with_its_modes_and_links(self):
+        destination = self.ready()
+        self.stack()
+        root = self.engine.add_volume("pgdata")
+        self.fill(root)
+        self.engine.users["pgdata"] = [("db", True), ("old", False)]
+        self.backups.run_volumes(["pgdata"], destination)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error, job.describe()["workload"]), ("done", None, "volume"))
+        self.assertRegex(job.name, r"^pgdata\.volume\.[0-9]{8}T[0-9]{6}Z\.manual\.kvmbackup$")
+        self.assertIn("db kept running while volume pgdata was copied", " ".join(job.notes))
+        self.assertIn("pipe", " ".join(job.notes))  # Left out, and said so.
+        info = self.backups.info(destination, job.name)["backup"]
+        [record] = info["volumes"]
+        self.assertEqual((info["workload"], info["consistency"], record["files"], record["usedBy"], record["runningDuringCopy"]),
+                         ("volume", "live", 2, ["db", "old"], ["db"]))
+        self.assertEqual([item["workload"] for item in self.backups.list(destination)["backups"]], ["volume"])
+        restore = self.restored(destination, job.name, "pgdata")
+        self.assertEqual((restore.state, restore.error), ("done", None))
+        self.assertIn("Restored 6 files, directories and links into the new volume restored.", " ".join(restore.notes))
+        new = self.root / "volumes" / "restored" / "_data"
+        self.assertEqual((new / "pgdata" / "base.bin").read_bytes(), (root / "pgdata" / "base.bin").read_bytes())
+        self.assertEqual(oct(os.stat(new / "pgdata").st_mode & 0o777), "0o700")
+        self.assertEqual(oct(os.stat(new / "pgdata" / "PG_VERSION").st_mode & 0o777), "0o600")
+        self.assertEqual((os.readlink(new / "current"), os.readlink(new / "outside")), ("pgdata/PG_VERSION", "/etc/passwd"))
+        self.assertFalse((new / "pipe").exists())
+        self.assertEqual(self.engine.volumes["restored"]["kvm-edge.restored-from"], job.name)
+        with self.assertRaisesRegex(VmError, "already a volume named restored"):
+            self.backups.restore_volume(destination, job.name, "pgdata", "restored", "")
+        with self.assertRaisesRegex(VmError, "holds no volume named other"):
+            self.backups.restore_volume(destination, job.name, "other", "x", "")
+        with self.assertRaisesRegex(VmError, "isn't the passphrase"):
+            self.backups.restore_volume(destination, job.name, "pgdata", "x", "a wrong passphrase here")
+
+    def test_a_stacks_backup_holds_its_volumes_and_one_can_be_restored(self):
+        destination = self.ready()
+        self.stack()
+        root = self.engine.add_volume("shop_data", {"com.docker.compose.project": "shop"})
+        (root / "orders.db").write_bytes(b"orders")
+        self.engine.add_volume("unrelated")
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        info = self.backups.info(destination, job.name)["backup"]
+        self.assertEqual([(item["name"], item["files"], item["consistency"]) for item in info["volumes"]],
+                         [("shop_data", 1, "stopped")])
+        self.assertEqual(info["consistency"], "stopped")
+        restore = self.restored(destination, job.name, "shop_data", "shop_data_copy")
+        self.assertEqual((restore.state, restore.error), ("done", None))
+        self.assertEqual((self.root / "volumes" / "shop_data_copy" / "_data" / "orders.db").read_bytes(), b"orders")
+
+    def test_a_damaged_backup_leaves_no_volume_behind(self):
+        destination = self.ready()
+        self.stack()
+        root = self.engine.add_volume("pgdata")
+        (root / "data.bin").write_bytes(os.urandom(300_000))
+        self.backups.run_volumes(["pgdata"], destination)
+        [job] = self.drain()
+        path = self.root / "dest" / job.name
+        data = bytearray(path.read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        path.write_bytes(bytes(data))
+        restore = self.restored(destination, job.name, "pgdata")
+        self.assertEqual(restore.state, "failed")
+        self.assertIn("The new volume restored was deleted, so nothing changed.", restore.notes)
+        self.assertNotIn("restored", self.engine.volumes)
+        # A truncated one too.
+        path.write_bytes(bytes(data[:len(data) // 3]))
+        restore = self.restored(destination, job.name, "pgdata")
+        self.assertEqual(restore.state, "failed")
+        self.assertNotIn("restored", self.engine.volumes)
+
+    def test_an_archive_that_reaches_outside_the_volume_is_refused(self):
+        from kvmedge import volumedata
+        evil = self.root / "evil"
+        evil.mkdir()
+        for members in ([("volumes/v/data", tarfile.DIRTYPE, ""), ("volumes/v/data/up", tarfile.SYMTYPE, str(self.root)),
+                         ("volumes/v/data/up/planted", tarfile.REGTYPE, "")],
+                        [("volumes/v/data", tarfile.DIRTYPE, ""), ("volumes/v/data/../planted", tarfile.REGTYPE, "")],
+                        [("volumes/v/data", tarfile.DIRTYPE, ""), ("volumes/v/data/dev", tarfile.CHRTYPE, "")]):
+            target = self.root / "target"
+            shutil.rmtree(target, ignore_errors=True)
+            target.mkdir()
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w") as tar:
+                for name, kind, link in members:
+                    item = tarfile.TarInfo(name)
+                    item.type, item.linkname = kind, link
+                    item.size, item.mode = (1 if kind == tarfile.REGTYPE else 0), 0o755
+                    tar.addfile(item, io.BytesIO(b"x") if kind == tarfile.REGTYPE else None)
+            buffer.seek(0)
+            extractor = volumedata.Extractor("volumes/v", str(target), as_root=False)
+            with self.subTest(members[-1][0]), self.assertRaises(volumedata.DataError):
+                with tarfile.open(fileobj=buffer, mode="r|") as tar:
+                    for member in tar:
+                        extractor.add(tar, member)
+            extractor.close()
+            self.assertFalse((self.root / "planted").exists())
+
+    def test_volumes_that_arent_plain_local_ones_are_refused(self):
+        destination = self.ready()
+        self.stack()
+        with self.assertRaisesRegex(VmError, "no such volume"):
+            self.backups.run_volumes(["missing"], destination)
+        with self.assertRaisesRegex(VmError, "Choose the volumes"):
+            self.backups.run_volumes(["../x"], destination)
+        self.engine.add_volume("nfs")
+        request = self.engine.request
+        self.engine.request = lambda method, path, *rest, **options: (
+            {**request(method, path, *rest, **options), "Options": {"type": "nfs"}} if path == "/volumes/nfs"
+            else request(method, path, *rest, **options))
+        with self.assertRaisesRegex(VmError, "isn't a plain local volume"):
+            self.backups.run_volumes(["nfs"], destination)
+
+    def test_a_volume_restore_the_agent_stopped_during_leaves_no_volume(self):
+        self.ready()
+        self.stack()
+        self.engine.add_volume("half")
+        note = self.backups.recover({"id": "j1", "kind": "restore", "state": "running",
+                                     "resource": {"type": "volume", "id": "half", "name": "half"},
+                                     "recovery": {"vm": "half", "destination": "NAS", "workload": "volume",
+                                                  "createdVolume": "half"}})
+        self.assertIn("The volume half it had begun restoring into was deleted.", note)
+        self.assertNotIn("half", self.engine.volumes)
+        self.assertEqual(self.backups.state()["history"][0]["workload"], "volume")
+
+    # ---------- bind mounts and images (18c)
+
+    def test_chosen_bind_mounts_and_the_images_go_in_a_stacks_backup(self):
+        from kvmedge import stacks as stacks_module
+        from kvmedge.docker import DockerError
+        patch = mock.patch.object(stacks_module, "SYSTEM_TREES", backups.SYSTEM_TREES)  # Without /tmp, as above.
+        patch.start()
+        self.addCleanup(patch.stop)
+        destination = self.ready()
+        stacks = self.stack()
+        site = self.root / "site"
+        (site / "html").mkdir(parents=True)
+        (site / "html" / "index.html").write_text("<h1>shop</h1>")
+        own = self.root / "stacks" / "shop" / "nginx.conf"
+        own.write_text("worker_processes 1;\n")
+        config = {"services": {"web": {"image": "nginx:1.27", "volumes": [
+            {"type": "bind", "source": str(site), "target": "/usr/share/nginx/html"},
+            {"type": "bind", "source": str(own), "target": "/etc/nginx/nginx.conf"},
+            {"type": "bind", "source": "/etc/ssl", "target": "/ssl"},
+            {"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock"}]}}}
+        from tests.test_stacks import compose_with
+        stacks.save("shop", compose_with(config["services"]), "TOKEN=sekrit-value", False)
+        binds = {item["source"]: item["problem"] for item in stacks.inspect("shop")["binds"]}
+        self.assertEqual(binds, {str(site): None, str(own): None, "/etc/ssl": "it's in a system directory",
+                                 "/var/run/docker.sock": "a socket isn't data"})
+        for chosen, message in [(["/etc/ssl"], "it's in a system directory"), (["/srv/other"], "isn't a bind mount of shop")]:
+            with self.subTest(message), self.assertRaisesRegex(DockerError, message):
+                stacks.set_backup_settings("shop", chosen, False)
+        answer = stacks.set_backup_settings("shop", [str(site), str(own)], True)
+        self.assertEqual(answer["message"], "shop's backups will hold its files, named volumes, 2 bind mounts and its images.")
+        # Saving the stack again keeps what its backups hold.
+        stacks.save("shop", compose_with(config["services"]) + "# again\n", "TOKEN=sekrit-value", False)
+        self.assertEqual(stacks.backup_settings("shop"), {"binds": sorted([str(site), str(own)]), "images": True,
+                                                          "stop": False, "dumps": []})
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error), ("done", None))
+        members = self.opened(job.name)
+        self.assertEqual(members["images/images.tar"], "docker save of nginx:1.27")
+        self.assertEqual(members[f"binds/{sorted([str(site), str(own)]).index(str(site))}/data/html/index.html"], "<h1>shop</h1>")
+        self.assertEqual(members[f"binds/{sorted([str(site), str(own)]).index(str(own))}/data"], "worker_processes 1;\n")
+        info = self.backups.info(destination, job.name)["backup"]
+        self.assertEqual([(item["source"], item["files"]) for item in info["binds"]], [(str(site), 1), (str(own), 1)]
+                         if str(site) < str(own) else [(str(own), 1), (str(site), 1)])
+        self.assertEqual(info["imageArchive"], {"images": ["nginx:1.27"], "bytes": 25})
+        self.assertEqual(info["revisions"], 3)  # The first save, this test's, and the one again.
+        self.assertFalse(any((self.root / "agent" / "backup-work").iterdir()))  # The saved images are gone.
+        # A chosen bind mount that's no longer one is left out, with a note.
+        stacks.save("shop", compose_with({"web": {"image": "nginx:1.27"}}), "TOKEN=sekrit-value", False)
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        self.assertIn(f"{site} isn't in the backup: it isn't one of its bind mounts any more.", job.notes)
+
+    # ---------- consistency (18d)
+
+    def running_db(self, stacks, name="/shop-db-1"):
+        from tests.test_stacks import compose_with
+        stacks.save("shop", compose_with({"web": {"image": "nginx:1.27", "depends_on": {"db": {"condition": "service_started"}}},
+                                          "db": {"image": "postgres:16-alpine"}}), "TOKEN=sekrit-value", False)
+        self.engine.containers[0]["State"] = "running"
+        self.engine.containers.append({"Id": "d" * 64, "Names": [name], "State": "running", "Image": "postgres:16-alpine",
+                                       "ImageID": "sha256:abc", "Labels": {"com.docker.compose.project": "shop",
+                                                                          "com.docker.compose.service": "db"}})
+        root = self.engine.add_volume("shop_pgdata", {"com.docker.compose.project": "shop"})
+        (root / "PG_VERSION").write_text("16\n")
+        self.engine.users["shop_pgdata"] = [("shop-db-1", True)]
+
+    def test_dumps_and_stopping_make_a_consistent_copy_and_the_stack_starts_again(self):
+        from kvmedge.docker import DockerError
+        destination = self.ready()
+        stacks = self.stack()
+        self.running_db(stacks)
+        self.assertEqual(stacks.inspect("shop")["dumpable"], [{"service": "db", "profile": "postgres"}])
+        with self.assertRaisesRegex(DockerError, "Choose how to dump db"):
+            stacks.set_backup_settings("shop", [], False, True, [{"service": "db", "profile": "oracle"}])
+        with self.assertRaisesRegex(DockerError, "no service cache"):
+            stacks.set_backup_settings("shop", [], False, True, [{"service": "cache", "profile": "redis"}])
+        answer = stacks.set_backup_settings("shop", [], False, True, [{"service": "db", "profile": "postgres"}])
+        self.assertEqual(answer["message"], "shop's backups will hold its files, named volumes, dumps of db. It's stopped "
+                                            "while its data is copied, and started again.")
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error), ("done", None))
+        # Dumped while it ran; then stopped (the app first, the database last), copied, and started in the other order.
+        [(container, argv)] = self.engine.ran
+        self.assertEqual((container, argv[:2]), ("d" * 64, ["sh", "-c"]))
+        self.assertIn("pg_dumpall", argv[2])
+        self.assertEqual(self.engine.actions, [("stop", "c"), ("stop", "d"), ("start", "d"), ("start", "c")])
+        self.assertEqual([item["State"] for item in self.engine.containers], ["running", "running"])
+        members = self.opened(job.name)
+        self.assertEqual(members["dumps/db.sql"], "-- PostgreSQL database cluster dump\n")
+        info = self.backups.info(destination, job.name)["backup"]
+        self.assertEqual((info["consistency"], info["stoppedDuringCopy"], [item["consistency"] for item in info["volumes"]]),
+                         ("stopped", True, ["stopped"]))
+        self.assertEqual([(item["service"], item["profile"], item["member"]) for item in info["dumps"]],
+                         [("db", "postgres", "dumps/db.sql")])
+        self.assertIn("shop-db-1, shop-web-1 were stopped while the data was copied, and started again.", job.notes)
+
+    def test_a_failed_dump_backs_up_nothing_and_a_failure_while_stopped_still_starts_it_again(self):
+        destination = self.ready()
+        stacks = self.stack()
+        self.running_db(stacks, name="/shop-db-fail")
+        stacks.set_backup_settings("shop", [], False, False, [{"service": "db", "profile": "postgres"}])
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("Dumping db's database failed (exit 1): pg_dumpall: error: connection refused", job.error)
+        self.assertEqual([name for name in os.listdir(self.root / "dest")], [])
+        # Stopped, then the destination fails: started again all the same.
+        stacks.set_backup_settings("shop", [], False, True, [])
+        shutil.rmtree(self.root / "dest")
+        self.backups.run_stacks(["shop"], self.backups.data["destinations"][destination]["id"])
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertEqual([item["State"] for item in self.engine.containers], ["running", "running"])
+        self.assertEqual(self.engine.actions[-2:], [("start", "d"), ("start", "c")])
+        # A container that won't stop: what was stopped is started again, and nothing is backed up.
+        (self.root / "dest").mkdir()
+        self.engine.actions.clear()
+        self.engine.refuse_stop = True
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("Couldn't stop shop-web-1", job.error)
+        self.assertEqual([item["State"] for item in self.engine.containers], ["running", "running"])
+
+    def test_containers_a_backup_stopped_start_again_after_a_restart(self):
+        self.ready()
+        self.stack()
+        self.engine.containers[0]["State"] = "exited"
+        note = self.backups.recover({"id": "j2", "kind": "backup", "state": "running",
+                                     "resource": {"type": "stack", "id": "shop", "name": "shop"},
+                                     "recovery": {"vm": "shop", "destination": "NAS", "workload": "stack",
+                                                  "stopped": ["c" * 64]}})
+        self.assertIn("The stack's containers it had stopped were started again.", note)
+        self.assertEqual(self.engine.containers[0]["State"], "running")
+
+    def test_images_are_matched_to_dump_profiles(self):
+        from kvmedge import dumps
+        for image, profile in [("postgres:16", "postgres"), ("docker.io/library/postgres:16-alpine@sha256:abc", "postgres"),
+                               ("postgis/postgis:16-3.4", "postgres"), ("mariadb:11", "mysql"), ("mysql", "mysql"),
+                               ("mongo:7", "mongodb"), ("redis:7-alpine", "redis"), ("valkey/valkey:8", "redis"),
+                               ("nginx:1.27", None), ("my-postgres-exporter", None), (None, None)]:
+            with self.subTest(image):
+                self.assertEqual(dumps.suggest(image), profile)
+
+    # ---------- verifying, and restoring a stack as a new one (18e)
+
+    def full_stack(self):
+        """shop with a volume, a bind in its directory and one outside, a database dump and its images."""
+        from kvmedge import stacks as stacks_module
+        patch = mock.patch.object(stacks_module, "SYSTEM_TREES", backups.SYSTEM_TREES)
+        patch.start()
+        self.addCleanup(patch.stop)
+        destination = self.ready()
+        stacks = self.stack()
+        self.running_db(stacks)
+        site = self.root / "site"
+        site.mkdir()
+        (site / "index.html").write_text("<h1>shop</h1>")
+        conf = self.root / "stacks" / "shop" / "nginx.conf"
+        conf.write_text("worker_processes 1;\n")
+        self.engine.volumes["shop_pgdata"]["com.docker.compose.volume"] = "pgdata"
+        from tests.test_stacks import compose_with
+        stacks.save("shop", compose_with({
+            "web": {"image": "nginx:1.27", "ports": [{"target": 80, "published": "8080", "host_ip": "127.0.0.1",
+                                                      "protocol": "tcp"}],
+                    "volumes": [{"type": "bind", "source": str(conf), "target": "/etc/nginx/nginx.conf"},
+                                {"type": "bind", "source": str(site), "target": "/usr/share/nginx/html"}]},
+            "db": {"image": "postgres:16-alpine"}}), "TOKEN=sekrit-value", False)
+        stacks.set_backup_settings("shop", [str(conf), str(site)], True, False, [{"service": "db", "profile": "postgres"}])
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        return destination, stacks, job.name, conf, site
+
+    def test_any_backup_can_be_verified_without_writing_anything(self):
+        destination, stacks, name, _, _ = self.full_stack()
+        self.backups.verify(destination, name)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error, job.describe()["kind"]), ("done", None, "verify"))
+        self.assertIn("It's whole: its HMAC matches", " ".join(job.notes))
+        self.assertIn("shop_pgdata: 2 entries", " ".join(job.notes))
+        vm = self.backup(destination)
+        self.backups.verify(destination, vm.name)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        # Damaged: refused.
+        path = self.root / "dest" / name
+        data = bytearray(path.read_bytes())
+        data[-100] ^= 0xFF
+        path.write_bytes(bytes(data))
+        self.backups.verify(destination, name)
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+
+    def test_a_stack_is_restored_as_a_new_one_beside_it(self):
+        destination, stacks, name, conf, site = self.full_stack()
+        self.engine.others = [{"Names": ["/elsewhere"], "State": "running", "Labels": {},
+                               "Ports": [{"PublicPort": 8080, "PrivatePort": 80, "Type": "tcp"}]}]
+        seen = self.backups.restore_stack_preview(destination, name, "shop-copy")
+        plan = seen["plan"]
+        self.assertEqual([(item["name"], item["target"]) for item in plan["volumes"]], [("shop_pgdata", "shop-copy_pgdata")])
+        targets = {item["source"]: (item["target"], item["followsTheStack"]) for item in plan["binds"]}
+        new = self.root / "stacks" / "shop-copy"
+        self.assertEqual(targets[str(conf)], (str(new / "nginx.conf"), True))
+        self.assertEqual(targets[str(site)][1], False)
+        self.assertTrue(targets[str(site)][0].startswith(str(new / "restored-binds")))
+        self.assertEqual([(item["key"], item["published"], item["inUse"]) for item in seen["ports"]],
+                         [("web:80/tcp", "8080", True)])
+        self.assertFalse(new.exists())  # A preview changes nothing.
+        with self.assertRaisesRegex(VmError, "already a stack or Compose project named shop"):
+            self.backups.restore_stack_preview(destination, name, "shop")
+        with self.assertRaisesRegex(VmError, "from 1 to 65535"):
+            self.backups.restore_stack(destination, name, "shop-copy", "", {"web:80/tcp": "99999"})
+        self.backups.restore_stack(destination, name, "shop-copy", "", {"web:80/tcp": "18080"}, [], True)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error), ("done", None))
+        self.assertEqual((new / "compose.yaml").read_text(), (self.root / "stacks" / "shop" / "compose.yaml").read_text())
+        self.assertEqual((new / ".env").read_text(), "TOKEN=sekrit-value\n")
+        self.assertIn('ports: !override\n      - "127.0.0.1:18080:80/tcp"', (new / "compose.override.yaml").read_text())
+        self.assertEqual((self.root / "volumes" / "shop-copy_pgdata" / "_data" / "PG_VERSION").read_text(), "16\n")
+        self.assertEqual(self.engine.volumes["shop-copy_pgdata"]["com.docker.compose.project"], "shop-copy")
+        self.assertEqual((new / "nginx.conf").read_text(), "worker_processes 1;\n")
+        self.assertEqual((Path(targets[str(site)][0]) / "index.html").read_text(), "<h1>shop</h1>")
+        self.assertEqual((site / "index.html").read_text(), "<h1>shop</h1>")  # The original is untouched.
+        self.assertEqual((new / "dumps" / "db.sql").read_text(), "-- PostgreSQL database cluster dump\n")
+        self.assertEqual(self.engine.loaded[0], "/images/load")
+        self.assertEqual(stacks.stack_history("shop-copy")["revisions"][0]["reason"], f"Restored from {name}")
+        notes = " ".join(job.notes)
+        self.assertIn("Restored shop as the new stack shop-copy, with volumes shop-copy_pgdata.", notes)
+        self.assertIn(f"{site}'s data is in", notes)
+        self.assertIn("Starting it.", notes)
+        with self.assertRaisesRegex(VmError, "already a volume named shop-copy_pgdata|already a stack"):
+            self.backups.restore_stack(destination, name, "shop-copy", "", {}, [], False)
+
+    def test_a_damaged_stack_backup_restores_nothing(self):
+        destination, stacks, name, _, _ = self.full_stack()
+        path = self.root / "dest" / name
+        data = bytearray(path.read_bytes())
+        data[len(data) - 200] ^= 0xFF
+        path.write_bytes(bytes(data))
+        before = set(self.engine.volumes)
+        self.backups.restore_stack(destination, name, "shop-copy", "", {}, [], False)
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertFalse((self.root / "stacks" / "shop-copy").exists())
+        self.assertEqual(set(self.engine.volumes), before)
+
+    def test_a_stack_restore_the_agent_stopped_during_is_undone(self):
+        self.ready()
+        stacks = self.stack()
+        stacks.save("half", "services:\n  web:\n    image: nginx:1.27\n", "", True)
+        self.engine.add_volume("half_data")
+        note = self.backups.recover({"id": "j3", "kind": "restore", "state": "running",
+                                     "resource": {"type": "stack", "id": "half", "name": "half"},
+                                     "recovery": {"vm": "half", "destination": "NAS", "workload": "stack",
+                                                  "createdStack": "half", "createdVolumes": ["half_data"]}})
+        self.assertIn("The stack half it had begun restoring, and its volumes, were deleted.", note)
+        self.assertFalse((self.root / "stacks" / "half").exists())
+        self.assertNotIn("half_data", self.engine.volumes)
+
+    def test_a_verify_the_agent_stopped_during_isnt_a_failed_backup(self):
+        self.ready()
+        with mock.patch.object(self.backups, "notify") as notify:
+            self.backups.recover({"id": "j4", "kind": "verify", "state": "running",
+                                  "resource": {"type": "backup", "id": "web.x.kvmbackup", "name": "web.x.kvmbackup"},
+                                  "recovery": {"destination": "NAS"}})
+        notify.assert_not_called()
+        self.assertEqual(self.backups.state()["history"][0]["kind"], "verify")
+
+    # ---------- replacing a stack with its backup, and rehearsals (18f)
+
+    def changed_since(self, stacks, conf, site):
+        """shop, changed since its backup: its .env, its volume's files, and both bind mounts' data."""
+        current = stacks.get("shop")
+        stacks.save("shop", current["compose"], "TOKEN=changed", False)
+        data = self.root / "volumes" / "shop_pgdata" / "_data"
+        (data / "PG_VERSION").write_text("17\n")
+        (data / "postmaster.pid").write_text("42\n")
+        conf.write_text("worker_processes 8;\n")
+        (site / "index.html").write_text("<h1>changed</h1>")
+        (site / "new.html").write_text("new")
+        return data
+
+    def test_a_stack_is_replaced_with_its_backup_in_place(self):
+        destination, stacks, name, conf, site = self.full_stack()
+        data = self.changed_since(stacks, conf, site)
+        seen = self.backups.replace_stack_preview(destination, name)
+        self.assertEqual([(item["target"], item["replaces"]) for item in seen["plan"]["volumes"]], [("shop_pgdata", True)])
+        self.assertEqual(sorted((item["target"], item["inPlace"]) for item in seen["plan"]["binds"]),
+                         sorted([(str(conf), True), (str(site), True)]))
+        self.assertEqual(sorted(seen["running"]), ["shop-db-1", "shop-web-1"])
+        with self.assertRaisesRegex(VmError, "Type the stack's name, shop, to confirm"):
+            self.backups.replace_stack(destination, name, "", "shop-typo")
+        self.backups.replace_stack(destination, name, "", "shop")
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error), ("done", None))
+        self.assertEqual((data / "PG_VERSION").read_text(), "16\n")
+        self.assertFalse((data / "postmaster.pid").exists())
+        self.assertEqual(conf.read_text(), "worker_processes 1;\n")
+        self.assertEqual((site / "index.html").read_text(), "<h1>shop</h1>")
+        self.assertFalse((site / "new.html").exists())
+        self.assertEqual((self.root / "stacks" / "shop" / ".env").read_text(), "TOKEN=sekrit-value\n")
+        dump = (self.root / "stacks" / "shop" / "dumps" / "db.sql").read_text()
+        self.assertEqual(dump, "-- PostgreSQL database cluster dump\n")
+        leftovers = [str(path) for path in self.root.rglob("*") if path.name.endswith((".kvm-edge-new", ".kvm-edge-old"))]
+        self.assertEqual(leftovers, [])
+        history = stacks.stack_history("shop")["revisions"]
+        self.assertEqual(history[0]["reason"], f"Restored from {name}")
+        notes = " ".join(job.notes)
+        self.assertIn("Replaced shop with its backup", notes)
+        self.assertIn("It was started again.", notes)
+
+    def test_a_replace_that_fails_puts_the_stack_back_as_it_was(self):
+        destination, stacks, name, conf, site = self.full_stack()
+        data = self.changed_since(stacks, conf, site)
+        from kvmedge.docker import DockerError
+
+        def refuse(*_):
+            raise DockerError("no space left on device")
+        self.engine.upload = refuse  # After every swap: the last step.
+        self.backups.replace_stack(destination, name, "", "shop")
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("Couldn't load its images: no space left on device", job.error)
+        self.assertEqual((data / "PG_VERSION").read_text(), "17\n")
+        self.assertTrue((data / "postmaster.pid").exists())
+        self.assertEqual(conf.read_text(), "worker_processes 8;\n")
+        self.assertEqual((site / "index.html").read_text(), "<h1>changed</h1>")
+        self.assertEqual((self.root / "stacks" / "shop" / ".env").read_text(), "TOKEN=changed\n")
+        self.assertEqual([str(path) for path in self.root.rglob("*")
+                          if path.name.endswith((".kvm-edge-new", ".kvm-edge-old"))], [])
+        notes = " ".join(job.notes)
+        self.assertIn("shop was put back as it was before.", notes)
+        self.assertIn("It was started again.", notes)
+
+    def test_a_replace_the_agent_stopped_during_is_put_back(self):
+        self.ready()
+        stacks = self.stack()
+        live = self.root / "volumes" / "shop_pgdata" / "_data"
+        old, new = Path(f"{live}.kvm-edge-old"), Path(f"{live}.kvm-edge-new")
+        old.mkdir(parents=True)
+        (old / "PG_VERSION").write_text("17\n")
+        new.mkdir()  # Cut short between setting the live one aside and moving the new one in.
+        note = self.backups.recover({"id": "j5", "kind": "restore", "state": "running",
+                                     "resource": {"type": "stack", "id": "shop", "name": "shop"},
+                                     "recovery": {"vm": "shop", "destination": "NAS", "workload": "stack", "replacing": {
+                                         "stack": "shop", "revisionBefore": stacks.stack_history("shop")["current"],
+                                         "accepted": [], "wasRunning": False, "filesSaved": False,
+                                         "swaps": [[str(live), str(old), str(new)]], "newPaths": [str(new)],
+                                         "createdVolumes": []}}})
+        self.assertIn("It had begun replacing stack shop with its backup. shop was put back as it was before.", note)
+        self.assertEqual((live / "PG_VERSION").read_text(), "17\n")
+        self.assertFalse(old.exists() or new.exists())
+
+    def rehearsal_containers(self, state="running", status="Up 3 seconds (healthy)"):
+        """Containers for the rehearsal, once Compose starts it."""
+        stacks = self.backups.stacks()
+        real = stacks.compose_now
+
+        def compose_now(name, *subcommand, **options):
+            if subcommand[0] == "up":
+                self.add_rehearsal_containers(state, status)
+            return real(name, *subcommand, **options)
+        stacks.compose_now = compose_now
+
+    def add_rehearsal_containers(self, state, status):
+        for service in ("web", "db"):
+            self.engine.containers.append({"Id": service[0] * 63 + "f", "Names": [f"/shop-rehearsal-{service}-1"],
+                                           "State": state, "Status": status, "Image": "nginx:1.27", "ImageID": "sha256:abc",
+                                           "Labels": {"com.docker.compose.project": "shop-rehearsal",
+                                                      "com.docker.compose.service": service}})
+
+    def test_a_rehearsal_restores_starts_checks_and_deletes(self):
+        destination, stacks, name, _, _ = self.full_stack()
+        self.backups.rehearse_stack(destination, name)
+        self.rehearsal_containers()
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error, job.describe()["kind"]), ("done", None, "rehearse"))
+        notes = " ".join(job.notes)
+        self.assertIn("The rehearsal passed: the backup restored, and it ran (web healthy, db healthy).", notes)
+        self.assertIn("The rehearsal stack shop-rehearsal and its volumes were deleted.", notes)
+        self.assertFalse((self.root / "stacks" / "shop-rehearsal").exists())
+        self.assertNotIn("shop-rehearsal_pgdata", self.engine.volumes)
+        self.assertEqual(stacks.names(), ["shop"])
+
+    def test_a_rehearsal_that_doesnt_come_up_fails_and_is_still_deleted(self):
+        destination, stacks, name, _, _ = self.full_stack()
+        self.backups.rehearse_stack(destination, name)
+        self.rehearsal_containers("exited", "Exited (1) 2 seconds ago")
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("It didn't come up cleanly: web exited, db exited.", job.error)
+        self.assertFalse((self.root / "stacks" / "shop-rehearsal").exists())
+        self.assertNotIn("shop-rehearsal_pgdata", self.engine.volumes)

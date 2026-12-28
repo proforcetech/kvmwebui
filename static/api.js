@@ -15,6 +15,7 @@ export const store = {
   vms: null,        // libvirt's VMs: { available, host: { cpus, memoryMiB }, vms }
   vmShutdowns: {},
   firewall: null,   // SSH ports and sessions, and each host firewall rule's packet counter
+  vmDefinitions: {}, // uuid -> its libvirt XML, read when asked for on its Hardware tab
   snapshots: {},    // uuid -> the VM's snapshots, read when its page opens
   storage: null,    // storage pools, their volumes, and downloads and uploads under way
   tasks: null,      // background work from the agent: {available, tasks: running first, then finished}

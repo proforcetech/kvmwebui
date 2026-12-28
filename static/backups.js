@@ -53,6 +53,15 @@ function vmNames(uuids) {
   return uuids.map(uuid => byUuid.get(uuid) || `${uuid.slice(0, 8)} (removed)`);
 }
 
+// What a job or backup is of: a VM by its name, or "Stack shop".
+function what(item) {
+  const name = item.workload === "stack" ? `Stack ${item.stack || item.vm}`
+    : item.workload === "volume" ? `Volume ${item.volume || item.vm}` : item.vm;
+  if (item.kind === "verify") return `Verify ${item.vm}`;
+  if (item.kind === "rehearse") return `Rehearse ${name}`;
+  return item.kind === "restore" ? `Restore ${name}` : name;
+}
+
 function jobState(job) {
   if (job.state === "running") {
     const amount = job.done ? `${formatBytes(job.done)}${job.kind === "backup" ? " sent" : " received"}` : "";
@@ -96,7 +105,7 @@ function jobsPanel(state) {
   const jobs = state.jobs.filter(job => ["queued", "running"].includes(job.state) || job.finished);
   if (!jobs.length) return "";
   const rows = jobs.slice(0, 8).map(job => `<tr>
-      <td><strong>${esc(job.kind === "restore" ? `Restore ${job.vm}` : job.vm)}</strong>${job.name ? `<br><small class="muted">${esc(job.name)}</small>` : ""}</td>
+      <td><strong>${esc(what(job))}</strong>${job.name ? `<br><small class="muted">${esc(job.name)}</small>` : ""}</td>
       <td>${esc(job.destination)}</td>
       <td>${jobState(job)}${job.notes?.length ? `<br><small class="muted">${esc(job.notes.join(" "))}</small>` : ""}</td>
       <td class="row-actions">${["queued", "running"].includes(job.state)
@@ -104,7 +113,7 @@ function jobsPanel(state) {
     </tr>`).join("");
   return `<section class="panel"><div class="panel-head"><div><h2>Now</h2>
       <p>Backups and restores run one at a time, in the order they were asked for.</p></div></div>
-    <div class="table-wrap"><table><thead><tr><th scope="col">VM</th><th scope="col">Destination</th><th scope="col">State</th>
+    <div class="table-wrap"><table><thead><tr><th scope="col">What</th><th scope="col">Destination</th><th scope="col">State</th>
       <th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
@@ -128,7 +137,7 @@ function destinationsPanel(state) {
 
 function schedulesPanel(state) {
   const rows = state.schedules.map(item => `<tr>
-      <td><strong>${esc(item.name)}</strong><br><small class="muted">${item.all ? "All VMs" : esc(vmNames(item.vms).join(", "))}</small></td>
+      <td><strong>${esc(item.name)}</strong><br><small class="muted">${esc(scheduleCovers(item))}</small></td>
       <td>${esc(scheduleWhen(item))}<br><small class="muted">Next ${esc(when(item.nextRun))}</small></td>
       <td>${esc(destinationById(item.destination)?.name || "—")}</td>
       <td>Last ${esc(item.keep)}${(item.fullEvery || 1) > 1 ? `<br><small class="muted">Full every ${esc(item.fullEvery)}</small>` : ""}</td>
@@ -147,13 +156,13 @@ function schedulesPanel(state) {
 function historyPanel(state) {
   const rows = state.history.slice(0, 15).map(item => `<tr>
       <td>${esc(when(item.finished || item.started))}</td>
-      <td>${esc(item.kind === "restore" ? `Restore ${item.vm}` : item.vm)}</td>
+      <td>${esc(what(item))}</td>
       <td>${esc(item.destination)}</td>
       <td>${jobState(item)}</td>
     </tr>`).join("");
   if (!rows) return "";
   return `<section class="panel"><div class="panel-head"><div><h2>History</h2></div></div>
-    <div class="table-wrap"><table><thead><tr><th scope="col">When</th><th scope="col">VM</th><th scope="col">Destination</th>
+    <div class="table-wrap"><table><thead><tr><th scope="col">When</th><th scope="col">What</th><th scope="col">Destination</th>
       <th scope="col">Result</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
@@ -257,27 +266,42 @@ function destinationPage(state, id) {
   const listing = store.backupList?.destination === id ? store.backupList : null;
   const scheduleName = tag => state.schedules.find(item => item.id.startsWith(tag))?.name || "A removed schedule";
   const rows = (listing?.backups || []).map(item => `<tr>
-      <td><strong>${esc(item.vm)}</strong></td>
+      <td><strong>${esc(what(item))}</strong></td>
       <td>${esc(when(item.created))}</td>
       <td>${item.schedule ? esc(scheduleName(item.schedule)) : "By hand"}${item.incremental
         ? '<br><small class="muted">Changes only</small>' : ""}</td>
       <td>${item.complete ? "" : '<span class="badge warning">Unfinished</span>'}</td>
-      <td class="row-actions">${item.complete ? `<button class="text-button" type="button" data-action="backup-restore"
-        data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>` : ""}
+      <td class="row-actions">${!item.complete ? "" : item.workload === "stack" ? `<button class="text-button" type="button"
+        data-action="backup-stack-info" data-destination="${esc(id)}" data-name="${esc(item.name)}">Details</button>
+        <button class="text-button" type="button" data-action="backup-restore-stack" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Restore as a new stack</button>
+        <button class="text-button" type="button" data-action="backup-replace-stack" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Replace ${esc(item.stack || "")}</button>
+        <button class="text-button" type="button" data-action="backup-rehearse-stack" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Rehearse</button>
+        <button class="text-button" type="button" data-action="backup-restore-volume" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Restore a volume</button>`
+        : item.workload === "volume" ? `<button class="text-button" type="button" data-action="backup-restore-volume"
+        data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>`
+        : `<button class="text-button" type="button" data-action="backup-restore"
+        data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>`}
+        ${item.complete ? `<button class="text-button" type="button" data-action="backup-verify" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Verify</button>` : ""}
         <button class="text-button remove" type="button" data-action="backup-delete" data-destination="${esc(id)}"
         data-name="${esc(item.name)}">Delete</button></td>
     </tr>`).join("");
   const body = store.backupList?.error && store.backupList.destination === id
     ? `<p class="muted-pad">${esc(store.backupList.error)}</p>`
     : !listing ? '<p class="muted-pad">Reading the destination…</p>'
-      : `<div class="table-wrap"><table><thead><tr><th scope="col">VM</th><th scope="col">Made</th><th scope="col">By</th>
+      : `<div class="table-wrap"><table><thead><tr><th scope="col">What</th><th scope="col">Made</th><th scope="col">By</th>
           <th scope="col"><span class="sr-only">State</span></th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
           <tbody>${rows || '<tr><td colspan="5">No backups here yet.</td></tr>'}</tbody></table></div>`;
   return `${back}${heading(esc(destination.name), `${esc(DESTINATION_KINDS[destination.kind])}: <code>${esc(where(destination))}</code>`,
     button("Refresh", "backup-list", { id }, "small"))}
     <section class="panel"><div class="panel-head"><div><h2>Backups here</h2>
       <p>Restoring makes a new VM from a backup, shut off, with its disks in a storage pool you choose. Unfinished backups
-        stopped part-way and can't be restored.</p></div></div>${body}</section>`;
+        stopped part-way and can't be restored. A volume's backup, or one of a stack's volumes, restores as a new
+        volume; restoring whole stacks comes in a later version.</p></div></div>${body}</section>`;
 }
 
 // ---------- dialogs' contents
@@ -373,6 +397,8 @@ export function scheduleBody(field, selectField, checkField, schedule, vms) {
     <fieldset class="wide vm-choices" data-vms><legend>VMs</legend>
       ${vms.map(vm => `<label class="check-inline"><input type="checkbox" name="vm" value="${esc(vm.uuid)}"${chosen.has(vm.uuid) ? " checked" : ""}>
         <span>${esc(vm.name)}</span></label>`).join("") || '<p class="muted">No VMs on this host.</p>'}</fieldset>
+    ${checkField({ scope: "bs", name: "allStacks", label: "All Compose stacks, including ones added later", checked: Boolean(schedule?.allStacks) })}
+    ${stackChoices(store.backups.stacks || [], schedule?.stacks || [], "data-stacks")}
     ${selectField({ scope: "bs", name: "frequency", label: "How often", value: schedule?.frequency || "daily",
       options: [["daily", "Every day"], ["weekly", "Once a week"]] })}
     ${selectField({ scope: "bs", name: "weekday", label: "On", value: String(schedule?.weekday ?? 6),
@@ -390,10 +416,11 @@ export function runBody(selectField, vms, chosen) {
       value: store.backups.destinations[0]?.id, options: store.backups.destinations.map(item => [item.id, item.name]) })}
     <fieldset class="wide vm-choices"><legend>VMs</legend>
       ${vms.map(vm => `<label class="check-inline"><input type="checkbox" name="vm" value="${esc(vm.uuid)}"${chosen.includes(vm.uuid) ? " checked" : ""}>
-        <span>${esc(vm.name)}</span></label>`).join("")}</fieldset>
+        <span>${esc(vm.name)}</span></label>`).join("") || '<p class="muted">No VMs on this host.</p>'}</fieldset>
+    ${(store.backups.stacks || []).length ? stackChoices(store.backups.stacks, chosen, "") : ""}
     <p class="wide dialog-note">Running VMs keep running: libvirt copies their disks as they were when the backup starts,
       with the guest's filesystems frozen for that moment when the QEMU guest agent answers. A shut-off VM can't be started
-      while its disks are copied.</p>`;
+      while its disks are copied. A stack's backup is its files, the images it runs and its named volumes' files.</p>`;
 }
 
 // existing is the VM the backup was made from, when it's still on this host.
@@ -423,4 +450,143 @@ export function restoreBody(field, selectField, info, pools, name, existing = nu
       in all, starting with the full one from ${esc(when(info.chain[0].created))}.</p>` : ""}
     ${info.passphraseMatches ? "" : field({ scope: "rs", name: "passphrase", label: "Passphrase it was made with", type: "password",
       wide: true, autocomplete: "off", hint: "This backup was made with a different passphrase from the current one." })}`;
+}
+
+function scheduleCovers(schedule) {
+  const vms = schedule.all ? "All VMs" : schedule.vms.length ? vmNames(schedule.vms).join(", ") : "";
+  const stacks = schedule.allStacks ? "all stacks" : (schedule.stacks || []).length ? `stacks ${schedule.stacks.join(", ")}` : "";
+  const both = [vms, stacks].filter(Boolean).join("; ");
+  return both.charAt(0).toUpperCase() + both.slice(1);
+}
+
+function stackChoices(stacks, chosen, mark) {
+  return `<fieldset class="wide vm-choices" ${mark}><legend>Stacks</legend>
+    ${stacks.map(name => `<label class="check-inline"><input type="checkbox" name="stack" value="${esc(name)}"${chosen.includes(name) ? " checked" : ""}>
+      <span>${esc(name)}</span></label>`).join("") || '<p class="muted">No Compose stacks on this host.</p>'}</fieldset>`;
+}
+
+// What a stack's backup holds.
+export function stackBackupBody(info) {
+  const backup = info.backup;
+  const images = (backup.images || []).map(item => `<tr><td>${esc(item.service || "—")}</td><td><code>${esc(item.image || "")}</code></td>
+      <td>${item.digests.length ? item.digests.map(digest => `<code>${esc(digest)}</code>`).join("<br>") : '<span class="muted">Built here, or not from a registry</span>'}</td></tr>`).join("");
+  return `<div class="wide"><p>Made ${esc(when(backup.created))} on ${esc(backup.host || "?")}, ${esc(formatBytes(backup.size || 0))} encrypted.
+      ${info.passphraseMatches ? "" : "<strong>It was made with another passphrase.</strong>"}</p>
+    <p><strong>Files:</strong> ${backup.files.map(name => `<code>${esc(name)}</code>`).join(", ")}${backup.profiles?.length ? ` · profiles ${backup.profiles.map(esc).join(", ")}` : ""}
+      ${backup.revision ? ` · revision ${esc(backup.revision)}` : ""}</p>
+    ${backup.source ? `<p><strong>From Git:</strong> <code>${esc(backup.source.url)}</code>, ${esc(backup.source.ref)} at <code>${esc((backup.source.commit || "").slice(0, 12))}</code></p>` : ""}
+    ${images ? `<div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">Image</th><th scope="col">Digests</th></tr></thead><tbody>${images}</tbody></table></div>`
+      : '<p class="muted">No containers were running from it, so no images are recorded.</p>'}
+    ${backup.stoppedDuringCopy ? '<p><span class="badge good">Stopped while copied</span> Its containers were stopped while its data was copied.</p>' : ""}
+    ${(backup.dumps || []).length ? `<p><strong>Database dumps:</strong> ${backup.dumps.map(item => `${esc(item.service)}
+      <small class="muted">(${esc(item.label)}${item.member ? `, <code>${esc(item.member)}</code>, ${esc(formatBytes(item.bytes))}` : ""})</small>`).join(", ")}</p>` : ""}
+    ${volumeRecords(backup.volumes || [])}
+    ${(backup.binds || []).length ? `<p><strong>Bind mounts:</strong> ${backup.binds.map(item => `<code>${esc(item.source)}</code>
+      <small class="muted">(${esc(item.files)} file${item.files === 1 ? "" : "s"}, ${esc(formatBytes(item.bytes || 0))})</small>`).join(", ")}</p>` : ""}
+    ${backup.imageArchive ? `<p><strong>Images saved:</strong> ${backup.imageArchive.images.map(image => `<code>${esc(image)}</code>`).join(", ")}
+      <small class="muted">(${esc(formatBytes(backup.imageArchive.bytes))})</small></p>` : ""}
+    ${backup.revisions ? `<p class="muted">With its history's ${esc(backup.revisions)} revision${backup.revisions === 1 ? "" : "s"}, without their .env values.</p>` : ""}
+    <p class="dialog-note">Restore one of its volumes as a new volume with <strong>Restore a volume</strong>. Restoring whole
+      stacks comes in a later version.</p></div>`;
+}
+
+const COPIES = { live: "Copied while in use: its files may be from different moments, so not a consistent copy of a database",
+  stopped: "No container was running from it" };
+
+function volumeRecords(volumes) {
+  if (!volumes.length) return '<p class="muted">No volumes\' data is in it.</p>';
+  return `<div class="table-wrap"><table><thead><tr><th scope="col">Volume</th><th scope="col">Files</th><th scope="col">Copy</th></tr></thead><tbody>
+    ${volumes.map(item => `<tr><td><strong>${esc(item.name)}</strong>${item.usedBy?.length ? `<br><small class="muted">used by ${esc(item.usedBy.join(", "))}</small>` : ""}</td>
+      <td>${esc(item.files)} file${item.files === 1 ? "" : "s"} · ${esc(formatBytes(item.bytes || 0))}${item.changed ? `<br><small class="error-text">${esc(item.changed)} changed during the copy</small>` : ""}</td>
+      <td><span class="badge ${item.consistency === "live" ? "warning" : "good"}">${item.consistency === "live" ? "Live" : "Not in use"}</span>
+        <br><small class="muted">${esc(COPIES[item.consistency] || "")}</small></td></tr>`).join("")}</tbody></table></div>`;
+}
+
+// Restoring a stack's backup as a new stack beside the original: the name first, then what a preview shows.
+export function stackRestoreBody(field, info) {
+  const stack = info.backup.stack?.name || "stack";
+  return `${field({ scope: "sr", name: "newName", label: "As the new stack", value: `${stack}-restored`, maxlength: 63,
+      hint: "A new Compose project, with its own network and volumes. The original isn't touched." })}
+    ${info.passphraseMatches ? "" : field({ scope: "sr", name: "passphrase", label: "Passphrase it was made with",
+      type: "password", wide: true, hint: "It was made with another passphrase than this host's." })}
+    <div class="wide" data-restore-preview><p class="dialog-note">Preview first: it reads the start of the backup and
+      shows what the new stack would have, changing nothing.</p></div>`;
+}
+
+// rows: the ports of the first preview, before any change; asked: the host ports changed since, by key.
+export function stackRestorePreview(seen, rows, asked) {
+  const plan = seen.plan;
+  const now = Object.fromEntries(seen.ports.map(item => [item.key, item]));
+  const list = (items, show) => items.length ? `<ul>${items.map(item => `<li>${show(item)}</li>`).join("")}</ul>` : "";
+  const ports = rows.length ? `<p><strong>Published ports</strong></p>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">Container port</th>
+      <th scope="col">Host port</th><th scope="col"><span class="sr-only">State</span></th></tr></thead><tbody>
+      ${rows.map(item => `<tr><td>${esc(item.service)}</td><td>${esc(item.target)}/${esc(item.protocol)}</td>
+        <td><input name="restorePort" data-key="${esc(item.key)}" data-original="${esc(item.published)}"
+          value="${esc(asked[item.key] ?? item.published)}" inputmode="numeric" size="6"
+          aria-label="${esc(item.service)}'s host port for ${esc(item.target)}" ${seen.override ? "readonly" : ""}></td>
+        <td>${now[item.key]?.inUse ? '<span class="badge warning">In use</span>' : ""}</td></tr>`).join("")}
+    </tbody></table></div>
+    <p><small class="muted">${seen.override ? "It has an override file, so restore it unstarted and change its ports there."
+      : "Change a host port so the copy can run beside the original, or empty it not to publish it."}</small></p>` : "";
+  const accept = seen.unaccepted.length ? `<p><strong>Reachable from other networks</strong></p>
+    ${seen.unaccepted.map(item => `<label class="check-inline"><input type="checkbox" name="restoreAccept" value="${esc(item.key)}">
+      ${esc(item.text)}</label>`).join("")}` : "";
+  return `<p><strong>What it makes</strong></p>
+    ${list([`Stack <strong>${esc(plan.name)}</strong> from ${esc(plan.stack)}'s files${plan.profiles.length
+      ? `, with profiles ${esc(plan.profiles.join(", "))}` : ""}`,
+      ...plan.volumes.map(item => item.target ? `Volume <code>${esc(item.target)}</code> from ${esc(item.name)}
+        <small class="muted">(${esc(item.files)} file${item.files === 1 ? "" : "s"} · ${esc(formatBytes(item.bytes || 0))})</small>`
+        : `${esc(item.name)} isn't the stack's own volume, so it isn't restored here`),
+      ...plan.binds.map(item => `<code>${esc(item.source)}</code>'s data in <code>${esc(item.target)}</code>${item.followsTheStack
+        ? "" : ' <small class="muted">(its compose file still mounts the original: edit it)</small>'}`),
+      ...plan.dumps.map(item => `${esc(item.service)}'s dump in <code>${esc(item.target)}</code>`),
+      ...(plan.images ? [`Its images, loaded: ${esc(plan.images.images.join(", "))}`] : [])], item => item)}
+    ${ports}${accept}
+    ${seen.warnings.length ? `<p class="error-text">${seen.warnings.map(esc).join("<br>")}</p>` : ""}
+    <p><label class="check-inline"><input type="checkbox" name="restoreStart"> Start it once it's restored</label></p>
+    <p class="dialog-note">The whole backup is checked before anything is written. If it's damaged, or anything fails,
+      the new stack and its volumes are deleted.</p>`;
+}
+
+// Replacing a stack with its backup, in place: what changes, then the stack's name typed to confirm.
+export function stackReplacePreview(seen) {
+  const plan = seen.plan;
+  const list = items => items.length ? `<ul>${items.map(item => `<li>${item}</li>`).join("")}</ul>` : "";
+  return `<p><strong>What's replaced</strong></p>
+    ${list([`Its files, saved as a new revision: revision ${esc(seen.revision)}, what it has now, stays in its history`,
+      ...plan.volumes.map(item => item.target ? `Volume <code>${esc(item.target)}</code>: ${item.replaces
+        ? "<strong>its files are replaced</strong>" : "made new"} <small class="muted">(${esc(item.files)} file${item.files === 1
+        ? "" : "s"} · ${esc(formatBytes(item.bytes || 0))})</small>` : `${esc(item.name)} isn't the stack's own volume, so it's left`),
+      ...plan.binds.map(item => item.inPlace ? `<code>${esc(item.target)}</code>: <strong>replaced</strong>`
+        : `<code>${esc(item.source)}</code> is no longer one of its bind mounts: its data goes in <code>${esc(item.target)}</code>`),
+      ...plan.dumps.map(item => `${esc(item.service)}'s dump, in its <code>dumps</code> directory`),
+      ...(plan.images ? [`Its images, loaded: ${esc(plan.images.images.join(", "))}`] : [])])}
+    <p>${seen.running.length ? `<span class="badge warning">Taken down</span> ${esc(seen.running.join(", "))} stop while it's
+      restored, and start again after.` : "It isn't running."}</p>
+    ${seen.unaccepted.length ? `<p><strong>Reachable from other networks</strong></p>
+      ${seen.unaccepted.map(item => `<label class="check-inline"><input type="checkbox" name="restoreAccept" value="${esc(item.key)}">
+        ${esc(item.text)}</label>`).join("")}` : ""}
+    ${seen.warnings.length ? `<p class="error-text">${seen.warnings.map(esc).join("<br>")}</p>` : ""}
+    ${seen.running.length ? "" : '<p><label class="check-inline"><input type="checkbox" name="restoreStart"> Start it once it\'s restored</label></p>'}
+    <p class="dialog-note">The whole backup is checked first. Each volume's and bind mount's data is written beside what's
+      there, and swapped in only when all of it is written. If anything fails, or the agent restarts, the stack is put back
+      as it was.</p>
+    <div class="field wide"><label for="f-rp-confirm">Type <strong>${esc(plan.stack)}</strong> to replace it</label>
+      <input id="f-rp-confirm" name="confirm" autocomplete="off" spellcheck="false"></div>`;
+}
+
+// Restoring one volume from a volume's or a stack's backup, as a new volume.
+export function volumeRestoreBody(field, selectField, info) {
+  const volumes = info.backup.volumes || [];
+  if (!volumes.length) return '<p class="wide">This backup holds no volumes\' data.</p>';
+  return `<div class="wide">${volumeRecords(volumes)}</div>
+    ${volumes.length > 1 ? selectField({ scope: "vr", name: "volume", label: "Volume", value: volumes[0].name,
+      options: volumes.map(item => [item.name, item.name]) }) : `<input type="hidden" name="volume" value="${esc(volumes[0].name)}">`}
+    ${field({ scope: "vr", name: "newName", label: "As the new volume", value: `${volumes[0].name}-restored`, maxlength: 128,
+      hint: "A volume that doesn't exist yet: restoring never writes over one. Mount it in a container to use it." })}
+    ${info.passphraseMatches ? "" : field({ scope: "vr", name: "passphrase", label: "Passphrase it was made with", type: "password",
+      wide: true, hint: "It was made with another passphrase than this host's." })}
+    <p class="wide dialog-note">Files keep their owners, modes and links. Setuid and setgid bits are dropped. If the backup
+      is damaged, or anything fails, the new volume is deleted.</p>`;
 }

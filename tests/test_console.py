@@ -337,6 +337,23 @@ class TicketTests(unittest.TestCase):
             self.tickets.issue(files[3], WEB, "graphics", "")
         self.assertTrue(self.closed(files[3]))
 
+    def test_a_limit_on_viewers_of_one_screen(self):
+        tickets = Tickets(clock=lambda: self.now, seconds=30, limit=8, viewers=2)
+        live = [tickets.redeem(tickets.issue(self.fd(), WEB, "graphics", ""), WEB, "") for _ in range(2)]
+        self.assertEqual(tickets.viewers(WEB, "graphics"), 2)
+        spare = self.fd()
+        with self.assertRaisesRegex(Busy, "open in 2 windows already"):
+            tickets.issue(spare, WEB, "graphics", "")
+        self.assertTrue(self.closed(spare))
+        # Another VM's screen, and this VM's text console, aren't held back.
+        for uuid, kind in (("other", "graphics"), (WEB, "serial")):
+            fd = self.fd()
+            tickets.issue(fd, uuid, kind, "")
+        tickets.finish(live[0][2])
+        self.assertEqual(tickets.viewers(WEB, "graphics"), 1)
+        for item in live:
+            os.close(item[0])
+
     def test_a_new_text_console_takes_over(self):
         first = self.tickets.redeem(self.tickets.issue(self.fd(), WEB, "serial", ""), WEB, "")
         graphics = self.tickets.redeem(self.tickets.issue(self.fd(), WEB, "graphics", ""), WEB, "")
@@ -416,7 +433,7 @@ class EndpointTests(unittest.TestCase):
 
     def test_a_console_end_to_end(self):
         status, answer = self.ticket()
-        self.assertEqual((status, answer["console"]), (200, {"kind": "serial", "name": "web"}))
+        self.assertEqual((status, answer["console"], answer["others"]), (200, {"kind": "serial", "name": "web"}, 0))
         sock, head, key = self.upgrade(answer["ticket"])
         self.addCleanup(sock.close)
         # HTTP/1.1, as RFC 6455 says: Firefox refuses a WebSocket answered with HTTP/1.0.

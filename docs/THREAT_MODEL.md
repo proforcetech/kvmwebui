@@ -73,6 +73,8 @@ The review changed:
 - **Downloads go only to public addresses, after DNS and after redirects.** Before, only an address written as an IP was checked. A hostname that resolved to `127.0.0.1`, the LAN or `169.254.169.254` was fetched, and so was `https://2130706433/`. A redirect to an HTTPS address on the LAN was followed. The agent runs as root on the administrator's network, so a pasted link could make it fetch from services only the host can reach. Now `kvmedge/safehttp.py` checks the address each connection actually reaches, before TLS starts. That covers resolution, rebinding between a check and the connection, and every redirect. Through a configured proxy, the proxy decides.
 - **API keys never follow a redirect.** urllib sends a request's `Authorization` header on to wherever a redirect points. Requests to Cloudflare and to S3 storage now refuse redirects. An S3 "wrong region" answer is reported as the error it is.
 - **Webhooks never go from `https://` to `http://`** on a redirect, where the alert's text could be read on the way.
+- **Git** (stacks from a repository, 15e) runs with only `https` allowed: no `file://`, `ext::` or other transports, and no redirects. There are no prompts, no system or user settings, and hooks are pointed at nothing. A token reaches git as an HTTP header through its environment, never on a command line or in a URL, and is kept encrypted like a history's `.env`. Reviewing fetches into a directory of its own; deploying checks out the reviewed commit by its ID only.
+- **Registry requests** (listing tags, 14h) are HTTPS only, with the certificate checked, and never follow a redirect. A registry's sign-in challenge is followed only to an `https://` auth server, which is sent the login kept for that registry, as Docker does.
 - **Docker socket leak.** A Docker socket that couldn't be connected to, such as one the user may not open, leaked its file descriptor. It's closed now.
 
 ## 4. Secrets
@@ -82,13 +84,42 @@ At stake:
 - the Cloudflare token;
 - the sign-in password hash and TOTP secret;
 - origin certificate keys;
-- Compose environment values.
+- Compose environment values;
+- registry logins (passwords or access tokens).
 
 Controls:
 - **Where secrets live.** The agent's records, including the backup passphrase, destination passwords, S3 secret keys and SFTP keys, are in `/var/lib/kvm-edge-agent` (mode `0700`, root). The UI's are in `/var/lib/kvm-edge` (mode `0700`, the `kvm-edge` user). Files with secrets are written `0600` through a temporary file and a rename (`auth.json`, `dns-provider.json`, `backups.json`). Origin certificate keys are `0640`, group `caddy`, so Caddy can read them.
 - **Secrets never go back to the browser.** Destinations report `passwordSet` or `secretKeySet`, and alerts report only the webhook's host and whether an email password is set (`public_destination`, `public_alerts`). A saved secret is kept when a form sends an empty field.
 - **The audit log** keeps only the fields listed for each request, and redacts any key that looks secret. It removes private key blocks, a URL's user name and password, and its query (`kvmedge/audit.py`). It never records passwords, passphrases, tokens, Compose files or environment values.
+- **Registry logins** are kept where Docker's client keeps them, `docker-config/config.json` in the agent's state (`0600`, written through a temporary file), so Compose reads them too. Docker checks each one with the registry before it's kept. The browser sees registries and user names only, and the audit log keeps the user name, never the password (`kvmedge/registries.py`). They're base64 in that file, as `docker login` leaves them: anyone who can read root's files can read them. Access tokens with only the rights needed limit what one can do.
+- **Stack history** never keeps a `.env` as text. Its values are encrypted by openssl with a random key in `stacks/.history.key` (`0600`, root), authenticated with an HMAC, and compared by HMAC to show which changed (`kvmedge/stackhistory.py`). The key is beside the stacks, so this protects copies of the history, not a root who can read both.
 - **Backups** are encrypted before they leave the host (AES-256-CBC, PBKDF2) and authenticated with an HMAC over the encrypted stream.
+- **Restoring a volume** (18b) treats the archive as hostile, even with a good HMAC:
+  - **Only into a new volume.** It never writes over an existing one, and the new volume is deleted on any failure.
+  - **Names** must be plain paths under the volume's prefix.
+  - **Every directory** is opened with `O_NOFOLLOW` from the volume's own descriptor, so a symbolic link in the archive can't redirect a later entry. Files are created `O_EXCL`.
+  - **Allowed entries:** only files, directories and links, so device files are refused. Setuid and setgid bits are dropped.
+  - **Owners** are restored by number, since the containers using the volume expect them. A volume's files are as trusted as the containers that wrote them.
+  - **Backing up** reads only plain local volumes in Docker's own directory, without following links.
+- **Restoring a stack as a new one** (18e) writes only what's new: a stack name, a Compose project and volumes that don't exist yet, and files under the new stack's directory. It never writes over the original's files, volumes or bind mounts, even for a bind mount outside the stack's directory, whose data goes in `restored-binds/`.
+  - **The whole backup is verified first** (its HMAC, and every tree against its manifest), then read again to write, and the HMAC checked again. Volumes and bind mounts are written with the same extractor as a volume restore (below). Dump names are plain names, created `O_EXCL`.
+  - **A preview reads the start of the backup** before its HMAC can be checked. It only reads: its files go through `docker compose config`, as a new stack's would, and nothing is written.
+  - **The restored stack's files go through the same checks as a new stack's**, so ports that would be reachable from other networks must be accepted again.
+  - **Verifying** writes nothing; it reads the backup as a restore would.
+- **Replacing a stack with its backup** (18f) is the one restore that writes over a workload, so it asks for the stack's name typed, as an owner (backups need the owner role), and it's in the audit log.
+  - **It writes only what the stack owns:** its files, its own Compose volumes, and the bind mounts it has now that could be backed up (the same checks as choosing them). A bind mount the backup names but the stack no longer has goes under its directory instead, so an old backup can't be used to write over a host path.
+  - **New data is written beside the live data** with the hostile-archive extractor, and swapped in by rename only once it's all written and checked. The swaps are recorded with the task, so a restart undoes them. A symbolic link where a bind mount was is refused.
+- **Rehearsals** (18f) restore as a new stack with every published port removed, and are refused if anything would still be reachable (host networking, say). They're deleted whether or not they pass, and after an agent restart.
+- **Database dumps** (18d) run fixed commands in the database's own container. Credentials come from that container's environment variables, never from a request, so a stack's settings can only choose which service and which profile. A dump runs with whatever the container's credentials allow. Stopping a stack for its backup always starts it again, including after an agent restart.
+- **Bind-mounted data in a stack's backup** (18c) is only what was chosen, from the stack's own bind mounts, and checked again at each backup. A Compose file can mount anything, so the choice is limited:
+  - **Refused:**
+    - system trees and KVM Edge's directories;
+    - Docker's directory and sockets;
+    - directories as broad as `/srv`.
+  - **Allowed:** the stack's own and project directories.
+  - **How it's read:** links aren't followed.
+  This keeps a backup from becoming an archive of the host, even for someone who can edit a stack.
+- **A stack's backup** (18a) holds its `.env` in the clear inside that encryption, so a restore on another host can use it. Anyone with the passphrase can read the stack's secrets, as they can a VM's disks. A Git token is left out: it's sealed with this host's key and would be useless elsewhere.
 
 The review changed nothing here.
 
@@ -99,11 +130,20 @@ At stake: services published to the internet, and the host, through containers.
 Controls:
 - **Published ports.** Each port shows who can reach it (`docker.reach`): `local`, `lan` (RFC 1918, CGNAT, link-local and unique local addresses), `public` (any other address), or `everywhere`. This matters because Docker's NAT rules skip the host's input firewall. KVM Edge's own rules in Docker's `DOCKER-USER` chain only let VM traffic through. Containers on the host network and on macvlan/ipvlan networks are shown too.
 - **Stacks** run `docker compose` with a fixed set of subcommands, always naming the project, its directory and its file. Compose files are checked with `compose config` before they're saved, and kept readable by root only. Projects started outside KVM Edge are listed but never changed.
+- **Acting on one service** (15f) uses the stack's saved files as they are, so it can't open anything new. Scaling a service publishes no new kind of port: more containers of a random-port service get more random ports on the address already accepted. A fixed host port or container name keeps a service to one container.
 - **Opening a stack to other networks needs acceptance.** Saving reads Compose's normalized configuration (`compose config --format json`). Any port on every address, a public address or a random port, `network_mode: host`, or a macvlan/ipvlan network must be accepted by name (`stacks.exposures`), or the save is refused. The UI offers to publish on 127.0.0.1 instead. Acceptances are kept per stack, so a new opening asks again. A Compose too old for `--format json` saves with a note that the ports weren't checked.
 - **Removing a stack keeps its data by default.** Its directory, with any bind-mounted data in it, is moved to `stacks/.removed/NAME.TIME`, and named volumes stay. Deleting either is asked for separately, and so is deleting a kept directory later. Both are reviewed, and the UI asks for the stack's name. Bind mounts outside the stack's directory are listed and never deleted. Kept IDs are matched against a fixed pattern, so a request can't name a path.
 - **Shells** open only in a running container, through a console ticket (section 2).
+- **Standalone containers** (Phase 14b) come from a typed spec that `kvmedge/containers.py` checks field by field.
+  - **No escape hatches:** unknown fields are refused, so privileged mode, capabilities and devices can't be asked for.
+  - **Host paths:** they must exist, and neither the path nor its resolved target may be a system directory, Docker's, containerd's or libvirt's data, or `/var/run` with Docker's socket.
+  - **Ports:** published on 127.0.0.1 by default. A port on every address or a public one, or the host's network, must be accepted by key, as for stacks.
+  - **Why it still matters:** a host path outside those trees can still hold anything the administrator points at.
+- **Adopting a Compose project** reads only the files its containers' labels name, and only when asked, after a review whose digest covers the files. The agent's sandbox keeps home directories and `/root` out of reach, and the originals are never written (`kvmedge/adoption.py`).
+- **A stack's page** shows Compose's reading with environment values, build arguments, secret-looking labels and inline secret contents hidden. Interpolation puts `.env` values in it. The files themselves, `.env` included, are shown only to edit them, as before.
+- **A container's detail** leaves environment values out, and masks secret-looking labels and arguments. Values come only from a separate agent command behind its own path, which the audit log records (`container.reveal`).
 
-The review changed nothing here. Phase 14j/15d then added the exposure classes, acceptance of open stacks, and data kept on removal.
+The review changed nothing here. Phase 14j/15d then added the exposure classes, acceptance of open stacks, and data kept on removal. Phase 14a/14b added the container detail's redaction and checked standalone containers.
 
 ## Accepted risks
 
@@ -111,7 +151,7 @@ The review changed nothing here. Phase 14j/15d then added the exposure classes, 
 - **Without an account, anyone who reaches `127.0.0.1` is the administrator.** That includes other local users of the host, not just the SSH tunnel. Create an account on a host other people can log in to; then every visit needs a password and a code.
 - **Releases are trusted on GitHub's TLS and the repository's account.** `kvm-edge update` doesn't check a signature. Signed releases would need a key kept outside GitHub.
 - **Docker logs and `inspect` data** can hold secrets an image prints or sets. They're shown to the administrator, never recorded in the audit log, and never sent elsewhere.
-- **Outbound requests to private addresses** are allowed where that's the point: backup destinations and webhooks on the LAN, a mail server, SFTP host key scans. The administrator chose them, and only plain `http://` is limited to private addresses.
+- **Outbound requests to private addresses** are allowed where that's the point: backup destinations and webhooks on the LAN, a mail server, SFTP host key scans, registries and Git servers on the LAN. The administrator chose them, and only plain `http://` is limited to private addresses.
 
 ## How this is tested
 

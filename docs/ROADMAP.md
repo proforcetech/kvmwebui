@@ -591,3 +591,723 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - an API test: `exposed` reaches the browser;
   - a browser test: exposure prompt, publish locally, accept, remove with data kept, restore.
 - **Left for later:** a default bind address for containers KVM Edge creates (14b), rewriting long-form ports, and deleting volumes left by removed stacks (14f).
+
+## Phase 13a: VM detail tabs, the hardware table, and what waits for a restart (done)
+
+- **Tabs.** A VM's page has Overview (power, use, settings, a hardware summary, delete), Hardware, and Snapshots and backups, at `#guests/<uuid>`, `/hardware` and `/snapshots`. The breadcrumb names the tab.
+- **Every device (`vms.devices`).**
+  - **Each device is a row:** the definition's devices other than disks and interfaces become rows with a stable key. Covered: controllers, video, graphics, sound, input, channels (the guest agent named), serial ports and consoles, RNG, watchdog, TPM, memory balloon, host PCI and USB devices, shared folders, and any other element by its tag.
+  - **PCI controllers:** a q35 machine's many PCI controllers are one row.
+  - **Interfaces:** they report their link state.
+  - **Boot order:** comes from per-device `<boot order>` or `<os><boot dev>` (`vms.boot_order`).
+  - **The Hardware tab:** shows disks, interfaces and everything else in one table, with the existing actions (add disk, CD-ROM drive and interface; grow, detach, change, eject, move, remove).
+- **What waits for a restart (`vms.pending_changes`).**
+  - **The comparison:** for a running VM, the live and saved definitions are compared.
+    - vCPUs, memory, name, firmware and machine type;
+    - each disk by target (media, bus, format, read-only);
+    - each interface by MAC (network, model);
+    - each other device by key;
+    - the boot order.
+  - **The result:** `pending` lists each difference in words, and `restartNeeded` says there are any.
+  - **On the page:**
+    - a Restart needed badge, wherever a VM's state shows;
+    - a callout on the VM page;
+    - a count on the Hardware tab;
+    - "At next start" on each device that changes.
+  - **Live-only devices:** a device attached to the running VM alone is "attached until the VM stops".
+- **Definition (`GET /api/vms/<uuid>/definition`).** The live and saved XML through libvirt's read-only socket, which leaves out passwords, with `passwd`, `password` and key attributes blanked as well. Shown on request on the Hardware tab.
+- **Tests:**
+  - a q35 definition with every kind of device;
+  - the pending diff, including hotplugged devices;
+  - redaction;
+  - the definition endpoint;
+  - a browser test of the tabs, the restart notice and the definition.
+- **Left for later:** editing the devices shown read-only (13c–13g, 16b), a constrained XML editor, and choosing the boot order (13c).
+
+## Phase 13f: The virtual media library (done)
+
+- **The ISO library, on the Storage page.**
+  - **Finding volumes:** a search box finds them by name, and an ISOs-only switch hides disk images. Rows are hidden in place, so typing keeps focus, and the filter is kept across refreshes.
+  - **Usage:** each ISO's users show in the volume table and in the Insert dialog.
+- **Checksums.**
+  - **Working them out:** `volume-checksum` (`POST /api/storage/checksum`) works out a volume's SHA-256 as a background job. It's a cancellable task, sharing the file lock, in the same limit of four as downloads and uploads.
+  - **Downloads:** they record the SHA-256 they computed, and whether it matched one given.
+  - **What the UI gets:** `storage-jobs` returns the checksums, keyed by path. Each is valid only while the file's size and modification time are unchanged.
+  - **Not kept:** they're held in memory alone, as working one out again is cheap compared to a stale one.
+- **Several CD-ROM drives.**
+  - **Adding and removing:** a shut-off VM can gain more drives, and `vm-cdrom-remove` takes one out. Running VMs can do neither, so the page offers both only when the VM is shut off.
+- **Boot order (`vm-boot`).**
+  - **The order itself:** disks by target and interfaces by MAC, first to last, become per-device `<boot order>`. Any `<os><boot dev>` goes, since libvirt can't have both. A running VM gets it at its next start.
+  - **Booting from a disc:** **Boot from it** on a drive puts it first, with the VM's disks after it.
+  - **While the installer comes first:** the page says the VM starts from the installer, and offers **Boot from the disk first**.
+  - **VMs that only fall back to a disc** (`hd` then `cdrom`, as new VMs are made): the Hardware tab says so.
+  - **In the UI:** `bootKeys` expands `<os><boot dev>` into devices, so the Boots 1st/2nd badges show for both kinds of definition.
+- **VirtIO drivers for Windows.**
+  - **Downloading:** the Download dialog fills in the Fedora project's stable `virtio-win.iso` address, unless one is already in a pool. It publishes no checksum list.
+  - **New VMs:** a Windows VM can be created with a **Drivers ISO** in a second CD-ROM drive. It's checked before anything is made.
+- **Tests:**
+  - checksums: worked out, kept while unchanged, dropped once the file changes;
+  - several drives, and removing one;
+  - the boot order, with each way it can be refused;
+  - a Windows VM with the drivers ISO;
+  - a browser test of the filter, checksums, two drives, booting from the installer and back, and removing a drive.
+- **Left for later:**
+  - tags on ISOs;
+  - fetching a publisher's checksum list for any download;
+  - a full boot-order editor and one-time boot (13c).
+
+## Phase 13e: Disk settings (done)
+
+- **`vm-disk-settings`** (`POST /api/vms/<uuid>/disk-settings`) edits a disk's saved definition. Each choice is constrained:
+  - **bus:** virtio, scsi or sata, plus ide only on non-q35 machines; drives get sata or scsi;
+  - **cache:** default, none, writeback, writethrough or directsync. `unsafe` isn't offered;
+  - **I/O mode:** default, threads, native or io_uring. Native is refused unless the cache is none or directsync;
+  - **discard:** default, unmap or ignore;
+  - **read-only;**
+  - **serial:** up to 20 safe characters;
+  - **limits:** total IOPS and bytes a second.
+- **A new bus:**
+  - **When:** only when the VM is shut off.
+  - **The disk's name:** it gets a free name with the bus's prefix (vda becomes sda).
+  - **Address and boot order:** its old `<address>` goes, so libvirt places it again, and its `<boot order>` follows it.
+  - **SCSI:** a virtio-scsi controller is added if there's none.
+  - **The note:** it says the guest needs a driver and has to find file systems by UUID or label.
+- **A running VM:**
+  - **Limits:** new limits apply at once with `blkdeviotune --live`.
+  - **The rest:** it waits for the next start. Phase 13a's pending list reports each setting in words ("cache default now, none at next start").
+- **Limits KVM Edge doesn't edit:** a disk with read, write or burst limits keeps them. Changing its limits is refused with a pointer to `virsh`, while its other settings can still change.
+- **The hardware table:** shows each disk's non-default settings under its bus.
+- **Detach:** it was already separate from deleting the volume. It now warns when it's the disk the VM boots from.
+- **Tests:**
+  - every setting saved, and set back to the defaults;
+  - live limits;
+  - a bus change, with the boot order kept, the address dropped, and the controller added once;
+  - each refusal;
+  - a browser test of the dialog, a refusal shown in it, and a bus change.
+- **Left for later:**
+  - setting the boot priority in this dialog: Phase 13f's **Boot from it**, and 13c's boot-order editor;
+  - per-direction and burst limits.
+
+## Phase 13g: Network interface settings (done)
+
+- **`vm-nic-settings`** (`POST /api/vms/<uuid>/nic-settings`) edits an interface in the saved definition:
+  - **model:** virtio, e1000e, e1000 or rtl8139;
+  - **virtual cable:** `<link state>`;
+  - **MAC address;**
+  - **limits:** average download and upload bandwidth, taken in Mbit/s and kept in libvirt's kilobytes a second;
+  - **MTU:** 576–9216, for network and bridge interfaces only.
+- **Checks:**
+  - **MAC address:** six hexadecimal pairs, not multicast, and used by no other interface on any VM, saved or running.
+  - **Shut off only:** a new model or MAC address needs the VM shut off.
+- **A running VM:**
+  - **Cable and limits:** apply at once (`domif-setlink`, `domiftune --live`).
+  - **MTU:** waits for the next start. Phase 13a's pending list reports cable, MTU and limits in words.
+- **Reservations:** they follow the MAC address. A KVM Edge address on the old MAC moves to the new one, saved as a revision to apply.
+- **Warnings about what stops reaching the VM:** the settings dialog (for unplugging) and the Remove dialog name the port forwards and websites that reach it through the interface.
+- **The hardware table:** shows each interface's MTU and limits.
+- **VLAN tags:** not offered. libvirt applies them only on Open vSwitch bridges (and SR-IOV), and KVM Edge's networks are Linux bridges.
+- **Tests:**
+  - every setting saved, and cleared;
+  - MAC address checks, including another VM's;
+  - live cable and limits on a running VM, and what it refuses;
+  - the pending text for disk and interface settings;
+  - a browser test of the dialog, the hardware table, and the reservation following a new MAC address.
+
+## Phase 13b: The console: pop-out, keys, clipboard and display options (done)
+
+- **Pop out:** a console moves into its own window, at the same page with `?popout`, which hides the sidebar and top bar and gives the console the whole window. The page it came from goes back to the VM, so there's one console per window and a text console isn't fought over.
+- **Keys:**
+  - **Other keys…** sends Ctrl+Alt+Backspace, Ctrl+Alt+F1–F7, Alt+Tab, Alt+F4, Super, Print Screen and Escape. Each key goes down in order and comes up in reverse, with both keysym and key code, so QEMU's extended key events use scancodes where they're offered.
+  - **Keyboard layout:** QEMU's extended key events send scancodes, so the guest's own layout applies and there's no layout to choose. **Type text…** still assumes a US layout.
+- **Clipboard:**
+  - **In the console:** the RFB cut-text messages both ways (noVNC's `clipboard` event and `clipboardPasteFrom`), shown in a Clipboard form with Copy for this computer.
+  - **The agent:** it works when the VM has QEMU's `qemu-vdagent` channel with copy-paste, which `vm-clipboard` (`POST /api/vms/<uuid>/clipboard`) adds or removes, and the guest runs spice-vdagent.
+  - **Hosts that can't:** a new capability `vm.clipboard` (libvirt 8.4 and QEMU 6.1 or later) says whether this host can. Ubuntu 22.04's libvirt 8.0 can't, and the form says so.
+  - **The hardware table:** shows the agent, with Remove.
+- **Display options**, remembered in the browser: fit to window, resize the guest's display to match (`resizeSession`), view only, and quality and compression for slow links.
+- **Session limits:**
+  - **Per VM:** at most 4 windows can watch one VM's screen, as each gets every screen update. The total stays at 8, and one text console per VM.
+  - **Who else is watching:** the console's POST says how many others have the same screen open, and the bar shows it, since they see what each other types.
+- **SPICE, assessed:** not added.
+  - **Browser clients:** spice-html5 is unmaintained, and would need a second WebSocket proxy, codecs and its own input handling.
+  - **What QEMU offers instead:** QEMU's VNC server now covers what SPICE was chosen for here: the clipboard (via qemu-vdagent), resizing, and audio-less admin use.
+  - **For SPICE features** (USB redirection, multiple monitors, streaming video): use virt-manager or remote-viewer over the SSH tunnel.
+- **Tests:**
+  - **Browser:** a test against a fake RFB server, checking a key combination arriving in order, view only holding keys back and being remembered, clipboard text both ways, adding the clipboard agent, and pop-out into a window without the sidebar.
+  - **Unit:** the per-VM viewer limit, the viewer count, the clipboard channel, and the capability on old and new hosts.
+
+## Phase 13c: Boot order, one-time boot, and firmware (done)
+
+- **Boot order editor:**
+  - **The dialog:** every disk, drive and interface, ticked to boot from and moved up or down, saved through Phase 13f's `vm-boot` as per-device `<boot order>`.
+  - **Expansion:** `vms.boot_keys` expands `<os><boot dev>`, as `bootKeys` does in the browser.
+- **One-time boot (`vm-boot-once`):** libvirt has no one-time boot, so KVM Edge emulates it.
+  - **How:** it saves the definition, puts the device first, starts the VM, and defines the original again. The running VM keeps the order it started with, and later starts use the usual one.
+  - **If the start fails:** the order is still put back.
+  - **Limits:** shut-off VMs only.
+- **Firmware (`vm-firmware`)**, for shut-off VMs:
+  - **Firmware:** BIOS or UEFI.
+  - **Secure Boot:** UEFI on q35 only, with `<features><smm>` added.
+  - **Machine type:** kept, or updated to the newest of its family. `pc`/`q35` aliases are expanded by libvirt.
+  - **How the definition changes:** a firmware change drops the explicit `<loader>`, `<nvram>` and `<firmware>`, so libvirt selects firmware again by its features.
+  - **Fresh firmware variables:** the old NVRAM file is renamed beside it (`<file>.<UTC time>.old`), only for a plain file directly in `/var/lib/libvirt/qemu/nvram`, so libvirt makes fresh variables from the new firmware's template. Old Secure Boot keys don't linger.
+- **Warnings:**
+  - **Changing firmware:** BIOS and UEFI aren't interchangeable for an installed system. The dialog warns before, and the notes after.
+  - **The TPM:** a firmware change can make disk encryption tied to the TPM ask for its recovery key. Deleting a VM deletes its TPM, which the delete dialog now says.
+  - **The machine type:** a newer version can make Windows ask to be activated again.
+- **The Hardware tab:** a Firmware and machine panel shows the firmware, Secure Boot, machine type, NVRAM path and TPM.
+- **Tests:**
+  - **One-time boot:** it runs from the chosen device and keeps the saved order, and the order comes back after a failed start.
+  - **Firmware:**
+    - UEFI to Secure Boot, with the NVRAM set aside and SMM on;
+    - to BIOS, with the machine type updated;
+    - every refusal;
+    - Secure Boot needing q35;
+    - NVRAM outside libvirt's directory left alone.
+  - **Browser:** a test of the editor, Start once, and the firmware dialog with its warning.
+- **Left for later:** adding or removing a TPM, and choosing a specific firmware file.
+
+## Phase 14a/14b: A container in detail, and new containers (done)
+
+- **The detail (`docker-inspect`):** `kvmedge/containers.py` turns Docker's inspect, and its image's, into what the page shows:
+  - image, digest and platform; created, started and stopped times, exit code, OOM and error;
+  - restart policy and count; health, failing streak and the last check's output; the health check;
+  - entry point, command, working directory and user;
+  - published ports (from the container's own settings, so a stopped one shows them, with 0.0.0.0 and :: merged), and its networks' addresses, MACs and aliases;
+  - mounts; memory, CPU, CPU set and process limits; privileged mode, extra capabilities, devices and a read-only root.
+- **Redaction:**
+  - environment values are left out by default;
+  - label values and command-line arguments with secret-looking names (pass, secret, token, key, auth, …) are masked, as are passwords in URLs, and so is the health check's output.
+  - **Showing values** is a separate command, `docker-inspect-reveal`, behind its own path, `/api/docker/inspect-reveal`, which the audit log records as `container.reveal`. A request can't ask the plain path for values.
+- **Creating (`docker-container-create`):** a typed spec with every field checked before Docker sees it:
+  - **Name and image:** the image has to be on the host already.
+  - **Command:** split as a shell would (`shlex`), but not run by one.
+  - **Environment:** `NAME=value` lines, without repeats.
+  - **Ports:** up to 32, on 127.0.0.1 unless an address is given; no duplicates.
+  - **Mounts:** up to 32 named volumes, host paths, or tmpfs with a size.
+    - A host path has to exist, and neither it nor where its links lead can be a system directory (`volumes.SYSTEM_TREES` and `TOO_BROAD`), Docker's, containerd's or libvirt's data, or `/var/run`.
+  - **Network:** one of Docker's networks, `host` or `none`. The host's network and none take no published ports.
+  - **Limits, health check and restart policy:** memory and CPU limits, a `CMD-SHELL` health check, and the restart policy.
+  - **Unknown fields** are refused, so there's no way to ask for privileged mode, capabilities or devices.
+- **Exposure:** as for stacks (14j), a port on every address or a public one, or the host's network, raises `Exposed`. `Exposed` now names what it's about. The container is created only with each accepted by key. LAN addresses are the user's choice. The dialog offers to rewrite ports to 127.0.0.1.
+- **After creating:** the container is created and started, or created only. A failed start keeps the container and says why. Docker's warnings are passed on, and volumes it'll make are noted.
+- **Labels and audit:** containers get the label `kvm-edge.managed=1`. The audit log keeps the image, ports, mounts, network, restart policy, limits and accepted exposures, never the environment or command.
+- **The UI:**
+  - **The detail page:** `#containers/<id>` shows the container's actions, and is read again when its state changes.
+  - **New container:** a wide dialog with Docker-style port and mount lines, parsed in the browser with errors by line.
+  - **Networks:** Docker's state now lists its networks, for the dialog's choice.
+- **Roles:** KVM Edge has no roles: every account is an administrator, so creating containers is gated by sign-in, as everything else is.
+- **Tests:**
+  - **Fake engine:** it now answers inspect, image inspect and create.
+  - **Unit tests:**
+    - the detail, with every redaction, and revealing;
+    - a full spec and Docker's create body;
+    - exposure accepted by key, the host network, and LAN addresses;
+    - 21 refused specs;
+    - the API path, the reveal split and the audit entries.
+  - **Browser:** detail, reveal and hide, and creating with the exposure question and the local rewrite, plus a parse error.
+- **Left for later:** more than one network at creation (14e connects them), a user and working directory, labels of your own, and an env file upload.
+
+## Phase 14c: Edit, update, roll back, clone and rename containers (done)
+
+- **Settings back out (`docker-container-spec`):** `containers.spec_of` turns a container's inspect into the create dialog's spec.
+  - **What's copied:** the command and environment only where they differ from the image's own, so a newer image's defaults apply.
+  - **Ports:** from the host config.
+  - **Mounts:** volumes (anonymous ones by name, so their data carries over) and binds from `Mounts`, tmpfs from the host config.
+  - **The rest:** limits, restart policy, and a health check unless it's the image's.
+  - **Settings it has no field for:** privileged mode, capabilities, devices and GPUs, extra hosts, DNS, sysctls, security options, PID/IPC modes, a changed entry point, user or working directory, extra networks, and labels of its own. They're listed as `lost`.
+  - **Audit:** the environment's values go to the browser, so the path is recorded (`container.spec`).
+- **Recreating (`docker-container-recreate`)** is a background task (`recreate`) in the Docker jobs list, as pulls are. It's needed because pulling and health checks can outlast the agent call's 180 seconds.
+  - **Before it starts:** the spec is checked as for create. Exposure needs accepting. Lost settings and Compose containers are refused, and so are names that are taken or end in `.previous`. An unchanged spec without a pull is refused ("Nothing changed").
+  - **Steps:**
+    1. pull, if asked;
+    2. if the spec is unchanged and the tag still points at the same image, stop: "Already up to date";
+    3. remove an older `NAME.previous`;
+    4. stop with the chosen timeout (1–300 s), and rename the old container to `NAME.previous`;
+    5. create and start the new one;
+    6. wait for healthy (up to 300 s) if it has a health check, its own or the image's, or for it to keep running for 5 s if not.
+  - **If any step fails** after the rename: the new container is removed, the old one renamed back and started if it was running, and the error says so.
+  - **If the agent stops mid-way:** recovery puts the old container back when nothing took its name.
+- **Image pinning:** the kept `NAME.previous` holds the old image, so pruning leaves it and a rollback has it.
+- **Rolling back (`docker-container-rollback`):** stops the current container and swaps names with `NAME.previous` (through a temporary name), then starts the previous one. The newer one is kept as `NAME.previous`.
+- **Rename (`docker-container-rename`)** takes `NAME.previous` along. Compose containers are refused, as Compose would name them back.
+- **The UI:**
+  - **The container's page:** Edit, Update image, Clone, Rename and (with a `NAME.previous`) Roll back, and the container's recreate jobs.
+  - **Edit:** the create dialog prefilled, with a stop time and "Pull the image again". It shows what changes (`specChanges`, without repeating environment values) and needs a second Recreate.
+  - **Clone:** the create dialog prefilled, with ports cleared and a note about shared volumes.
+  - **Compose containers** point to their stack.
+- **Tests:**
+  - **The spec round trip:** the image's command and environment aren't copied.
+  - **Recreate:**
+    - a recreate with `NAME.previous` kept, then roll back, rename, and a second recreate replacing the older kept one;
+    - a crashing or unhealthy new container, with the old one put back;
+    - image updates, both "already up to date" and a moved tag, with the old image pinned;
+    - every refusal;
+    - recovery after an interrupted recreate.
+  - **Browser:** edit with the diff, recreate, roll back and rename.
+- **Left for later:** building from a Dockerfile (14i), and keeping more than one previous version.
+
+## Phase 14e/14f: Docker networks and volumes (done)
+
+- **In Docker's state:** `docker.list_networks` and `docker.list_volumes` put networks and volumes in Docker's state, read with the containers it already lists, so the page needs no extra request.
+  - **Networks:** each has its subnets and gateways, the containers on it, whether it's Docker's own, internal, or a stack's.
+  - **Volumes:** each has the containers that mount it (where, read-only, running), its stack, whether it's unnamed, and whether nothing uses it.
+- **Networks (`kvmedge/dockerobjects.py`):**
+  - **`docker-network-create`:** bridge networks, optionally internal.
+    - **A chosen subnet:** IPv4, /8–/29, private, and with no host bits.
+    - **Overlaps:** it may not overlap Docker's other networks, or the host's interfaces, routes and libvirt networks, from `discovery.in_use_networks`, skipping Docker's own bridges.
+    - **The gateway:** inside the subnet.
+  - **`docker-network-remove`:** refuses Docker's own networks, stacks' networks, and networks with containers on them, naming the containers.
+  - **`docker-network-connect`:** aliases (up to 8 DNS labels), and a fixed IPv4 address. The address has to be in the network's subnet, and not the network, broadcast or gateway address.
+    - **Refused:** `host` and `none`; aliases or addresses on the default bridge; a container that's on the network already.
+  - **`docker-network-disconnect`:** notes when that leaves the container on no network.
+- **Volumes:**
+  - **`docker-volume-create`:** local volumes.
+  - **`docker-volume-usage`:** sizes from `/system/df?type=volume`, or the full `/system/df` on older Docker, on request.
+  - **`docker-volume-remove`:** a reviewed change (`previews.docker_volume_remove`). It's blocked while any container, even a stopped one, mounts the volume, and warns when it's a stack's.
+  - **No file browser,** as planned: files are reached through a container's shell.
+- **Audit:** everything but reading sizes is recorded.
+- **The UI:**
+  - **Networks panel:** New network, Connect with aliases and a fixed address, × to disconnect, and Remove.
+  - **Volumes panel:** Not used markers, Measure sizes, New volume, and a reviewed Delete.
+- **Tests:**
+  - **Fake engine:** it answers networks, volumes and `/system/df`.
+  - **Unit tests:**
+    - listing with users;
+    - subnet checks, with every refusal;
+    - connect with aliases and an address, every refusal, disconnect, and remove refusals;
+    - volume create, delete refused in use, and delete;
+    - through the UI server: the review before a volume delete.
+  - **Browser:** the whole flow.
+- **Left for later:** macvlan and ipvlan networks, IPv6 subnets, volume drivers other than local, and scoped file upload and download.
+
+## Phase 14d: Logs, processes and shell options (done)
+
+- **Logs:**
+  - **`docker.log_lines`** splits Docker's framed log stream into lines marked `out` or `err`. A line split across frames is joined, and a last line without a newline still shows. A container with a terminal has one stream.
+  - **`docker-logs`** takes `stream` (both, out or err), which it passes to Docker's stdout/stderr choice. It returns the lines, newest kept up to the 2 MiB limit, and the plain text as before.
+  - **The dialog:**
+    - lines (100–2000), stream, and times shown or hidden;
+    - search, with a count, and stderr in red;
+    - follow, polling every 2 s while the page is visible;
+    - download as `NAME-TIME.log`, with stderr lines prefixed.
+  - **Its listeners** are scoped to the dialog with an AbortController, so they don't outlive it.
+- **Processes (`docker-processes`):** Docker's `top` for a running container (up to 500 rows), in a dialog from its page.
+- **Shell options:**
+  - **What can be chosen:** `docker-shell` takes the shell from a fixed list (auto, bash, sh, ash, zsh; auto is the old bash-or-sh), a user (name or number, optionally `:group`, checked by pattern), and an absolute working directory without `..`.
+  - **The ticket request** (`open_shell`) accepts them as optional fields. The audit log keeps them.
+  - **The shell page:** an options form opens a new session with them; a new choice is a new console key. There's a link to open another shell in a new window. Reconnect, resizing and separate sessions per window were there already.
+- **Tests:**
+  - **Fake engine:** it honours stdout/stderr and answers `top`.
+  - **Unit tests:** stream marking and filtering, split frames, processes, and shell choices with their refusals.
+  - **Browser:** stderr marking, search, times, stream, download, processes, and a shell opened with options.
+- **Left for later:** streaming logs over a WebSocket instead of polling, and `ps` arguments.
+
+## Phase 14g: Images in detail, tags, updates and cleanup (done)
+
+- **`kvmedge/images.py`:**
+  - **`docker-image-detail`:** inspect and history (up to 200 layers, with each step's command, cleaned of `#(nop)`), and the containers using the image.
+  - **`docker-image-tag`:** a reference checked against Docker's pattern, never a bare ID, with `latest` by default.
+  - **`docker-image-updates`:** up to 30 tags, 6 at a time.
+    - **How:** Docker's distribution endpoint, which asks the registry with the daemon's credentials. The tag's current digest is compared with the image's `RepoDigests`.
+    - **Each tag** is `current`, `newer` or `unknown` with the reason (a local build, or a registry refusing).
+  - **`docker-build-cache`:** the build cache's size and how much is in use, from `/system/df`.
+- **Cleanup:** `docker-prune` gained two reviewed kinds:
+  - **`unused-images`:** every image no container uses, named or not;
+  - **`build-cache`:** `/build/prune`, previewed with the size of what isn't in use.
+- **Requests:** `docker.request` can now send headers, for registry credentials (14h).
+- **The UI:**
+  - **Image rows:** Details and Tag on each.
+  - **Check for updates:** badges per tag, with Pull it on a newer one.
+  - **Under the list:** Remove unnamed, Remove unused and Clear build cache.
+- **Tests:**
+  - **Unit tests:** detail with layers and users; tags and refusals; update states, including an unauthorized registry; registry names; the new prunes and their previews.
+  - **Browser:** detail, tag, updates and pull, and the reviewed cache clear.
+- **Left for later:**
+  - saving images to a tar file and loading them, which need a file transfer path through the agent;
+  - architecture lists of multi-platform images.
+
+## Phase 14h: Registry logins, pushes and tags (done)
+
+- **`kvmedge/registries.py`:** logins kept in `config.json` of the agent's Docker client settings (`/var/lib/kvm-edge-agent/docker-config`), which Compose already used. The directory is `0700`, and the file `0600`, written through a temporary file. Docker Hub is kept under Docker's own key, so a login there works as `docker login` would. Other settings in the file, such as credential helpers, are kept as they are, and listed.
+  - **Commands:**
+    - **`docker-registry-login`:** checks the login through Docker's `/auth` before keeping it.
+    - **`docker-registry-test`** and **`docker-registry-logout`**.
+    - **`docker-registries`:** lists registries and user names; the Docker state carries them too.
+  - **`docker-registry-tags`:** the registry's v2 `tags/list` over HTTPS.
+    - **Signing in:** as its 401 challenge asks. That's a bearer token from the auth server it names (HTTPS only, sent the login, if one is kept), or basic auth.
+    - **Redirects** aren't followed, so the Authorization header goes nowhere else.
+    - **Limits:** answers are capped at 1 MiB, and at 500 tags.
+- **Pulls and pushes:**
+  - **Credentials:** pulls, pushes and update checks send `X-Registry-Auth` with the login for the reference's registry.
+  - **Pushes:** `docker-push` runs as a background job like a pull (`Job` with kind `push`), with progress, cancelling, failures from Docker's stream (`denied: …`), and recovery after a restart.
+- **The audit log** keeps `registry.login` (registry and user name), `registry.logout` and `image.push`. The password or token is never kept.
+- **The UI:**
+  - **Registries panel:** logins with Browse, Test and Sign out, plus Add login and Browse tags (Docker Hub and every login).
+  - **Images:** Push on tagged images, and push jobs under Images.
+- **Tests:**
+  - **Fake engine:** it answers `/auth` and push.
+  - **Fake registry:** with a bearer challenge.
+  - **Unit tests:** logins checked, kept `0600` and removed; other settings kept; credentials on pulls and pushes; a refused push; tags signed in for; redirects not followed.
+  - **API:** the secret is kept out of replies and the audit log.
+  - **Browser:** the full flow.
+- **Left for later:**
+  - credential helpers (`credHelpers`, `credsStore`), which KVM Edge leaves alone;
+  - registry certificates of a private CA, which Docker reads from `/etc/docker/certs.d`;
+  - deleting tags in a registry.
+
+## Phase 15a: A stack's page and editor (done)
+
+- **Files and profiles:**
+  - **Override file:** a stack can have `compose.override.yaml`, which is checked and saved with the rest (`0600`) and deleted when saved empty.
+  - **Profiles:** the chosen profiles are kept in `.kvm-edge.json`. Saving without naming them keeps them.
+  - **Every Compose command** names the project, directory, each compose file and each profile (`Stacks.argv`). `execute` takes the subcommand, so the arguments in front can vary.
+- **`kvmedge/compose.py`** reads Compose's JSON:
+  - **Services:** image or build, ports, mounts, networks, network mode, restart, health check, replicas, profiles and `depends_on` with conditions.
+  - **Levels:** the start order as levels.
+  - **Warnings:**
+    - privileged;
+    - host PID or IPC;
+    - wide capabilities;
+    - Docker's socket, or a system tree, bind-mounted;
+    - an image without a version.
+  - **Redaction:** environment values, build arguments, secret-looking labels and inline secret or config contents are masked.
+- **Commands:**
+  - **`docker-stack-inspect`:** the files, with Compose's reading of them, described, plus the profiles the files name (`config --profiles`, or none from an older Compose).
+  - **`docker-stack-check`:** the same for drafts, in a scratch project beside the stack, without saving. It lists what would be opened to other networks and isn't accepted yet.
+  - **`docker-stack-get`** also returns the override file and profiles. **`docker-stack-save`** takes them, with `profiles` kept in the audit log.
+- **The UI:**
+  - **The page:** `#containers/stack/NAME` has services with their containers' live states, the start order in columns, warnings, and Compose's reading.
+  - **The editor:**
+    - three tabs, with profile checkboxes;
+    - Check, Save, and Save and update;
+    - exposures accepted, or published on 127.0.0.1, as in the dialog.
+  - **Drafts:** they live in `store.stackDraft`, so a redraw keeps them, and background refreshes pause while the editor is open.
+- **Tests:**
+  - **Stand-in Compose:** it reads any number of `--file` and `--profile` flags and lists profiles.
+  - **Unit tests:** override and profiles through every command; a draft checked without saving; open ports flagged; detail; an older Compose; and the description, warnings and redaction.
+  - **Browser:** the page and the editor end to end.
+- **Left for later:**
+  - more than one override file;
+  - `include:`;
+  - a stack's page for projects started elsewhere (15c).
+
+## Phase 15b: Stack revisions, deployments and rollback (done)
+
+- **`kvmedge/stackhistory.py`:** revisions in `NAME/.kvm-edge-history/NNNNNN.json`, `0600`, written through a temporary file. They hold the compose and override files and the profiles.
+  - **The `.env`:**
+    - **Encryption:** it's encrypted by openssl (AES-256-CBC, PBKDF2) with a random key in `stacks/.history.key` (`0600`, made once, passed as `-pass file:`, so never on a command line).
+    - **Authentication:** an HMAC under the same key. A changed record, or a replaced key, is refused.
+    - **Diffs:** each variable's value is also kept as an HMAC, so a diff names what changed without decrypting.
+    - **Without openssl,** only names are kept, and the save says so.
+  - **Recording:** a save that changes nothing makes no revision. The last 50 are kept.
+  - **`deployments.jsonl`:** a line as each start or update begins, and another as it ends. Each says which revision ran, who ran it, how it ended, and each service's image name, ID and registry digests, read from Docker afterwards. The last 100 are kept.
+- **`Stacks`:**
+  - **Saving:** every save records a revision, with the actor, and returns its number. A stack from before gets its files as they were as revision 1 first.
+  - **`stack_history`** and **`diff`:** a unified diff of each file, the profiles added or removed, and the `.env` variables added, removed or changed.
+  - **`rollback`:** saves a revision's files again (`Rolled back to revision N`), through the same checks and exposure acceptance as any save. With `deploy`, it tags the images the revision last ran well with back under their names, when they're still on the host, and runs `up` without pulling; images no longer there are named.
+- **Commands:** `docker-stack-history`, `docker-stack-diff` and `docker-stack-rollback`. The audit log keeps `stack.rollback` with the revision, whether it was deployed, and what was accepted.
+- **The UI:**
+  - **The stack page's History panel:** revisions with their last deployment, Changes, and Roll back.
+  - **Deployments:** outcomes and images. The history is read again as the stack's jobs end.
+  - **Diffs:** coloured lines; `.env` changes by name only.
+  - **The rollback dialog:** it shows what changes from now.
+- **Tests:**
+  - **Unit tests:**
+    - revisions sealed, deduplicated and diffed;
+    - a tampered `.env` refused;
+    - no openssl;
+    - a stack from before history;
+    - deployments with outcome and images;
+    - a rollback that puts files and images back, and one that doesn't deploy.
+  - **Browser:** changes, a deployment, and a rollback.
+- **Left for later:**
+  - pinning images by digest in the compose file itself;
+  - rolling back automatically when an update fails;
+  - pruning images old revisions still need.
+
+## Phase 15c: Adopting Compose projects started elsewhere (done)
+
+- **`kvmedge/adoption.py`:**
+  - **`plan(name)`** reads the project's containers (with inspect, for mounts) and their Compose labels: `working_dir`, `config_files` and `environment_file`.
+    - **Agreement:** every container has to agree on them.
+    - **The files:** up to two compose files (a compose file and an override), plus the `.env` (the label's, or the working directory's). Each is read where it is: a plain file the agent can read, within the size limits. A home directory or `/root` is refused with how to move the project.
+    - **Compose's reading:** the copies are read with the project's own directory (`--project-directory` plus `--env-file`), and described as on a stack's page.
+    - **Comparison** with what runs:
+      - services the files don't have;
+      - other images;
+      - bind and named volume mounts that differ, with named volumes named as Compose names them.
+    - **The digest** covers the paths and contents.
+  - **`adopt(name, digest, public)`:**
+    - **Checks:** it plans again and refuses a different digest. Open ports have to be accepted, as on any save.
+    - **The copies:** it writes the files `0600` into `stacks/NAME/`, and keeps `projectDirectory` and where they came from in `.kvm-edge.json`.
+    - **History:** it records the first revision, `Adopted from …`.
+  - **Not shown to the UI:** the files' texts and the `.env`, only names, paths and sizes.
+- **`Stacks`:**
+  - **Commands of an adopted stack** keep its project directory, with `--env-file` naming KVM Edge's copy of the `.env`. Drafts are checked the same way.
+  - **Saving** keeps `projectDirectory` and `adopted` in the settings.
+- **Commands:** `docker-stack-adopt-plan`, and `docker-stack-adopt` (audited as `stack.adopt`, with what was accepted).
+- **The UI:**
+  - **Adopt** on projects started elsewhere, which are otherwise left alone as before.
+  - **The dialog:** the files, `.env` variables counted, services, differences, warnings and open ports. Then it goes to the new stack's page.
+- **Tests:**
+  - **Unit tests:**
+    - a plan, then adoption in place, with commands, history, saving and the originals checked;
+    - differences;
+    - files changed since the plan;
+    - what can't be adopted;
+    - open ports accepted first.
+  - **Browser:** adoption end to end.
+- **Left for later:**
+  - projects from the old `docker-compose`, which doesn't label its source;
+  - more than two compose files;
+  - moving an adopted project's data under KVM Edge.
+
+## Phase 15e: Stacks deployed from Git, by hand (done)
+
+- **`kvmedge/gitsource.py`:**
+  - **Sources:** `https://` only, with no credentials in the URL. Branch or tag names can't start with `-` or hold `..`. The directory must be relative, with no `..`.
+  - **git runs** with:
+    - `GIT_ALLOW_PROTOCOL=https`, and `protocol.allow=never` except https;
+    - no prompts and no askpass;
+    - no system or user settings;
+    - `http.followRedirects=false`, and hooks pointed at `/dev/null`.
+  - **A token** goes in an `http.extraHeader` through `GIT_CONFIG_*` environment variables, never on a command line.
+  - **Fetches** are one commit deep. A checkout is forced and keeps untracked files. A checkout over 512 MiB is refused.
+  - **The compose file** is the first of the usual names in the directory, plus an override if there is one. Neither can be a link out of the repository.
+- **`kvmedge/gitstacks.py`:**
+  - **`review`:** fetches into `stacks/.git-review/NAME`, so a running stack's files don't change. It returns the commit (ID, subject, author, date), diffs against the stack's files, Compose's reading, warnings, what isn't accepted, and whether anything is built.
+    - **Linking an existing stack:** this warns about data bind-mounted from its own directory, which would be looked for in the checkout.
+  - **`deploy`:**
+    - **The commit:** it fetches into the stack's checkout (`NAME/.kvm-edge-git`), refuses a commit the branch has moved on from, and checks out the reviewed commit.
+    - **Saving:** it saves through the usual checks with the checkout as the project directory. On failure, it puts the checkout back, or removes a new stack.
+    - **The source:** URL, ref, directory, user name, sealed token and commit go in `.kvm-edge.json`.
+    - **Starting:** with `start`, it runs `build` (`up --build`) when a service is built, or else `update`.
+  - **`check`:** reviews the head again. **`unlink`:** forgets the source.
+- **`Stacks`:**
+  - **`save`:** takes a project directory, and keeps `source`.
+  - **`inspect`:** returns the source (whether a token is kept, never the token) and the project directory.
+  - **`build`:** a new action, recorded as a deployment.
+- **Removal:** removing an adopted stack says its project directory and original files are kept (the 15d review).
+- **Commands:**
+  - `docker-stack-git-review` and `docker-stack-git-check`, which change nothing;
+  - `docker-stack-git-deploy`, audited without the token;
+  - `docker-stack-git-unlink`.
+- **The installer** adds `git` with Docker.
+- **The UI:**
+  - **From Git:** a two-step dialog, review then create or deploy. Changing the source after a review asks for a new one.
+  - **The stack page's Git panel:** the source and deployed commit, Check for updates (a review dialog, then Deploy), and Unlink.
+- **Tests:**
+  - **Unit tests:** a real local repository stands in for an https one (`url.insteadOf`, file allowed in the test only). They cover:
+    - a new stack reviewed then deployed;
+    - updates reviewed, with the running files untouched and a moved branch refused;
+    - a commit Compose refuses, which leaves the checkout and nothing new;
+    - what a source can be;
+    - git's environment;
+    - the token sealed and used again;
+    - unlinking.
+  - **Browser:** create, then check and deploy an update.
+- **Left for later:**
+  - automatic deploys from a webhook or polling, with signatures, approval and rollback;
+  - SSH repositories;
+  - submodules.
+
+## Phase 15f: One service at a time (done)
+
+- **`Stacks.service_action(name, service, action, count)`** queues a stack job for one service:
+  - `start` (`up --detach SERVICE`), `restart`, `stop`;
+  - `pull`, and `rebuild` (`build --pull`, only for a service with `build`);
+  - `recreate` (`up --detach --no-deps --force-recreate`);
+  - `scale` (`up --detach --no-deps --no-recreate --scale SERVICE=N`, 0 to 20).
+  - The service must be one Compose reads with the chosen profiles. Only scaling takes a count.
+  - These jobs hold the stack's lock like the others, and aren't recorded as deployments.
+- **`compose.services`** says whether a service can be scaled: not with a fixed `container_name` or a fixed host port, past one container.
+- **Containers carry their health** (`healthy`, `starting`, `unhealthy`), read from Docker's status.
+- **The command:** `docker-stack-service`, audited with the service, action and count.
+- **The UI:**
+  - The stack page's services table shows a health badge (the worst of a service's containers, with a count when there are several).
+  - Each service has an Actions dialog listing only what applies to it.
+  - Jobs name the service ("scaled app to 3").
+- **Already done:** the start order (15a) and the deployment history (15b).
+- **Tests:**
+  - every action's Compose arguments, and what's refused;
+  - that acting on one service isn't a deployment;
+  - health from status text;
+  - a browser test: the health badge, scaling, and what an unscalable or pulled-only service offers.
+
+## Phase 18a: Stacks in the backup catalog (done)
+
+- **One catalog for VMs and stacks.** The backup engine has a second kind of workload, sharing everything else with VM backups:
+  - the passphrase, the encryption (openssl AES-256-CBC with PBKDF2 and the HMAC index), zstd and speed limits;
+  - destinations, the one-at-a-time worker, task locks, history, cancelling, recovery after a restart, and alerts.
+- **`Backups.send`** is factored out of the VM upload: it streams any archive through zstd and openssl to a destination, writes its index, and deletes it on failure. VM backups use it unchanged.
+- **New `kvmedge/stackbackups.py`:**
+  - **`collect`:**
+    - the stack's files (compose, override, `.env`, settings without the Git token);
+    - a manifest (`kvm-edge-stack-backup/1`, `type: stack`, `version: 1`, consistency "configuration"), with the profiles, project directory, latest revision and Git source;
+    - the images its containers run, with their registry digests. Without Docker, the files are backed up anyway, with a note.
+  - **Names:** `NAME.stack.STAMP.TAG.kvmbackup`, which VM backup names (whose second part is 8 hex digits) never match. Old catalogs and VM backups are unchanged.
+- **`Backups`:**
+  - **`run_stacks`** and **`backup_stack`**. A stack's backup job takes the stack's lock shared, so a stack busy with a job of its own is refused, as a VM being restored is.
+  - **Schedules** take `stacks` and `allStacks` beside `vms` and `all`.
+  - **Retention** keeps a schedule's last backups of each stack.
+  - **`list`, `info` and `delete`** handle stacks' backups, and jobs and history say which workload.
+  - **`restore`** refuses a stack's backup, saying restoring comes later.
+  - **Alerts** name "stack NAME".
+  - **The state** lists the host's stacks.
+- **The command:** `backup-run-stacks`, audited.
+- **The UI:**
+  - **Back up** on a stack's page.
+  - Stacks in Back up now and in schedules.
+  - "What" columns in jobs, history and the catalog.
+  - A Details dialog for a stack's backup: its files, revision, Git commit and image digests.
+- **Tests:**
+  - a stack's backup decrypted as anyone with the passphrase could, with its members, manifest, images and no Git token;
+  - the catalog beside a VM's backup, the details, the refused restore, and deleting it;
+  - without Docker;
+  - schedules for chosen and all stacks, with retention and an alert;
+  - the checks, and a busy stack refused;
+  - a browser test.
+- **Next:**
+  - named volumes (18b);
+  - bind data and an image archive (18c);
+  - consistency choices (18d);
+  - restore (18e).
+
+## Phase 18b: Docker volumes, backed up and restored (done)
+
+- **New `kvmedge/volumedata.py`:**
+  - **`mountpoint`** takes only plain local volumes (no driver options) whose directory is Docker's own `.../volumes/NAME/_data`, with no links on the way.
+  - **`add_volume`** walks a volume without following links and archives `volumes/NAME/data/...`: regular files, directories and symbolic links, with uid, gid, mode and time.
+    - Hard links become separate files. Sockets, pipes and devices are left out with a note.
+    - A file that changes while it's read is padded or cut to its listed size, and noted.
+    - A `manifest.jsonl` follows the data, with each entry's SHA-256 or link target.
+  - **`Extractor`** writes one volume's entries into a new directory, never trusting the archive:
+    - names must be under the volume's prefix, with no empty, `.` or `..` parts and limits on length and depth;
+    - each directory is opened with `O_NOFOLLOW` from the volume's own descriptor, files are created `O_EXCL | O_NOFOLLOW`, and link targets are only data;
+    - setuid and setgid bits are dropped, owners are restored by number when root, and only files, directories and links are accepted;
+    - the result is checked against the manifest.
+- **`Backups`:**
+  - **A volume workload:**
+    - **Backing up:** `run_volumes` and `backup_volume`, named `NAME.volume.STAMP.manual.kvmbackup`, with manifest type `kvm-edge-volume-backup/1`.
+    - **The record:** the volume's driver, labels, users, and whether any ran during the copy ("live" or "stopped"), plus files, bytes and changes.
+  - **Stacks' backups include their named volumes** (by Compose's project label), with the same records. A stack's consistency is "live" if any volume was copied while in use.
+  - **`send`** accepts index fields known only after the archive is written.
+  - **`restore_volume`** restores one volume, from a volume's or a stack's backup, into a new volume:
+    - **Before it starts:** an existing name is refused, and the passphrase is checked.
+    - **The job:** it creates the volume, checks free space, unpacks as the backup streams in, then checks the HMAC and the manifest.
+    - **On any failure:** the new volume is deleted. A restore the agent was stopped during deletes it on restart.
+  - **The rest:** `list`, `info`, `delete`, history and alerts handle volumes. VM `restore` refuses stack and volume backups.
+- **Commands:** `backup-run-volumes` and `backup-restore-volume`, both audited.
+- **The UI:**
+  - **Back up** on each volume.
+  - **Restore** for volume backups, and **Restore a volume** for stack backups.
+  - Volumes in a stack backup's Details, with a "Live" badge explaining it's not a consistent copy of a database.
+- **Tests (real openssl):**
+  - a volume with modes, a link pointing outside and a pipe, backed up live and restored exactly;
+  - a stack's backup with its volume, which is restored;
+  - damaged and truncated backups leaving no volume behind;
+  - crafted archives refused: a file under a link the archive made, `..`, and a device file;
+  - non-local volumes;
+  - recovery after a restart;
+  - a browser test: back up from the volumes list, then restore as a new volume.
+- **Next:** bind mounts on allowlisted paths, and an image archive (18c); stopping or dumping for consistency (18d); whole-stack restore (18e).
+
+## Phase 18c: What else a stack's backup holds (done)
+
+- **Revisions:**
+  - `history/revisions.json` is in every stack backup: each revision's compose, override, profiles, time, reason, actor and `.env` key names.
+  - It leaves out the sealed values and their HMACs, which stay on this host.
+  - The index counts them.
+- **Bind mounts, chosen per stack:**
+  - **The settings:** `Stacks.backup_settings` and `set_backup_settings` keep `backup: {binds, images}` in the stack's settings. They survive saving the stack, as the Git source does.
+  - **What can be chosen:** `bind_candidates` lists the stack's bind sources from Compose's reading, with `bind_problem`.
+    - **Allowed:** the stack's own and project directories.
+    - **Refused:**
+      - system trees, KVM Edge's directories, `/var/lib/docker` and sockets;
+      - directories as broad as `/srv`;
+      - anything missing, or not a file or directory.
+  - **At backup time:** binds are checked again, and one that's gone or no longer allowed is left out with a note.
+  - **In the archive:** each is `binds/N/data` (a directory, or a single file) with its manifest, through `volumedata.add_tree`, the same walker volumes use. It's labelled "live" when the stack's containers ran.
+- **Images:**
+  - With `images`, the images its containers run go in as `images/images.tar`. `Docker.download` streams `docker save` (`/images/get`) into the work directory, after checking for room.
+  - The work directory is cleaned up afterwards.
+  - The index records the images and size.
+- **The command:** `docker-stack-backup-settings`, audited.
+- **The UI:**
+  - **The stack page's Backups panel:** the bind mounts with why some can't be chosen, and the images choice. Changed choices hold off redraws until saved.
+  - **Details** lists the binds, saved images and revisions.
+- **Tests:**
+  - chosen binds (a directory, and a single file in the stack's directory) and the image archive in a backup;
+  - refused choices (a system directory, Docker's socket, a path that isn't a bind mount);
+  - the settings surviving a save;
+  - a dropped bind noted;
+  - revisions without `.env` values;
+  - `Docker.download` against the fake engine;
+  - a browser test.
+- **Next:** stopping or dumping for consistency (18d); restoring a whole stack, including its binds and images (18e).
+
+## Phase 18d: Consistent stack backups (done)
+
+- **New `kvmedge/dumps.py`:** a fixed command for each database, with credentials from the container's own environment variables, so nothing from KVM Edge reaches a shell:
+  - **The profiles:**
+    - `postgres` (`pg_dumpall --clean --if-exists`);
+    - `mysql` (`mariadb-dump` or `mysqldump --single-transaction`, the password in `MYSQL_PWD`);
+    - `mongodb` (`mongodump --archive`);
+    - `redis` (`SAVE`, its snapshot then copied with its volume).
+  - **`suggest`** matches an image's repository name to a profile.
+- **`Docker.run_to_file`** runs a command in a container without a terminal. It demultiplexes stdout into a file as it streams, keeps the end of stderr, and returns the exit code.
+- **Stack backup settings** gain `stop` and `dumps` (service and profile, checked against the stack's services). `inspect` returns each service's suggested profile.
+- **`Backups.backup_stack`**, in order:
+  1. reads the files;
+  2. runs the dumps into the work directory while the stack runs (a failed dump fails the backup, and nothing is sent);
+  3. saves the images;
+  4. with `stop`, stops the running containers, dependents first, recording their IDs with the task;
+  5. copies volumes and binds, and sends;
+  6. always starts them again in dependency order.
+  - **If a container won't stop:** what was stopped is started again, and nothing is backed up.
+  - **After an agent restart:** the recorded containers are started again.
+  - **The index** records the dumps, `stoppedDuringCopy`, and each volume's and bind's consistency.
+- **The UI:** the stack's Backups panel has Live or Stop, and dump checkboxes for services with a profile. Details shows "Stopped while copied" and the dumps.
+- **Tests:**
+  - a dump and a stop:
+    - dumped while running;
+    - stopped app-first and started database-first;
+    - the dump in the archive;
+    - consistency "stopped";
+  - a failed dump sending nothing;
+  - a destination failure while stopped, and a container that won't stop, both starting the stack again;
+  - recovery after a restart;
+  - image-to-profile matching;
+  - `run_to_file` against the fake engine;
+  - a browser test.
+- **Next:** restoring a whole stack: its files, volumes, binds, images and dumps (18e).
+
+## Phase 18e: Verifying backups, and restoring a stack as a new one (done)
+
+- **Verify**, for any backup: a job that downloads it, checks its HMAC, decrypts it, and checks each volume and bind tree against its manifest, writing nothing (`backup-verify`). An interrupted one isn't counted as a failed backup.
+- **`volumedata.Extractor`** is now general: any tree (`volumes/NAME` or `binds/N`), a dry mode that only hashes, and trees whose root is a single file.
+- **New `kvmedge/stackrestore.py`**:
+  - **`preview`** reads only the start of the backup (its manifest, files and revisions), and plans the restore: the new project's volumes (`NEW_KEY` for the original's own), each bind's target (relative to the new stack's directory when it was in the original's, otherwise `restored-binds/N`), dumps and images. Compose then reads the stack under its new name, listing its published ports and which are in use.
+  - **Remapped ports** are written to the override file with Compose's `!override` (or `!reset []` when none stay published). A backup with its own override file can't be remapped here.
+  - **`restore`** refuses an existing stack, Compose project or volume name, and unaccepted exposures, then queues a job that verifies the whole backup, saves the stack (a revision "Restored from …"), makes its volumes with the new project's labels, writes every tree and dump in a second read (the HMAC checked again), loads images (`Docker.upload` to `/images/load`), and optionally starts it.
+  - **On any failure, or after an agent restart,** the new stack's directory and volumes are deleted.
+- **The UI:** Verify on each backup, and **Restore as a new stack** on stack backups: a dialog that previews first (and again after any change), with host ports to change, exposures to accept, and Start.
+- **Tests:** verifying (whole, a VM backup, a damaged one); a full restore beside the original (volume, a bind inside and one outside the stack's directory, a dump, images, a remapped port, start); a damaged backup restoring nothing; refusals; recovery after a restart; a verify interrupted by one; a browser test.
+- **Next:** restoring over the existing stack, in place, and rehearsals (18f).
+
+## Phase 18f: Replacing a stack with its backup, and rehearsals (done)
+
+- **`stackrestore.replace`**: a stack's backup over the stack itself, with a preview (`backup-replace-stack-preview`) and its name typed to confirm (`backup-replace-stack`). Its job:
+  1. verifies the whole backup;
+  2. takes the stack down (`Stacks.compose_now`, Compose run and waited for by a job already holding the stack);
+  3. saves the backup's files as a new revision;
+  4. writes each volume's data beside its `_data` and each bind mount's beside it (`.kvm-edge-new`), new volumes made as needed, dumps into `dumps/`;
+  5. swaps each in by rename, the live one set aside (`.kvm-edge-old`), every step recorded with the task;
+  6. loads images, deletes what was set aside, and starts the stack if it was running or asked to.
+  - **On a failure or an agent restart**, `undo_replace` puts back what was set aside, deletes what was new, rolls the files back to the revision before, and starts it again if it was running.
+  - **Bind mounts** are replaced only if they're still among the stack's own that could be backed up; otherwise their data goes in `restored-binds/`.
+- **`stackrestore.rehearse`** (`backup-rehearse-stack`): restores as `NAME-rehearsal` with every published port reset, refused if anything would still be reachable, starts it, waits (up to `REHEARSAL_WAIT`) for every container to run and none to be starting or unhealthy, and always deletes it (`compose down --volumes`, its volumes, its directory), also after a restart.
+- **The UI:** Replace and Rehearse on stack backups; the Replace dialog previews, then asks for the name.
+- **Tests:** a replace restoring a changed volume, both binds and the `.env`, leaving nothing beside them; a replace failing at the last step putting everything back; recovery of a swap cut short; a rehearsal that passes and one whose containers exit, both deleted; a browser test.
+- With this, the ordered backlog in `docs/FEATURE_EXPANSION.md` §5 is done.

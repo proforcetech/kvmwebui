@@ -71,10 +71,20 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "disk-add": ("vm-disk-add", {"pool": None, "name": None, "sizeGiB": None}),
     "disk-resize": ("vm-disk-resize", {"target": None, "sizeGiB": None}),
     "disk-detach": ("vm-disk-detach", {"target": None}),
+    "disk-settings": ("vm-disk-settings", {"target": None, "bus": None, "cache": "default", "io": "default",
+                                           "discard": "default", "readonly": False, "serial": None, "iops": None,
+                                           "bytesPerSec": None}),
     "cdrom": ("vm-cdrom", {"target": None, "pool": None, "name": None}),
+    "cdrom-remove": ("vm-cdrom-remove", {"target": None}),
+    "boot": ("vm-boot", {"order": None}),
     "nic-add": ("vm-nic-add", {"network": None}),
     "nic-remove": ("vm-nic-remove", {"mac": None}),
     "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
+    "clipboard": ("vm-clipboard", {"enabled": None}),
+    "boot-once": ("vm-boot-once", {"key": None}),
+    "firmware": ("vm-firmware", {"firmware": None, "secureBoot": False, "machine": "keep"}),
+    "nic-settings": ("vm-nic-settings", {"mac": None, "model": None, "link": "up", "newMac": None, "inboundMbps": None,
+                                         "outboundMbps": None, "mtu": None}),
     "snapshot-create": ("vm-snapshot-create", {"name": None, "description": ""}),
     "snapshot-revert": ("vm-snapshot-revert", {"name": None}),
     "snapshot-delete": ("vm-snapshot-delete", {"name": None}),
@@ -88,6 +98,7 @@ STORAGE_ACTIONS = {
     "/api/storage/download": ("storage-download", {"pool": None, "url": None, "name": None, "sha256": None}),
     "/api/storage/jobs/cancel": ("storage-cancel", {"job": None}),
     "/api/storage/cloud-image": ("storage-cloud-image", {"image": None}),
+    "/api/storage/checksum": ("volume-checksum", {"pool": None, "name": None}),
 }
 # Backups: the agent keeps their settings and secrets; the UI only passes requests on.
 BACKUP_ACTIONS = {
@@ -102,6 +113,19 @@ BACKUP_ACTIONS = {
     "/api/backups/schedules": ("backup-schedule-save", {"schedule": None}),
     "/api/backups/schedules/remove": ("backup-schedule-remove", {"id": None}),
     "/api/backups/run": ("backup-run", {"uuids": None, "destination": None}),
+    "/api/backups/run-stacks": ("backup-run-stacks", {"stacks": None, "destination": None}),
+    "/api/backups/run-volumes": ("backup-run-volumes", {"volumeNames": None, "destination": None}),
+    "/api/backups/verify": ("backup-verify", {"destination": None, "name": None, "passphrase": ""}),
+    "/api/backups/replace-stack-preview": ("backup-replace-stack-preview", {"destination": None, "name": None, "passphrase": ""}),
+    "/api/backups/replace-stack": ("backup-replace-stack", {"destination": None, "name": None, "passphrase": "", "confirm": "",
+                                                            "public": [], "start": False}),
+    "/api/backups/rehearse-stack": ("backup-rehearse-stack", {"destination": None, "name": None, "passphrase": ""}),
+    "/api/backups/restore-stack-preview": ("backup-restore-stack-preview", {"destination": None, "name": None,
+                                                                            "newName": None, "passphrase": "", "ports": {}}),
+    "/api/backups/restore-stack": ("backup-restore-stack", {"destination": None, "name": None, "newName": None,
+                                                            "passphrase": "", "ports": {}, "public": [], "start": False}),
+    "/api/backups/restore-volume": ("backup-restore-volume", {"destination": None, "name": None, "volume": None,
+                                                              "newName": None, "passphrase": ""}),
     "/api/backups/cancel": ("backup-cancel", {"job": None}),
     "/api/backups/list": ("backup-list", {"destination": None}),
     "/api/backups/info": ("backup-info", {"destination": None, "name": None}),
@@ -111,15 +135,60 @@ BACKUP_ACTIONS = {
 }
 DOCKER_ACTIONS = {
     "/api/docker/container": ("docker-container", {"id": None, "action": None}),
-    "/api/docker/logs": ("docker-logs", {"id": None, "tail": 200}),
+    "/api/docker/logs": ("docker-logs", {"id": None, "tail": 200, "stream": "both"}),
+    "/api/docker/processes": ("docker-processes", {"id": None}),
+    "/api/docker/inspect": ("docker-inspect", {"id": None}),
+    "/api/docker/inspect-reveal": ("docker-inspect-reveal", {"id": None}),
+    "/api/docker/container-create": ("docker-container-create", {"spec": None, "public": []}),
+    "/api/docker/container-spec": ("docker-container-spec", {"id": None}),
+    "/api/docker/container-rename": ("docker-container-rename", {"id": None, "name": None}),
+    "/api/docker/container-recreate": ("docker-container-recreate", {"id": None, "spec": None, "public": [], "pull": False,
+                                                                      "stopTimeout": 10}),
+    "/api/docker/container-rollback": ("docker-container-rollback", {"id": None, "stopTimeout": 10}),
+    "/api/docker/network-create": ("docker-network-create", {"name": None, "internal": False, "subnet": "", "gateway": ""}),
+    "/api/docker/network-remove": ("docker-network-remove", {"name": None}),
+    "/api/docker/network-connect": ("docker-network-connect", {"network": None, "container": None, "aliases": [],
+                                                                "address": ""}),
+    "/api/docker/network-disconnect": ("docker-network-disconnect", {"network": None, "container": None}),
+    "/api/docker/volume-create": ("docker-volume-create", {"name": None}),
+    "/api/docker/volume-remove": ("docker-volume-remove", {"name": None}),
+    "/api/docker/volume-usage": ("docker-volume-usage", {}),
     "/api/docker/pull": ("docker-pull", {"reference": None}),
     "/api/docker/image-remove": ("docker-image-remove", {"image": None}),
+    "/api/docker/image-detail": ("docker-image-detail", {"image": None}),
+    "/api/docker/image-tag": ("docker-image-tag", {"image": None, "reference": None}),
+    "/api/docker/image-updates": ("docker-image-updates", {}),
+    "/api/docker/build-cache": ("docker-build-cache", {}),
+    "/api/docker/push": ("docker-push", {"reference": None}),
+    "/api/docker/registries": ("docker-registries", {}),
+    "/api/docker/registry-login": ("docker-registry-login", {"server": None, "username": None, "password": None}),
+    "/api/docker/registry-test": ("docker-registry-test", {"server": None}),
+    "/api/docker/registry-logout": ("docker-registry-logout", {"server": None}),
+    "/api/docker/registry-tags": ("docker-registry-tags", {"server": None, "repository": None}),
     "/api/docker/prune": ("docker-prune", {"what": None}),
     "/api/docker/shell-resize": ("docker-shell-resize", {"exec": None, "cols": None, "rows": None}),
     "/api/docker/stack": ("docker-stack-get", {"name": None}),
     "/api/docker/stack-save": ("docker-stack-save", {"name": None, "compose": None, "env": "", "create": False,
-                                                      "public": []}),
+                                                      "public": [], "override": "", "profiles": None}),
+    "/api/docker/stack-inspect": ("docker-stack-inspect", {"name": None}),
+    "/api/docker/stack-history": ("docker-stack-history", {"name": None}),
+    "/api/docker/stack-adopt-plan": ("docker-stack-adopt-plan", {"name": None}),
+    "/api/docker/stack-git-review": ("docker-stack-git-review", {"name": None, "url": None, "ref": None, "path": "",
+                                                                 "username": "", "token": "", "create": False}),
+    "/api/docker/stack-git-deploy": ("docker-stack-git-deploy", {"name": None, "url": None, "ref": None, "path": "",
+                                                                 "username": "", "token": "", "commit": None,
+                                                                 "create": False, "public": [], "start": False}),
+    "/api/docker/stack-git-check": ("docker-stack-git-check", {"name": None}),
+    "/api/docker/stack-git-unlink": ("docker-stack-git-unlink", {"name": None}),
+    "/api/docker/stack-adopt": ("docker-stack-adopt", {"name": None, "digest": None, "public": []}),
+    "/api/docker/stack-diff": ("docker-stack-diff", {"name": None, "older": None, "newer": None}),
+    "/api/docker/stack-rollback": ("docker-stack-rollback", {"name": None, "revision": None, "public": [], "deploy": False}),
+    "/api/docker/stack-check": ("docker-stack-check", {"name": None, "compose": None, "env": "", "override": "",
+                                                        "profiles": [], "create": False}),
     "/api/docker/stack-action": ("docker-stack-action", {"name": None, "action": None}),
+    "/api/docker/stack-service": ("docker-stack-service", {"name": None, "service": None, "action": None, "count": None}),
+    "/api/docker/stack-backup-settings": ("docker-stack-backup-settings", {"name": None, "binds": [], "images": False,
+                                                                           "stop": False, "dumps": []}),
     "/api/docker/stack-remove": ("docker-stack-remove", {"name": None, "volumes": False, "files": False}),
     "/api/docker/stack-restore": ("docker-stack-restore", {"id": None}),
     "/api/docker/stack-delete-kept": ("docker-stack-delete-kept", {"id": None}),
@@ -180,6 +249,7 @@ AUDITED = {
     "/api/storage/volumes": audited("volume.create", "volume", ("pool", "name"), "name", ("sizeGiB", "format")),
     "/api/storage/volumes/delete": audited("volume.delete", "volume", ("pool", "name"), "name"),
     "/api/storage/download": audited("volume.download", "volume", ("pool", "name"), "name", ("url", "sha256")),
+    "/api/storage/checksum": audited("volume.checksum", "volume", ("pool", "name"), "name"),
     "/api/storage/upload": audited("volume.upload", "volume", ("pool", "name"), "name", ("size",)),
     "/api/storage/jobs/cancel": audited("volume.cancel", "task", "job"),
     "/api/storage/cloud-image": audited("volume.cloud-image", "image", "image", "image"),
@@ -197,6 +267,17 @@ AUDITED = {
                                        "schedule.time", "schedule.keep")),
     "/api/backups/schedules/remove": audited("backup.schedule-remove", "schedule", "id"),
     "/api/backups/run": audited("backup.run", "destination", "destination", keep=("uuids",)),
+    "/api/backups/run-stacks": audited("backup.run-stacks", "destination", "destination", keep=("stacks",)),
+    "/api/backups/run-volumes": audited("backup.run-volumes", "destination", "destination", keep=("volumeNames",)),
+    "/api/backups/verify": audited("backup.verify", "backup", "name", "name", ("destination",)),
+    "/api/backups/replace-stack-preview": None,  # Reads the start of the backup; changes nothing.
+    "/api/backups/replace-stack": audited("backup.replace-stack", "backup", "name", "name", ("destination", "public", "start")),
+    "/api/backups/rehearse-stack": audited("backup.rehearse-stack", "backup", "name", "name", ("destination",)),
+    # A preview reads the start of the backup and changes nothing.
+    "/api/backups/restore-stack-preview": None,
+    "/api/backups/restore-stack": audited("backup.restore-stack", "stack", "newName", "newName",
+                                          ("name", "destination", "ports", "public", "start")),
+    "/api/backups/restore-volume": audited("backup.restore-volume", "volume", "newName", "newName", ("name", "volume")),
     "/api/backups/cancel": audited("backup.cancel", "task", "job"),
     "/api/backups/list": None,
     "/api/backups/info": None,
@@ -204,13 +285,60 @@ AUDITED = {
     "/api/backups/restore": audited("backup.restore", "backup", "name", "name", ("destination", "vmName", "pool", "replace")),
     "/api/docker/container": audited("container.action", "container", "id", keep=("action",)),
     "/api/docker/logs": None,
+    "/api/docker/processes": None,
+    "/api/docker/inspect": None,
+    "/api/docker/inspect-reveal": audited("container.reveal", "container", "id"),
+    "/api/docker/container-create": audited("container.create", "container", "spec.name", "spec.name",
+                                            ("spec.image", "spec.ports", "spec.mounts", "spec.network", "spec.restart",
+                                             "spec.memoryMiB", "spec.cpus", "public"), reply=("id",)),
+    "/api/docker/container-spec": audited("container.spec", "container", "id"),
+    "/api/docker/container-rename": audited("container.rename", "container", "id", "name"),
+    "/api/docker/container-recreate": audited("container.recreate", "container", "id", "spec.name",
+                                              ("spec.image", "spec.ports", "spec.mounts", "spec.network", "spec.restart",
+                                               "spec.memoryMiB", "spec.cpus", "public", "pull", "stopTimeout")),
+    "/api/docker/container-rollback": audited("container.rollback", "container", "id", keep=("stopTimeout",)),
+    "/api/docker/network-create": audited("network.create", "docker-network", "name", "name", ("internal", "subnet", "gateway")),
+    "/api/docker/network-remove": audited("network.remove", "docker-network", "name", "name"),
+    "/api/docker/network-connect": audited("network.connect", "docker-network", "network", "network",
+                                           ("container", "aliases", "address")),
+    "/api/docker/network-disconnect": audited("network.disconnect", "docker-network", "network", "network", ("container",)),
+    "/api/docker/volume-create": audited("docker-volume.create", "docker-volume", "name", "name"),
+    "/api/docker/volume-remove": audited("docker-volume.remove", "docker-volume", "name", "name"),
+    "/api/docker/volume-usage": None,
     "/api/docker/pull": audited("image.pull", "image", "reference", "reference"),
     "/api/docker/image-remove": audited("image.remove", "image", "image", "image"),
+    "/api/docker/image-detail": None,
+    "/api/docker/image-tag": audited("image.tag", "image", "image", "image", ("reference",)),
+    "/api/docker/image-updates": audited("image.check-updates"),
+    "/api/docker/build-cache": None,
+    "/api/docker/push": audited("image.push", "image", "reference", "reference"),
+    "/api/docker/registries": None,
+    # The password or token is never kept.
+    "/api/docker/registry-login": audited("registry.login", "registry", "server", "server", ("username",)),
+    "/api/docker/registry-test": None,
+    "/api/docker/registry-logout": audited("registry.logout", "registry", "server", "server"),
+    "/api/docker/registry-tags": None,
     "/api/docker/prune": audited("docker.prune", keep=("what",)),
     "/api/docker/shell-resize": None,
     "/api/docker/stack": None,
-    "/api/docker/stack-save": audited("stack.save", "stack", "name", "name", ("create", "public")),
+    "/api/docker/stack-save": audited("stack.save", "stack", "name", "name", ("create", "public", "profiles")),
+    "/api/docker/stack-inspect": None,
+    "/api/docker/stack-history": None,
+    "/api/docker/stack-adopt-plan": None,
+    # A review fetches but changes nothing; the token is never kept in the log.
+    "/api/docker/stack-git-review": None,
+    "/api/docker/stack-git-deploy": audited("stack.git-deploy", "stack", "name", "name",
+                                            ("url", "ref", "path", "commit", "create", "start", "public")),
+    "/api/docker/stack-git-check": None,
+    "/api/docker/stack-git-unlink": audited("stack.git-unlink", "stack", "name", "name"),
+    "/api/docker/stack-adopt": audited("stack.adopt", "stack", "name", "name", ("public",)),
+    "/api/docker/stack-diff": None,
+    "/api/docker/stack-rollback": audited("stack.rollback", "stack", "name", "name", ("revision", "deploy", "public")),
+    "/api/docker/stack-check": None,
     "/api/docker/stack-action": audited("stack.action", "stack", "name", "name", ("action",)),
+    "/api/docker/stack-service": audited("stack.service", "stack", "name", "name", ("service", "action", "count")),
+    "/api/docker/stack-backup-settings": audited("stack.backup-settings", "stack", "name", "name",
+                                                 ("binds", "images", "stop", "dumps")),
     "/api/docker/stack-remove": audited("stack.remove", "stack", "name", "name", ("volumes", "files")),
     "/api/docker/stack-restore": audited("stack.restore", "stack", "id", "id"),
     "/api/docker/stack-delete-kept": audited("stack.delete-kept", "stack", "id", "id"),
@@ -219,7 +347,7 @@ AUDITED = {
     "/api/tasks/cancel": audited("task.cancel", "task", "id"),
     "/api/preview": None,
     "restore": audited("config.restore", "config", reply=("revision",)),  # /api/revisions/<n>/restore
-    "shell": audited("container.shell", "container"),  # /api/docker/containers/<id>/shell
+    "shell": audited("container.shell", "container", keep=("shell", "user", "workDir")),  # /api/docker/containers/<id>/shell
     "/api/bundle": audited("config.export", "config"),  # GET
     "/api/audit": audited("audit.export", keep=("format",) + auditing.FILTERS),  # GET, as a download
 }
@@ -227,7 +355,11 @@ AUDITED = {
 VM_AUDITED = {
     "power": ("action",), "settings": ("name", "vcpus", "memoryMiB", "autostart"), "delete": ("disks",),
     "disk-add": ("pool", "name", "sizeGiB"), "disk-resize": ("target", "sizeGiB"), "disk-detach": ("target",),
-    "cdrom": ("target", "pool", "name"), "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
+    "disk-settings": ("target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
+    "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",),
+    "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
+    "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"), "clipboard": ("enabled",),
+    "boot-once": ("key",), "firmware": ("firmware", "secureBoot", "machine"),
     "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
 }
 AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
@@ -236,14 +368,25 @@ AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
 # the values. One table, since a field means the same everywhere, and every field must be in it.
 TEXT, NUMBER, BOOL, LIST, OBJECT = (str,), (int,), (bool,), (list,), (dict,)
 FIELD_TYPES = {
-    "action": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
+    "action": TEXT, "bus": TEXT, "cache": TEXT, "discard": TEXT, "io": TEXT, "serial": TEXT, "link": TEXT, "model": TEXT,
+    "key": TEXT, "machine": TEXT,
+    "newMac": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
     "firmware": TEXT, "format": TEXT, "host": TEXT, "id": TEXT, "image": TEXT, "job": TEXT, "kind": TEXT, "mac": TEXT,
     "name": TEXT, "network": TEXT, "passphrase": TEXT, "path": TEXT, "pool": TEXT, "reference": TEXT, "sha256": TEXT,
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
+    "stream": TEXT, "shell": TEXT, "user": TEXT, "server": TEXT, "username": TEXT, "password": TEXT, "repository": TEXT,
+    "override": TEXT, "profiles": LIST, "older": NUMBER, "newer": NUMBER, "revision": NUMBER, "digest": TEXT,
+    "ref": TEXT, "token": TEXT, "service": TEXT, "count": NUMBER, "volume": TEXT, "newName": TEXT, "confirm": TEXT,
+    "commit": TEXT,
+    "deploy": BOOL,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
-    "autostart": BOOL, "create": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
-    "disks": LIST, "public": LIST, "uuids": LIST,
-    "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,
+    "iops": NUMBER, "bytesPerSec": NUMBER, "inboundMbps": NUMBER, "outboundMbps": NUMBER, "mtu": NUMBER, "stopTimeout": NUMBER,
+    "autostart": BOOL, "create": BOOL, "enabled": BOOL, "readonly": BOOL, "secureBoot": BOOL, "files": BOOL, "replace": BOOL,
+    "start": BOOL, "volumes": BOOL, "pull": BOOL, "internal": BOOL, "images": BOOL, "stop": BOOL,
+    "subnet": TEXT, "gateway": TEXT, "container": TEXT, "address": TEXT, "aliases": LIST,
+    "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST, "stacks": LIST, "volumeNames": LIST, "binds": LIST,
+    "dumps": LIST,
+    "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT, "ports": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
 KINDS = {str: "text", int: "a whole number", bool: "true or false", list: "a list", dict: "an object"}
@@ -707,10 +850,12 @@ def clear_uploads(directory, age=24 * 3600):
 
 
 def storage_jobs(agent):
+    """Downloads, uploads and checksums from the agent, and the checksums it has worked out, by path."""
     try:
-        return agent.call("storage-jobs").get("jobs", [])
+        reply = agent.call("storage-jobs")
     except (AgentUnavailable, AgentRefused):
-        return []
+        return {"jobs": [], "checksums": {}}
+    return {"jobs": reply.get("jobs", []), "checksums": reply.get("checksums") or {}}
 
 
 def public_names(config):
@@ -1052,13 +1197,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.backup_action("backup-state", {}, {})
             if path == "/api/storage":
                 return self.send_json(HTTPStatus.OK, {**self.server.storage.get(refresh="refresh" in query),
-                                                      "jobs": storage_jobs(self.server.agent)})
+                                                      **storage_jobs(self.server.agent)})
             vm = VM_PATH.fullmatch(path)
             if vm and vm.group(2) == "disks":
                 disks = self.server.vms.disks(vm.group(1))
                 if disks is None:
                     return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
                 return self.send_json(HTTPStatus.OK, {"disks": disks})
+            if vm and vm.group(2) == "definition":
+                found = self.server.vms.definition(vm.group(1))
+                if found is None:
+                    return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
+                return self.send_json(HTTPStatus.OK, found)
             if vm and vm.group(2) == "snapshots":
                 found = self.snapshot_list(vm.group(1))
                 if found is None:
@@ -1416,8 +1566,13 @@ class Handler(BaseHTTPRequestHandler):
         if reply is None:
             return
         answer = {key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS}
-        if command in ("docker-container", "docker-pull", "docker-image-remove", "docker-prune", "docker-stack-save",
-                       "docker-stack-action", "docker-stack-remove", "docker-stack-restore", "docker-stack-delete-kept"):
+        if command in ("docker-container", "docker-container-create", "docker-container-rename", "docker-container-recreate",
+                       "docker-container-rollback", "docker-network-create", "docker-network-remove",
+                       "docker-network-connect", "docker-network-disconnect", "docker-volume-create", "docker-volume-remove",
+                       "docker-pull", "docker-push", "docker-image-remove", "docker-image-tag", "docker-prune",
+                       "docker-stack-save", "docker-stack-rollback", "docker-stack-adopt", "docker-stack-git-deploy",
+                       "docker-stack-action", "docker-stack-service", "docker-stack-remove", "docker-stack-restore",
+                       "docker-stack-delete-kept"):
             try:
                 answer["docker"] = self.server.agent.call("docker-state")["docker"]
             except (AgentUnavailable, AgentRefused):
@@ -1457,7 +1612,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(HTTPStatus.OK, {"vm": reply.get("vm"), "notes": reply.get("notes", []),
                                        **self.server.vms.get(refresh=True),
                                        "storage": {**self.server.storage.get(refresh=True),
-                                                   "jobs": storage_jobs(self.server.agent)}})
+                                                   **storage_jobs(self.server.agent)}})
 
     # ---------- consoles
 
@@ -1473,11 +1628,14 @@ class Handler(BaseHTTPRequestHandler):
                            "vm-console", uuid=uuid, kind=payload["kind"])
 
     def open_shell(self, container_id, payload):
-        """Have the agent start a shell in a container, and hand back a ticket for the WebSocket."""
-        if not isinstance(payload, dict) or set(payload) != {"cols", "rows"}:
-            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object with: cols, rows."})
-        self.issue_console(container_id, "shell", lambda reply: "shell",
-                           "docker-shell", id=container_id, cols=payload["cols"], rows=payload["rows"])
+        """Have the agent start a shell in a container, and hand back a ticket for the WebSocket. The shell, user
+        and working directory are optional; the agent checks each."""
+        if not isinstance(payload, dict) or not {"cols", "rows"} <= set(payload) <= {"cols", "rows", "shell", "user", "workDir"}:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY,
+                                  {"error": "Send a JSON object with: cols, rows, and optionally shell, user, workDir."})
+        self.issue_console(container_id, "shell", lambda reply: "shell", "docker-shell", id=container_id,
+                           cols=payload["cols"], rows=payload["rows"], shell=payload.get("shell", "auto"),
+                           user=payload.get("user", ""), workDir=payload.get("workDir", ""))
 
     def issue_console(self, target, key, kind_of, command, **arguments):
         try:
@@ -1486,11 +1644,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)})
         except AgentRefused as error:
             return self.send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+        kind = kind_of(reply)
         try:
-            ticket = self.server.tickets.issue(fd, target, kind_of(reply), self.session_key())
+            ticket = self.server.tickets.issue(fd, target, kind, self.session_key())
         except Busy as error:
             return self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(error)})
-        self.send_json(HTTPStatus.OK, {"ticket": ticket, key: reply[key]})
+        # Others watching the same screen see what this one types, and the reverse.
+        self.send_json(HTTPStatus.OK, {"ticket": ticket, key: reply[key], "others": self.server.tickets.viewers(target, kind)})
 
     def console(self, uuid, ticket):
         """Carry a console's bytes over a WebSocket until either side closes it."""
@@ -1540,7 +1700,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(HTTPStatus.OK, {**{key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS},
                                        "storage": {**self.server.storage.get(refresh=True),
-                                                   "jobs": storage_jobs(self.server.agent)}})
+                                                   **storage_jobs(self.server.agent)}})
 
     def upload(self):
         """Receive a file from the browser into the UI's own state directory, then
@@ -1597,7 +1757,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(HTTPStatus.OK, {"job": reply.get("job"),
                                        "storage": {**self.server.storage.get(refresh=True),
-                                                   "jobs": storage_jobs(self.server.agent)}})
+                                                   **storage_jobs(self.server.agent)}})
 
     def validate_draft(self, payload):
         """Report every error and warning for a draft without saving it."""

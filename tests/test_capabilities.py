@@ -145,7 +145,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(items["dockerFirewall"]["version"], "nf_tables")
         self.assertTrue(all(value["available"] is True for value in result["features"].values()), result["features"])
         self.assertEqual(set(result["features"]), {"vm.create", "vm.uefi", "vm.secureBoot", "vm.tpm", "backups.live",
-                                                   "storage.nfs", "docker", "compose", "websites", "cloudflareProxy"})
+                                                   "storage.nfs", "docker", "compose", "websites", "cloudflareProxy",
+                                                   "vm.clipboard"})
         # Asked with KVM first; QEMU's emulation only if that fails.
         self.assertNotIn(VIRSH + "domcapabilities --virttype qemu --machine q35", probe.ran)
 
@@ -161,6 +162,9 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual((items[key]["status"], items[key]["fix"]), ("missing", fix))
         self.assertEqual((features["vm.uefi"]["available"], features["vm.tpm"]["available"]), (False, False))
         self.assertIn("sudo apt install ovmf", features["vm.uefi"]["reason"])
+        # libvirt 8.0 can't add QEMU's clipboard agent.
+        self.assertEqual(features["vm.clipboard"]["available"], False)
+        self.assertIn("libvirt 8.4", features["vm.clipboard"]["reason"])
         self.assertEqual(features["storage.nfs"], {"available": False, "reason": "This host can't mount NFS shares yet. "
                                                    "Install its NFS client: sudo apt install nfs-common"})
         # This libvirt doesn't say whether it can back up running VMs: that's left to the backup to find out.

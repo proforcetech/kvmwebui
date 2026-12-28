@@ -188,7 +188,7 @@ class AgentPreviewTests(unittest.TestCase):
             reply = self.preview("docker-prune", what="images")
             self.assertEqual(self.changes(reply)[0], ("delete", "Unnamed image dddddddddddd"))  # b is a container's.
             self.assertEqual(reply["impact"]["warnings"], ["About 3 MiB is freed."])
-            self.assertIn("Choose images or containers", self.preview("docker-prune", what="volumes")["blockers"][0])
+            self.assertIn("Choose what to clean up", self.preview("docker-prune", what="volumes")["blockers"][0])
 
         def unavailable(*_, **__):
             raise DockerError("Docker isn't running.")

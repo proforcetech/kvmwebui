@@ -11,10 +11,12 @@ import io
 import os
 import re
 import secrets
+import stat
 import tempfile
+import time
 from xml.etree import ElementTree as ET
 
-from .vms import UUID, host_capacity, owned, parse_domain, to_bytes
+from .vms import UUID, boot_keys, disk_tuning, host_capacity, owned, parse_domain, to_bytes
 
 
 LIBVIRT_URI = "qemu:///system"
@@ -28,6 +30,14 @@ MIN_MEMORY_MIB = 128
 MAX_DISKS = 32
 # virsh domstate's words, and the action each state allows.
 INACTIVE = {"shut off", "crashed"}
+DISK_CACHES = ("default", "none", "writeback", "writethrough", "directsync")
+DISK_IO = ("default", "native", "threads", "io_uring")
+DISK_DISCARD = ("default", "unmap", "ignore")
+DISK_SERIAL = re.compile(r"[A-Za-z0-9._-]{1,20}")
+NIC_MODELS = ("virtio", "e1000e", "e1000", "rtl8139")
+NVRAM_DIR = "/var/lib/libvirt/qemu/nvram"
+CLIPBOARD_CHANNEL = ("<channel type='qemu-vdagent'><source><clipboard copypaste='yes'/><mouse mode='client'/></source>"
+                     "<target type='virtio' name='com.redhat.spice.0'/></channel>")
 POWER = {
     "start": (("start",), INACTIVE, "start"),
     "shutdown": (("shutdown",), {"running", "idle", "blocked"}, "shut down"),
@@ -89,10 +99,11 @@ def set_memory(root, mib):
 
 
 class Machines:
-    def __init__(self, run, capacity=host_capacity, log=print):
+    def __init__(self, run, capacity=host_capacity, log=print, nvram_dir=NVRAM_DIR):
         self.run = run  # Host.run: (*command, check=False) -> CompletedProcess
         self.capacity = capacity
         self.log = log
+        self.nvram_dir = nvram_dir
 
     # ---------- plumbing
 
@@ -479,6 +490,115 @@ class Machines:
             f"{target} is now {sizeGiB} GiB. Grow its partition and file system inside the guest to use the space "
             "(cloud images do this themselves when they boot)."]}
 
+    def disk_settings(self, uuid, target, bus, cache, io, discard, readonly, serial, iops, bytesPerSec):
+        """Change a disk's or drive's bus, cache and I/O modes, discard, read-only flag, serial, and total
+        I/O limits, in its saved definition. A new bus needs the VM shut off, and gives the disk a new name
+        (vda becomes sda); a running VM gets new limits at once, and the rest at its next start."""
+        vm = self.editable(uuid)
+        active = vm["state"] not in INACTIVE
+        if not isinstance(target, str) or not DISK_TARGET.fullmatch(target):
+            raise VmError("That isn't a disk's name, such as vda.")
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        element = next((disk for disk in root.findall("devices/disk")
+                        if disk.find("target") is not None and disk.find("target").get("dev") == target), None)
+        if element is None or element.get("device", "disk") not in ("disk", "cdrom"):
+            raise VmError(f"{vm['name']} has no disk or drive called {target}.")
+        drive = element.get("device") == "cdrom"
+        current = disk_tuning(element)
+        was_readonly = element.find("readonly") is not None
+        q35 = "q35" in (root.find("os/type").get("machine", "") if root.find("os/type") is not None else "")
+        buses = ("sata", "scsi") if drive else ("virtio", "scsi", "sata")
+        if not q35:
+            buses += ("ide",)
+        if bus not in buses:
+            raise VmError(f"Choose a bus for {target}: {', '.join(buses)}.")
+        for value, choices, what in ((cache, DISK_CACHES, "cache mode"), (io, DISK_IO, "I/O mode"),
+                                     (discard, DISK_DISCARD, "discard setting")):
+            if value not in choices:
+                raise VmError(f"Choose a {what}: {', '.join(choices)}.")
+        if io == "native" and cache not in ("none", "directsync"):
+            raise VmError("Native I/O needs the cache mode none or directsync, which bypass the host's cache.")
+        if type(readonly) is not bool:
+            raise VmError("Say whether the disk is read-only.")
+        if drive and not readonly:
+            raise VmError("CD-ROM drives are always read-only.")
+        if serial is not None and (not isinstance(serial, str) or not DISK_SERIAL.fullmatch(serial)):
+            raise VmError("A disk's serial is up to 20 letters, numbers, dots, hyphens or underscores.")
+        for value, top, what in ((iops, 1_000_000, "IOPS limit"), (bytesPerSec, 100_000 * 1024 * 1024, "throughput limit")):
+            if value is not None and (type(value) is not int or not 1 <= value <= top):
+                raise VmError(f"The {what} is a whole number above zero, or none.")
+        limits_changed = (iops, bytesPerSec) != (current["iops"], current["bytesPerSec"])
+        if limits_changed and current["otherLimits"]:
+            raise VmError(f"{target} has I/O limits KVM Edge doesn't edit ({', '.join(current['otherLimits'])}). "
+                          f"Change them with virsh blkdeviotune or virsh edit {vm['name']}.")
+        old_bus = element.find("target").get("bus")
+        new_target = target
+        if bus != old_bus:
+            if active:
+                raise VmError(f"Shut down {vm['name']} to move {target} to another bus.")
+            taken = [{"target": disk.find("target").get("dev")} for disk in root.findall("devices/disk")
+                     if disk is not element and disk.find("target") is not None]
+            new_target = self.free_target(taken, {"virtio": "vd", "scsi": "sd", "sata": "sd", "ide": "hd"}[bus])
+            element.find("target").set("dev", new_target)
+            element.find("target").set("bus", bus)
+            for address in element.findall("address"):
+                element.remove(address)  # libvirt places it again on the new bus.
+            devices = root.find("devices")
+            if bus == "scsi" and not any(controller.get("type") == "scsi" and controller.get("model") == "virtio-scsi"
+                                         for controller in devices.findall("controller")):
+                ET.SubElement(devices, "controller", type="scsi", index=str(sum(
+                    1 for controller in devices.findall("controller") if controller.get("type") == "scsi")),
+                    model="virtio-scsi")
+        driver = element.find("driver")
+        if driver is None:
+            driver = ET.SubElement(element, "driver", name="qemu")
+        for attribute, value in (("cache", cache), ("io", io), ("discard", discard)):
+            if value == "default":
+                driver.attrib.pop(attribute, None)
+            else:
+                driver.set(attribute, value)
+        if not drive:
+            for old in element.findall("readonly"):
+                element.remove(old)
+            if readonly:
+                ET.SubElement(element, "readonly")
+        for old in element.findall("serial"):
+            element.remove(old)
+        if serial:
+            ET.SubElement(element, "serial").text = serial
+        if limits_changed:
+            for old in element.findall("iotune"):
+                element.remove(old)
+            if iops or bytesPerSec:
+                iotune = ET.SubElement(element, "iotune")
+                if bytesPerSec:
+                    ET.SubElement(iotune, "total_bytes_sec").text = str(bytesPerSec)
+                if iops:
+                    ET.SubElement(iotune, "total_iops_sec").text = str(iops)
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        notes = []
+        if new_target != target:
+            notes.append(f"{target} is now {new_target} on the {bus} bus. The guest needs a driver for it, and finds it "
+                         "by its file system's UUID or label rather than its old device name.")
+        if active:
+            plain = lambda value: None if value == "default" else value  # noqa: E731
+            before = (current["cache"], current["io"], current["discard"], current["serial"], was_readonly)
+            after = (plain(cache), plain(io), plain(discard), serial or None, readonly if not drive else was_readonly)
+            applied = True
+            if limits_changed:
+                applied = self.virsh("blkdeviotune", uuid, target, "--total-iops-sec", str(iops or 0),
+                                     "--total-bytes-sec", str(bytesPerSec or 0), "--live").returncode == 0
+            if before != after or not applied:
+                notes.append(f"{vm['name']} gets the new settings when it next starts: shut it down, then start it."
+                             + (" Its new I/O limits apply already." if limits_changed and applied else ""))
+            elif limits_changed:
+                notes.append("The new I/O limits apply already.")
+        self.log(f"VM {vm['name']} ({uuid}): disk {target} settings bus={bus} cache={cache} io={io} discard={discard} "
+                 f"readonly={readonly} serial={serial} iops={iops} bytesPerSec={bytesPerSec}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "target": new_target, "notes": notes}
+
     def disk_detach(self, uuid, target):
         vm = self.editable(uuid)
         disk = self.disk(vm, target)
@@ -515,6 +635,177 @@ class Machines:
                                        "--targetbus", "sata" if q35 else "ide")
         self.log(f"VM {vm['name']} ({uuid}): CD-ROM {target} = {path or 'empty'}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "target": target, "notes": notes}
+
+    def cdrom_remove(self, uuid, target):
+        """Take a CD-ROM drive out of a shut-off VM. Running VMs can't lose one, as they can't gain one."""
+        vm = self.editable(uuid)
+        self.disk(vm, target, devices=("cdrom",))
+        if vm["state"] not in INACTIVE:
+            raise VmError(f"Shut down {vm['name']} to remove a CD-ROM drive: running VMs can't lose one.")
+        self.must(f"Couldn't remove {target}", "detach-disk", uuid, target, "--config")
+        self.log(f"VM {vm['name']} ({uuid}): CD-ROM drive {target} removed")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": []}
+
+    def boot(self, uuid, order):
+        """Set the boot sequence: disks by target and interfaces by MAC, first to last, as per-device
+        <boot order>. Devices left out aren't booted from; <os><boot dev> goes, as libvirt can't have both.
+        A running VM gets it at its next start."""
+        vm = self.editable(uuid)
+        if not isinstance(order, list) or not 1 <= len(order) <= 8 or len(set(map(str, order))) != len(order) \
+                or not all(isinstance(key, str) for key in order):
+            raise VmError("Choose up to eight disks, drives or interfaces to boot from, in order, each once.")
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        devices = {}
+        for disk in root.findall("devices/disk"):
+            target = disk.find("target")
+            if target is not None and target.get("dev"):
+                devices[f"disk:{target.get('dev')}"] = disk
+        for interface in root.findall("devices/interface"):
+            mac = interface.find("mac")
+            if mac is not None and mac.get("address"):
+                devices[f"nic:{mac.get('address').lower()}"] = interface
+        missing = [key for key in order if key not in devices]
+        if missing:
+            raise VmError(f"{vm['name']} has no {missing[0].split(':', 1)[0] == 'nic' and 'interface' or 'disk or drive'} "
+                          f"{missing[0].split(':', 1)[-1]}.")
+        for element in root.iter():
+            for boot in element.findall("boot"):
+                if element.tag != "os":
+                    element.remove(boot)
+        os_element = root.find("os")
+        if os_element is not None:
+            for boot in os_element.findall("boot"):
+                os_element.remove(boot)
+        for position, key in enumerate(order, 1):
+            element = devices[key]
+            boot = ET.Element("boot", order=str(position))
+            # libvirt wants <boot> after <target>/<source>: at the end is accepted for disks and interfaces.
+            element.append(boot)
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        self.log(f"VM {vm['name']} ({uuid}): boot order {', '.join(order)}")
+        notes = [f"{vm['name']} boots in this order from its next start."] if vm["state"] not in INACTIVE else []
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def clipboard(self, uuid, enabled):
+        """Add or remove QEMU's clipboard agent, which carries copy and paste between the
+        graphical console and a guest running spice-vdagent."""
+        vm = self.editable(uuid)
+        if type(enabled) is not bool:
+            raise VmError("Say whether to share the clipboard.")
+        root = ET.fromstring(self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", uuid))
+        found = [channel for channel in root.findall("devices/channel") if channel.get("type") == "qemu-vdagent"]
+        if enabled == bool(found):
+            return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": []}
+        if enabled:
+            xml, verb, failure = CLIPBOARD_CHANNEL, "attach-device", f"Couldn't add the clipboard agent to {vm['name']}"
+        else:
+            xml, verb, failure = ET.tostring(found[0], encoding="unicode"), "detach-device", \
+                f"Couldn't remove the clipboard agent from {vm['name']}"
+        notes = self.with_xml(xml, lambda path: self.change_device(vm, failure, verb, uuid, path))
+        if enabled:
+            notes.append("The guest needs spice-vdagent running to take part: sudo apt install spice-vdagent on Linux "
+                         "desktops, or the SPICE guest tools on Windows.")
+        self.log(f"VM {vm['name']} ({uuid}): clipboard agent {'added' if enabled else 'removed'}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def boot_once(self, uuid, key):
+        """Start a shut-off VM from one disk, drive or interface this time only: the boot order is
+        set with it first, the VM started, and the order put back as it was for later starts."""
+        vm = self.editable(uuid)
+        if vm["state"] not in INACTIVE:
+            raise VmError(f"{vm['name']} is running. Shut it down to start it from another device.")
+        original = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        saved = parse_domain(original)
+        order = boot_keys(saved)
+        if not isinstance(key, str) or key not in [f"disk:{disk['target']}" for disk in saved["disks"]] + \
+                [f"nic:{nic['mac']}" for nic in saved["interfaces"]]:
+            raise VmError(f"{vm['name']} has no disk, drive or interface {key}.")
+        self.boot(uuid, ([key] + [item for item in order if item != key])[:8])
+        try:
+            self.power(uuid, "start")
+        finally:
+            # A running VM keeps the order it started with; the saved one goes back for next time.
+            preserve_namespaces(original)
+            self.define(vm, original)
+        self.log(f"VM {vm['name']} ({uuid}): started once from {key}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]},
+                "notes": [f"Its next start uses its usual boot order again{f', from {order[0][5:]}' if order else ''}."]}
+
+    def firmware(self, uuid, firmware, secureBoot, machine):
+        """Change a shut-off VM's firmware (BIOS or UEFI), Secure Boot, and machine type version.
+        New firmware gets fresh firmware variables: the old file is kept beside it, renamed."""
+        vm = self.editable(uuid)
+        if vm["state"] not in INACTIVE:
+            raise VmError(f"Shut down {vm['name']} to change its firmware or machine type.")
+        if firmware not in ("bios", "uefi"):
+            raise VmError("Choose BIOS or UEFI firmware.")
+        if type(secureBoot) is not bool or (secureBoot and firmware != "uefi"):
+            raise VmError("Secure Boot is a choice for UEFI firmware only.")
+        if machine not in ("keep", "latest"):
+            raise VmError("Keep the machine type, or update it to the newest version.")
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        saved = parse_domain(text)
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        os_element = root.find("os")
+        kind = os_element.find("type")
+        family = "q35" if "q35" in (kind.get("machine") or "") else "pc"
+        if secureBoot and family != "q35":
+            raise VmError("Secure Boot needs a q35 machine type, and this VM has an older i440fx (pc) one.")
+        notes = []
+        before = (saved["firmware"].lower(), saved["secureBoot"])
+        if before != (firmware, secureBoot):
+            for child in [item for item in os_element if item.tag in ("loader", "nvram", "firmware")]:
+                os_element.remove(child)
+            os_element.attrib.pop("firmware", None)
+            if firmware == "uefi":
+                os_element.set("firmware", "efi")
+                chosen = ET.Element("firmware")
+                ET.SubElement(chosen, "feature", enabled="yes" if secureBoot else "no", name="secure-boot")
+                ET.SubElement(chosen, "feature", enabled="yes" if secureBoot else "no", name="enrolled-keys")
+                # <firmware> goes straight after <type>, where libvirt expects it.
+                os_element.insert(list(os_element).index(kind) + 1, chosen)
+                features = root.find("features")
+                if features is None:
+                    features = ET.SubElement(root, "features")
+                if secureBoot and features.find("smm") is None:
+                    ET.SubElement(features, "smm", state="on")
+            kept = self.set_aside_nvram(saved["nvram"])
+            if kept:
+                notes.append(f"Its old firmware variables are kept at {kept}; the new firmware starts with fresh ones.")
+            if before[0] != firmware:
+                notes.append(f"A system installed with {before[0].upper()} won't start with {firmware.upper()}: it boots "
+                             "the way it was installed. Switch back to start it again.")
+            if saved["tpm"]:
+                notes.append("BitLocker and other disk encryption tied to the TPM may ask for its recovery key at the "
+                             "next start, as the firmware changed.")
+        if machine == "latest":
+            kind.set("machine", family)  # libvirt picks the newest version of the family.
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        if machine == "latest":
+            now = (parse_domain(self.must("Couldn't read the VM", "dumpxml", "--inactive", uuid)) or {}).get("machine")
+            if now and now != saved["machine"]:
+                notes.append(f"Its machine type is now {now} (was {saved['machine']}). Windows may ask to be activated "
+                             "again, as it sees new hardware.")
+        self.log(f"VM {vm['name']} ({uuid}): firmware={firmware} secureBoot={secureBoot} machine={machine}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def set_aside_nvram(self, path):
+        """Rename a VM's firmware variables file, so libvirt makes fresh ones from the new firmware's template.
+        Only a plain file in libvirt's own directory; returns the new path, or None."""
+        if not path or os.path.dirname(os.path.normpath(path)) != self.nvram_dir or os.path.normpath(path) != path:
+            return None
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        kept = f"{path}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.old"
+        os.rename(path, kept)
+        return kept
 
     def network(self, name):
         if not isinstance(name, str) or not NETWORK.fullmatch(name):
@@ -580,6 +871,118 @@ class Machines:
                 notes.append(f"{vm['name']} moves to {network} when it next starts: shut it down, then start it.")
         self.log(f"VM {vm['name']} ({uuid}): interface {mac} moved to {network}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def macs_in_use(self, except_uuid):
+        """MAC addresses of every other VM's interfaces, saved or running."""
+        found = set()
+        for uuid in [line.strip() for line in self.virsh("list", "--all", "--uuid").stdout.splitlines() if line.strip()]:
+            if uuid == except_uuid:
+                continue
+            for flags in (["--inactive"], []):
+                result = self.virsh("dumpxml", *flags, uuid)
+                parsed = parse_domain(result.stdout) if result.returncode == 0 else None
+                found.update(nic["mac"] for nic in (parsed or {}).get("interfaces", []) if nic["mac"])
+        return found
+
+    def nic_settings(self, uuid, mac, model, link, newMac, inboundMbps, outboundMbps, mtu):
+        """Change an interface's model, virtual cable, MAC address, average bandwidth limits and MTU
+        in its saved definition. A new model or MAC needs the VM shut off; a running VM gets the cable
+        and limits at once, and the MTU at its next start."""
+        vm = self.editable(uuid)
+        active = vm["state"] not in INACTIVE
+        if not isinstance(mac, str) or not MAC.fullmatch(mac):
+            raise VmError("That isn't a MAC address.")
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        element = next((nic for nic in root.findall("devices/interface")
+                        if (nic.find("mac") is not None and (nic.find("mac").get("address") or "").lower() == mac)), None)
+        if element is None:
+            raise VmError(f"{vm['name']} has no interface with MAC address {mac}.")
+        current = parse_domain(text)
+        current = next(nic for nic in current["interfaces"] if nic["mac"] == mac)
+        if model not in NIC_MODELS:
+            raise VmError(f"Choose a model: {', '.join(NIC_MODELS)}.")
+        if link not in ("up", "down"):
+            raise VmError("Say whether the virtual cable is plugged in (up) or not (down).")
+        if newMac is not None:
+            if not isinstance(newMac, str) or not MAC.fullmatch(newMac.lower()):
+                raise VmError("A MAC address is six pairs of hexadecimal digits, such as 52:54:00:12:34:56.")
+            newMac = newMac.lower()
+            if int(newMac[:2], 16) & 1:
+                raise VmError("That's a multicast MAC address: the first pair must be even, as in 52:54:00:….")
+            if newMac == mac:
+                newMac = None
+        if newMac and (newMac in self.macs_in_use(uuid) or any(
+                (nic.find("mac").get("address") or "").lower() == newMac for nic in root.findall("devices/interface")
+                if nic is not element and nic.find("mac") is not None)):
+            raise VmError(f"Another interface already uses MAC address {newMac}.")
+        for value, what in ((inboundMbps, "download limit"), (outboundMbps, "upload limit")):
+            if value is not None and (type(value) is not int or not 1 <= value <= 100_000):
+                raise VmError(f"The {what} is a whole number of Mbit/s from 1 to 100000, or none.")
+        if mtu is not None and (type(mtu) is not int or not 576 <= mtu <= 9216):
+            raise VmError("Choose an MTU from 576 to 9216, or none for the network's.")
+        if mtu is not None and element.get("type") not in ("network", "bridge"):
+            raise VmError(f"Interface {mac} is a {element.get('type')} interface, which libvirt can't give an MTU.")
+        if active and model != (current["model"] or model):
+            raise VmError(f"Shut down {vm['name']} to change the interface's model.")
+        if active and newMac:
+            raise VmError(f"Shut down {vm['name']} to change the interface's MAC address.")
+        model_element = element.find("model")
+        if model_element is None:
+            model_element = ET.SubElement(element, "model")
+        if model_element.get("type") != model:
+            model_element.set("type", model)
+            for address in element.findall("address"):
+                element.remove(address)
+        for old in element.findall("link"):
+            element.remove(old)
+        if link == "down":
+            ET.SubElement(element, "link", state="down")
+        if newMac:
+            element.find("mac").set("address", newMac)
+        inbound = inboundMbps * 125 if inboundMbps else None
+        outbound = outboundMbps * 125 if outboundMbps else None
+        limits_changed = (inbound, outbound) != (current["inboundKBps"], current["outboundKBps"])
+        if limits_changed:
+            for old in element.findall("bandwidth"):
+                element.remove(old)
+            if inbound or outbound:
+                bandwidth = ET.SubElement(element, "bandwidth")
+                if inbound:
+                    ET.SubElement(bandwidth, "inbound", average=str(inbound))
+                if outbound:
+                    ET.SubElement(bandwidth, "outbound", average=str(outbound))
+        for old in element.findall("mtu"):
+            element.remove(old)
+        if mtu:
+            ET.SubElement(element, "mtu", size=str(mtu))
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        notes = []
+        if active:
+            live = parse_domain(self.must("Couldn't read the VM", "dumpxml", uuid)) or {"interfaces": []}
+            running = next((nic for nic in live["interfaces"] if nic["mac"] == mac), None)
+            later = []
+            if running is None:
+                later.append("all of it")
+            else:
+                if (running["link"] or "up") != link and \
+                        self.virsh("domif-setlink", uuid, mac, link).returncode != 0:
+                    later.append("the cable")
+                if (running["inboundKBps"], running["outboundKBps"]) != (inbound, outbound) and self.virsh(
+                        "domiftune", uuid, mac, "--inbound", str(inbound or 0), "--outbound", str(outbound or 0),
+                        "--live").returncode != 0:
+                    later.append("the limits")
+                if running["mtu"] != mtu:
+                    later.append("the MTU")
+            if later:
+                notes.append(f"{vm['name']} gets {', '.join(later)} when it next starts: shut it down, then start it.")
+        if newMac:
+            notes.append(f"Its MAC address is now {newMac}. The guest sees a new network card, and DHCP gives it a new "
+                         "lease.")
+        self.log(f"VM {vm['name']} ({uuid}): interface {mac} model={model} link={link} mac={newMac or mac} "
+                 f"inbound={inboundMbps} outbound={outboundMbps} mtu={mtu}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "mac": newMac or mac, "notes": notes}
 
     def with_xml(self, xml, action):
         fd, path = tempfile.mkstemp(prefix="kvm-edge-device-", suffix=".xml")

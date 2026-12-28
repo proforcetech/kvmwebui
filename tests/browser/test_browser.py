@@ -8,18 +8,26 @@ they're skipped, unless KVM_EDGE_BROWSER_TESTS=required, as in CI, which install
 """
 
 import grp
+import hashlib
 import os
+import re
+import socket
+import struct
 import sys
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
+import unittest.mock
+from xml.etree import ElementTree as ET
 from unittest import mock
 
 import app
-from kvmedge import vms
+from kvmedge import storage, vms
 from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
+from kvmedge.console import Consoles
 from kvmedge.docker import Docker
 from kvmedge.machines import Machines
 from kvmedge.snapshots import Snapshots
@@ -39,6 +47,86 @@ PAGES = ("overview", "guests", "storage", "backups", "containers", "tasks", "for
          "firewall", "access", "host", "audit", "deploy")
 REQUIRED = os.environ.get("KVM_EDGE_BROWSER_TESTS") == "required"
 NO_HOST = {"available": False, "interfaces": [], "listening": [], "libvirt": {"networks": [], "domains": []}}
+
+
+class FakeVnc:
+    """Just enough of an RFB 3.8 server for noVNC: a small black screen, with the key presses and
+    clipboard text it receives recorded, and clipboard text it can send."""
+
+    def __init__(self, path):
+        self.keys, self.cut, self.clients = [], [], []
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(str(path))
+        self.server.listen(4)
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            self.clients.append(client)
+            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
+
+    @staticmethod
+    def read(client, size):
+        data = b""
+        while len(data) < size:
+            chunk = client.recv(size - len(data))
+            if not chunk:
+                raise ConnectionError
+            data += chunk
+        return data
+
+    def serve(self, client):
+        width, height = 64, 48
+        try:
+            client.sendall(b"RFB 003.008\n")
+            self.read(client, 12)
+            client.sendall(b"\x01\x01")  # One security type: none.
+            self.read(client, 1)
+            client.sendall(struct.pack(">I", 0))
+            self.read(client, 1)  # ClientInit
+            pixel = struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+            client.sendall(struct.pack(">HH", width, height) + pixel + struct.pack(">I", 3) + b"web")
+            while True:
+                kind = self.read(client, 1)[0]
+                if kind == 0:
+                    self.read(client, 19)
+                elif kind == 2:
+                    count = struct.unpack(">xH", self.read(client, 3))[0]
+                    self.read(client, 4 * count)
+                elif kind == 3:
+                    incremental = self.read(client, 9)[0]
+                    if not incremental:
+                        client.sendall(struct.pack(">BxH", 0, 1) + struct.pack(">HHHHi", 0, 0, width, height, 0)
+                                       + bytes(width * height * 4))
+                elif kind == 4:
+                    down, key = struct.unpack(">B2xI", self.read(client, 7))
+                    self.keys.append((key, bool(down)))
+                elif kind == 5:
+                    self.read(client, 5)
+                elif kind == 6:
+                    length = struct.unpack(">3xI", self.read(client, 7))[0]
+                    self.cut.append(self.read(client, length).decode("latin-1"))
+                else:
+                    return
+        except (ConnectionError, OSError):
+            return
+
+    def send_cut_text(self, text):
+        data = text.encode("latin-1")
+        for client in self.clients:
+            try:
+                client.sendall(struct.pack(">B3xI", 3, len(data)) + data)
+            except OSError:
+                pass
+
+    def close(self):
+        self.server.close()
+        for client in self.clients:
+            client.close()
 
 
 @unittest.skipUnless(sync_playwright or REQUIRED, "needs Playwright: pip install playwright")
@@ -76,6 +164,7 @@ class BrowserTests(unittest.TestCase):
                                             ("vdb", "/images/data.qcow2", "disk", "qcow2")])
         self.libvirt.add_volume("/images/web.qcow2")
         self.libvirt.add_volume("/images/data.qcow2")
+        self.root = root
         machines = Machines(self.libvirt.run, capacity=lambda: {"cpus": 4, "memoryMiB": 8192}, log=lambda _: None)
         self.agent = Agent(Applier(FakeHost(), "/nft", "/caddy"), root / "ui", root / "agent" / "state.json", 60,
                            machines=machines, storage=Storage(self.libvirt.run, root / "uploads", log=lambda _: None),
@@ -97,6 +186,7 @@ class BrowserTests(unittest.TestCase):
         app.setup(server, root / "ui", root / "agent.sock")
         server.store.update({"revision": 0, "config": example_config()})
         server.vms = vms.Reader(self.libvirt.read)
+        server.storage = storage.Reader(server.vms, self.libvirt.read)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -133,7 +223,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_a_revert_reviewed_before_a_new_snapshot_is_reviewed_again(self):
         self.snapshot("s1")
-        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.page.goto(f"{self.base}/#guests/{WEB}/snapshots")
         self.page.click('[data-action="snapshot-revert"]')
         self.page.wait_for_selector("[data-impact] .impact-group")
         self.assertIn("go back to snapshot s1", self.text("[data-impact]"))
@@ -163,7 +253,7 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_the_audit_log_shows_what_was_done(self):
-        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.page.goto(f"{self.base}/#guests/{WEB}/snapshots")
         self.page.click('[data-action="snapshot-create"]')
         self.page.fill('#dialog-fields [name="snapshot"]', "before-upgrade")
         self.page.click("#dialog-submit")
@@ -203,8 +293,603 @@ class BrowserTests(unittest.TestCase):
         fake.write_text(FAKE_DOCKER)
         fake.chmod(0o755)
         self.agent.docker = engine.docker
+        engine.docker.auth = self.agent.registries.auth_header
         self.agent.stacks = Stacks(engine.path.parent / "stacks", log=lambda _: None, docker=str(fake), tasks=self.agent.tasks)
+        self.agent.stacks.engine = lambda: engine.docker
         return engine
+
+    def test_a_container_in_detail_and_a_new_one(self):
+        from tests.test_docker_engine import INSPECT, WEB as CONTAINER, Engine
+        self.with_docker()
+        Engine.state["containers"][CONTAINER]["inspect"] = INSPECT
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click(f'a[href="#containers/{CONTAINER}"]')
+        self.wait_for_text("#view", "unhealthy")
+        view = self.page.inner_text("#view")
+        for text in ["nginx:1.27", "Unless stopped by hand", "curl: (7) refused", "site_data", "/srv/site/conf", "512 MiB",
+                     "POSTGRES_PASSWORD", "--token •••"]:
+            self.assertIn(text, view)
+        self.assertNotIn("hunter2", view)
+        self.page.click('[data-action="docker-detail-reveal"]')
+        self.wait_for_text("#view", "hunter2")
+        self.page.click('[data-action="docker-detail-hide"]')
+        self.page.wait_for_function("() => !document.querySelector('#view').innerText.includes('hunter2')")
+        # A new container: its port is kept to this host unless opened, and opening one is asked about first.
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-container-new"]')
+        self.page.fill("#f-ct-image", "nginx:1.27")
+        self.page.fill("#f-ct-name", "app")
+        self.page.fill("#f-ct-ports", "0.0.0.0:8081:80")
+        self.page.fill("#f-ct-mounts", "app_data:/data\ntmpfs:/cache:32")
+        self.page.fill("#f-ct-env", "A=1")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-exposed]", "This container would be reachable from other networks")
+        self.page.click('[data-action="container-publish-locally"]')
+        self.assertEqual(self.page.input_value("#f-ct-ports"), "127.0.0.1:8081:80")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Created and started app.")
+        self.wait_for_text("#view", "Created in KVM Edge")
+        name, body = Engine.state["created"][0]
+        self.assertEqual((name, body["Env"], body["HostConfig"]["PortBindings"]),
+                         ("app", ["A=1"], {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8081"}]}))
+        self.assertEqual([mount["Type"] for mount in body["HostConfig"]["Mounts"]], ["volume", "tmpfs"])
+        # A line that doesn't parse is said so before anything is sent.
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-container-new"]')
+        self.page.fill("#f-ct-image", "nginx:1.27")
+        self.page.fill("#f-ct-name", "other")
+        self.page.fill("#f-ct-ports", "eighty")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#editor", "Line 1 of the ports")
+        self.assertEqual(len(Engine.state["created"]), 1)
+        self.assertEqual([error for error in self.errors if "409" not in error], [])  # Refused until accepted.
+
+    def test_a_container_is_edited_rolled_back_and_renamed(self):
+        from kvmedge import containers
+        from tests.test_docker_engine import Engine
+        self.with_docker()
+        patch = unittest.mock.patch.object(containers, "SETTLE", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+        app = containers.create(self.agent.docker, {"name": "app", "image": "nginx:1.27", "env": "A=1\n",
+                                                    "ports": [{"container": 80, "host": 8081}]}, [])["id"]
+        self.page.goto(f"{self.base}/#containers/{app}")
+        self.page.click('[data-action="docker-container-edit"]')
+        self.assertEqual(self.page.input_value("#f-ct-ports"), "8081:80")
+        self.assertEqual(self.page.input_value("#f-ct-env"), "A=1\n")
+        self.page.fill("#f-ct-memory", "256")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-diff]", "Memory limit: none → 256 MiB")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Recreating app.")
+        self.wait_for_text("#view", "Recreated")
+        new = next(key for key, item in Engine.state["containers"].items() if item["summary"]["Names"] == ["/app"])
+        self.assertEqual(Engine.state["created"][-1][1]["HostConfig"]["Memory"], 256 * 2 ** 20)
+        # The new one's page offers to roll back to the old.
+        self.page.goto(f"{self.base}/#containers/{new}")
+        self.wait_for_text("#view", "kept, stopped, as app.previous")
+        self.page.click('[data-action="docker-container-rollback"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Rolled app back to the container it replaced.")
+        self.page.wait_for_url(f"**/#containers/{app}")
+        self.page.click('[data-action="docker-container-rename"]')
+        self.page.fill("#f-cr-name", "site")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Renamed app to site.")
+        self.wait_for_text("#view", "site.previous")
+        self.assertEqual(self.errors, [])
+
+    def test_docker_networks_and_volumes(self):
+        from kvmedge import dockerobjects
+        from tests.test_docker_engine import DB, Engine
+        self.with_docker()
+        Engine.state["volumes"] = [{"Name": "old", "Driver": "local", "Labels": {}}]
+        patch = unittest.mock.patch.object(dockerobjects, "host_networks", return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-network-new"]')
+        self.page.fill("#f-dn-name", "apps")
+        self.page.fill("#f-dn-subnet", "172.30.0.0/24")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Created the network apps.")
+        self.page.click('[data-action="docker-network-connect"][data-network="apps"]')
+        self.page.select_option("#f-dc-container", DB)
+        self.page.fill("#f-dc-aliases", "pg, database")
+        self.page.fill("#f-dc-address", "172.30.0.10")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Connected db to apps.")
+        self.assertEqual(Engine.state["containers"][DB]["summary"]["NetworkSettings"]["Networks"]["apps"]["Aliases"], ["pg", "database"])
+        self.page.click(f'[data-action="docker-network-disconnect"][data-network="apps"][data-container="{DB}"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Disconnected db from apps.")
+        self.page.click('[data-action="docker-network-remove"][data-network="apps"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Removed the network apps.")
+        # Volumes: unused ones stand out, sizes come on request, and deleting is reviewed.
+        self.wait_for_text("#view", "Not used")
+        self.page.click('[data-action="docker-volume-usage"]')
+        self.wait_for_text("#view", "1 MiB")
+        self.page.click('[data-action="docker-volume-remove"][data-name="old"]')
+        self.wait_for_text("[data-impact]", "Volume old, with every file in it")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Deleted the volume old and its data.")
+        self.assertEqual(Engine.state["volumes"], [])
+        self.assertEqual(self.errors, [])
+
+    def test_logs_processes_and_shell_options(self):
+        from tests.test_docker_engine import WEB as CONTAINER, Engine
+        self.with_docker()
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click(f'[data-action="docker-logs"][data-id="{CONTAINER}"]')
+        self.page.wait_for_selector("[data-logs] .log-line")
+        self.assertEqual(self.page.locator("[data-logs] .stderr").count(), 2)  # Lines 1 and 3 of 0–4 are stderr.
+        self.page.fill('[name="search"]', "line 3")
+        self.wait_for_text("[data-log-count]", "1 of 5 lines")
+        self.page.fill('[name="search"]', "")
+        self.page.uncheck('[name="timestamps"]')
+        self.assertEqual(self.page.inner_text("[data-logs]").splitlines()[0], "line 0")
+        self.page.select_option('[name="stream"]', "err")
+        self.page.wait_for_function("() => document.querySelectorAll('[data-logs] .log-line').length === 2")
+        with self.page.expect_download() as download:
+            self.page.click('[data-action="docker-logs-download"]')
+        self.assertTrue(download.value.suggested_filename.startswith("web-"))
+        self.page.keyboard.press("Escape")
+        # What runs in it.
+        self.page.goto(f"{self.base}/#containers/{CONTAINER}")
+        self.page.click('[data-action="docker-processes"]')
+        self.wait_for_text("#editor", "nginx: worker")
+        self.page.keyboard.press("Escape")
+        # A shell as another user, in another directory.
+        self.page.goto(f"{self.base}/#containers/{CONTAINER}/shell")
+        self.wait_for_text("[data-console-status]", "Connected")
+        self.page.click(".shell-options summary")
+        self.page.select_option('[data-shell-options] [name="shell"]', "sh")
+        self.page.fill('[data-shell-options] [name="user"]', "www-data")
+        self.page.fill('[data-shell-options] [name="workDir"]', "/srv")
+        self.page.click('[data-shell-options] button[type="submit"]')
+        for _ in range(50):
+            configs = [item["config"] for item in Engine.state["execs"].values()]
+            if len(configs) == 2:
+                break
+            self.page.wait_for_timeout(100)
+        self.assertEqual((configs[-1]["Cmd"], configs[-1]["User"], configs[-1]["WorkingDir"]), (["sh"], "www-data", "/srv"))
+        self.wait_for_text("[data-console-status]", "Connected")
+        self.assertEqual(self.errors, [])
+
+    def test_images_in_detail_tagged_checked_and_cleaned_up(self):
+        from tests.test_docker_engine import Engine
+        self.with_docker()
+        Engine.state["images"][0]["RepoDigests"] = ["nginx@sha256:" + "9" * 64]
+        Engine.state["remote"] = {"nginx:1.27": "sha256:" + "8" * 64}
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-image-detail"][data-image="nginx:1.27"]')
+        self.wait_for_text("#editor", "apt-get install nginx")
+        self.assertIn("linux/amd64", self.page.inner_text("#editor"))
+        self.page.click("#editor button[type=submit]")
+        self.page.click('[data-action="docker-image-tag"][data-image="nginx:1.27"]')
+        self.page.fill("#f-it-reference", "registry.example.com/web:stable")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Tagged it registry.example.com/web:stable.")
+        self.assertIn("registry.example.com/web:stable", Engine.state["images"][0]["RepoTags"])
+        self.page.click('[data-action="docker-image-updates"]')
+        self.wait_for_text("#notice", "1 tag has a newer image")
+        self.page.click('[data-action="docker-pull-update"][data-reference="nginx:1.27"]')
+        self.wait_for_text("#notice", "Pulling nginx:1.27.")
+        self.page.click('[data-action="docker-prune"][data-what="build-cache"]')
+        self.wait_for_text("[data-impact]", "1 build cache entry, about 300 MiB")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Removed 2 build cache entries, freeing 300 MiB.")
+        self.assertEqual(self.errors, [])
+
+    def test_registry_logins_pushes_and_tags(self):
+        from tests.test_docker_engine import Engine, Registry
+        self.with_docker()
+        self.agent.registries.opener = Registry()
+        self.page.goto(f"{self.base}/#containers")
+        self.wait_for_text("#view", "No logins")
+        self.page.click('[data-action="docker-registry-login"]')
+        self.page.fill("#f-rg-server", "registry.example.com")
+        self.page.fill("#f-rg-username", "robot")
+        self.page.fill("#f-rg-password", "wrong")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#editor", "bad credentials")
+        self.page.fill("#f-rg-password", "right")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Signed in to registry.example.com as robot.")
+        self.wait_for_text("#view", "robot")
+        self.page.click('[data-action="docker-registry-test"][data-server="registry.example.com"]')
+        self.wait_for_text("#notice", "works: Login Succeeded")
+        self.page.click('[data-action="docker-registry-tags"][data-server="registry.example.com"]')
+        self.page.fill("#f-rt-repository", "team/private")
+        self.page.press("#f-rt-repository", "Enter")
+        self.wait_for_text("[data-registry-tags]", "3 tags of registry.example.com/team/private")
+        self.page.click('[data-registry-pull="registry.example.com/team/private:2.0"]')
+        self.wait_for_text("#notice", "Pulling registry.example.com/team/private:2.0.")
+        self.assertIn("team/private:2.0", " ".join(Engine.state["pulled"]))
+        self.page.click('[data-action="docker-image-tag"][data-image="nginx:1.27"]')
+        self.page.fill("#f-it-reference", "registry.example.com/team/web:1")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Tagged it")
+        self.page.click('[data-action="docker-push"]')
+        self.page.select_option("#f-push-reference", "registry.example.com/team/web:1")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Pushing registry.example.com/team/web:1.")
+        self.wait_for_text("#view", "Pushed")
+        self.page.click('[data-action="docker-registry-logout"][data-server="registry.example.com"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Signed out of registry.example.com")
+        self.assertEqual([error for error in self.errors if "409" not in error], [])
+
+    def test_a_stack_page_with_its_services_start_order_and_files(self):
+        import json
+        from tests.test_stacks import THREE
+        engine = self.with_docker()
+        compose = f"services:\n  web:\n    image: nginx\n# config: {json.dumps(THREE)}\n# profiles: debug\n"
+        self.agent.stacks.save("shop", compose, "TOKEN=abc", True)
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('a.row-link[href="#containers/stack/shop"]')
+        self.wait_for_text("#view", "Start order")
+        view = self.page.inner_text("#view").lower()  # Headings are shown in capitals.
+        for text in ("db runs privileged", "built from ./app", "after app is healthy", "starts first"):
+            self.assertIn(text, view)
+        self.assertEqual(self.page.inner_text("#breadcrumb"), "Containers / Stacks / shop")
+        self.page.click(".compose-reading summary")
+        self.assertNotIn("hunter2", self.page.inner_text(".compose-reading"))
+        self.page.click('[data-action="docker-stack-edit"]')
+        self.page.fill('[data-stack-editor] textarea[name="compose"]', compose + "# edited\n")
+        self.page.click('[data-action="stack-tab"][data-tab="env"]')
+        self.page.fill('[data-stack-editor] textarea[name="env"]', "TOKEN=xyz")
+        self.page.click('[data-action="stack-tab"][data-tab="override"]')
+        self.page.fill('[data-stack-editor] textarea[name="override"]', "services:\n  web:\n    restart: always\n")
+        self.page.check('[data-stack-editor] [name="profile"][value="debug"]')
+        self.page.click('[data-action="docker-stack-check"]')
+        self.wait_for_text("[data-stack-result]", "Compose can use it. 4 services, starting in 3 steps.")
+        # The draft survived the redraw.
+        self.assertIn("# edited", self.page.input_value('[data-stack-editor] textarea[name="compose"]'))
+        self.page.click('[data-action="docker-stack-page-save"][data-then="update"]')
+        self.wait_for_text("#notice", "Saved stack shop. Updating it")
+        directory = engine.path.parent / "stacks" / "shop"
+        self.assertEqual(((directory / ".env").read_text(), json.loads((directory / ".kvm-edge.json").read_text())["profiles"]),
+                         ("TOKEN=xyz\n", ["debug"]))
+        self.assertTrue((directory / "compose.override.yaml").is_file())
+        self.page.wait_for_selector("[data-stack-editor]", state="detached")
+        self.page.wait_for_selector('[data-action="docker-stack-edit"]')
+        self.assertEqual(self.errors, [])
+
+    def test_a_stacks_services_show_health_and_are_acted_on_one_by_one(self):
+        import json
+        from tests.test_docker_engine import WEB, Engine
+        from tests.test_stacks import THREE
+        self.with_docker()
+        self.agent.stacks.save("shop", f"services:\n  web:\n    image: nginx\n# config: {json.dumps(THREE)}\n", "", True)
+        Engine.state["containers"][WEB]["summary"].update({"Status": "Up 2 minutes (unhealthy)", "Labels": {
+            "com.docker.compose.project": "shop", "com.docker.compose.service": "app"}})
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.wait_for_text("#view", "Start order")
+        self.assertEqual(self.page.inner_text("td .badge.bad"), "unhealthy")
+        self.page.click('[data-action="docker-stack-service"][data-service="app"]')
+        self.wait_for_text("#editor", "What to do with app")
+        self.assertIn("Build its image again", self.page.inner_text("#editor"))
+        self.page.check('[name="serviceAction"][value="scale"]')
+        self.page.fill("#f-service-count", "3")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Scaling app to 3 containers.")
+        self.wait_for_text("#view", "scaled app to 3")
+        # web publishes a fixed host port, so it can't be scaled up, and isn't built here.
+        self.page.click('[data-action="docker-stack-service"][data-service="web"]')
+        self.wait_for_text("#editor", "What to do with web")
+        self.assertTrue(self.page.is_disabled('[name="serviceAction"][value="scale"]'))
+        self.assertEqual(self.page.locator('[name="serviceAction"][value="rebuild"]').count(), 0)
+        self.assertEqual(self.errors, [])
+
+    def test_a_stack_is_backed_up_and_listed_beside_vms(self):
+        from unittest import mock
+        from kvmedge import backups, volumes
+        engine = self.with_docker()
+        self.agent.stacks.save("shop", "services:\n  web:\n    image: nginx:1.27\n", "TOKEN=abc", True)
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")  # The destination is in /tmp.
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (engine.path.parent / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS",
+                                                           "path": str(engine.path.parent / "dest")})["id"]
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.page.click('[data-action="backup-run"][data-stack="shop"]')
+        self.wait_for_text("#editor", "Back up stack shop")
+        self.assertTrue(self.page.is_checked('[name="stack"][value="shop"]'))
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Backing up")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.wait_for_text("#view", "Stack shop")
+        self.page.click('[data-action="backup-stack-info"]')
+        self.wait_for_text("#editor", "Stack shop's backup")
+        self.assertIn("compose.yaml", self.page.inner_text("#editor"))
+        self.page.keyboard.press("Escape")
+        self.page.goto(f"{self.base}/#backups")
+        self.wait_for_text("#view", "History")
+        self.assertIn("Stack shop", self.page.inner_text("#view"))
+        self.assertEqual(self.errors, [])
+
+    def test_a_stacks_backups_hold_the_bind_mounts_chosen(self):
+        import json
+        from unittest import mock
+        from kvmedge import backups, volumes
+        engine = self.with_docker()
+        root = engine.path.parent
+        conf = root / "stacks" / "shop" / "nginx.conf"
+        config = {"services": {"web": {"image": "nginx:1.27", "volumes": [
+            {"type": "bind", "source": str(conf), "target": "/etc/nginx/nginx.conf"},
+            {"type": "bind", "source": "/etc/ssl", "target": "/ssl"}]}}}
+        self.agent.stacks.save("shop", f"services:\n  web:\n    image: nginx\n# config: {json.dumps(config)}\n", "", True)
+        conf.write_text("worker_processes 1;\n")
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (root / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS", "path": str(root / "dest")})["id"]
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.wait_for_text("[data-stack-backup]", "nginx.conf")
+        self.assertTrue(self.page.is_disabled('[name="backupBind"][value="/etc/ssl"]'))
+        self.assertIn("not this one, it's in a system directory", self.page.inner_text("[data-stack-backup]"))
+        self.page.check(f'[name="backupBind"][value="{conf}"]')
+        self.page.click('[data-action="docker-stack-backup-settings"]')
+        self.wait_for_text("#notice", "shop's backups will hold its files, named volumes, 1 bind mount.")
+        self.assertTrue(self.page.is_checked(f'[name="backupBind"][value="{conf}"]'))
+        self.agent.backups.run_stacks(["shop"], destination)
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.page.click('[data-action="backup-stack-info"]')
+        self.wait_for_text("#editor", "Bind mounts:")
+        self.assertIn(str(conf), self.page.inner_text("#editor"))
+        self.assertEqual(self.errors, [])
+
+    def test_a_stacks_backup_is_verified_and_restored_as_a_new_stack(self):
+        from unittest import mock
+        from kvmedge import backups, volumes
+        from tests.test_stacks import compose_with
+        engine = self.with_docker()
+        root = engine.path.parent
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.agent.stacks.save("shop", compose_with({"web": {"image": "nginx:1.27", "ports": [
+            {"target": 80, "published": "8080", "host_ip": "127.0.0.1", "protocol": "tcp"}]}}), "TOKEN=one", True)
+        (root / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS", "path": str(root / "dest")})["id"]
+        self.agent.backups.run_stacks(["shop"], destination)
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.page.click('[data-action="backup-verify"]')
+        self.wait_for_text("#editor", "Nothing is written or restored.")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Verifying")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.assertIn("It's whole", " ".join(self.agent.backups.state()["history"][0]["notes"]))
+        self.page.click('[data-action="backup-restore-stack"]')
+        self.wait_for_text("#editor", "Preview first")
+        self.assertEqual(self.page.input_value("#f-sr-newName"), "shop-restored")
+        self.page.fill("#f-sr-newName", "shop-copy")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-restore-preview]", "Stack shop-copy from shop's files")
+        self.assertEqual(self.page.inner_text("#dialog-submit"), "Restore")
+        self.page.fill('[name="restorePort"][data-key="web:80/tcp"]', "18080")
+        self.page.click("#editor button[type=submit]")  # Changed: previewed again.
+        self.page.wait_for_function("document.querySelector('[name=restorePort]').dataset.original === '8080' && "
+                                    "document.querySelector('[name=restorePort]').value === '18080'")
+        self.page.check('[name="restoreStart"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Restoring as a new stack")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        copy = root / "stacks" / "shop-copy"
+        self.assertEqual((copy / ".env").read_text(), "TOKEN=one\n")
+        self.assertIn("127.0.0.1:18080:80/tcp", (copy / "compose.override.yaml").read_text())
+        self.assertEqual(self.errors, [])
+
+    def test_a_stack_is_replaced_with_its_backup_and_rehearsed(self):
+        from unittest import mock
+        from kvmedge import backups, volumes
+        from tests.test_stacks import compose_with
+        engine = self.with_docker()
+        root = engine.path.parent
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        compose = compose_with({"web": {"image": "nginx:1.27"}})
+        self.agent.stacks.save("shop", compose, "TOKEN=one", True)
+        (root / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS", "path": str(root / "dest")})["id"]
+        self.agent.backups.run_stacks(["shop"], destination)
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.agent.stacks.save("shop", compose, "TOKEN=two", False)
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.page.click('[data-action="backup-replace-stack"]')
+        self.wait_for_text("#editor", "Preview first")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-replace-preview]", "Type shop to replace it")
+        self.assertEqual(self.page.inner_text("#dialog-submit"), "Replace shop")
+        self.page.fill("#f-rp-confirm", "shp")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#dialog-error", "Type the stack's name, shop")
+        self.errors.clear()  # The refusal's 400.
+        self.page.fill("#f-rp-confirm", "shop")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Replacing shop")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.assertEqual((root / "stacks" / "shop" / ".env").read_text(), "TOKEN=one\n")
+        self.page.click('[data-action="backup-rehearse-stack"]')
+        self.wait_for_text("#editor", "throwaway stack with no published ports")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Rehearsing")
+        self.assertEqual([job.kind for job in self.agent.backups.queue], ["rehearse"])
+        self.agent.backups.queue.clear()
+        self.assertEqual(self.errors, [])
+
+    def test_a_stacks_backups_can_dump_its_database_and_stop_it(self):
+        import json
+        self.with_docker()
+        config = {"services": {"web": {"image": "nginx:1.27"}, "db": {"image": "postgres:16-alpine"}}}
+        self.agent.stacks.save("shop", f"services:\n  web:\n    image: nginx\n# config: {json.dumps(config)}\n", "", True)
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.wait_for_text("[data-stack-backup]", "PostgreSQL (pg_dumpall)")
+        self.assertTrue(self.page.is_checked('[name="backupStop"][value="live"]'))
+        self.page.check('[name="backupStop"][value="stop"]')
+        self.page.check('[name="backupDump"][value="db"]')
+        self.page.click('[data-action="docker-stack-backup-settings"]')
+        self.wait_for_text("#notice", "dumps of db. It's stopped while its data is copied, and started again.")
+        self.assertEqual(self.agent.stacks.backup_settings("shop")["dumps"], [{"service": "db", "profile": "postgres"}])
+        self.assertTrue(self.page.is_checked('[name="backupStop"][value="stop"]'))
+        self.assertEqual(self.errors, [])
+
+    def test_a_volume_is_backed_up_and_restored_as_a_new_one(self):
+        from unittest import mock
+        from kvmedge import backups, volumes
+        from tests.test_docker_engine import Engine
+        engine = self.with_docker()
+        root = engine.path.parent
+        Engine.state["volumeRoot"] = str(root / "docker-root")
+        Engine.state.setdefault("volumes", []).append({"Name": "pgdata", "Driver": "local", "Labels": {}})
+        data = root / "docker-root" / "volumes" / "pgdata" / "_data"
+        data.mkdir(parents=True)
+        (data / "PG_VERSION").write_text("16\n")
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (root / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS", "path": str(root / "dest")})["id"]
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="backup-volume"][data-name="pgdata"]')
+        self.wait_for_text("#editor", "Back up volume pgdata")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Backing up")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.wait_for_text("#view", "Volume pgdata")
+        self.page.click('[data-action="backup-restore-volume"]')
+        self.wait_for_text("#editor", "Not in use")
+        self.assertEqual(self.page.input_value("#f-vr-newName"), "pgdata-restored")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Restoring")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.assertEqual((root / "docker-root" / "volumes" / "pgdata-restored" / "_data" / "PG_VERSION").read_text(), "16\n")
+        self.assertEqual(self.errors, [])
+
+    def test_a_stacks_history_deployments_and_rollback(self):
+        from tests.test_stacks import GOOD
+        engine = self.with_docker()
+        self.agent.stacks.save("shop", GOOD, "TOKEN=one", True)
+        self.agent.stacks.save("shop", GOOD.replace("1.27", "1.28"), "TOKEN=two\nNEW=1", False)
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.wait_for_text("#view", "Rolling back saves an old revision again")
+        self.page.click('[data-action="docker-stack-diff"][data-newer="2"]')
+        self.wait_for_text("#editor", "+    image: nginx:1.28")
+        editor = self.page.inner_text("#editor")
+        self.assertIn("Changed: TOKEN", editor)
+        self.assertNotIn("TOKEN=two", editor)  # Which variables changed, never their values.
+        self.page.click("#editor button[type=submit]")
+        self.page.click('[data-action="docker-stack-action"][data-do="up"]')
+        self.wait_for_text(".deployments", "Start with revision 2")
+        self.wait_for_text(".deployments", "Done")
+        self.page.click('[data-action="docker-stack-rollback"][data-revision="1"]')
+        self.wait_for_text("#editor", "-    image: nginx:1.28")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Rolled shop back to revision 1, saved as revision 3. Starting it.")
+        self.wait_for_text("#view", "Rolled back to revision 1")
+        self.wait_for_text(".deployments", "Roll back to 1")
+        directory = engine.path.parent / "stacks" / "shop"
+        self.assertEqual(((directory / "compose.yaml").read_text(), (directory / ".env").read_text()), (GOOD, "TOKEN=one\n"))
+        self.assertEqual(self.errors, [])
+
+    def test_a_project_started_elsewhere_is_adopted(self):
+        from tests.test_docker_engine import WEB, Engine
+        engine = self.with_docker()
+        working = engine.path.parent / "srv" / "site"
+        working.mkdir(parents=True)
+        (working / "compose.yaml").write_text("services:\n  web:\n    image: nginx:1.27\n")
+        (working / ".env").write_text("SECRET=sekrit\n")
+        Engine.state["containers"][WEB]["summary"]["Labels"].update({
+            "com.docker.compose.service": "web", "com.docker.compose.project.working_dir": str(working),
+            "com.docker.compose.project.config_files": str(working / "compose.yaml")})
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-stack-adopt"][data-name="site"]')
+        self.wait_for_text("#editor", f"from {working / 'compose.yaml'}")
+        editor = self.page.inner_text("#editor")
+        self.assertIn("1 variable", editor)
+        self.assertNotIn("sekrit", editor)
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Adopted site. KVM Edge manages it now.")
+        self.wait_for_text("#breadcrumb", "Containers / Stacks / site")
+        self.wait_for_text("#view", f"Adopted from {working / 'compose.yaml'}")
+        self.assertEqual((engine.path.parent / "stacks" / "site" / ".env").read_text(), "SECRET=sekrit\n")
+        self.assertEqual(self.errors, [])
+
+    def test_a_stack_from_git_is_reviewed_deployed_and_updated(self):
+        import os
+        import subprocess
+        from kvmedge.gitstacks import GitStacks
+        from tests.test_gitstacks import URL, LocalGit
+        engine = self.with_docker()
+        repository = engine.path.parent / "repository"
+        (repository / "deploy").mkdir(parents=True)
+        env = {"PATH": os.environ["PATH"], "HOME": str(engine.path.parent), "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_CONFIG_NOSYSTEM": "1"}
+
+        def commit(subject, image):
+            (repository / "deploy" / "compose.yaml").write_text(f"services:\n  web:\n    image: {image}\n")
+            for arguments in (["add", "-A"], ["commit", "--quiet", "-m", subject]):
+                subprocess.run(["git", "-C", str(repository), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                *arguments], check=True, env=env, capture_output=True)
+
+        subprocess.run(["git", "-C", str(repository), "init", "--quiet", "--initial-branch", "main"], check=True, env=env)
+        commit("First version", "nginx:1.27")
+        self.agent._git_stacks = GitStacks(self.agent.stacks, LocalGit(repository))
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-stack-git"]')
+        self.page.fill("#f-git-name", "shop")
+        self.page.fill("#f-git-url", URL)
+        self.page.fill("#f-git-path", "deploy")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-git-review]", "First version")
+        self.assertIn("+    image: nginx:1.27", self.page.inner_text("[data-git-review]"))
+        self.assertEqual(self.page.inner_text("#dialog-submit"), "Create")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Created shop from")
+        self.wait_for_text("#breadcrumb", "Containers / Stacks / shop")
+        self.wait_for_text("#view", f"Deployed from {URL}, main, in deploy.")
+        commit("Second version", "nginx:1.28")
+        self.page.click('[data-action="docker-stack-git-check"]')
+        self.wait_for_text("#editor", "Second version")
+        self.assertIn("+    image: nginx:1.28", self.page.inner_text("#editor"))
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Deployed shop from")
+        self.wait_for_text("#view", "Second version")
+        self.assertIn("nginx:1.28", (engine.path.parent / "stacks" / "shop" / "compose.yaml").read_text())
+        self.assertEqual(self.errors, [])
 
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()
@@ -242,6 +927,219 @@ class BrowserTests(unittest.TestCase):
         self.page.wait_for_function("() => !document.querySelector('#view').innerText.includes('Kept from removed stacks')")
         self.assertTrue((self.agent.stacks.directory / "demo" / "compose.yaml").is_file())
         self.assertEqual([error for error in self.errors if "409" not in error], [])  # Refused until accepted.
+
+    def test_a_vms_hardware_and_what_waits_for_a_restart(self):
+        self.libvirt.domains[WEB]["state"] = "running"
+        # Saved for the next start: more vCPUs and a watchdog; the running VM has neither.
+        saved = self.libvirt.domains[WEB]["xml"]
+        self.libvirt.domains[WEB]["xml"] = saved.replace("<vcpu placement='static'>2</vcpu>", "<vcpu placement='static'>4</vcpu>") \
+            .replace("</devices>", "<watchdog model='itco' action='reset'/></devices>")
+        self.libvirt.domains[WEB]["live"] = saved.replace("</devices>", "<memballoon model='virtio'/></devices>")
+        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.wait_for_text("#view", "Restart needed")
+        self.assertIn("vCPUs: 2 now, 4 at next start", self.text("#view"))
+        self.page.click('.vm-tabs a[href$="/hardware"]')
+        # The Overview's restart notice names the balloon too: wait for the Hardware tab's own table.
+        self.page.wait_for_selector("table.hardware")
+        self.assertIn("Watchdog: added at next start", self.text("#view"))
+        self.assertIn("Also added at next start: Watchdog", self.text("#view"))
+        self.assertIn("Virtual machines / web / Hardware", self.text("#breadcrumb"))
+        self.page.click('[data-action="vm-definition"]')
+        self.wait_for_text("#view", "Saved, for its next start")
+        self.assertIn("<name>web</name>", self.text("#view"))
+        self.assertEqual(self.errors, [])
+
+    def test_installer_media_drives_and_the_iso_library(self):
+        isos = self.root / "isos"
+        isos.mkdir()
+        self.libvirt.pools["default"] = {"path": "/images", "type": "dir", "active": True, "autostart": True}
+        self.libvirt.pools["isos"] = {"path": str(isos), "type": "dir", "active": True, "autostart": True}
+        for name in ("debian.iso", "virtio-win.iso", "rescue.iso"):
+            (isos / name).write_bytes(name.encode() * 100)
+            self.libvirt.add_volume(str(isos / name), pool="isos", format="iso")
+        # The library: filter by name or kind, and check a download against its publisher's checksum.
+        self.page.goto(f"{self.base}/#storage")
+        self.wait_for_text("#view", "rescue.iso")
+        shown = "n => document.querySelectorAll('tr[data-volume]:not([hidden])').length === n"
+        self.page.fill("#volume-filter", "virtio")
+        self.page.wait_for_function(shown, arg=1)
+        self.assertEqual(self.page.locator("tr[data-volume]:visible").all_inner_texts()[0].split()[0], "virtio-win.iso")
+        self.page.fill("#volume-filter", "")
+        self.page.wait_for_function(shown, arg=5)
+        # Typing survives the page redrawing itself, as it does every few seconds.
+        self.page.type("#volume-filter", "res")
+        self.page.evaluate("window.dispatchEvent(new HashChangeEvent('hashchange'))")
+        self.page.keyboard.type("cue")
+        self.assertEqual(self.page.input_value("#volume-filter"), "rescue")
+        self.page.wait_for_function(shown, arg=1)
+        self.page.fill("#volume-filter", "")
+        self.page.wait_for_function(shown, arg=5)
+        self.page.check("#volume-filter-isos")
+        self.page.wait_for_function(shown, arg=3)
+        self.page.click('[data-action="volume-checksum"][data-name="debian.iso"]')
+        self.page.wait_for_selector('[data-action="volume-checksum-show"][data-name="debian.iso"]')
+        self.assertTrue(self.page.locator("#volume-filter-isos").is_checked())  # Kept across the refresh.
+        self.page.click('[data-action="volume-checksum-show"][data-name="debian.iso"]')
+        self.wait_for_text("#editor", hashlib.sha256(b"debian.iso" * 100).hexdigest())
+        self.page.keyboard.press("Escape")
+        # Two drives on a shut-off VM: the installer, and Windows' drivers.
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        for count, iso in enumerate(("debian.iso", "virtio-win.iso"), 1):
+            self.page.click('.heading-actions [data-action="vm-cdrom"]')
+            self.page.select_option("#f-cd-iso", f"isos/{iso}")
+            self.page.click("#editor button[type=submit]")
+            self.page.wait_for_selector(f'[data-action="vm-cdrom-remove"] >> nth={count - 1}')
+        drives = self.page.locator('[data-action="vm-cdrom-remove"]')
+        self.assertEqual(drives.count(), 2)
+        first, second = (drives.nth(index).get_attribute("data-target") for index in (0, 1))
+        # Booting from the installer, then from the disk once it's installed.
+        self.page.click(f'[data-action="vm-boot-first"][data-key="disk:{first}"]')
+        self.wait_for_text("#view", "Starts from the installer")
+        self.assertIn("Boots 1st", self.page.locator(f'tr:has([data-target="{first}"])').first.inner_text())
+        self.page.click('.install-boot [data-action="vm-boot-first"]')
+        self.page.wait_for_selector(".install-boot", state="detached")
+        self.page.click(f'[data-action="vm-cdrom-remove"][data-target="{second}"]')
+        self.wait_for_text("#notice", f"Removed the CD-ROM drive {second}")
+        self.assertEqual(self.page.locator('[data-action="vm-cdrom-remove"]').count(), 1)
+        self.assertEqual(self.errors, [])
+
+    def test_a_disks_settings(self):
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        self.page.click('[data-action="vm-disk-settings"][data-target="vdb"]')
+        self.page.select_option("#f-dk-cache", "none")
+        self.page.select_option("#f-dk-discard", "unmap")
+        self.page.fill("#f-dk-serial", "data-01")
+        self.page.fill("#f-dk-iops", "500")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Saved vdb's settings.")
+        self.wait_for_text("#view", "cache none · discard · serial data-01 · 500 IOPS")
+        # Native I/O without bypassing the host's cache is refused, and the dialog says why.
+        self.page.click('[data-action="vm-disk-settings"][data-target="vdb"]')
+        self.page.select_option("#f-dk-cache", "writeback")
+        self.page.select_option("#f-dk-io", "native")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#editor", "Native I/O needs")
+        self.page.select_option("#f-dk-io", "default")
+        self.page.select_option("#f-dk-bus", "sata")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "vdb is now sda")
+        self.page.wait_for_selector('[data-action="vm-disk-settings"][data-target="sda"]')
+        self.errors = [error for error in self.errors if "409 (Conflict)" not in error]  # The refusal above.
+        self.assertEqual(self.errors, [])
+
+    def test_an_interfaces_settings_and_its_address_following_a_new_mac(self):
+        nic = "<interface type='network'><mac address='52:54:00:00:00:01'/><source network='kvm-edge'/><model type='virtio'/></interface>"
+        for key in ("xml", "live"):
+            self.libvirt.domains[WEB][key] = self.libvirt.domains[WEB][key].replace("</devices>", f"{nic}</devices>")
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        self.page.click('[data-action="vm-nic-settings"]')
+        self.wait_for_text("#editor", "TCP port 2222, UDP port 2222, app.example.com stop reaching it")
+        self.page.uncheck("#f-nc-link")
+        self.page.fill("#f-nc-inbound", "100")
+        self.page.fill("#f-nc-mtu", "9000")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Saved interface 52:54:00:00:00:01.")
+        self.wait_for_text("#view", "MTU 9000 · down 100 Mbit/s")
+        self.assertIn("Unplugged", self.text("#view"))
+        # A new MAC address: the VM's KVM Edge address follows it, as a revision to apply.
+        self.page.click('[data-action="vm-nic-settings"]')
+        self.page.click('[data-action="nic-generate-mac"]')
+        new_mac = self.page.input_value("#f-nc-newMac")
+        self.assertRegex(new_mac, r"^52:54:00(:[0-9a-f]{2}){3}$")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Its KVM Edge address 192.168.120.10 follows it in revision")
+        self.wait_for_text("#view", new_mac)
+        self.assertIn("KVM Edge address web", self.text("#view"))
+        self.assertEqual(self.errors, [])
+
+    def test_the_graphical_console_keys_view_only_clipboard_and_pop_out(self):
+        path = self.root / "domain-1-web" / "vnc.sock"
+        path.parent.mkdir()
+        vnc = FakeVnc(path)
+        self.addCleanup(vnc.close)
+        self.agent.consoles = Consoles(self.agent.machines, vnc_socket=re.compile(re.escape(str(self.root)) + r"/domain-[^/]+/vnc\.sock"))
+        graphics = f"<graphics type='vnc'><listen type='socket' socket='{path}'/></graphics>"
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.libvirt.domains[WEB]["live"] = self.libvirt.domains[WEB]["live"].replace("</devices>", f"{graphics}</devices>")
+        self.page.goto(f"{self.base}/#guests/{WEB}/console")
+        self.wait_for_text("[data-console-status]", "Connected")
+        # A key combination the browser would keep for itself.
+        self.page.select_option("[data-console-keys]", "ctrl-alt-f2")
+        self.page.wait_for_function("() => true")
+        deadline = time.monotonic() + 5
+        while len(vnc.keys) < 6 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(vnc.keys, [(0xffe3, True), (0xffe9, True), (0xffbf, True),
+                                    (0xffbf, False), (0xffe9, False), (0xffe3, False)])
+        # View only: nothing reaches the VM, and the choice is remembered.
+        self.page.click(".console-options summary")
+        self.page.check("[data-console-viewonly]")
+        self.wait_for_text("[data-console-status]", "view only")
+        self.page.select_option("[data-console-keys]", "escape")
+        time.sleep(0.3)
+        self.assertEqual(len(vnc.keys), 6)
+        self.assertIn('"viewOnly":true', self.page.evaluate("localStorage.getItem('kvm-edge-console')"))
+        self.page.uncheck("[data-console-viewonly]")
+        self.page.click(".console-options summary")
+        # The clipboard, both ways.
+        vnc.send_cut_text("copied in the VM")
+        self.page.click('[data-console-do="clipboard"]')
+        self.page.wait_for_function("() => document.querySelector('[name=clipboard]').value === 'copied in the VM'")
+        self.assertIn("has no clipboard agent", self.text("[data-console-form=clipboard]"))
+        self.page.fill("[name=clipboard]", "pasted from here")
+        self.page.click("[data-console-form=clipboard] button[type=submit]")
+        deadline = time.monotonic() + 5
+        while not vnc.cut and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(vnc.cut, ["pasted from here"])
+        self.page.click('[data-action="vm-clipboard"]')
+        self.wait_for_text("#notice", "Added the clipboard agent.")
+        self.assertIn("qemu-vdagent", self.libvirt.domains[WEB]["xml"])
+        # Popped out: its own window without the sidebar, and this page goes back to the VM.
+        with self.page.expect_popup() as opened:
+            self.page.click('[data-console-do="popout"]')
+        popup = opened.value
+        popup.wait_for_function("() => document.querySelector('[data-console-status]')?.innerText.startsWith('Connected')")
+        self.assertTrue(popup.url.endswith(f"?popout#guests/{WEB}/console"))
+        self.assertFalse(popup.locator(".sidebar").is_visible())
+        self.page.wait_for_function(f"() => location.hash === '#guests/{WEB}'")
+        popup.close()
+        self.assertEqual(self.errors, [])
+
+    def test_boot_order_start_once_and_firmware(self):
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        # The boot order: data first, then the system disk.
+        self.page.click('[data-action="vm-boot-order"]')
+        self.page.check('[data-boot-key="disk:vda"]')
+        self.page.check('[data-boot-key="disk:vdb"]')
+        self.page.click('[data-action="boot-move"][data-key="disk:vdb"][data-by="-1"]')
+        self.assertEqual(self.page.eval_on_selector_all("[data-boot-item]", "items => items.map(i => i.dataset.bootItem)"),
+                         ["disk:vdb", "disk:vda"])
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Saved the boot order.")
+        self.page.wait_for_function("() => document.querySelector('#view').innerText.includes('Boots 1st')")
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])), ["disk:vdb", "disk:vda"])
+        # Started once from the system disk: it runs from it, and the saved order stays.
+        self.page.click('[data-action="vm-boot-once"]')
+        self.page.select_option("#f-bo-key", "disk:vda")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Started web. Its next start uses its usual boot order again, from vdb.")
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["live"])), ["disk:vda", "disk:vdb"])
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])), ["disk:vdb", "disk:vda"])
+        # Firmware: shut off, the dialog warns before a BIOS system is moved to UEFI.
+        self.libvirt.domains[WEB]["state"] = "shut off"
+        self.libvirt.domains[WEB]["live"] = self.libvirt.domains[WEB]["xml"]
+        self.page.reload()
+        self.page.click('[data-action="vm-firmware"]')
+        self.assertTrue(self.page.locator("[data-firmware-warning]").is_hidden())
+        self.assertTrue(self.page.locator('[name="secureBoot"]').is_hidden())
+        self.page.select_option("#f-fw-firmware", "uefi")
+        self.assertTrue(self.page.locator("[data-firmware-warning]").is_visible())
+        self.page.check("#f-fw-secure")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "won't start with UEFI")
+        self.wait_for_text("#view", "UEFI, Secure Boot on")
+        self.assertEqual(self.errors, [])
 
 
 if __name__ == "__main__":

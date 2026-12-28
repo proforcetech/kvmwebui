@@ -34,6 +34,9 @@ from .volumes import Storage
 from .backups import Backups
 from .destinations import DestinationError
 from .docker import Docker, DockerError
+from . import adoption, containers, dockerobjects, images
+from .gitstacks import GitStacks
+from .registries import Registries
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
@@ -79,7 +82,14 @@ COMMANDS = {
     "vm-disk-add": ("uuid", "pool", "name", "sizeGiB"),
     "vm-disk-resize": ("uuid", "target", "sizeGiB"),
     "vm-disk-detach": ("uuid", "target"),
+    "vm-clipboard": ("uuid", "enabled"),
+    "vm-boot-once": ("uuid", "key"),
+    "vm-firmware": ("uuid", "firmware", "secureBoot", "machine"),
+    "vm-nic-settings": ("uuid", "mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"),
+    "vm-disk-settings": ("uuid", "target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
     "vm-cdrom": ("uuid", "target", "pool", "name"),
+    "vm-cdrom-remove": ("uuid", "target"),
+    "vm-boot": ("uuid", "order"),
     "vm-nic-add": ("uuid", "network"),
     "vm-nic-remove": ("uuid", "mac"),
     "vm-nic-move": ("uuid", "mac", "network"),
@@ -98,6 +108,7 @@ COMMANDS = {
     "storage-download": ("pool", "url", "name", "sha256"),
     "storage-import": ("upload", "pool", "name"),
     "storage-jobs": (),
+    "volume-checksum": ("pool", "name"),
     "storage-cancel": ("job",),
     "storage-cloud-image": ("image",),
     # Backups. Making and restoring them run one at a time in the background.
@@ -113,6 +124,15 @@ COMMANDS = {
     "backup-schedule-save": ("schedule",),
     "backup-schedule-remove": ("id",),
     "backup-run": ("uuids", "destination"),
+    "backup-run-stacks": ("stacks", "destination"),
+    "backup-run-volumes": ("volumeNames", "destination"),
+    "backup-restore-volume": ("destination", "name", "volume", "newName", "passphrase"),
+    "backup-verify": ("destination", "name", "passphrase"),
+    "backup-replace-stack-preview": ("destination", "name", "passphrase"),
+    "backup-replace-stack": ("destination", "name", "passphrase", "confirm", "public", "start"),
+    "backup-rehearse-stack": ("destination", "name", "passphrase"),
+    "backup-restore-stack-preview": ("destination", "name", "newName", "passphrase", "ports"),
+    "backup-restore-stack": ("destination", "name", "newName", "passphrase", "ports", "public", "start"),
     "backup-cancel": ("job",),
     "backup-list": ("destination",),
     "backup-info": ("destination", "name"),
@@ -122,15 +142,53 @@ COMMANDS = {
     "docker-state": (),
     "docker-stats": (),
     "docker-container": ("id", "action"),
-    "docker-logs": ("id", "tail"),
+    "docker-logs": ("id", "tail", "stream"),
+    "docker-processes": ("id",),
+    "docker-inspect": ("id",),
+    "docker-inspect-reveal": ("id",),
+    "docker-container-create": ("spec", "public"),
+    "docker-container-spec": ("id",),
+    "docker-container-rename": ("id", "name"),
+    "docker-container-recreate": ("id", "spec", "public", "pull", "stopTimeout"),
+    "docker-container-rollback": ("id", "stopTimeout"),
+    "docker-network-create": ("name", "internal", "subnet", "gateway"),
+    "docker-network-remove": ("name",),
+    "docker-network-connect": ("network", "container", "aliases", "address"),
+    "docker-network-disconnect": ("network", "container"),
+    "docker-volume-create": ("name",),
+    "docker-volume-remove": ("name",),
+    "docker-volume-usage": (),
     "docker-pull": ("reference",),
     "docker-image-remove": ("image",),
+    "docker-image-detail": ("image",),
+    "docker-image-tag": ("image", "reference"),
+    "docker-image-updates": (),
+    "docker-push": ("reference",),
+    "docker-registries": (),
+    "docker-registry-login": ("server", "username", "password"),
+    "docker-registry-test": ("server",),
+    "docker-registry-logout": ("server",),
+    "docker-registry-tags": ("server", "repository"),
+    "docker-build-cache": (),
     "docker-prune": ("what",),
-    "docker-shell": ("id", "cols", "rows"),
+    "docker-shell": ("id", "cols", "rows", "shell", "user", "workDir"),
     "docker-shell-resize": ("exec", "cols", "rows"),
     "docker-stack-get": ("name",),
-    "docker-stack-save": ("name", "compose", "env", "create", "public"),
+    "docker-stack-save": ("name", "compose", "env", "create", "public", "override", "profiles"),
+    "docker-stack-inspect": ("name",),
+    "docker-stack-history": ("name",),
+    "docker-stack-adopt-plan": ("name",),
+    "docker-stack-git-review": ("name", "url", "ref", "path", "username", "token", "create"),
+    "docker-stack-git-deploy": ("name", "url", "ref", "path", "username", "token", "commit", "create", "public", "start"),
+    "docker-stack-git-check": ("name",),
+    "docker-stack-git-unlink": ("name",),
+    "docker-stack-adopt": ("name", "digest", "public"),
+    "docker-stack-diff": ("name", "older", "newer"),
+    "docker-stack-rollback": ("name", "revision", "public", "deploy"),
+    "docker-stack-check": ("name", "compose", "env", "override", "profiles", "create"),
     "docker-stack-action": ("name", "action"),
+    "docker-stack-service": ("name", "service", "action", "count"),
+    "docker-stack-backup-settings": ("name", "binds", "images", "stop", "dumps"),
     "docker-stack-remove": ("name", "volumes", "files"),
     "docker-stack-restore": ("id",),
     "docker-stack-delete-kept": ("id",),
@@ -225,12 +283,19 @@ class Agent:
         self.backups = backups or Backups(self.machines, self.storage, Path(agent_state).parent, start_threads=False)
         self.docker = docker or Docker()
         self.stacks = stacks or Stacks(Path(agent_state).parent / "stacks")
+        # Registry logins, in the Docker client settings Compose uses too (stacks.environment).
+        self.registries = Registries(Path(agent_state).parent / "docker-config", lambda: self.docker)
+        self.docker.auth = self.registries.auth_header
+        self.stacks.engine = lambda: self.docker
+        # Read when used, so tests can swap the stacks and Docker in use.
+        self.backups.stacks, self.backups.docker = (lambda: self.stacks), (lambda: self.docker)
         # One registry for every module's tasks, so they can't race each other.
         for owner in (self.storage, self.backups, self.docker, self.stacks):
             owner.tasks = self.tasks
         for kind, recover in (("download", self.storage.recover), ("upload", self.storage.recover),
                               ("backup", self.backups.recover), ("restore", self.backups.recover),
-                              ("pull", self.docker.recover), ("stack", self.stacks.recover)):
+                              ("pull", self.docker.recover), ("stack", self.stacks.recover),
+                              ("recreate", lambda record: containers.recover(self.docker, record))):
             self.tasks.recovering(kind, recover)
         self.capability_report = capabilities or Capabilities(lambda: gather_capabilities(
             docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
@@ -491,6 +556,34 @@ class Agent:
     def vm_cdrom(self, uuid, target, pool, name):
         return self.machines.cdrom(uuid, target, pool, name)
 
+    def vm_disk_settings(self, uuid, target, bus, cache, io, discard, readonly, serial, iops, bytesPerSec):
+        self.need_vm(uuid, "change a disk's settings")
+        return self.machines.disk_settings(uuid, target, bus, cache, io, discard, readonly, serial, iops, bytesPerSec)
+
+    def vm_nic_settings(self, uuid, mac, model, link, newMac, inboundMbps, outboundMbps, mtu):
+        self.need_vm(uuid, "change an interface's settings")
+        return self.machines.nic_settings(uuid, mac, model, link, newMac, inboundMbps, outboundMbps, mtu)
+
+    def vm_boot_once(self, uuid, key):
+        self.need_vm(uuid, "start the VM", SHARED)
+        return self.machines.boot_once(uuid, key)
+
+    def vm_firmware(self, uuid, firmware, secureBoot, machine):
+        self.need_vm(uuid, "change the VM's firmware")
+        return self.machines.firmware(uuid, firmware, secureBoot, machine)
+
+    def vm_clipboard(self, uuid, enabled):
+        self.need_vm(uuid, "change the VM's clipboard sharing", SHARED)
+        return self.machines.clipboard(uuid, enabled)
+
+    def vm_cdrom_remove(self, uuid, target):
+        self.need_vm(uuid, "remove a CD-ROM drive")
+        return self.machines.cdrom_remove(uuid, target)
+
+    def vm_boot(self, uuid, order):
+        self.need_vm(uuid, "change the boot order", SHARED)
+        return self.machines.boot(uuid, order)
+
     def vm_nic_add(self, uuid, network):
         return self.machines.nic_add(uuid, network)
 
@@ -536,6 +629,9 @@ class Agent:
     def storage_jobs(self):
         return self.storage.list_jobs()
 
+    def volume_checksum(self, pool, name):
+        return self.storage.checksum(pool, name)
+
     def storage_cancel(self, job):
         return self.storage.cancel(job)
 
@@ -545,6 +641,10 @@ class Agent:
         state = self.docker.state()
         if state["available"]:
             state.update(self.stacks.state(state["containers"]))
+            try:
+                state["registries"] = self.registries.list()
+            except DockerError as error:
+                state["registries"] = {"registries": [], "helpers": [], "error": str(error)}
         return {"docker": state}
 
     def docker_stats(self):
@@ -553,8 +653,83 @@ class Agent:
     def docker_container(self, id, action):
         return self.docker.act(id, action)
 
-    def docker_logs(self, id, tail):
-        return self.docker.logs(id, tail)
+    def docker_inspect(self, id):
+        return containers.inspect(self.docker, id)
+
+    def docker_inspect_reveal(self, id):
+        return containers.inspect(self.docker, id, reveal=True)
+
+    def docker_container_create(self, spec, public):
+        return containers.create(self.docker, spec, public)
+
+    def docker_container_spec(self, id):
+        return containers.read_spec(self.docker, id)
+
+    def docker_container_rename(self, id, name):
+        return containers.rename(self.docker, id, name)
+
+    def docker_container_recreate(self, id, spec, public, pull, stopTimeout):
+        return containers.recreate(self.docker, id, spec, public, pull, stopTimeout)
+
+    def docker_container_rollback(self, id, stopTimeout):
+        return containers.roll_back(self.docker, id, stopTimeout)
+
+    def docker_network_create(self, name, internal, subnet, gateway):
+        return dockerobjects.create_network(self.docker, name, internal, subnet, gateway)
+
+    def docker_network_remove(self, name):
+        return dockerobjects.remove_network(self.docker, name)
+
+    def docker_network_connect(self, network, container, aliases, address):
+        return dockerobjects.connect(self.docker, network, container, aliases, address)
+
+    def docker_network_disconnect(self, network, container):
+        return dockerobjects.disconnect(self.docker, network, container)
+
+    def docker_volume_create(self, name):
+        return dockerobjects.create_volume(self.docker, name)
+
+    def docker_volume_remove(self, name):
+        return dockerobjects.remove_volume(self.docker, name)
+
+    def docker_volume_usage(self):
+        return dockerobjects.usage(self.docker)
+
+    def docker_image_detail(self, image):
+        return images.detail(self.docker, image)
+
+    def docker_image_tag(self, image, reference):
+        return images.tag(self.docker, image, reference)
+
+    def docker_image_updates(self):
+        return images.check_updates(self.docker, self.registries.auth_header)
+
+    def docker_push(self, reference):
+        return self.docker.pull(reference, kind="push")
+
+    def docker_registries(self):
+        return self.registries.list()
+
+    def docker_registry_login(self, server, username, password):
+        return self.registries.login(server, username, password)
+
+    def docker_registry_test(self, server):
+        return self.registries.test(server)
+
+    def docker_registry_logout(self, server):
+        return self.registries.logout(server)
+
+    def docker_registry_tags(self, server, repository):
+        return self.registries.tags(server, repository)
+
+    def docker_build_cache(self):
+        return images.build_cache(self.docker)
+
+    def docker_logs(self, id, tail, stream):
+        return self.docker.logs(id, tail, stream)
+
+    def docker_processes(self, id):
+        return self.docker.processes(id)
 
     def docker_pull(self, reference):
         return self.docker.pull(reference)
@@ -565,8 +740,8 @@ class Agent:
     def docker_prune(self, what):
         return self.docker.prune(what)
 
-    def docker_shell(self, id, cols, rows):
-        info, fd = self.docker.shell(id, cols, rows)
+    def docker_shell(self, id, cols, rows, shell, user, workDir):
+        info, fd = self.docker.shell(id, cols, rows, shell, user, workDir)
         return {"shell": info, FD: fd}
 
     def docker_shell_resize(self, exec, cols, rows):
@@ -579,10 +754,63 @@ class Agent:
         """Compose projects with containers on this host, KVM Edge's or not."""
         return {item["project"] for item in self.docker.state()["containers"] if item.get("project")}
 
-    def docker_stack_save(self, name, compose, env, create, public):
+    def docker_stack_save(self, name, compose, env, create, public, override, profiles):
         if not isinstance(public, list):
             raise DockerError("Say which public ports to accept, as a list of their keys.")
-        return self.stacks.save(name, compose, env, create, self.projects() if create else (), public)
+        return self.stacks.save(name, compose, env, create, self.projects() if create else (), public, override, profiles)
+
+    def docker_stack_inspect(self, name):
+        return self.stacks.inspect(name)
+
+    def docker_stack_history(self, name):
+        return self.stacks.stack_history(name)
+
+    def docker_stack_git_review(self, name, url, ref, path, username, token, create):
+        return {"review": self.git_stacks().review(name, url, ref, path, username, token, create,
+                                                   self.projects() if create is True else ())}
+
+    def docker_stack_git_deploy(self, name, url, ref, path, username, token, commit, create, public, start):
+        if not isinstance(public, list):
+            raise DockerError("Say which public ports to accept, as a list of their keys.")
+        return self.git_stacks().deploy(name, url, ref, path, username, token, commit, create, public, start,
+                                        self.projects() if create is True else ())
+
+    def docker_stack_git_check(self, name):
+        return {"review": self.git_stacks().check(name)}
+
+    def docker_stack_git_unlink(self, name):
+        return self.git_stacks().unlink(name)
+
+    def git_stacks(self):
+        # Made for the stacks in use, which tests may swap.
+        if getattr(self, "_git_stacks", None) is None or self._git_stacks.stacks is not self.stacks:
+            self._git_stacks = GitStacks(self.stacks)
+        return self._git_stacks
+
+    def docker_stack_adopt_plan(self, name):
+        return {"plan": adoption.public_plan(adoption.plan(self.stacks, name))}
+
+    def docker_stack_backup_settings(self, name, binds, images, stop, dumps):
+        return self.stacks.set_backup_settings(name, binds, images, stop, dumps)
+
+    def docker_stack_service(self, name, service, action, count):
+        return self.stacks.service_action(name, service, action, count)
+
+    def docker_stack_adopt(self, name, digest, public):
+        return adoption.adopt(self.stacks, name, digest, public)
+
+    def docker_stack_diff(self, name, older, newer):
+        return self.stacks.diff(name, older, newer)
+
+    def docker_stack_rollback(self, name, revision, public, deploy):
+        if not isinstance(public, list):
+            raise DockerError("Say which public ports to accept, as a list of their keys.")
+        return self.stacks.rollback(name, revision, public, deploy)
+
+    def docker_stack_check(self, name, compose, env, override, profiles, create):
+        if type(create) is not bool:
+            raise DockerError("Say whether this is a new stack.")
+        return self.stacks.check(name, compose, env, override, profiles, create, self.projects() if create else ())
 
     def docker_stack_action(self, name, action):
         return self.stacks.act(name, action)
@@ -633,6 +861,33 @@ class Agent:
 
     def backup_run(self, uuids, destination):
         return self.backups.run_now(uuids, destination)
+
+    def backup_run_stacks(self, stacks, destination):
+        return self.backups.run_stacks(stacks, destination)
+
+    def backup_run_volumes(self, volumeNames, destination):
+        return self.backups.run_volumes(volumeNames, destination)
+
+    def backup_restore_volume(self, destination, name, volume, newName, passphrase):
+        return self.backups.restore_volume(destination, name, volume, newName, passphrase)
+
+    def backup_replace_stack_preview(self, destination, name, passphrase):
+        return self.backups.replace_stack_preview(destination, name, passphrase)
+
+    def backup_replace_stack(self, destination, name, passphrase, confirm, public, start):
+        return self.backups.replace_stack(destination, name, passphrase, confirm, public, start)
+
+    def backup_rehearse_stack(self, destination, name, passphrase):
+        return self.backups.rehearse_stack(destination, name, passphrase)
+
+    def backup_verify(self, destination, name, passphrase):
+        return self.backups.verify(destination, name, passphrase)
+
+    def backup_restore_stack_preview(self, destination, name, newName, passphrase, ports):
+        return self.backups.restore_stack_preview(destination, name, newName, passphrase, ports)
+
+    def backup_restore_stack(self, destination, name, newName, passphrase, ports, public, start):
+        return self.backups.restore_stack(destination, name, newName, passphrase, ports, public, start)
 
     def backup_cancel(self, job):
         return self.backups.cancel(job)

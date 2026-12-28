@@ -15,13 +15,14 @@ import hashlib
 import json
 from pathlib import Path
 
+from . import dockerobjects
 from .docker import DockerError
 from .machines import VmError
 from .tasks import EXCLUSIVE, TaskError
 
 DELETE, CHANGE, KEEP = "delete", "change", "keep"
 PREVIEWED = ("vm-delete", "vm-snapshot-revert", "volume-delete", "docker-prune", "docker-stack-remove",
-             "docker-stack-delete-kept")
+             "docker-stack-delete-kept", "docker-volume-remove")
 
 
 class Changed(Exception):
@@ -122,6 +123,26 @@ class Previews:
             changes.append(item(KEEP, "Every image with a name, and every image a container uses"))
             title = "Remove unnamed images"
             warnings = [f"About {size // 1024 ** 2} MiB is freed."] if gone else []
+        elif what == "unused-images":
+            used = {container.get("ImageID") for container in containers}
+            images = docker.request("GET", "/images/json")
+            gone = sorted((image["Id"], ", ".join(tag for tag in image.get("RepoTags") or [] if tag != "<none>:<none>"))
+                          for image in images if image["Id"] not in used)
+            size = sum(image.get("Size") or 0 for image in images if image["Id"] not in used)
+            changes = [item(DELETE, f"Image {tags}" if tags else f"Unnamed image {image.removeprefix('sha256:')[:12]}")
+                       for image, tags in gone]
+            changes.append(item(KEEP, "Every image a container uses, even a stopped one"))
+            title = "Remove unused images"
+            warnings = [f"About {size // 1024 ** 2} MiB is freed. Images you need again are pulled again."] if gone else []
+        elif what == "build-cache":
+            cache = (docker.request("GET", "/system/df", timeout=120) or {}).get("BuildCache") or []
+            unused = [entry for entry in cache if not entry.get("InUse")]
+            size = sum(entry.get("Size") or 0 for entry in unused)
+            changes = ([item(DELETE, f"{len(unused)} build cache entr{'y' if len(unused) == 1 else 'ies'}, about "
+                                     f"{size // 1024 ** 2} MiB")] if unused else [])
+            changes.append(item(KEEP, "Images, and cache a build is using now"))
+            title = "Clear the build cache"
+            warnings = ["The next builds start from scratch, and take longer."] if unused else []
         elif what == "containers":
             stopped = sorted(((docker.name(container), container.get("Image") or "",
                                (container.get("Labels") or {}).get("com.docker.compose.project"))
@@ -134,7 +155,7 @@ class Previews:
             warnings = [f"Stack{'s' if len(stacks) > 1 else ''} {', '.join(stacks)} "
                         f"{'lose' if len(stacks) > 1 else 'loses'} stopped containers. Starting a stack makes them again."] if stacks else []
         else:
-            raise DockerError("Choose images or containers to clean up.")
+            raise DockerError("Choose what to clean up: images, unused-images, build-cache or containers.")
         if len(changes) == 1:
             warnings.append("There's nothing to remove.")
         return {"title": title, "changes": changes, "warnings": warnings, "state": {}}
@@ -172,10 +193,23 @@ class Previews:
                     for path in sorted(inside) if path != "."]
         changes += [item(KEEP, f"Data bind-mounted from {path}: KVM Edge never deletes files outside the stack's directory")
                     for path in sorted(outside)]
+        project = agent.stacks.project_directory(name)
+        if project and not Path(project).resolve().is_relative_to(root):
+            changes.append(item(KEEP, f"Its project directory {project}, with the files it was adopted from: KVM Edge "
+                                      "never deletes files outside the stack's directory"))
         changes += [item(DELETE if volumes else KEEP, f"Volume {volume}") for volume in named]
         warnings = (["Deleted data can't be got back. Back up anything you'll need first."]
                     if (volumes and named) or files else [])
         return {"title": f"Remove {name}", "changes": changes, "warnings": warnings, "state": {}}
+
+    def docker_volume_remove(self, name):
+        found = dockerobjects.volume_plan(self.agent.docker, name)
+        project = (found.get("Labels") or {}).get("com.docker.compose.project")
+        warnings = ["Deleted data can't be got back. Back up anything you'll need first."]
+        if project:
+            warnings.append(f"It belongs to the stack {project}, which makes it again, empty, when it next starts.")
+        return {"title": f"Delete the volume {name}", "changes": [item(DELETE, f"Volume {name}, with every file in it")],
+                "warnings": warnings, "state": {}}
 
     def docker_stack_delete_kept(self, id):
         agent = self.agent

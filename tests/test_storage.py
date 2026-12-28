@@ -3,6 +3,7 @@
 from http.client import HTTPConnection
 import grp
 import hashlib
+import xml.etree.ElementTree as ET
 import io
 import json
 import os
@@ -238,6 +239,26 @@ class BringingFilesInTests(unittest.TestCase):
         self.assertEqual(wait(self.storage.list_jobs, job["id"])["state"], "done")
         self.assertEqual(oct((self.pool / "cloud.qcow2").stat().st_mode & 0o777), "0o600")
 
+    def test_a_volumes_checksum_is_worked_out_and_kept_while_the_file_is_unchanged(self):
+        job = self.storage.download("isos", "https://example.org/d/debian.iso", None, None)["job"]
+        wait(self.storage.list_jobs, job["id"])
+        path = str(self.pool / "debian.iso")
+        expected = hashlib.sha256(self.data).hexdigest()
+        self.assertEqual(self.storage.list_jobs()["checksums"][path],
+                         {"sha256": expected, "how": "worked out while downloading"})
+        (self.pool / "other.iso").write_bytes(b"other")
+        self.libvirt.add_volume(str(self.pool / "other.iso"), pool="isos", format="iso")
+        job = self.storage.checksum("isos", "other.iso")["job"]
+        done = wait(self.storage.list_jobs, job["id"])
+        self.assertEqual((done["state"], done["kind"], done["done"]), ("done", "checksum", 5))
+        self.assertEqual(self.storage.list_jobs()["checksums"][str(self.pool / "other.iso")]["sha256"],
+                         hashlib.sha256(b"other").hexdigest())
+        # Once the file changes, the checksum no longer describes it.
+        (self.pool / "other.iso").write_bytes(b"changed!")
+        self.assertNotIn(str(self.pool / "other.iso"), self.storage.list_jobs()["checksums"])
+        with self.assertRaisesRegex(VmError, "no volume called missing.iso"):
+            self.storage.checksum("isos", "missing.iso")
+
     def test_redirects_must_stay_on_https(self):
         handler = HttpsRedirects()
         request = urllib.request.Request("https://example.org/debian.iso")
@@ -296,7 +317,10 @@ class HardwareTests(unittest.TestCase):
         self.libvirt.add_volume("/isos/debian.iso", pool="isos", format="iso")
         self.libvirt.add("web", WEB, disks=[("vda", "/images/web.qcow2", "disk", "qcow2")],
                          interfaces=[("52:54:00:00:00:01", "default")])
-        self.machines = Machines(self.libvirt.run, capacity=lambda: {"cpus": 8, "memoryMiB": 16384}, log=lambda _: None)
+        self.nvram = tempfile.TemporaryDirectory()
+        self.addCleanup(self.nvram.cleanup)
+        self.machines = Machines(self.libvirt.run, capacity=lambda: {"cpus": 8, "memoryMiB": 16384}, log=lambda _: None,
+                                 nvram_dir=self.nvram.name)
 
     def saved(self):
         return vms.parse_domain(self.libvirt.domains[WEB]["xml"])
@@ -359,6 +383,224 @@ class HardwareTests(unittest.TestCase):
         self.libvirt.domains[WEB]["state"] = "running"
         with self.assertRaisesRegex(VmError, "Shut down web to add a CD-ROM drive"):
             self.machines.cdrom(WEB, None, "isos", "debian.iso")
+
+    def test_a_vm_can_have_several_cdrom_drives_and_lose_one(self):
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        self.libvirt.add_volume("/isos/virtio-win.iso", pool="isos", format="iso")
+        self.assertEqual(self.machines.cdrom(WEB, None, "isos", "virtio-win.iso")["target"], "sdb")
+        self.machines.cdrom_remove(WEB, "sda")
+        self.assertEqual([d["target"] for d in self.saved()["disks"] if d["device"] == "cdrom"], ["sdb"])
+        with self.assertRaisesRegex(VmError, "no drive called vda"):
+            self.machines.cdrom_remove(WEB, "vda")
+        self.libvirt.domains[WEB]["state"] = "running"
+        with self.assertRaisesRegex(VmError, "Shut down web to remove a CD-ROM drive"):
+            self.machines.cdrom_remove(WEB, "sdb")
+
+    def test_the_boot_order_is_set_per_device(self):
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        result = self.machines.boot(WEB, ["disk:sda", "disk:vda"])
+        self.assertEqual(result["notes"], [])
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])),
+                         ["disk:sda", "disk:vda"])
+        self.assertIsNone(ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("os/boot"))
+        self.machines.boot(WEB, ["nic:52:54:00:00:00:01", "disk:vda"])
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])),
+                         ["nic:52:54:00:00:00:01", "disk:vda"])
+        for order, message in [([], "up to eight"), (["disk:vda", "disk:vda"], "each once"), (["disk:vdz"], "no disk or drive vdz"),
+                               (["nic:52:54:00:00:00:99"], "no interface 52:54:00:00:00:99"), ("disk:vda", "up to eight")]:
+            with self.subTest(order), self.assertRaisesRegex(VmError, message):
+                self.machines.boot(WEB, order)
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.assertIn("from its next start", self.machines.boot(WEB, ["disk:vda"])["notes"][0])
+
+    def settings(self, target="vda", **changes):
+        values = {"bus": "virtio", "cache": "default", "io": "default", "discard": "default", "readonly": False,
+                  "serial": None, "iops": None, "bytesPerSec": None}
+        values.update(changes)
+        return self.machines.disk_settings(WEB, target, **values)
+
+    def test_a_disks_cache_discard_serial_and_limits_are_saved(self):
+        result = self.settings(cache="none", io="native", discard="unmap", serial="data-01", iops=500,
+                               bytesPerSec=100 * 1024 * 1024)
+        self.assertEqual((result["target"], result["notes"]), ("vda", []))
+        disk = self.saved()["disks"][0]
+        self.assertEqual({key: disk[key] for key in ("cache", "io", "discard", "serial", "iops", "bytesPerSec", "readonly")},
+                         {"cache": "none", "io": "native", "discard": "unmap", "serial": "data-01", "iops": 500,
+                          "bytesPerSec": 100 * 1024 * 1024, "readonly": False})
+        # Back to the defaults: the attributes and elements go.
+        self.settings(readonly=True)
+        disk = self.saved()["disks"][0]
+        self.assertEqual((disk["cache"], disk["discard"], disk["serial"], disk["iops"], disk["readonly"]),
+                         (None, None, None, None, True))
+        self.assertIsNone(ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("devices/disk/iotune"))
+
+    def test_a_running_vm_gets_new_limits_at_once_and_the_rest_later(self):
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.assertEqual(self.settings(iops=200)["notes"], ["The new I/O limits apply already."])
+        self.assertIn(["blkdeviotune", WEB, "vda", "--total-iops-sec", "200", "--total-bytes-sec", "0", "--live"],
+                      self.libvirt.commands)
+        self.assertIn("when it next starts", self.settings(iops=200, cache="writeback")["notes"][0])
+        with self.assertRaisesRegex(VmError, "Shut down web to move vda to another bus"):
+            self.settings(bus="sata")
+
+    def test_a_new_bus_renames_the_disk_and_adds_a_scsi_controller(self):
+        xml = self.libvirt.domains[WEB]["xml"].replace("bus='virtio'/>", "bus='virtio'/><boot order='1'/>"
+                                                       "<address type='pci' bus='0x04' slot='0x00'/>", 1)
+        self.libvirt.domains[WEB]["xml"] = xml
+        result = self.settings(bus="scsi")
+        self.assertEqual(result["target"], "sda")
+        self.assertIn("vda is now sda on the scsi bus", result["notes"][0])
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        disk = root.find("devices/disk")
+        self.assertEqual((disk.find("target").get("dev"), disk.find("target").get("bus")), ("sda", "scsi"))
+        self.assertIsNone(disk.find("address"))
+        self.assertEqual(disk.find("boot").get("order"), "1")  # The boot order follows the disk.
+        self.assertEqual([c.get("model") for c in root.findall("devices/controller") if c.get("type") == "scsi"], ["virtio-scsi"])
+        self.settings("sda", bus="sata")
+        self.assertEqual(len([c for c in ET.fromstring(self.libvirt.domains[WEB]["xml"]).findall("devices/controller")
+                              if c.get("type") == "scsi"]), 1)
+
+    def test_disk_settings_are_checked(self):
+        cases = [({"bus": "ide"}, "Choose a bus for vda: virtio, scsi, sata"),
+                 ({"cache": "unsafe"}, "Choose a cache mode"), ({"io": "native"}, "Native I/O needs"),
+                 ({"discard": "yes"}, "discard setting"), ({"readonly": "no"}, "read-only"),
+                 ({"serial": "x" * 21}, "serial"), ({"serial": "a b"}, "serial"), ({"iops": 0}, "IOPS limit"),
+                 ({"bytesPerSec": True}, "throughput limit")]
+        for changes, message in cases:
+            with self.subTest(changes), self.assertRaisesRegex(VmError, message):
+                self.settings(**changes)
+        with self.assertRaisesRegex(VmError, "no disk or drive called vdz"):
+            self.settings("vdz")
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        with self.assertRaisesRegex(VmError, "Choose a bus for sda: sata, scsi"):
+            self.settings("sda", bus="virtio", readonly=True)
+        with self.assertRaisesRegex(VmError, "always read-only"):
+            self.settings("sda", bus="sata")
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        ET.SubElement(ET.SubElement(root.find("devices/disk"), "iotune"), "read_iops_sec").text = "10"
+        self.libvirt.domains[WEB]["xml"] = ET.tostring(root, encoding="unicode")
+        with self.assertRaisesRegex(VmError, "limits KVM Edge doesn't edit \\(read_iops_sec\\)"):
+            self.settings(iops=5)
+        self.settings(cache="none")  # Leaving the limits alone is fine.
+
+    def nic(self, mac="52:54:00:00:00:01", **changes):
+        values = {"model": "virtio", "link": "up", "newMac": None, "inboundMbps": None, "outboundMbps": None, "mtu": None}
+        values.update(changes)
+        return self.machines.nic_settings(WEB, mac, **values)
+
+    def test_an_interfaces_model_cable_limits_and_mtu_are_saved(self):
+        self.nic(model="e1000e", link="down", inboundMbps=100, outboundMbps=20, mtu=9000)
+        nic = self.saved()["interfaces"][0]
+        self.assertEqual({key: nic[key] for key in ("model", "link", "inboundKBps", "outboundKBps", "mtu")},
+                         {"model": "e1000e", "link": "down", "inboundKBps": 12500, "outboundKBps": 2500, "mtu": 9000})
+        self.nic()
+        nic = self.saved()["interfaces"][0]
+        self.assertEqual((nic["model"], nic["link"], nic["inboundKBps"], nic["mtu"]), ("virtio", None, None, None))
+        self.assertIsNone(ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("devices/interface/bandwidth"))
+
+    def test_a_new_mac_address_is_checked_and_saved(self):
+        other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        self.libvirt.add("db", other, interfaces=[("52:54:00:00:00:02", "default")])
+        result = self.nic(newMac="52:54:00:AB:CD:EF")
+        self.assertEqual(result["mac"], "52:54:00:ab:cd:ef")
+        self.assertIn("now 52:54:00:ab:cd:ef", result["notes"][0])
+        self.assertEqual(self.saved()["interfaces"][0]["mac"], "52:54:00:ab:cd:ef")
+        for mac, message in [("52:54:00:00:00:02", "already uses"), ("01:00:5e:00:00:01", "multicast"),
+                             ("52-54-00-00-00-03", "six pairs")]:
+            with self.subTest(mac), self.assertRaisesRegex(VmError, message):
+                self.nic("52:54:00:ab:cd:ef", newMac=mac)
+
+    def test_a_running_vm_gets_the_cable_and_limits_at_once(self):
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.assertEqual(self.nic(link="down", inboundMbps=50)["notes"], [])
+        self.assertIn(["domif-setlink", WEB, "52:54:00:00:00:01", "down"], self.libvirt.commands)
+        self.assertIn(["domiftune", WEB, "52:54:00:00:00:01", "--inbound", "6250", "--outbound", "0", "--live"],
+                      self.libvirt.commands)
+        self.assertIn("gets the MTU when it next starts", self.nic(link="down", inboundMbps=50, mtu=1400)["notes"][0])
+        for changes, message in [({"model": "e1000e"}, "to change the interface's model"),
+                                 ({"newMac": "52:54:00:00:00:09"}, "to change the interface's MAC")]:
+            with self.subTest(changes), self.assertRaisesRegex(VmError, message):
+                self.nic(**changes)
+
+    def test_interface_settings_are_checked(self):
+        for changes, message in [({"model": "ne2k"}, "Choose a model"), ({"link": "off"}, "virtual cable"),
+                                 ({"inboundMbps": 0}, "download limit"), ({"outboundMbps": 1.5}, "upload limit"),
+                                 ({"mtu": 100}, "MTU from 576")]:
+            with self.subTest(changes), self.assertRaisesRegex(VmError, message):
+                self.nic(**changes)
+        with self.assertRaisesRegex(VmError, "no interface with MAC address 52:54:00:00:00:99"):
+            self.nic("52:54:00:00:00:99")
+
+    def test_the_clipboard_agent_is_added_and_removed(self):
+        result = self.machines.clipboard(WEB, True)
+        self.assertIn("spice-vdagent", result["notes"][0])
+        channel = ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("devices/channel")
+        self.assertEqual((channel.get("type"), channel.find("source/clipboard").get("copypaste")), ("qemu-vdagent", "yes"))
+        clipboard = [item for item in self.saved()["devices"] if item["label"] == "Clipboard agent"]
+        self.assertEqual([item["clipboard"] for item in clipboard], [True])
+        self.assertEqual(self.machines.clipboard(WEB, True)["notes"], [])  # Already there.
+        self.machines.clipboard(WEB, False)
+        self.assertIsNone(ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("devices/channel"))
+        with self.assertRaisesRegex(VmError, "share the clipboard"):
+            self.machines.clipboard(WEB, "yes")
+
+    def test_a_vm_starts_once_from_another_device_and_keeps_its_boot_order(self):
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        self.machines.boot(WEB, ["disk:vda", "disk:sda"])
+        result = self.machines.boot_once(WEB, "disk:sda")
+        self.assertIn("usual boot order again, from vda", result["notes"][0])
+        self.assertEqual(self.libvirt.domains[WEB]["state"], "running")
+        root = lambda key: ET.fromstring(self.libvirt.domains[WEB][key])  # noqa: E731
+        self.assertEqual(vms.boot_order(root("live")), ["disk:sda", "disk:vda"])  # Started from the installer...
+        self.assertEqual(vms.boot_order(root("xml")), ["disk:vda", "disk:sda"])  # ...and saved as before.
+        with self.assertRaisesRegex(VmError, "is running"):
+            self.machines.boot_once(WEB, "disk:sda")
+
+    def test_a_failed_start_still_puts_the_boot_order_back(self):
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        before = self.libvirt.domains[WEB]["xml"]
+        self.libvirt.refuse["start"] = "not enough memory"
+        with self.assertRaisesRegex(VmError, "not enough memory"):
+            self.machines.boot_once(WEB, "disk:sda")
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])),
+                         vms.boot_order(ET.fromstring(before)))
+        with self.assertRaisesRegex(VmError, "no disk, drive or interface disk:vdz"):
+            self.machines.boot_once(WEB, "disk:vdz")
+
+    def test_firmware_secure_boot_and_machine_type(self):
+        nvram = Path(self.nvram.name) / "web_VARS.fd"
+        nvram.write_bytes(b"vars")
+        self.libvirt.domains[WEB]["xml"] = self.libvirt.domains[WEB]["xml"].replace(
+            "</os>", f"<loader readonly='yes' type='pflash'>/usr/share/OVMF/OVMF_CODE_4M.fd</loader><nvram>{nvram}</nvram></os>")
+        self.assertEqual((self.saved()["firmware"], self.saved()["secureBoot"], self.saved()["nvram"]), ("UEFI", False, str(nvram)))
+        result = self.machines.firmware(WEB, "uefi", True, "keep")
+        saved = self.saved()
+        self.assertEqual((saved["firmware"], saved["secureBoot"], saved["nvram"]), ("UEFI", True, None))
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        self.assertIsNone(root.find("os/loader"))
+        self.assertIsNotNone(root.find("features/smm"))
+        self.assertFalse(nvram.exists())
+        self.assertTrue(any(path.name.startswith("web_VARS.fd.") for path in nvram.parent.iterdir()))
+        self.assertIn("old firmware variables are kept", result["notes"][0])
+        # To BIOS: a warning that an installed system won't start.
+        notes = self.machines.firmware(WEB, "bios", False, "latest")["notes"]
+        self.assertIn("won't start with BIOS", " ".join(notes))
+        self.assertIn("machine type is now q35 (was pc-q35-9.2)", " ".join(notes))
+        self.assertEqual((self.saved()["firmware"], self.saved()["secureBoot"]), ("BIOS", False))
+        for arguments, message in [(("uefi", "yes", "keep"), "Secure Boot is a choice"), (("bios", True, "keep"), "UEFI firmware only"),
+                                   (("efi", False, "keep"), "BIOS or UEFI"), (("bios", False, "newest"), "newest version")]:
+            with self.subTest(arguments), self.assertRaisesRegex(VmError, message):
+                self.machines.firmware(WEB, *arguments)
+        self.libvirt.domains[WEB]["state"] = "running"
+        with self.assertRaisesRegex(VmError, "Shut down web"):
+            self.machines.firmware(WEB, "uefi", False, "keep")
+
+    def test_secure_boot_needs_q35_and_nvram_outside_libvirts_directory_stays(self):
+        self.libvirt.domains[WEB]["xml"] = self.libvirt.domains[WEB]["xml"].replace("pc-q35-9.2", "pc-i440fx-9.2")
+        with self.assertRaisesRegex(VmError, "needs a q35 machine"):
+            self.machines.firmware(WEB, "uefi", True, "keep")
+        self.assertIsNone(self.machines.set_aside_nvram("/etc/shadow"))
+        self.assertIsNone(self.machines.set_aside_nvram(f"{self.nvram.name}/../escape"))
 
     def test_interfaces_are_added_moved_and_removed(self):
         mac = self.machines.nic_add(WEB, "kvm-edge")["mac"]

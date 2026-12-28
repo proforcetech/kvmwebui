@@ -286,13 +286,56 @@ Caddy terminates TLS and forwards plain HTTP to the guest, unless the website co
 
 The **Virtual machines** page also shows every VM libvirt runs on the host (`qemu:///system`), not just the ones with a KVM Edge address. Each VM card shows the VM's state, CPU and memory use, and a **Start** or **Shut down** button. VMs without a KVM Edge address, such as ones made before KVM Edge was installed or in virt-manager or Cockpit, are listed under **Other VMs on this host**. **Bring onto KVM Edge** opens the Add existing VM dialog with the VM's name and MAC address filled in. When its interface is on another network (libvirt's `default`, say, or a bridge), the dialog also offers to connect it to the KVM Edge network you chose, right after saving: KVM Edge changes the VM's definition, keeping its MAC address, and a running VM switches at once when libvirt allows it, or at its next start. The guest then needs a new DHCP lease, or a reboot. The network has to be on the host already, so for a network you've only just added, apply first. **Move** on a VM's page does the same for any interface, at any time.
 
-**Manage** opens a VM's own page:
+**Manage** opens a VM's own page, in three tabs:
+
+- **Overview:** power, use, settings, a summary of its hardware, and delete.
+- **Hardware:** every device in one table, and the VM's definition.
+- **Snapshots and backups.**
+
+The page has:
 
 - **Power:** start, shut down, reboot, pause and resume, plus **Force reset** and **Force off**, which ask first because the guest loses anything it hasn't written to disk. Shutting down asks the guest operating system, which decides when. If the VM is still running after 30 seconds, the page offers **Force off**; a guest needs ACPI support or the QEMU guest agent to act on shutdown requests.
 - **Use**, updated every few seconds while the VM runs: CPU as a share of the VM's vCPUs, memory in use, and disk and network traffic. Memory comes from the guest when its balloon driver reports it (Linux has one built in); otherwise the page shows what the VM holds on the host, and says so.
 - **Settings:** name, vCPUs, memory, and whether the VM starts with the host. New vCPU and memory counts are saved in libvirt, and take effect at once when the VM runs and the new value fits within what it started with. Otherwise the page shows the new value "at next start": shut the VM down and start it again (rebooting from inside the guest isn't enough). A running VM can't be renamed. A VM that describes its vCPUs one by one or splits its memory into NUMA cells has to be changed with `virsh edit`, and the page says so.
-- **Disks:** **Add disk** creates a new qcow2 volume in a storage pool (it only takes space as the guest fills it) or attaches a spare volume; **Grow** enlarges a disk that's a pool volume (disks never shrink: afterwards, grow the partition inside the guest, which cloud images do themselves at boot); **Detach** removes a disk from the VM but keeps its volume. CD-ROM drives take an ISO from your storage pools with **Insert** and **Eject**; **Add CD-ROM drive** needs the VM shut down, because running VMs can't gain one.
-- **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**.
+- **Hardware**, every device in one table:
+  - disks and CD-ROM drives, and network interfaces, with the actions below;
+  - then everything else: controllers, display and video, input devices, serial ports and consoles, the guest agent channel, TPM, watchdog, random number generator, memory balloon, devices passed through from the host, and shared folders. KVM Edge shows these, and later phases add ways to change them.
+
+  Each disk or interface the VM boots from shows its place in the boot order. An interface whose virtual cable is unplugged says so.
+- **Restart needed.** A running VM's settings can differ from those saved in libvirt, for example after a change it couldn't take at once, or one made with `virsh edit`.
+  - **Where it shows:** a **Restart needed** badge beside its state, and a list of each difference, such as "vCPUs: 2 now, 4 at next start", "CD-ROM drive sda: debian.iso now, empty at next start", or a device added or removed. A device attached to the running VM alone is "attached until the VM stops". The Hardware tab marks each device that changes **At next start**.
+  - **What to do:** shut the VM down and start it again; a reboot from inside the guest isn't enough.
+- **Definition:** libvirt's XML for the VM, read-only and for reference, as it runs and, if different, as saved. libvirt leaves passwords out of it, and KVM Edge blanks any that slip through.
+- **Disks:** **Add disk** creates a new qcow2 volume in a storage pool (it only takes space as the guest fills it) or attaches a spare volume; **Grow** enlarges a disk that's a pool volume (disks never shrink: afterwards, grow the partition inside the guest, which cloud images do themselves at boot); **Detach** removes a disk from the VM but keeps its volume (and warns when it's the disk the VM boots from). CD-ROM drives take an ISO from your storage pools with **Insert**, **Change** and **Eject**; the ISO list says which VMs already use each one. A VM can have several drives, say an installer and Windows' drivers: **Add CD-ROM drive** and **Remove** need the VM shut down, because running VMs can't gain or lose one.
+- **Disk settings:** **Settings** on a disk changes:
+  - **Bus:** VirtIO, SCSI (virtio-scsi, added when needed), SATA, or IDE on older machine types. This needs the VM shut down. The disk gets a name to match (vda becomes sda), so the guest needs a driver for the new bus, and has to find its file systems by UUID or label. Windows has no VirtIO driver until you install one.
+  - **Cache and I/O mode.** Native I/O needs a cache mode that bypasses the host's cache (none or direct sync).
+  - **Freed space:** with discard, space the guest frees with `fstrim` shrinks the file on the host.
+  - **Serial, and read-only.**
+  - **Limits:** total IOPS and throughput.
+
+  A running VM gets new limits at once, and the rest at its next start. KVM Edge edits total limits only; a disk with read, write or burst limits set elsewhere keeps them, and its limits are changed with `virsh`.
+- **Boot order:** **Boot order** on the Hardware tab lists every disk, drive and network interface. Tick the ones to boot from and move them up or down; an interface boots over PXE when its network offers it. A running VM gets the new order at its next start.
+- **Start once from…** starts a shut-off VM from one device this time only, as a boot menu would, to run an installer or a rescue disc. Its boot order stays as it was.
+- **Firmware and machine**, on the Hardware tab, shows the firmware (BIOS or UEFI, and Secure Boot), the machine type, the firmware variables file, and whether the VM has a TPM. **Change**, on a shut-off VM, changes:
+  - **The firmware:** a system installed with BIOS won't start with UEFI, or the reverse, and the dialog warns before you switch.
+  - **Secure Boot:** this needs UEFI and a q35 machine type.
+  - **The machine type:** it can be updated to the newest version of its kind (q35 or the older i440fx). Windows may ask to be activated again.
+
+  New firmware, or Secure Boot turned on or off, starts with fresh firmware variables. The old file is kept beside it, renamed. With a TPM, disk encryption tied to it, such as BitLocker, may ask for its recovery key afterwards. Deleting a VM deletes its TPM and the keys in it, and the delete dialog says so.
+- **Booting from an installer.** **Boot from it** on a drive with a disc puts it first in the boot order, with the VM's other disks after it.
+  - **While the installer is first:** the page says the VM starts from the installer, and offers **Boot from the disk first** for when the system is installed.
+  - **For a VM that only falls back to its disc** (the way new VMs are made): the Hardware tab says so.
+  - **On a running VM:** the new order takes effect at its next start.
+- **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**, which names the port forwards and websites that stop reaching the VM.
+  - **Settings** on an interface changes:
+    - **Model:** VirtIO, Intel e1000e or e1000, or Realtek RTL8139. This needs the VM shut down.
+    - **The virtual cable:** plugged in or not. The dialog says which port forwards and websites stop while it's unplugged.
+    - **MAC address**, with **New** for a random QEMU address. This needs the VM shut down, and another VM can't already be using it. A KVM Edge address follows the new MAC address, saved as a revision for you to apply.
+    - **Limits:** download and upload, in Mbit/s.
+    - **MTU**, for interfaces on a network or bridge.
+
+    A running VM gets the cable and limits at once, and the MTU at its next start. VLAN tags aren't offered: libvirt applies them only on Open vSwitch bridges, and KVM Edge's networks are Linux bridges.
 
 - **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too, including the cloud-init seed of a VM made from a cloud image; installer ISOs in its CD-ROM drives always stay. A VM with external snapshots (see below) has to have them deleted first, so their files go too. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
 - **Console**: the VM's screen or its serial console in the browser. See [Console](#console).
@@ -315,6 +358,15 @@ The **Storage** page shows libvirt's storage pools with their free space, and ea
 - **Upload** sends a file from your browser, with a progress bar. Over an SSH tunnel that's as fast as your connection, so for large ISOs a download on the host is usually quicker. The UI writes the file to its own state directory, and the agent copies it into the pool, opening it without following links.
 - **New volume** creates an empty qcow2 or raw volume, and **Delete** removes a volume no VM uses, directly or as the base image of another volume.
 
+**The ISO library:**
+
+- **Finding a volume.** With more than a few volumes, a search box finds them by name, and **ISOs only** hides disk images.
+- **Checksums.** Each ISO can show its SHA-256, to compare with the one on its publisher's download page.
+  - A download's checksum is worked out as it arrives, and checked against the one you gave, if any.
+  - For any other ISO, **Check its SHA-256** works it out in the background, as a task you can cancel.
+  - The agent remembers each checksum only while the file is unchanged, and forgets them all when it restarts.
+- **Windows drivers.** The Download dialog fills in the address of the Fedora project's VirtIO driver ISO for Windows guests (`virtio-win.iso`). It publishes no checksum list beside it, so there's none to check.
+
 Downloads and uploads run in the background, so you can leave the page; the page lists them with their progress and lets you cancel them. ISOs are readable by everyone on the host; disk images stay readable by root only, and libvirt gives them to a VM when it starts.
 
 ### Create VMs
@@ -322,7 +374,7 @@ Downloads and uploads run in the background, so you can leave the page; the page
 **New VM** on the **Virtual machines** page makes a VM in one form:
 
 - **From a cloud image**: Debian 13 or 12, or Ubuntu 24.04 or 22.04. Choose **Download** beside an image the first time: the host fetches it from `cloud.debian.org` or `cloud-images.ubuntu.com` over HTTPS and checks it against the checksum list the distribution publishes beside it, deleting it if they differ. The VM's disk is a copy-on-write layer over the image, so the image stays unchanged for the next VM (and can't be deleted while a VM is built on it). You give a user name, your SSH public keys, and optionally a password for the console; cloud-init sets them up at first boot, along with the host name and the QEMU guest agent. The user gets `sudo` without a password, and SSH accepts keys only.
-- **From an installer ISO** in your storage pools, for any system. **Linux or BSD** gets virtio devices; **Windows** gets devices its installer knows (SATA, e1000e), UEFI with Secure Boot, and an emulated TPM when the host has `swtpm` (`sudo apt install swtpm swtpm-tools`). The VM boots from its disk and falls back to the ISO while the disk is empty, so an installed system starts by itself; install it through the VM's **Console** in the browser.
+- **From an installer ISO** in your storage pools, for any system. **Linux or BSD** gets virtio devices; **Windows** gets devices its installer knows (SATA, e1000e), UEFI with Secure Boot, and an emulated TPM when the host has `swtpm` (`sudo apt install swtpm swtpm-tools`). The VM boots from its disk and falls back to the ISO while the disk is empty, so an installed system starts by itself; install it through the VM's **Console** in the browser. A Windows VM can also get a **Drivers ISO**, such as the VirtIO drivers (see [Storage](#storage)), in a second CD-ROM drive.
 
 On a KVM Edge network, the form reserves the VM's address (the next free one is filled in), and saves it as a revision. Because these networks only give addresses to reserved MAC addresses, the VM waits: **Apply and start** applies the revision and then starts it, so its first boot finds its address. On a bridged network or libvirt's own networks, the VM starts at once.
 
@@ -334,10 +386,22 @@ KVM Edge never gives a VM a volume whose qcow2 base image lies outside libvirt's
 
 **Console** on a running VM's page shows the VM in the browser, in two views:
 
-- **Graphical**: the VM's screen, through noVNC. Click the screen to type into it. **Send Ctrl+Alt+Del** sends the keys the browser would otherwise keep, and **Type text…** types text as key presses, for installers and sign-in screens that don't take a paste (it assumes a US keyboard layout in the guest). **Fit to window** scales the screen to the page, and **Full screen** fills the monitor. If the display has a password, the page asks for it. A VM whose display uses SPICE needs virt-manager, or its display changed to VNC.
+- **Graphical**: the VM's screen, through noVNC. Click the screen to type into it. If the display has a password, the page asks for it. A VM whose display uses SPICE needs virt-manager, or its display changed to VNC.
+  - **Keys:** **Send Ctrl+Alt+Del**, and **Other keys…** for combinations the browser or your own computer would keep: Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F7 for Linux's text consoles, Alt+Tab, Alt+F4, the Windows key, Print Screen and Escape. Keys go to QEMU as they're pressed, so the guest's own keyboard layout applies, as with a real keyboard.
+  - **Type text…** types text as key presses, for installers and sign-in screens that don't take a paste (it assumes a US keyboard layout in the guest).
+  - **Clipboard** shows what the VM copies, and **Send to the VM** puts text on the VM's clipboard to paste there. It needs QEMU's clipboard agent in the VM, which **Add the clipboard agent** adds (libvirt 8.4 and QEMU 6.1 or later: Debian 12, Ubuntu 24.04), and `spice-vdagent` running in the guest (Linux desktops) or the SPICE guest tools (Windows). A VM that's running gets it at its next start. Without it, **Type text…** still works.
+  - **Display**, remembered for the next console:
+    - **Fit to window** scales the screen to the page;
+    - **Resize the VM's display to match** asks the guest to change its resolution to the window's size, which needs a guest that allows it;
+    - **View only** watches without sending keys or the mouse;
+    - **Quality** trades sharpness for bandwidth on a slow link.
+  - **Full screen** fills the monitor.
+- **Pop out** moves either console into a window of its own, without KVM Edge's sidebar, and the page goes back to the VM. Allow pop-ups for KVM Edge if the browser blocks it.
 - **Text**: the VM's serial port, for systems that send their console there, as Linux does with `console=ttyS0` (KVM Edge's cloud images do). Sign in with the console password set when the VM was created. It understands what shells and full-screen programs like editors and `top` send. The size in the bar is the console's in characters; hover over it for the `stty rows … cols …` command that makes programs use all of it. A serial port has one reader, so opening the text console in a second tab closes it in the first.
 
-The agent opens the VM's console as root and passes the open connection to the UI, which carries it to the browser over a WebSocket. The UI never gets access to qemu's or libvirt's sockets itself, and the agent opens only what libvirt reports for that VM: the socket libvirt made for its display (`/var/lib/libvirt/qemu/domain-*/vnc.sock`), a VNC port qemu listens on, or a `/dev/pts` pty. Opening a console needs a signed-in session. The WebSocket accepts only the UI's own pages and a single-use ticket that expires after 30 seconds, and the console closes when you sign out. Up to 8 consoles can be open at once.
+The agent opens the VM's console as root and passes the open connection to the UI, which carries it to the browser over a WebSocket. The UI never gets access to qemu's or libvirt's sockets itself, and the agent opens only what libvirt reports for that VM: the socket libvirt made for its display (`/var/lib/libvirt/qemu/domain-*/vnc.sock`), a VNC port qemu listens on, or a `/dev/pts` pty. Opening a console needs a signed-in session. The WebSocket accepts only the UI's own pages and a single-use ticket that expires after 30 seconds, and the console closes when you sign out.
+- **Limits:** up to 8 consoles can be open at once, and up to 4 of them on one VM's screen.
+- **Sharing a screen:** everyone watching the same screen sees what the others type, and the bar says how many other windows have it open.
 
 noVNC (MPL 2.0) is the only third-party code in KVM Edge: release 1.7.0, unchanged, in `static/vendor/novnc` with its licences and a note on checking it against the release.
 
@@ -372,13 +436,170 @@ The **Backups** page makes full copies of VMs: their disks and their definition,
 - **Incremental backups**: a schedule can make a full backup only every so many runs, with the ones between holding just what changed since the one before, which is much faster and smaller for a large disk that changes little. libvirt tracks the changes with a checkpoint on the VM (it needs a running VM, qcow2 disks, and libvirt 7.2 or newer; others get full backups). Restoring one downloads it and each backup it builds on, back to the full one, and puts them together with qemu-img. Older backups that newer ones need are kept past the schedule's count until they aren't, and can't be deleted first.
 - **Restore** from a destination's list of backups. It creates a VM, shut off, with its disks in the storage pool you choose. If the original VM still exists, the copy gets a new UUID and new MAC addresses; otherwise it comes back as it was. Or **replace** the original with its backup, as after an upgrade gone wrong: shut it off first, and delete any snapshots. Each restored disk is written beside the one it replaces and takes its place, with the same path, owner, and mode, only after the whole backup has been downloaded and checked, so a damaged or interrupted restore leaves the VM as it was. A network it used that isn't on this host is left in its definition: use **Move** to connect it elsewhere.
 
-Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` and its `.json` index. Deleting a destination or a schedule keeps its backups. Restoring by hand, without KVM Edge: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in FILE | zstd -d | tar x` (leave out `zstd -d` if the index says no compression).
+**Compose stacks** are backed up the same way, to the same destinations, with the same passphrase, and appear in the same lists. Use **Back up** on a stack's page, choose stacks in **Back up now**, or add them to a schedule (chosen stacks, or all of them including ones added later).
+- **What's in one:**
+  - the stack's files as KVM Edge keeps them (`compose.yaml`, the override file, the `.env` and its settings);
+  - its history's revisions, without their `.env` values;
+  - the images its containers run, by ID and registry digest;
+  - its named volumes' files.
+- **What you can add**, in the **Backups** panel on the stack's page:
+  - **Bind-mounted files and directories**, chosen one by one. Only the stack's real bind mounts can be chosen, and not every one: system directories, Docker's directory, sockets, and directories as broad as `/srv` are refused. A choice that's no longer a bind mount is left out, with a note.
+  - **Its images** (`docker save`), for a host that can't pull them. This makes the backup much larger, and needs room in the work directory.
+- **Consistency**, also in that panel:
+  - **Live** (the default): the stack keeps running and the backup says "Live". Its files may be from different moments, which a database may not survive.
+  - **Stop it while its data is copied**: its running containers are stopped (dependents first), the data is copied, and they're started again in dependency order. This is consistent, with a short outage. They're started again if the backup fails, too, and after an agent restart.
+  - **Database dumps**, made first while it runs: the database's own consistent export, using the credentials in the container's environment (`POSTGRES_USER`, `MYSQL_ROOT_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME`, `REDIS_PASSWORD`).
+    - **PostgreSQL** with `pg_dumpall`, **MySQL and MariaDB** with `mysqldump` or `mariadb-dump`, **MongoDB** with `mongodump`.
+    - **Redis** gets `SAVE`, so the snapshot in its volume is whole.
+    - A failed dump fails the backup, rather than leaving a copy that looks fine but isn't.
+- **What isn't in it:** a Git token. It's sealed with a key only this host has, so the stack's settings are saved without it.
+- **Restore as a new stack**, from a destination's list, brings a stack back beside the original, under a new name: a separate Compose project with its own network and volumes. The original is never touched.
+  - **Preview first.** It reads the start of the backup and shows what the new stack would have: its volumes (as the new project's), where each bind mount's data goes, its dumps and images, and its published ports, with any already in use. Change a host port so the copy can run beside the original, or empty it not to publish it. The change is written to the new stack's override file.
+  - **The whole backup is checked before anything is written**, then read again to write: the files, through the usual checks; its volumes, made new; bind-mounted data under the new stack's directory (in the same place for ones in the original's directory, in `restored-binds/` for the others, whose compose entries you then point there); dumps in its `dumps/` directory, to import by hand; and images, loaded with `docker load`. If anything fails, or the agent restarts, the new stack and its volumes are deleted.
+  - Start it at the end, or leave it to check first.
+- **Replace STACK** puts a stack back as its backup had it, in place, as after a bad upgrade or lost data. A preview shows what's replaced (its files, each volume's files, each bind mount), and you type the stack's name to go ahead.
+  - **The whole backup is checked first.** The stack is taken down, its files saved as a new revision (what it had stays in its history), and each volume's and bind mount's data written beside what's there. Only once all of it is written and checked is each swapped in.
+  - **If anything fails, or the agent restarts,** what was there is put back, with the files of the revision before, and the stack started again if it was running.
+  - A bind mount that's no longer one of the stack's isn't written over: its data goes in the stack's `restored-binds/` directory.
+- **Rehearse** restores a stack's backup as a throwaway stack with no published ports, starts it, waits up to three minutes for its containers to run (and be healthy, where they have a health check), then deletes it and its volumes. It shows whether the backup really brings the stack back, without touching it.
+- **Restore a volume** brings back one of its volumes as a new volume, and **Details** shows what a backup holds.
+- **Verify**, for any backup (VM, stack or volume), downloads it, checks its HMAC, decrypts it and checks every entry against its index and manifests, writing nothing. Try it now and then, so a damaged backup is found before it's needed.
+
+**Docker volumes** can be backed up on their own too, with **Back up** in the Containers page's volumes list.
+- **Plain local volumes only.** One that mounts NFS or a device, or uses another driver, is backed up where its data really is.
+- **What's kept:** files, directories and symbolic links, with their owners (by number, as the containers using them expect), modes and times, and a manifest with each file's SHA-256. Sockets, pipes and device files are left out, with a note.
+- **Live copies aren't consistent.** A volume whose containers keep running is copied as it changes, and the backup says so ("Live"). A database's files copied that way may not be usable: stop it first for a consistent copy.
+- **Restore** a volume's backup, or one volume of a stack's, **as a new volume**. Restoring never writes over one. The archive is checked as it's unpacked:
+  - nothing can land outside the new volume, even through a link;
+  - setuid and setgid bits are dropped;
+  - what was written must match the manifest, and the HMAC must match.
+  If anything fails, the new volume is deleted.
+
+Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` (a stack's: `NAME.stack.TIME.SCHEDULE.kvmbackup`; a volume's: `NAME.volume.TIME.manual.kvmbackup`) and its `.json` index. Deleting a destination or a schedule keeps its backups. Restoring by hand, without KVM Edge: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in FILE | zstd -d | tar x` (leave out `zstd -d` if the index says no compression).
 
 ### Containers
 
 When Docker is installed (Ubuntu's or Debian's `docker.io`, or Docker's own `docker-ce`), as the installer does if it's missing, the **Containers** page lists its containers, grouped by Compose project, with their state, published ports, and CPU and memory use. Start, stop, restart, pause, or remove them, read their logs, or open a **Shell** in a running one: bash when the image has it, sh otherwise, in a terminal that resizes with the window. Under **Images**, pull images by name with progress, see which containers use each, and remove the ones nothing uses.
 
-**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
+**A container's page.** Click a container's name to see it in detail:
+- **Overview:** its image, the image's digest and platform, when it was created and started, its restart policy and how often it restarted, and its health with the last check's output.
+- **Command:** its entry point, command, working directory and user.
+- **Ports and networks:** who can reach each published port, and its addresses and aliases on each Docker network.
+- **Storage:** volumes, host paths and tmpfs mounted in it, and whether each is read-only.
+- **Limits and privileges:** memory, CPUs and processes, and a warning for privileged containers, extra capabilities and passed-through devices.
+- **Environment and labels:** names are shown, values aren't, as they often hold passwords. **Show values** shows them, and the audit log records who did. Labels and command-line arguments that look like secrets (`--password=…`, `API_KEY=…`, a password in a URL) show as •••.
+
+**New container** creates a standalone container from an image on this host:
+- **What runs:** its name, and a command instead of the image's own.
+- **Published ports:** one a line, as `docker run -p` takes them. Without an address a port is published on 127.0.0.1, this host only, to reach with a website or an SSH tunnel. A port on every address or a public one, or the host's network, is created only once you accept it, as for a stack; **Publish ports on 127.0.0.1 instead** rewrites them.
+- **Storage:** named volumes, host paths (`:ro` for read-only) and tmpfs. A host path has to exist, and the host's system directories, Docker's and libvirt's data, and `/var/run` with Docker's socket aren't offered.
+- **The rest:** environment variables, a network, memory and CPU limits, a health check, and a restart policy (unless stopped by hand, by default).
+
+KVM Edge labels the containers it creates `kvm-edge.managed=1`.
+
+**Changing a container.** Docker can't change most settings of a container that exists, so KVM Edge makes it again. On a standalone container's page:
+- **Edit** opens its settings, environment values included. Reading them is noted in the audit log. You see what changes before **Recreate**. Recreating:
+  1. stops the container, giving it the time you set;
+  2. keeps it, stopped, as `NAME.previous`;
+  3. makes the new one and starts it;
+  4. checks it comes up: healthy if it has a health check (its own or its image's), still running after a few seconds if not.
+
+  If it doesn't come up, the new one goes and the old one is back as it was. Volumes and host paths keep their data; anything else written inside the container is lost. Containers with settings KVM Edge doesn't edit, such as privileged mode, capabilities, devices or several networks, aren't recreated, and their page says which.
+- **Update image** pulls the image's tag again. If there's a newer image, it recreates the container with the same settings. The old container keeps the old image, so it isn't cleaned up while you might roll back.
+- **Roll back** swaps the container with the one it replaced. The newer one is kept as `NAME.previous` in turn. Remove `NAME.previous` from the containers list once you're happy.
+- **Clone** creates a new container with the same settings, except published ports, which would clash. It shares the named volumes and host paths.
+- **Rename** renames it, and its `NAME.previous` with it.
+
+Containers of a Compose project are changed in their stack instead; they can be cloned.
+
+**Networks.** The **Networks** panel lists Docker's networks with their subnets and the containers on each. Containers on the same network reach each other by name.
+- **New network** makes a bridge network. It can be **internal**, so containers on it reach each other but nothing else. Its subnet and gateway are yours to choose, or Docker's. A subnet you choose has to be private, and clear of Docker's other networks and of the host's interfaces, routes and libvirt networks, so containers can still reach the LAN and the VMs.
+- **Connect** adds a running or stopped container to a network, with aliases (other names it's reached by there) and a fixed address in the network's subnet. The × beside a container disconnects it.
+- **Remove** removes a network nothing is on. Docker's own networks, and a stack's (which Compose removes with it), stay.
+
+**Volumes.** The **Volumes** panel lists Docker's volumes with the containers that mount them, and where. Volumes no container uses, even a stopped one, are marked **Not used**: candidates to delete once you're sure nothing needs their data.
+- **Measure sizes** asks Docker for each volume's size. It's on request because Docker reads every file to work it out.
+- **New volume** makes an empty one.
+- **Delete** deletes an unused volume and its files. Like other deletions, it shows what goes first. A volume in use can't be deleted.
+
+KVM Edge doesn't browse a volume's files: reach them through a container that mounts it, with its **Shell**.
+
+**Images.** Beside each image:
+- **Details** shows its tags and digests, platform, size, command, ports and volumes, the environment it sets, the containers using it, and its layers with the step that made each.
+- **Tag** gives it another name: to push it to a registry, or keep this version under a name of its own.
+
+**Check for updates** asks each tag's registry which image the tag names now. A tag with a newer image gets **Pull it**. Containers using the image change once they're recreated (**Update image** on a container's page does both). Below the list:
+- **Remove unnamed** removes old versions left behind by pulls and builds.
+- **Remove unused** removes every image no container uses, even a stopped one, named or not.
+- **Clear build cache** deletes Docker's cache of build steps.
+
+Each shows what goes before anything does.
+
+**Registries.** Under **Registries**, **Add login** signs in to a private registry, such as `ghcr.io`, a cloud registry or your own:
+- **The login:** a user name, and a password or (better) an access token with only the rights needed.
+- **Where it's kept:** Docker checks the login with the registry first. KVM Edge keeps it where Docker's client and Compose look for it, root's only, so pulls of private images work for containers and stacks alike.
+- **What the browser sees:** registries and user names. Passwords and tokens stay on the host, and the audit log never records them.
+- **Each login:** **Test** checks it again; **Sign out** deletes it.
+- **Browse tags** lists a repository's tags, on Docker Hub or a registry with a login, and pulls the one you choose.
+- **Push** on a tagged image sends it to the registry its name starts with. Tag it with a registry's name first to push it there.
+
+**Logs, processes and shells.**
+- **Logs** shows a container's last 100 to 2000 lines:
+  - errors (stderr) are marked in red, and can be shown alone, or only the output (stdout);
+  - Docker's times are shown or hidden;
+  - **Search** filters the lines;
+  - **Follow** reads them again every two seconds;
+  - **Download** saves them as a text file.
+- **Processes**, on a running container's page, lists what runs in it, as `ps` shows it.
+- **Shell options**, under the shell, choose the shell (bash or sh by default, or sh, ash, bash or zsh), the user (a name or number, with an optional `:group`) and the working directory, and open a new shell with them. Each window has its own shell. The link there opens another in a new window. The audit log records the choices.
+
+**Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone unless you adopt them. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
+
+**A stack's page** (**Open** beside it) shows it as Compose reads it:
+- **Services:** each service's image or build, its containers' states, ports, what it waits for, and its mounts.
+- **Start order:** a map of what starts first, from `depends_on`, and which services wait for another to be healthy.
+- **Worth a second look:** a privileged service, the host's processes, powerful capabilities, Docker's socket or a system directory mounted, or an image without a fixed version.
+- **Compose's reading:** the files merged with `.env` filled in. Environment values, build arguments and secret-looking labels are hidden.
+- **Edit:** the editor has three files:
+  - `compose.yaml`;
+  - an optional `compose.override.yaml`, read after it as Compose reads one;
+  - the `.env`.
+
+  It also lists the profiles the files name, to choose which run.
+  - **Check** asks Compose what it makes of the files without saving them.
+  - **Save**, or **Save and update**, checks them again and keeps them.
+
+  What's typed survives the page's refreshes. The chosen profiles are kept with the stack and passed to every Compose command.
+
+**A stack's history**, on its page, keeps every save as a revision. A stack saved before this release starts with its files as they were.
+- **Changes** shows what each revision changed: the compose and override files line by line, the profiles, and which `.env` variables were added, removed or changed. Values aren't shown, and aren't kept as text: they're encrypted with a key only root can read, so a copy of the history doesn't hold the secrets.
+- **Deployments** list each start and update: who ran it, with which revision, how it ended, and the image each service ran, by ID.
+- **Roll back** saves an old revision's files again as a new revision, after showing what changes. With **Start it now**, the images it last ran with are put back under their tags if they're still on this host, and it's started without pulling: a broken update is undone even when the tag has moved on.
+
+**Adopting a project started elsewhere.** Compose projects started with `docker compose` outside KVM Edge are listed under Stacks, and left alone until you choose **Adopt**.
+- **What's read:** KVM Edge reads the compose files and `.env` the project's containers say they were started from, where they are. That works when the agent can read them: not in home directories or `/root`.
+- **What's checked:** every container agrees on where it came from, and Compose can read the files. Each container's service, image and mounts are compared with the files, and the dialog shows any difference before anything is taken in.
+- **Adopting** copies the files into a stack of its own. The project keeps its directory, so `./data` and the data in it stay where they are. The originals aren't changed, and changes made in KVM Edge don't change them. Files that changed after the review are refused, so review again.
+- **Removing it later** sets aside KVM Edge's copy only.
+
+**One service at a time.** On a stack's page, each service shows its containers' state and health (healthy, starting or unhealthy, for services with a health check). Its **Actions** do one thing to that service alone, in the background, with the output under **Jobs**:
+- **Start** (with what it waits for), **Restart** or **Stop**.
+- **Pull its image again**, or for a service built here **Build its image again**, pulling the base image. Neither restarts anything; **Recreate** then swaps its containers for ones from the new image, and leaves the other services alone.
+- **Run it as this many containers** (0 to 20). A service with a fixed container name or a fixed host port can only have one container. The stack's next start or update goes back to what the files say.
+
+These aren't deployments: the history's deployments are the stack's starts and updates.
+
+**Stacks from a Git repository.** **From Git**, beside **New stack**, or **Deploy from Git** on a stack's page, takes the compose file from a repository:
+- **What to give:** an `https://` address, a branch or tag, the directory the compose file is in, and for a private repository a user name and a read-only token, kept encrypted.
+- **Review:** KVM Edge fetches the branch one commit deep and shows that commit: what it changes in the compose files, Compose's reading of them, and what it opens.
+- **Create** or **Deploy** then deploys exactly that commit, by its ID. A branch that moved on since asks for a new review.
+- **Where it runs from:** the stack runs from the checkout, so the files the compose file uses, such as a config file or a Dockerfile, are there. The `.env` stays KVM Edge's.
+- **Nothing deploys by itself:** **Check for updates** fetches again and shows the new commit, to deploy or not.
+- **Unlink** keeps the stack running from the files checked out.
+
+Stacks from Git need `git` (`apt install git`), which the installer adds with Docker.
+
+The history is kept in the stack's directory (`.kvm-edge-history`), so it goes with the stack when it's removed and kept, or restored. The last 50 revisions and 100 deployments are kept. Without `openssl` (`apt install openssl`), only the `.env`'s variable names are kept.
 
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
 

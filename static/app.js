@@ -11,7 +11,9 @@ import {
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
-import { deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
+import {
+  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, firmwareBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+} from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
@@ -21,18 +23,22 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  containerById, containersPage, exposedBody, logsBody, pullsRunning, publishLocally, shellHeading, shellKey, shellTarget,
-  stackBody, openOutputs,
+  connectBody, containerBody, containerById, containerSpec, containersPage, adoptBody, diffBody, exposedBody, gitReviewBody, gitSourceFields, imageBody, serviceBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
+  openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
+  specChanges, stackBody,
 } from "./containers.js";
 import {
-  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups,
+  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody, stackReplacePreview, stackRestoreBody, stackRestorePreview, volumeRestoreBody,
   scheduleBody, showDestinationKind, S3_PROVIDERS,
 } from "./backups.js";
 import {
   directoryPools, downloadBody, isoVolumes, poolBody, poolByName, runningJobs, showPoolKind, spareVolumes, storagePage, uploadBody, volumeBody,
+  volumeFilter, volumeShown,
 } from "./storage.js";
 
 const $ = selector => document.querySelector(selector);
+// A console popped out into its own window: the same page, without the sidebar (see console.js).
+if (new URLSearchParams(location.search).has("popout")) document.body.classList.add("popout");
 const view = $("#view");
 const notice = $("#notice");
 const dialog = $("#editor");
@@ -319,6 +325,7 @@ function reserveVm(uuid, mac) {
 let dockerTimer = null;
 let statsTimer = null;
 let loadingDocker = false;
+let loadingDetail = null;  // The container whose detail is being read.
 let shownDocker = "";
 
 // Background tasks, followed closely on the Tasks page while any run.
@@ -438,7 +445,292 @@ async function refreshStats() {
   statsTimer = currentPage() === "containers" && !pageArgument() && !document.hidden ? setTimeout(refreshStats, 5000) : null;
 }
 
+// A stack's files and Compose's reading of them, for its page.
+const STACK_DRAFT_FIELDS = { compose: true, override: true, env: true };
+
+async function loadStackHistory(name) {
+  try {
+    store.stackHistory = { name, ...(await sendJSON("/api/docker/stack-history", "POST", { name })) };
+  } catch (error) {
+    store.stackHistory = { name, error: error.message };
+  }
+  if (currentPage() === "containers" && pageArgument() === `stack/${name}` && !dialog.open && safeToRender()) render();
+}
+
+async function stackDiffDialog(name, older, newer, title = `Changes in revision ${newer}`) {
+  let answer;
+  try {
+    answer = await sendJSON("/api/docker/stack-diff", "POST", { name, older, newer });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  openDialog({ title, submitLabel: "Close", body: diffBody(answer.diff), submit: () => true });
+  wideDialog();
+}
+
+// Deploy a stack from a repository: a first press reviews the branch's head, a second deploys that commit.
+function gitDialog(name = null) {
+  const source = name && store.stackDetail?.name === name ? store.stackDetail.detail?.source : null;
+  const controller = new AbortController();
+  let review = null;
+  const fields = () => ({ name: name || value(dialogFields, "name").trim(), url: value(dialogFields, "url").trim(),
+    ref: value(dialogFields, "ref").trim(), path: value(dialogFields, "path").trim(), username: value(dialogFields, "username").trim(),
+    token: dialogFields.querySelector('[name="token"]').value, create: !name });
+  dockerDialog({
+    title: name ? `Deploy ${name} from Git` : "New stack from Git", submitLabel: "Review",
+    body: gitSourceFields(name, source),
+    send: async () => {
+      if (!review) {
+        review = (await sendDocker("stack-git-review", fields())).review;
+        dialogFields.querySelector("[data-git-review]").innerHTML = gitReviewBody(review, diffBody);
+        document.getElementById("dialog-submit").textContent = name ? "Deploy" : "Create";
+        return null;
+      }
+      const accept = checked(dialogFields, "acceptExposed");
+      if (review.unaccepted.length && !accept) throw new Error("This commit opens ports to other networks: tick the box to deploy it with them open.");
+      const answer = await sendDocker("stack-git-deploy", { ...fields(), commit: review.commit, start: checked(dialogFields, "start"),
+        public: accept ? review.unaccepted.map(item => item.key) : [] });
+      controller.abort();
+      const target = fields().name;
+      if (!name) {
+        keepNotice = true;
+        location.hash = `#containers/stack/${target}`;
+      } else loadStackDetail(name);
+      return answer;
+    },
+  });
+  wideDialog();
+  // A change to the source after a review needs a new one.
+  dialogFields.addEventListener("input", event => {
+    if (!review || event.target.closest("[data-git-review]")) return;
+    review = null;
+    dialogFields.querySelector("[data-git-review]").innerHTML = "";
+    document.getElementById("dialog-submit").textContent = "Review";
+  }, { signal: controller.signal });
+  dialog.addEventListener("close", () => controller.abort(), { once: true });
+}
+
+async function gitCheckDialog(name) {
+  let review;
+  try {
+    review = (await sendDocker("stack-git-check", { name })).review;
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  if (review.upToDate) {
+    setNotice(`${name} is up to date with ${review.ref}: ${review.commit.slice(0, 12)} ${review.subject}`);
+    render();
+    return;
+  }
+  dockerDialog({
+    title: `Deploy ${review.commit.slice(0, 12)} to ${name}?`, submitLabel: "Deploy", body: `<div class="wide">${gitReviewBody(review, diffBody)}</div>`,
+    send: async () => {
+      const accept = checked(dialogFields, "acceptExposed");
+      if (review.unaccepted.length && !accept) throw new Error("This commit opens ports to other networks: tick the box to deploy it with them open.");
+      const answer = await sendDocker("stack-git-deploy", { name, url: review.url, ref: review.ref, path: review.path, username: "",
+        token: "", commit: review.commit, create: false, start: checked(dialogFields, "start"),
+        public: accept ? review.unaccepted.map(item => item.key) : [] });
+      loadStackDetail(name);
+      return answer;
+    },
+  });
+  wideDialog();
+}
+
+function serviceDialog(name, service) {
+  const detail = store.stackDetail?.name === name ? store.stackDetail.detail : null;
+  const spec = detail?.services.find(item => item.name === service);
+  if (!spec) return;
+  const members = (store.docker?.containers || []).filter(item => item.project === name && item.service === service);
+  dockerDialog({
+    title: `${service} in ${name}`, submitLabel: "Go",
+    body: serviceBody(spec, members),
+    send: async () => {
+      const action = dialogFields.querySelector('[name="serviceAction"]:checked')?.value;
+      const count = action === "scale" ? Number(value(dialogFields, "count")) : null;
+      return sendDocker("stack-service", { name, service, action, count });
+    },
+  });
+}
+
+function gitUnlinkDialog(name) {
+  dockerDialog({
+    title: `Unlink ${name} from its repository?`, submitLabel: "Unlink",
+    body: '<p class="wide">It keeps running from the files checked out now, which aren\'t updated any more. Its compose file stays as it is, to edit here.</p>',
+    send: async () => {
+      const answer = await sendDocker("stack-git-unlink", { name });
+      loadStackDetail(name);
+      return answer;
+    },
+  });
+}
+
+async function stackAdoptDialog(name) {
+  let plan;
+  try {
+    plan = (await sendDocker("stack-adopt-plan", { name })).plan;
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  dockerDialog({
+    title: `Adopt ${name}?`, submitLabel: "Adopt", body: adoptBody(plan),
+    send: async () => {
+      const accept = checked(dialogFields, "acceptExposed");
+      if (plan.unaccepted.length && !accept) {
+        throw new Error("It opens ports to other networks: tick the box to adopt it with them open, or publish them on 127.0.0.1 where it was started first.");
+      }
+      const answer = await sendDocker("stack-adopt", { name, digest: plan.digest, public: accept ? plan.unaccepted.map(item => item.key) : [] });
+      keepNotice = true;  // The notice says it was adopted, on its page.
+      location.hash = `#containers/stack/${name}`;
+      return answer;
+    },
+  });
+  wideDialog();
+}
+
+async function stackRollbackDialog(name, revision) {
+  const current = store.stackHistory?.current;
+  let diff = null;
+  try {
+    diff = current ? (await sendJSON("/api/docker/stack-diff", "POST", { name, older: current, newer: revision })).diff : null;
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  dockerDialog({
+    title: `Roll ${name} back to revision ${revision}?`, submitLabel: "Roll back",
+    body: `<p class="wide">Its files are saved again as they were in revision ${revision}, as a new revision. What changes from now:</p>
+      ${diff ? diffBody(diff) : ""}
+      <label class="check-inline wide"><input type="checkbox" name="deploy" checked> Start it now, with the images it last ran with where
+        they're still on this host (their tags are moved back to them)</label>
+      <div class="wide" data-exposed></div>`,
+    send: async () => {
+      const accepted = checked(dialogFields, "acceptExposed") ? (active.context.exposed || []).map(item => item.key) : [];
+      try {
+        const answer = await sendDocker("stack-rollback", { name, revision, deploy: checked(dialogFields, "deploy"), public: accepted });
+        loadStackDetail(name);
+        return answer;
+      } catch (error) {
+        if (!error.answer?.exposed) throw error;
+        active.context.exposed = error.answer.exposed;
+        dialogFields.querySelector("[data-exposed]").innerHTML = exposedBody(error.answer.exposed, `Revision ${revision}`, null);
+        return null;
+      }
+    },
+  });
+  wideDialog();
+}
+
+async function loadStackDetail(name) {
+  if (store.stackDetail?.name === name && store.stackDetail.loading) return;
+  loadStackHistory(name);
+  store.stackDetail = { name, loading: true, detail: store.stackDetail?.name === name ? store.stackDetail.detail : null };
+  try {
+    store.stackDetail = { name, detail: await sendJSON("/api/docker/stack-inspect", "POST", { name }) };
+  } catch (error) {
+    store.stackDetail = { name, error: error.message };
+  }
+  if (currentPage() === "containers" && pageArgument() === `stack/${name}` && !dialog.open) render();
+}
+
+function editStack(name) {
+  const stack = store.stackDetail?.name === name && store.stackDetail.detail?.stack;
+  if (!stack) return;
+  store.stackDraft = { name, tab: "compose", compose: stack.compose, override: stack.override, env: stack.env,
+    profiles: [...stack.profiles], available: null, result: null };
+  render();
+  view.querySelector("[data-stack-editor] textarea:not([hidden])")?.focus();
+}
+
+function stackDraftBody(draft) {
+  return { name: draft.name, compose: draft.compose, override: draft.override, env: draft.env, profiles: draft.profiles };
+}
+
+async function checkStack() {
+  const draft = store.stackDraft;
+  try {
+    const result = await sendDocker("stack-check", { ...stackDraftBody(draft), create: false });
+    draft.result = result;
+    draft.available = result.available;
+  } catch (error) {
+    draft.result = { error: error.message };
+  }
+  render();
+}
+
+async function saveStack(then) {
+  const draft = store.stackDraft;
+  const accept = view.querySelector('[data-stack-editor] [name="acceptExposed"]')?.checked;
+  const accepted = accept ? (draft.result?.unaccepted || []).map(item => item.key) : [];
+  let saved;
+  try {
+    saved = await sendDocker("stack-save", { ...stackDraftBody(draft), create: false, public: accepted });
+  } catch (error) {
+    draft.result = error.answer?.exposed ? { unaccepted: error.answer.exposed, message: error.message } : { error: error.message };
+    render();
+    return;
+  }
+  store.stackDraft = null;
+  let message = [saved.message, ...(saved.notes || [])].join(" ");
+  if (then === "update") {
+    try {
+      await sendDocker("stack-action", { name: draft.name, action: "update" });
+      message += " Updating it: its progress shows above.";
+    } catch (error) {
+      message += ` It didn't update: ${error.message}`;
+    }
+  }
+  setNotice(message);
+  await loadStackDetail(draft.name);
+  refreshDocker();
+}
+
+function stackPagePublishLocally() {
+  const draft = store.stackDraft;
+  const { text, changed } = publishLocally(draft.compose);
+  draft.compose = text;
+  draft.tab = "compose";
+  draft.result = { message: changed ? `${changed} port${changed === 1 ? " is" : "s are"} now published on 127.0.0.1. Check or save again.`
+    : "No short-form ports to change. Add host_ip: 127.0.0.1 to long-form ports yourself." };
+  render();
+}
+
+// A container's detail: Docker's inspect, with the environment's values left out unless reveal.
+async function loadContainerDetail(id, reveal = false) {
+  if (loadingDetail === id) return;
+  loadingDetail = id;
+  store.containerDetail = { id, container: store.containerDetail?.id === id ? store.containerDetail.container : null };
+  try {
+    store.containerDetail = { id, container: (await sendJSON(`/api/docker/${reveal ? "inspect-reveal" : "inspect"}`, "POST", { id })).container };
+  } catch (error) {
+    store.containerDetail = { id, error: error.message };
+  } finally {
+    loadingDetail = null;
+  }
+  if (currentPage() === "containers" && pageArgument() === id && !dialog.open && safeToRender()) render();
+}
+
+// A stack's jobs, as last seen on its page: when one ends, its deployment's outcome is read again.
+let shownStackJobs = "";
+
 function showDocker() {
+  const [part, stackName] = currentPage() === "containers" ? pageArgument().split("/") : [];
+  if (part === "stack" && stackName) {
+    const jobs = JSON.stringify((store.docker?.stackJobs || []).filter(job => job.stack === stackName).map(job => [job.id, job.state]));
+    if (jobs !== shownStackJobs) {
+      if (shownStackJobs) loadStackHistory(stackName);
+      shownStackJobs = jobs;
+    }
+  }
+  // The detail is read again once the container's state changes, by an action here or elsewhere.
+  const detail = store.containerDetail;
+  const now = detail?.container && containerById(detail.id);
+  if (now && now.state !== detail.container.state.status && currentPage() === "containers" && pageArgument() === detail.id) {
+    loadContainerDetail(detail.id, detail.container.revealed);
+  }
   const shown = JSON.stringify([store.docker, store.dockerStats]);
   if (shown !== shownDocker && currentPage() === "containers" && !dialog.open && safeToRender()) {
     shownDocker = shown;
@@ -493,32 +785,206 @@ function containerAction(id, action) {
     .catch(error => showError(error));
 }
 
-async function logsDialog(id, tail = 200) {
+// A container's logs: how many lines, which stream, with times or not, searched, followed, and downloaded.
+async function logsDialog(id) {
   const container = containerById(id);
   let answer;
   try {
-    answer = await sendDocker("logs", { id, tail });
+    answer = await sendDocker("logs", { id, tail: 200 });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  let lines = answer.lines;
+  let timer = null;
+  const option = name => dialogFields.querySelector(`[name="${name}"]`);
+  const show = () => {
+    const pre = dialogFields.querySelector("[data-logs]");
+    if (!pre) return;
+    const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+    const shown = logLines(lines, { timestamps: option("timestamps").checked, search: option("search").value });
+    pre.innerHTML = shown.html;
+    dialogFields.querySelector("[data-log-count]").textContent = option("search").value.trim()
+      ? `${shown.count} of ${lines.length} lines` : "";
+    if (atEnd || !pre.dataset.shown) pre.scrollTop = pre.scrollHeight;
+    pre.dataset.shown = "1";
+  };
+  const fetchLines = async () => {
+    try {
+      const again = await sendDocker("logs", { id, tail: Number(option("tail").value), stream: option("stream")?.value || "both" });
+      lines = again.lines;
+      dialogError.hidden = true;
+      show();
+    } catch (error) {
+      failure(dialogError, error, false);
+    }
+  };
+  openDialog({
+    title: `${container?.name || answer.name}: logs`, submitLabel: "Refresh",
+    body: logsBody(answer),
+    submit: async () => {
+      await fetchLines();
+      return false;  // Stay open.
+    },
+  });
+  active.context.logs = { name: container?.name || answer.name, lines: () => lines };
+  const listening = new AbortController();  // The dialog's fields are shared: these go when it closes.
+  dialogFields.addEventListener("change", event => {
+    if (["tail", "stream"].includes(event.target.name)) fetchLines();
+    if (event.target.name === "timestamps") show();
+    if (event.target.name === "follow") {
+      clearInterval(timer);
+      timer = event.target.checked ? setInterval(() => { if (!document.hidden) fetchLines(); }, 2000) : null;
+    }
+  }, { signal: listening.signal });
+  dialogFields.querySelector('[name="search"]').addEventListener("input", show, { signal: listening.signal });
+  dialog.addEventListener("close", () => {
+    clearInterval(timer);
+    listening.abort();
+  }, { once: true });
+  wideDialog();
+  show();
+}
+
+function downloadLogs() {
+  const logs = active?.context?.logs;
+  if (!logs) return;
+  const text = logs.lines().map(line => `${line.stream === "err" ? "[stderr] " : ""}${line.text}`).join("\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([`${text}\n`], { type: "text/plain" }));
+  link.download = `${logs.name}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.log`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function imageDetailDialog(image) {
+  let answer;
+  try {
+    answer = await sendDocker("image-detail", { image });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  openDialog({ title: answer.image.tags[0] || image.replace(/^sha256:/, "").slice(0, 12), submitLabel: "Close",
+    body: imageBody(answer.image), submit: () => true });
+  wideDialog();
+}
+
+function imageTagDialog(image, label) {
+  dockerDialog({
+    title: `Tag ${label}`, submitLabel: "Tag",
+    body: field({ scope: "it", name: "reference", label: "New name", wide: true, placeholder: "registry.example.com/team/app:2.1",
+      maxlength: 255, hint: "Another name for the same image: to push it to a registry, or keep this version under a name of its own." }),
+    send: () => sendDocker("image-tag", { image, reference: value(dialogFields, "reference").trim() }),
+  });
+}
+
+function pushDialog(id) {
+  const image = store.docker.images.find(item => item.id === id);
+  dockerDialog({
+    title: "Push an image", submitLabel: "Push",
+    body: `<div class="field wide"><label for="f-push-reference">Name to push</label>
+        <select id="f-push-reference" name="reference">${image.tags.map(tag => `<option>${esc(tag)}</option>`).join("")}</select>
+        <small class="hint">The registry is the name's first part, or Docker Hub. To push somewhere else, <strong>Tag</strong> it with that
+          registry's name first. A registry that needs a login needs one under <strong>Registries</strong>.</small></div>`,
+    send: async () => {
+      const reference = dialogFields.querySelector("[name=reference]").value;
+      await sendDocker("push", { reference });
+      return { message: `Pushing ${reference}. Its progress shows under Images.` };
+    },
+  });
+}
+
+function registryLoginDialog() {
+  dockerDialog({
+    title: "Add a registry login", submitLabel: "Sign in",
+    body: `${field({ scope: "rg", name: "server", label: "Registry", placeholder: "ghcr.io, or registry.example.com:5000", maxlength: 255,
+        hint: "Its host name, with the port if it has one. docker.io for Docker Hub." })}
+      ${field({ scope: "rg", name: "username", label: "User name", maxlength: 255 })}
+      ${field({ scope: "rg", name: "password", label: "Password or access token", type: "password", wide: true, maxlength: 4096,
+        hint: "An access token with only pull (and push, if needed) rights is safer than a password. Docker checks it with the registry before it's kept." })}`,
+    send: () => sendDocker("registry-login", { server: value(dialogFields, "server").trim(), username: value(dialogFields, "username").trim(),
+      password: dialogFields.querySelector("[name=password]").value }),
+  });
+}
+
+function registryLogoutDialog(server) {
+  dockerDialog({
+    title: `Sign out of ${server}?`, submitLabel: "Sign out", danger: true,
+    body: `<p class="wide">The login is deleted from this host. Pulls of private images from ${esc(server)}, by containers and stacks alike, fail until one is added again.</p>`,
+    send: () => sendDocker("registry-logout", { server }),
+  });
+}
+
+function registryTagsDialog(server) {
+  openDialog({ title: "Browse a registry's tags", submitLabel: "Close", body: registryTagsBody(store.docker, server), submit: () => true });
+  wideDialog();
+  const list = async () => {
+    const shown = dialogFields.querySelector("[data-registry-tags]");
+    shown.innerHTML = '<p class="muted">Asking the registry…</p>';
+    try {
+      shown.innerHTML = registryTagList(await sendDocker("registry-tags", { server: dialogFields.querySelector("[name=server]").value,
+        repository: dialogFields.querySelector("[name=repository]").value.trim() }));
+    } catch (error) {
+      shown.innerHTML = `<p class="callout bad">${esc(error.message)}</p>`;
+    }
+  };
+  dialogFields.querySelector("[data-registry-list]").addEventListener("click", list);
+  dialogFields.querySelector("[name=repository]").addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      list();
+    }
+  });
+  dialogFields.querySelector("[data-registry-tags]").addEventListener("click", async event => {
+    const reference = event.target.closest("[data-registry-pull]")?.dataset.registryPull;
+    if (!reference) return;
+    try {
+      await sendDocker("pull", { reference });
+      dialog.close();
+      setNotice(`Pulling ${reference}. Its progress shows under Images.`);
+      render();
+      refreshDocker();
+    } catch (error) {
+      showError(error);
+    }
+  });
+}
+
+async function checkImageUpdates() {
+  setNotice("Asking each image's registry which image its tag names now…");
+  try {
+    store.dockerUpdates = (await sendDocker("image-updates", {})).updates;
+    const newer = Object.values(store.dockerUpdates).filter(update => update.status === "newer").length;
+    setNotice(newer ? `${newer} tag${newer === 1 ? " has a newer image" : "s have newer images"}. Pull to update the image;
+      containers using it change once recreated.` : "Every tag that could be checked is up to date.");
+  } catch (error) {
+    showError(error);
+  }
+  render();
+}
+
+async function processesDialog(id) {
+  const load = () => sendDocker("processes", { id });
+  let answer;
+  try {
+    answer = await load();
   } catch (error) {
     showError(error);
     return;
   }
   openDialog({
-    title: `${container?.name || answer.name}: last ${tail} lines`, submitLabel: "Refresh",
-    body: logsBody(answer),
+    title: `What runs in ${answer.name}`, submitLabel: "Refresh", body: processesBody(answer),
     submit: async () => {
       try {
-        const again = await sendDocker("logs", { id, tail });
-        dialogFields.querySelector(".container-logs").textContent = again.logs || "No output.";
-        scrollLogs();
+        dialogFields.querySelector(".processes").outerHTML = processesBody(await load()).replace(/^<div[^>]*>|<\/div>$/g, "");
       } catch (error) {
         failure(dialogError, error, false);
       }
-      return false;  // Stay open.
+      return false;
     },
   });
-  dialog.classList.add("wide-dialog");
-  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
-  scrollLogs();
+  wideDialog();
 }
 
 function scrollLogs() {
@@ -535,6 +1001,213 @@ function pullDialog() {
       .then(answer => ({ ...answer, message: `Pulling ${answer.job.reference}. Its progress shows under Images.` })),
   });
   active.context.freeText = true;
+}
+
+// Send a container's spec; ports open to other networks, or the host's network, go only once accepted, each by name.
+// Null after showing what needs accepting.
+async function sendSpec(path, fields) {
+  const accepted = checked(dialogFields, "acceptExposed") ? (active.context.exposed || []).map(item => item.key) : [];
+  try {
+    return await sendDocker(path, { ...fields, public: accepted });
+  } catch (error) {
+    if (!error.answer?.exposed) throw error;
+    active.context.exposed = error.answer.exposed;
+    const box = dialogFields.querySelector("[data-exposed]");
+    box.innerHTML = exposedBody(error.answer.exposed, "This container", "container-publish-locally");
+    box.scrollIntoView({ block: "nearest" });
+    return null;
+  }
+}
+
+function wideDialog() {
+  active.context.freeText = true;
+  dialog.classList.add("wide-dialog");
+  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
+}
+
+// A container's settings, with its environment's values: reading them is noted in the audit log.
+async function containerSettings(id) {
+  try {
+    return await sendDocker("container-spec", { id });
+  } catch (error) {
+    showError(error);
+    return null;
+  }
+}
+
+function containerCreateDialog(spec = null, lost = []) {
+  if (!store.docker?.available) return;
+  dockerDialog({
+    title: spec ? `Clone ${spec.name}` : "New container", submitLabel: "Create",
+    body: `${spec ? `<p class="wide dialog-note">A new container with the same settings. Its published ports are left out, as they'd
+        clash; named volumes and host paths are shared with ${esc(spec.name)}, so both see the same data.
+        ${lost.length ? `It won't have: ${esc(lost.join(", "))}.` : ""}</p>` : ""}
+      ${containerBody(store.docker, spec ? { ...spec, name: `${spec.name}-copy`, ports: [] } : null)}`,
+    send: async () => {
+      const created = await sendSpec("container-create", { spec: containerSpec(dialogFields) });
+      if (!created) return null;
+      keepNotice = true;  // The notice says what was created, on its page.
+      location.hash = `#containers/${created.id}`;
+      return created;
+    },
+  });
+  wideDialog();
+}
+
+async function containerCloneDialog(id) {
+  const settings = await containerSettings(id);
+  if (settings) containerCreateDialog(settings.spec, settings.lost);
+}
+
+async function containerEditDialog(id) {
+  const settings = await containerSettings(id);
+  if (!settings) return;
+  if (settings.lost.length) {
+    showError({ message: `KVM Edge can't recreate ${settings.spec.name} without losing: ${settings.lost.join(", ")}. `
+      + "Change it the way it was made, or clone it to start a copy without them." });
+    return;
+  }
+  const before = settings.spec;
+  dockerDialog({
+    title: `Edit ${before.name}`, submitLabel: "Recreate",
+    body: containerBody(store.docker, before, "edit"),
+    send: async () => {
+      const spec = containerSpec(dialogFields);
+      const pull = checked(dialogFields, "pull");
+      const changes = specChanges(before, spec);
+      // What changes is shown first, and sent once it's been seen as it is.
+      const seen = JSON.stringify([spec, pull]);
+      if (active.context.reviewed !== seen) {
+        active.context.reviewed = seen;
+        const box = dialogFields.querySelector("[data-diff]");
+        box.innerHTML = changes.length || pull ? `<div class="callout"><p><strong>Recreating changes:</strong></p><ul>
+            ${changes.map(change => `<li>${esc(change)}</li>`).join("")}${pull ? "<li>The image, if there's a newer one</li>" : ""}</ul>
+            <p>Select Recreate again to go ahead.</p></div>`
+          : '<div class="callout warn">Nothing changed. Tick Pull the image again to update it.</div>';
+        box.scrollIntoView({ block: "nearest" });
+        return null;
+      }
+      const stopTimeout = Number(value(dialogFields, "stopTimeout") || 10);
+      const started = await sendSpec("container-recreate", { id, spec, pull, stopTimeout });
+      if (!started) return null;
+      keepNotice = true;
+      location.hash = "#containers";
+      return started;
+    },
+  });
+  wideDialog();
+}
+
+function numberField(name, label, initial, hint) {
+  return `<div class="field" data-field="${name}"><label for="f-n-${name}">${label}</label>
+    <input id="f-n-${name}" name="${name}" type="number" min="1" max="300" step="1" value="${initial}" aria-describedby="f-n-${name}-hint">
+    <small class="hint" id="f-n-${name}-hint">${hint}</small></div>`;
+}
+
+function containerUpdateDialog(id) {
+  const container = containerById(id);
+  if (!container) return;
+  dockerDialog({
+    title: `Update ${container.name}?`, submitLabel: "Update",
+    body: `<p class="wide">KVM Edge pulls <code>${esc(container.image)}</code> again. If there's a newer image, it stops
+        ${esc(container.name)}, makes it again from the newer image with the same settings, and checks it comes up. The old one is
+        kept, stopped, as <code>${esc(container.name)}.previous</code>, still with the old image, to roll back to.</p>
+      ${numberField("stopTimeout", "Time to stop", 10, "Seconds before Docker ends it.")}`,
+    send: async () => {
+      const settings = await sendDocker("container-spec", { id });
+      const started = await sendSpec("container-recreate", { id, spec: settings.spec, pull: true,
+        stopTimeout: Number(value(dialogFields, "stopTimeout") || 10) });
+      if (!started) return null;
+      keepNotice = true;
+      location.hash = "#containers";
+      return started;
+    },
+  });
+}
+
+function containerRenameDialog(id) {
+  const container = containerById(id);
+  if (!container) return;
+  dockerDialog({
+    title: `Rename ${container.name}`, submitLabel: "Rename",
+    body: `<div class="field wide"><label for="f-cr-name">New name</label>
+      <input id="f-cr-name" name="name" maxlength="63" value="${esc(container.name)}" data-required autocomplete="off" spellcheck="false"></div>
+      <p class="wide dialog-note">Other containers that reach it by name on a Docker network need the new one.</p>`,
+    send: async () => {
+      const answer = await sendDocker("container-rename", { id, name: value(dialogFields, "name").trim() });
+      store.containerDetail = null;  // Read again, with its new name.
+      return answer;
+    },
+  });
+}
+
+function containerRollbackDialog(id) {
+  const container = containerById(id);
+  if (!container) return;
+  const previous = store.docker.containers.find(other => other.name === `${container.name}.previous`);
+  dockerDialog({
+    title: `Roll ${container.name} back?`, submitLabel: "Roll back", danger: true,
+    body: `<p class="wide">${esc(container.name)} stops, and the container it replaced starts again in its place
+        (<code>${esc(previous?.image || "")}</code>), with the settings it had. The newer one is kept, stopped, as
+        <code>${esc(container.name)}.previous</code>.</p>
+      ${numberField("stopTimeout", "Time to stop", 10, "Seconds before Docker ends it.")}`,
+    send: async () => {
+      const answer = await sendDocker("container-rollback", { id, stopTimeout: Number(value(dialogFields, "stopTimeout") || 10) });
+      keepNotice = true;
+      location.hash = `#containers/${answer.id}`;
+      return answer;
+    },
+  });
+}
+
+function networkCreateDialog() {
+  dockerDialog({
+    title: "New network", submitLabel: "Create", body: networkBody(),
+    send: () => sendDocker("network-create", { name: value(dialogFields, "name").trim(), internal: checked(dialogFields, "internal"),
+      subnet: value(dialogFields, "subnet").trim(), gateway: value(dialogFields, "gateway").trim() }),
+  });
+}
+
+function networkConnectDialog(network) {
+  dockerDialog({
+    title: `Connect a container to ${network}`, submitLabel: "Connect", body: connectBody(store.docker, network),
+    send: () => sendDocker("network-connect", { network, container: value(dialogFields, "container"),
+      aliases: (dialogFields.querySelector('[name="aliases"]')?.value || "").split(/[\s,]+/).filter(Boolean),
+      address: (dialogFields.querySelector('[name="address"]')?.value || "").trim() }),
+  });
+}
+
+function volumeCreateDialog() {
+  dockerDialog({
+    title: "New volume", submitLabel: "Create",
+    body: `<div class="field wide"><label for="f-dv-name">Name</label>
+      <input id="f-dv-name" name="name" maxlength="128" placeholder="media" data-required autocomplete="off" spellcheck="false"></div>
+      <p class="wide dialog-note">Storage that Docker keeps apart from any container, to mount in one: it stays when the container goes.</p>`,
+    send: () => sendDocker("volume-create", { name: value(dialogFields, "name").trim() }),
+  });
+}
+
+async function measureVolumes() {
+  setNotice("Measuring volumes: Docker reads every file, which can take a while.");
+  try {
+    store.dockerUsage = (await sendDocker("volume-usage", {})).usage;
+    setNotice("");
+  } catch (error) {
+    showError(error);
+  }
+  render();
+}
+
+function containerPublishLocally() {
+  const area = dialogFields.querySelector('[name="ports"]');
+  const { text, changed } = portsLocally(area.value);
+  area.value = text;
+  active.context.exposed = null;
+  const host = dialogFields.querySelector('[name="network"]').value === "host";
+  dialogFields.querySelector("[data-exposed]").innerHTML = `<div class="callout${changed && !host ? "" : " warn"}">${changed
+    ? `${changed} port${changed === 1 ? " is" : "s are"} now published on 127.0.0.1.` : "No ports to change."}
+    ${host ? " The host's network can't be kept to this host: choose another network." : " Create it to check again."}</div>`;
+  area.focus();
 }
 
 async function stackDialog(name = null) {
@@ -827,6 +1500,8 @@ function scheduleDialog(id) {
     send: () => sendBackups("schedules", { schedule: {
       id: existing?.id || null, name: value(dialogFields, "name"), destination: value(dialogFields, "destination"),
       all: checked(dialogFields, "all"), vms: [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value),
+      allStacks: checked(dialogFields, "allStacks"),
+      stacks: [...dialogFields.querySelectorAll('[name="stack"]:checked')].map(input => input.value),
       frequency: value(dialogFields, "frequency"), weekday: Number(value(dialogFields, "weekday")),
       time: value(dialogFields, "time"), keep: number(dialogFields, "keep"), fullEvery: number(dialogFields, "fullEvery"),
     } }),
@@ -837,10 +1512,11 @@ function scheduleDialog(id) {
 
 function showScheduleFields() {
   dialogFields.querySelector("[data-vms]").hidden = checked(dialogFields, "all");
+  dialogFields.querySelector("[data-stacks]").hidden = checked(dialogFields, "allStacks");
   dialogFields.querySelector('[data-field="weekday"]').hidden = value(dialogFields, "frequency") !== "weekly";
 }
 
-async function runBackupDialog(uuid = null) {
+async function runBackupDialog(uuid = null, stack = null) {
   if (!store.backups) await refreshBackups();
   if (!store.vms) await refreshVms();
   if (!store.backups?.passphraseSet || !store.backups.destinations.length) {
@@ -850,19 +1526,204 @@ async function runBackupDialog(uuid = null) {
   }
   const vms = (store.vms?.vms || []).filter(vm => vm.persistent);
   backupDialog({
-    title: uuid ? `Back up ${vmByUuid(uuid)?.name || "the VM"}` : "Back up now", submitLabel: "Back up",
-    body: runBody(selectField, vms, uuid ? [uuid] : []),
-    send: () => {
+    title: uuid ? `Back up ${vmByUuid(uuid)?.name || "the VM"}` : stack ? `Back up stack ${stack}` : "Back up now", submitLabel: "Back up",
+    body: runBody(selectField, vms, uuid ? [uuid] : stack ? [stack] : []),
+    send: async () => {
       const uuids = [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(input => input.value);
-      if (!uuids.length) {
-        failure(dialogError, { message: "Choose at least one VM." }, false);
-        return Promise.resolve(null);
+      const stacks = [...dialogFields.querySelectorAll('[name="stack"]:checked')].map(input => input.value);
+      if (!uuids.length && !stacks.length) {
+        failure(dialogError, { message: "Choose at least one VM or stack." }, false);
+        return null;
       }
-      return sendBackups("run", { uuids, destination: value(dialogFields, "destination") });
+      const destination = value(dialogFields, "destination");
+      const answers = [];
+      if (uuids.length) answers.push(await sendBackups("run", { uuids, destination }));
+      if (stacks.length) answers.push(await sendBackups("run-stacks", { stacks, destination }));
+      return answers.at(-1);
     },
     done: () => (currentPage() === "backups" ? "Backing up. Progress shows below."
       : "Backing up. Follow it on the Backups page."),
   });
+}
+
+async function saveStackBackupSettings(name) {
+  const panel = document.querySelector("[data-stack-backup]");
+  try {
+    const answer = await sendDocker("stack-backup-settings", { name,
+      binds: [...panel.querySelectorAll('[name="backupBind"]:checked')].map(input => input.value),
+      images: panel.querySelector('[name="backupImages"]').checked,
+      stop: panel.querySelector('[name="backupStop"]:checked')?.value === "stop",
+      dumps: [...panel.querySelectorAll('[name="backupDump"]:checked')].map(input => ({ service: input.value, profile: input.dataset.profile })) });
+    setNotice(answer.message);
+    loadStackDetail(name);
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function backupVolumeDialog(name) {
+  if (!store.backups) await refreshBackups();
+  if (!store.backups?.passphraseSet || !store.backups.destinations.length) {
+    openDialog({ title: "Back up", body: `<p class="wide">Set a passphrase and add a destination on the
+      <a href="#backups">Backups page</a> first.</p>` });
+    return;
+  }
+  backupDialog({
+    title: `Back up volume ${name}`, submitLabel: "Back up",
+    body: `${selectField({ scope: "bv", name: "destination", label: "Back up to", wide: true,
+      value: store.backups.destinations[0]?.id, options: store.backups.destinations.map(item => [item.id, item.name]) })}
+      <p class="wide dialog-note">Its files are copied with their owners and modes. Containers using it keep running, so a
+        database's files may be from different moments: stop it first for a consistent copy.</p>`,
+    send: () => sendBackups("run-volumes", { volumeNames: [name], destination: value(dialogFields, "destination") }),
+    done: () => "Backing up. Follow it on the Backups page.",
+  });
+}
+
+async function backupRestoreVolumeDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  const volumes = info.backup.volumes || [];
+  backupDialog({
+    title: "Restore a volume", submitLabel: volumes.length ? "Restore" : "Close",
+    body: volumeRestoreBody(field, selectField, info),
+    send: () => (volumes.length ? sendBackups("restore-volume", { destination, name,
+      volume: dialogFields.querySelector('[name="volume"]').value, newName: value(dialogFields, "newName").trim(),
+      passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }) : Promise.resolve({ notes: [] })),
+    done: () => (volumes.length ? "Restoring. Progress shows on the Backups page." : ""),
+  });
+  wideDialog();
+}
+
+async function backupVerifyDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  backupDialog({
+    title: "Verify a backup", submitLabel: "Verify",
+    body: `<p class="wide">Downloads <code>${esc(name)}</code>, checks its HMAC, decrypts it and checks every entry against
+      its index and manifests. Nothing is written or restored.</p>
+      ${info.passphraseMatches ? "" : field({ scope: "vf", name: "passphrase", label: "Passphrase it was made with",
+        type: "password", wide: true, hint: "It was made with another passphrase than this host's." })}`,
+    send: () => sendBackups("verify", { destination, name,
+      passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }),
+    done: () => "Verifying. The result shows on the Backups page.",
+  });
+}
+
+async function backupRestoreStackDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  let previewed = null;
+  let rows = null;
+  const ports = () => Object.fromEntries([...dialogFields.querySelectorAll('[name="restorePort"]')]
+    .filter(input => input.value.trim() !== input.dataset.original).map(input => [input.dataset.key, input.value.trim()]));
+  const request = () => ({ destination, name, newName: value(dialogFields, "newName").trim(),
+    passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "", ports: ports() });
+  backupDialog({
+    title: `Restore ${info.backup.stack?.name || "a stack"} as a new stack`, submitLabel: "Preview",
+    body: stackRestoreBody(field, info),
+    send: async () => {
+      const asked = request();
+      const key = JSON.stringify([asked.newName, asked.ports]);
+      if (previewed !== key) {
+        const seen = await sendBackups("restore-stack-preview", asked);
+        rows ||= seen.ports;
+        dialogFields.querySelector("[data-restore-preview]").innerHTML = stackRestorePreview(seen, rows, asked.ports);
+        previewed = key;
+        dialogSubmit.textContent = "Restore";
+        return null;
+      }
+      return sendBackups("restore-stack", { ...asked,
+        public: [...dialogFields.querySelectorAll('[name="restoreAccept"]:checked')].map(input => input.value),
+        start: dialogFields.querySelector('[name="restoreStart"]').checked });
+    },
+    done: () => "Restoring as a new stack. Progress shows on the Backups page.",
+  });
+  wideDialog();
+}
+
+function passphraseField(info, scope) {
+  return info.passphraseMatches ? "" : field({ scope, name: "passphrase", label: "Passphrase it was made with",
+    type: "password", wide: true, hint: "It was made with another passphrase than this host's." });
+}
+
+async function backupReplaceStackDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  const stack = info.backup.stack?.name || "the stack";
+  const passphrase = () => dialogFields.querySelector('[name="passphrase"]')?.value || "";
+  let seen = null;
+  backupDialog({
+    title: `Replace ${stack} with this backup`, submitLabel: "Preview",
+    body: `${passphraseField(info, "rp")}<div class="wide" data-replace-preview><p class="dialog-note">Preview first: it
+      shows what would be replaced, changing nothing.</p></div>`,
+    send: async () => {
+      if (!seen) {
+        seen = await sendBackups("replace-stack-preview", { destination, name, passphrase: passphrase() });
+        dialogFields.querySelector("[data-replace-preview]").innerHTML = stackReplacePreview(seen);
+        dialogSubmit.textContent = `Replace ${stack}`;
+        dialogSubmit.classList.add("danger");
+        dialogFields.querySelector('[name="confirm"]').focus();
+        return null;
+      }
+      return sendBackups("replace-stack", { destination, name, passphrase: passphrase(),
+        confirm: value(dialogFields, "confirm").trim(),
+        public: [...dialogFields.querySelectorAll('[name="restoreAccept"]:checked')].map(input => input.value),
+        start: Boolean(dialogFields.querySelector('[name="restoreStart"]')?.checked) });
+    },
+    done: () => `Replacing ${stack}. Progress shows on the Backups page.`,
+  });
+  wideDialog();
+}
+
+async function backupRehearseStackDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  backupDialog({
+    title: `Rehearse restoring ${info.backup.stack?.name || "a stack"}`, submitLabel: "Rehearse",
+    body: `<p class="wide">Restores this backup as a throwaway stack with no published ports, starts it, waits for its
+      containers to run (and be healthy, where they check), then deletes it and its volumes. The stack itself isn't
+      touched. It needs room for a copy of its volumes.</p>${passphraseField(info, "rh")}`,
+    send: () => sendBackups("rehearse-stack", { destination, name,
+      passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }),
+    done: () => "Rehearsing. The result shows on the Backups page.",
+  });
+}
+
+async function backupStackInfoDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  openDialog({ title: `Stack ${info.backup.stack.name}'s backup`, body: stackBackupBody(info) });
+  wideDialog();
 }
 
 async function backupRestoreDialog(destination, name) {
@@ -1485,7 +2346,9 @@ function diskDetachDialog(uuid, target) {
   hardwareDialog({
     uuid, title: `Detach ${target} from ${vm.name}?`, submitLabel: "Detach", danger: true,
     body: `<p class="wide">${esc(vm.name)} loses this disk${vm.state === "running" ? " (unmount it inside the guest first)" : ""}.
-      The volume itself stays in its pool, so you can attach it again or delete it from Storage.</p>`,
+      The volume itself stays in its pool, so you can attach it again or delete it from Storage.</p>
+      ${bootKeys(vm)[0] === `disk:${target}` || (!bootKeys(vm).length && vm.disks.find(disk => disk.device === "disk")?.target === target)
+        ? `<p class="wide callout warn">${esc(vm.name)} boots from ${esc(target)}. Without it, it won't start its system.</p>` : ""}`,
     request: () => ["disk-detach", { target }],
     done: () => `Detached ${target} from ${vm.name}.`,
   });
@@ -1504,12 +2367,42 @@ async function cdromDialog(uuid, target) {
   hardwareDialog({
     uuid, title: target ? `Insert an ISO in ${target}` : `Add a CD-ROM drive to ${vm.name}`, submitLabel: "Insert",
     body: selectField({ scope: "cd", name: "iso", label: "ISO", wide: true, value: "",
-      options: isos.map(volume => [`${volume.pool}/${volume.name}`, `${volume.name} · ${volume.pool}`]) }),
+      options: isos.map(volume => [`${volume.pool}/${volume.name}`, `${volume.name} · ${volume.pool}${volume.usedBy.length
+        ? ` · in ${volume.usedBy.join(", ")}` : ""}`]) }),
     request: () => {
       const [pool, ...rest] = value(dialogFields, "iso").split("/");
       return ["cdrom", { target: target || null, pool, name: rest.join("/") }];
     },
     done: answer => `Inserted it in ${answer.target}.`,
+  });
+}
+
+function diskSettingsDialog(uuid, target) {
+  const vm = vmByUuid(uuid);
+  const disk = vm?.disks.find(item => item.target === target);
+  if (!disk) return;
+  hardwareDialog({
+    uuid, title: `${target} settings`, submitLabel: "Save",
+    body: diskSettingsBody(vm, disk, field, selectField, checkField),
+    request: () => {
+      const iops = dialogFields.querySelector('[name="iops"]');
+      const mbps = dialogFields.querySelector('[name="mbps"]');
+      const limits = iops ? { iops: number(dialogFields, "iops"), bytesPerSec: number(dialogFields, "mbps") === null ? null
+        : Math.round(number(dialogFields, "mbps") * 1024 ** 2) } : { iops: disk.iops, bytesPerSec: disk.bytesPerSec };
+      for (const [input, limit] of [[iops, limits.iops], [mbps, limits.bytesPerSec]]) {
+        if (input && limit !== null && (!Number.isInteger(limit) || limit < 1)) {
+          failure(dialogError, { message: "Limits are whole numbers above zero, or empty for none." });
+          input.focus();
+          return [null];
+        }
+      }
+      return ["disk-settings", {
+        target, bus: value(dialogFields, "bus"), cache: value(dialogFields, "cache"), io: value(dialogFields, "io"),
+        discard: value(dialogFields, "discard"), serial: value(dialogFields, "serial") || null,
+        readonly: disk.device === "cdrom" ? true : checked(dialogFields, "readonly"), ...limits,
+      }];
+    },
+    done: answer => answer.target !== target ? `Saved; ${target} is now ${answer.target}.` : `Saved ${target}'s settings.`,
   });
 }
 
@@ -1544,6 +2437,122 @@ function nicDialog(uuid, mac = null) {
   });
 }
 
+function bootOrderDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  hardwareDialog({
+    uuid, title: `${vm.name}'s boot order`, submitLabel: "Save",
+    body: bootOrderBody(vm),
+    request: () => {
+      const order = [...dialogFields.querySelectorAll("[data-boot-key]:checked")].map(input => input.dataset.bootKey);
+      if (!order.length || order.length > 8) {
+        failure(dialogError, { message: "Tick between one and eight devices to boot from." });
+        return [null];
+      }
+      return ["boot", { order }];
+    },
+    done: () => "Saved the boot order.",
+  });
+}
+
+function bootOnceDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  const devices = bootDevices(vm).filter(item => !item.key.startsWith("disk:") || item.detail !== "empty");
+  const installer = devices.find(item => item.label.startsWith("CD-ROM"));
+  hardwareDialog({
+    uuid, title: `Start ${vm.name} once from…`, submitLabel: "Start",
+    body: `${selectField({ scope: "bo", name: "key", label: "Device", wide: true, value: (installer || devices[0])?.key,
+        options: devices.map(item => [item.key, `${item.label}${item.detail ? ` · ${item.detail}` : ""}`]) })}
+      <p class="wide dialog-note">${esc(vm.name)} starts from it this time only, as with a boot menu; its boot order stays as it is.
+        Use it to start an installer or a rescue disc.</p>`,
+    request: () => ["boot-once", { key: value(dialogFields, "key") }],
+    done: () => `Started ${vm.name}.`,
+  });
+}
+
+function firmwareDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  hardwareDialog({
+    uuid, title: `${vm.name}'s firmware`, submitLabel: "Save",
+    body: firmwareBody(vm),
+    request: () => {
+      const firmware = value(dialogFields, "firmware");
+      return ["firmware", { firmware, secureBoot: firmware === "uefi" && checked(dialogFields, "secureBoot"),
+        machine: checked(dialogFields, "machine") ? "latest" : "keep" }];
+    },
+    done: () => `Saved ${vm.name}'s firmware.`,
+  });
+  syncFirmware(vm);
+}
+
+// The firmware dialog's warning shows once the firmware differs from what the system was installed with.
+function syncFirmware(vm) {
+  const firmware = dialogFields.querySelector('[name="firmware"]');
+  if (!firmware) return;
+  const uefi = firmware.value === "uefi";
+  dialogFields.querySelector("[data-firmware-warning]").hidden = firmware.value === vm.firmware.toLowerCase();
+  const secure = dialogFields.querySelector('[name="secureBoot"]');
+  if (!uefi) secure.checked = false;
+  secure.closest(".field").hidden = !uefi;
+}
+
+function nicSettingsDialog(uuid, mac) {
+  const vm = vmByUuid(uuid);
+  const nic = vm?.interfaces.find(item => item.mac === mac);
+  if (!nic) return;
+  const guest = store.saved.config.guests.find(item => item.mac === mac);
+  hardwareDialog({
+    uuid, title: `Interface ${mac}`, submitLabel: "Save",
+    body: nicSettingsBody(vm, nic, field, selectField, checkField),
+    request: () => {
+      const newMac = value(dialogFields, "newMac").toLowerCase();
+      const mtu = dialogFields.querySelector('[name="mtu"]') ? number(dialogFields, "mtu") : null;
+      const payload = { mac, model: value(dialogFields, "model"), link: checked(dialogFields, "link") ? "up" : "down",
+        newMac: newMac && newMac !== mac ? newMac : null, inboundMbps: number(dialogFields, "inbound"),
+        outboundMbps: number(dialogFields, "outbound"), mtu };
+      const problem = payload.newMac && !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(payload.newMac) ? ["newMac", "A MAC address is six pairs of hexadecimal digits, such as 52:54:00:12:34:56."]
+        : payload.newMac && vmMacs(uuid).has(payload.newMac) ? ["newMac", `Another VM already uses ${payload.newMac}.`]
+          : [["inbound", payload.inboundMbps], ["outbound", payload.outboundMbps]].find(([, limit]) => limit !== null
+            && (!Number.isInteger(limit) || limit < 1)) ? [null, "Limits are whole numbers of Mbit/s, or empty for none."] : null;
+      if (problem) {
+        failure(dialogError, { message: problem[1] });
+        if (problem[0]) dialogFields.querySelector(`[name="${problem[0]}"]`)?.focus();
+        return [null];
+      }
+      return ["nic-settings", payload];
+    },
+    done: answer => {
+      if (guest && answer.mac !== mac) followMac(guest, answer.mac);
+      return `Saved interface ${answer.mac}.`;
+    },
+  });
+}
+
+// The port forwards and websites that reach a KVM Edge address.
+function reachedThrough(guest) {
+  if (!guest) return [];
+  const config = store.saved.config;
+  return [...config.forwards.filter(rule => rule.guestId === guest.id).map(rule => `${rule.protocol.toUpperCase()} port ${rule.externalPort}`),
+    ...config.routes.filter(route => route.guestId === guest.id).map(route => route.domain)];
+}
+
+// Every MAC address the VMs on this host use, but the one being edited.
+function vmMacs(exceptUuid) {
+  return new Set((store.vms?.vms || []).filter(vm => vm.uuid !== exceptUuid).flatMap(vm => vm.interfaces.map(nic => nic.mac)));
+}
+
+// A KVM Edge address is reserved by MAC address, so it follows an interface's new one.
+async function followMac(guest, mac) {
+  try {
+    await save(withEntries("guests", [{ ...guest, mac }], [guest.id]), "");
+    setNotice(`Saved interface ${mac}. Its KVM Edge address ${guest.ip} follows it in revision ${store.saved.revision}: apply it, then renew the guest's DHCP lease.`);
+  } catch (error) {
+    setNotice(`Saved interface ${mac}, but its KVM Edge address wasn't moved to it: ${error.message}`, true);
+  }
+}
+
 function nicRemoveDialog(uuid, mac) {
   const vm = vmByUuid(uuid);
   if (!vm) return;
@@ -1551,7 +2560,9 @@ function nicRemoveDialog(uuid, mac) {
   hardwareDialog({
     uuid, title: `Remove interface ${mac}?`, submitLabel: "Remove", danger: true,
     body: `<p class="wide">${esc(vm.name)} loses this network interface.${guest ? ` Its KVM Edge address
-      (<code>${esc(guest.ip)}</code>, ${esc(guest.name)}) stays until you remove it from the VM's card.` : ""}</p>`,
+      (<code>${esc(guest.ip)}</code>, ${esc(guest.name)}) stays until you remove it from the VM's card.` : ""}</p>
+      ${reachedThrough(guest).length ? `<p class="wide callout warn">${esc(reachedThrough(guest).join(", "))} reach${reachedThrough(guest).length === 1
+        ? "es" : ""} ${esc(vm.name)} through this interface, and stop${reachedThrough(guest).length === 1 ? "s" : ""} working until it has the address again.</p>` : ""}`,
     request: () => ["nic-remove", { mac }],
     done: () => `Removed interface ${mac} from ${vm.name}.`,
   });
@@ -1578,6 +2589,7 @@ function syncNewVm(form, changed) {
   form.dataset.kind = kind;
   for (const section of form.querySelectorAll("[data-section]")) section.hidden = section.dataset.section !== kind;
   const windows = kind === "iso" && value(form, "guest") === "windows";
+  form.querySelector("[data-drivers]").hidden = !windows;
   if (changed === "guest" || changed === "kind") {
     form.querySelector('[name="firmware"]').value = windows ? "uefi" : "bios";
     if (windows) {
@@ -1616,6 +2628,8 @@ async function createVm(form) {
   const mac = randomMac();
   const image = (store.storage?.catalog || []).find(item => item.id === form.querySelector('[name="image"]:checked')?.value);
   const [isoPool, ...isoName] = value(form, "iso").split("/");
+  const [driversPool, ...driversName] = value(form, "drivers").split("/");
+  const drivers = value(form, "guest") === "windows" && driversPool ? { pool: driversPool, name: driversName.join("/") } : null;
   const payload = {
     name: value(form, "vmname"),
     vcpus: number(form, "vcpus"),
@@ -1626,7 +2640,7 @@ async function createVm(form) {
       ? { kind, pool: image?.volume?.pool || null, name: image?.volume?.name || null, user: value(form, "user"),
         sshKeys: form.querySelector('[name="keys"]').value.split("\n").map(line => line.trim()).filter(Boolean),
         password: form.querySelector('[name="password"]').value || null }
-      : { kind, pool: isoPool || null, name: isoName.join("/") || null, guest: value(form, "guest") },
+      : { kind, pool: isoPool || null, name: isoName.join("/") || null, guest: value(form, "guest"), ...(drivers ? { drivers } : {}) },
     network: networkName, mac,
     autostart: checked(form, "autostart"),
     start: !reserves(network),
@@ -1702,8 +2716,16 @@ async function refreshStatus(force = false) {
 // Re-rendering a form would discard typing and focus, so background updates
 // only redraw pages without one.
 function safeToRender() {
-  return !view.querySelector("form[data-form]");
+  // A stack's files being edited keep their draft in store.stackDraft, but a redraw would still move the cursor.
+  // Choices changed in a stack's Backups panel wait for Save, whose answer redraws it.
+  return !view.querySelector("form[data-form]") && !view.querySelector("[data-stack-editor]")
+    && !view.querySelector("[data-stack-backup][data-changed]");
 }
+
+view.addEventListener("change", event => {
+  const panel = event.target.closest("[data-stack-backup]");
+  if (panel) panel.dataset.changed = "1";
+});
 
 // Behind a router, KVM Edge looks up the public address and saves it itself, so
 // the server can be a revision ahead of this page. Catch up unless that would
@@ -2034,8 +3056,10 @@ function render() {
   $("#breadcrumb").textContent = setup ? "Get started"
     : editing ? `${pages[page]} / ${network ? network.name : "New network"}`
       : machine === NEW_VM ? `${pages[page]} / New VM`
-        : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : ""}`
+        : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : VM_TABS[sub] ? ` / ${VM_TABS[sub]}` : ""}`
           : onShell ? `${pages[page]} / ${containerById(containerId)?.name || "Container"} / Shell`
+            : containerId === "stack" && containerSub ? `${pages[page]} / Stacks / ${containerSub}`
+            : containerId ? `${pages[page]} / ${containerById(containerId)?.name || store.containerDetail?.container?.name || "Container"}`
             : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
@@ -2048,7 +3072,7 @@ function render() {
   const renderers = {
     overview: setup ? setupPage : overview,
     guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
-      : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
+      : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine, sub || "") : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
     host: hostPage,
     tasks: tasksPage,
@@ -2066,9 +3090,17 @@ function render() {
     activeConsole.stop();
     activeConsole = null;
   }
+  // A search box keeps its focus and cursor through redraws, so typing in it isn't cut off.
+  const typing = view.contains(document.activeElement) && document.activeElement.matches("[data-keep-focus]")
+    ? { id: document.activeElement.id, start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd } : null;
   if (keep) {
     view.querySelector(".console-heading").outerHTML = onShell ? shellHeading(shellContainer) : consoleHeading(consoleVm, mode);
   } else view.innerHTML = renderers[page]();
+  if (typing) {
+    const again = document.getElementById(typing.id);
+    again?.focus();
+    again?.setSelectionRange?.(typing.start, typing.end);
+  }
   const panel = !keep && view.querySelector("[data-console]");
   if (panel) activeConsole = new ConsoleSession(panel, onShell ? shellTarget(shellContainer) : consoleVm, mode);
   // Bar widths come from script: the page's security policy refuses inline styles.
@@ -2078,6 +3110,12 @@ function render() {
   else if (storageShown && !storageTimer) scheduleStorage();
   renderedVms = vmShape();
   if (page === "guests" && machine && machine !== NEW_VM && !onConsole && !store.snapshots[machine]) loadSnapshots(machine);
+  if (containerId && containerId !== "stack" && !containerSub && store.docker?.available && store.containerDetail?.id !== containerId) {
+    loadContainerDetail(containerId);
+  }
+  if (containerId === "stack" && containerSub && store.docker?.available && store.stackDetail?.name !== containerSub) {
+    loadStackDetail(containerSub);
+  }
   if (page === "backups" || (page === "guests" && machine && machine !== NEW_VM)) {
     if (!store.backups && !loadingBackups) refreshBackups();
     else if (page === "backups" && !backupsTimer) scheduleBackups();
@@ -3506,21 +4544,117 @@ const actions = {
   "fw-net-rule": ({ id }) => firewallNetworkRuleDialog({ id }),
   "fw-net-rule-remove": ({ id }) => firewallRemove("networkRules", id),
   "snapshot-create": ({ uuid }) => snapshotCreateDialog(uuid),
+  "vm-definition": async ({ uuid }) => {
+    try {
+      store.vmDefinitions[uuid] = await getJSON(`/api/vms/${encodeURIComponent(uuid)}/definition`);
+    } catch (error) {
+      store.vmDefinitions[uuid] = { error: error.message };
+    }
+    if (safeToRender()) render();
+  },
   "snapshot-revert": ({ uuid, name }) => snapshotRevertDialog(uuid, name),
   "snapshot-delete": ({ uuid, name }) => snapshotDeleteDialog(uuid, name),
   "vm-disk-resize": ({ uuid, target }) => diskResizeDialog(uuid, target),
   "vm-disk-detach": ({ uuid, target }) => diskDetachDialog(uuid, target),
   "vm-cdrom": ({ uuid, target }) => cdromDialog(uuid, target),
+  "vm-disk-settings": ({ uuid, target }) => diskSettingsDialog(uuid, target),
+  "vm-cdrom-remove": ({ uuid, target }) => sendVm(uuid, "cdrom-remove", { target })
+    .then(answer => { store.storage = null; setNotice([`Removed the CD-ROM drive ${target}.`, ...answer.notes].join(" ")); render(); })
+    .catch(error => showError(error)),
+  "vm-boot-first": ({ uuid, key }) => {
+    const vm = vmByUuid(uuid);
+    if (!vm) return;
+    const order = [key, ...bootKeys(vm).filter(item => item !== key)];
+    // A VM booted by kind lists only some devices: its disks follow, so it still starts from one.
+    for (const disk of vm.disks.filter(item => item.device === "disk")) {
+      if (!order.includes(`disk:${disk.target}`)) order.push(`disk:${disk.target}`);
+    }
+    const name = vm.disks.find(disk => `disk:${disk.target}` === key)?.source.path?.split("/").at(-1) || key.split(":").slice(1).join(":");
+    sendVm(uuid, "boot", { order: order.slice(0, 8) })
+      .then(answer => { setNotice([`${vm.name} now boots from ${name} first.`, ...answer.notes].join(" ")); render(); })
+      .catch(error => showError(error));
+  },
   "vm-eject": ({ uuid, target }) => sendVm(uuid, "cdrom", { target, pool: null, name: null })
     .then(answer => { setNotice([`Ejected the disc from ${target}.`, ...answer.notes].join(" ")); render(); })
     .catch(error => showError(error)),
   "vm-nic-add": ({ uuid }) => nicDialog(uuid),
   "vm-nic-move": ({ uuid, mac }) => nicDialog(uuid, mac),
   "vm-nic-remove": ({ uuid, mac }) => nicRemoveDialog(uuid, mac),
+  "vm-nic-settings": ({ uuid, mac }) => nicSettingsDialog(uuid, mac),
+  "vm-boot-order": ({ uuid }) => bootOrderDialog(uuid),
+  "vm-boot-once": ({ uuid }) => bootOnceDialog(uuid),
+  "vm-firmware": ({ uuid }) => firmwareDialog(uuid),
+  "boot-move": ({ key, by }) => {
+    const item = dialogFields.querySelector(`[data-boot-item="${CSS.escape(key)}"]`);
+    const other = Number(by) < 0 ? item?.previousElementSibling : item?.nextElementSibling;
+    if (!item || !other) return;
+    if (Number(by) < 0) other.before(item);
+    else other.after(item);
+    item.querySelector(`[data-by="${by}"]`).focus();
+  },
+  "vm-clipboard": ({ uuid, enabled }) => sendVm(uuid, "clipboard", { enabled: enabled !== "false" })
+    .then(answer => {
+      setNotice([enabled === "false" ? "Removed the clipboard agent." : "Added the clipboard agent.", ...answer.notes].join(" "));
+      render();
+    })
+    .catch(error => showError(error)),
+  "nic-generate-mac": () => {
+    const input = dialogFields.querySelector('[name="newMac"]');
+    if (input) input.value = randomMac();
+  },
   "pool-add": () => poolDialog(),
   "docker-refresh": () => refreshDocker(),
   "docker-container": ({ id, do: action }) => containerAction(id, action),
   "docker-logs": ({ id }) => logsDialog(id),
+  "docker-logs-download": () => downloadLogs(),
+  "docker-processes": ({ id }) => processesDialog(id),
+  "docker-image-detail": ({ image }) => imageDetailDialog(image),
+  "docker-image-tag": ({ image, label }) => imageTagDialog(image, label),
+  "docker-image-updates": () => checkImageUpdates(),
+  "docker-push": ({ image }) => pushDialog(image),
+  "docker-registry-login": () => registryLoginDialog(),
+  "docker-registry-logout": ({ server }) => registryLogoutDialog(server),
+  "docker-registry-tags": ({ server }) => registryTagsDialog(server),
+  "docker-registry-test": ({ server }) => sendDocker("registry-test", { server })
+    .then(answer => setNotice(answer.message)).catch(showError),
+  "docker-pull-update": ({ reference }) => sendDocker("pull", { reference })
+    .then(() => { setNotice(`Pulling ${reference}. Its progress shows under Images.`); delete store.dockerUpdates?.[reference]; render(); refreshDocker(); })
+    .catch(showError),
+  "docker-container-new": () => containerCreateDialog(),
+  "docker-network-new": () => networkCreateDialog(),
+  "docker-network-connect": ({ network }) => networkConnectDialog(network),
+  "docker-network-disconnect": ({ network, container }) => {
+    const name = containerById(container)?.name || "the container";
+    dockerDialog({
+      title: `Disconnect ${name} from ${network}?`, submitLabel: "Disconnect",
+      body: `<p class="wide">${esc(name)} can no longer reach containers on ${esc(network)}, or be reached by them.</p>`,
+      send: () => sendDocker("network-disconnect", { network, container }),
+    });
+  },
+  "docker-network-remove": ({ network }) => dockerDialog({
+    title: `Remove ${network}?`, submitLabel: "Remove", danger: true,
+    body: `<p class="wide">No container is on it. Containers made later can't choose it.</p>`,
+    send: () => sendDocker("network-remove", { name: network }),
+  }),
+  "docker-volume-new": () => volumeCreateDialog(),
+  "docker-volume-usage": () => measureVolumes(),
+  "docker-volume-remove": ({ name }) => {
+    dockerDialog({
+      title: `Delete the volume ${name}?`, submitLabel: "Delete", danger: true,
+      body: `<p class="wide">No container uses it. Its files are deleted with it, and can't be got back.</p>${REVIEW_LOADING}`,
+      send: () => sendDocker("volume-remove", reviewed({ name })),
+    });
+    startReview("/api/docker/volume-remove", () => ({ name }));
+  },
+  "docker-container-clone": ({ id }) => containerCloneDialog(id),
+  "docker-container-edit": ({ id }) => containerEditDialog(id),
+  "docker-container-update": ({ id }) => containerUpdateDialog(id),
+  "docker-container-rename": ({ id }) => containerRenameDialog(id),
+  "docker-container-rollback": ({ id }) => containerRollbackDialog(id),
+  "container-publish-locally": () => containerPublishLocally(),
+  "docker-detail-refresh": ({ id }) => loadContainerDetail(id, store.containerDetail?.container?.revealed),
+  "docker-detail-reveal": ({ id }) => loadContainerDetail(id, true),
+  "docker-detail-hide": ({ id }) => loadContainerDetail(id),
   "docker-pull": () => pullDialog(),
   "docker-image-remove": ({ image, label }) => dockerDialog({
     title: `Remove ${label}?`, submitLabel: "Remove", danger: true,
@@ -3529,10 +4663,13 @@ const actions = {
   }),
   "docker-prune": ({ what }) => {
     dockerDialog({
-      title: what === "images" ? "Remove unnamed images?" : "Remove stopped containers?", submitLabel: "Remove", danger: true,
-      body: `<p class="wide">${what === "images"
-        ? "Images without a name that no container uses are deleted: usually old versions left behind by pulls and builds."
-        : "Every stopped container is deleted with its own files. Volumes are kept."}</p>${REVIEW_LOADING}`,
+      title: { images: "Remove unnamed images?", "unused-images": "Remove unused images?", "build-cache": "Clear the build cache?" }[what]
+        || "Remove stopped containers?", submitLabel: "Remove", danger: true,
+      body: `<p class="wide">${{
+        images: "Images without a name that no container uses are deleted: usually old versions left behind by pulls and builds.",
+        "unused-images": "Every image no container uses, even a stopped one, is deleted, named or not. Ones you need again are pulled again.",
+        "build-cache": "Docker's cache of build steps is deleted, but for what a build is using now. Later builds take longer.",
+      }[what] || "Every stopped container is deleted with its own files. Volumes are kept."}</p>${REVIEW_LOADING}`,
       send: () => sendDocker("prune", reviewed({ what })),
     });
     startReview("/api/docker/prune", () => ({ what }));
@@ -3552,7 +4689,15 @@ const actions = {
   "backup-schedule-remove": ({ id }) => sendBackups("schedules/remove", { id })
     .then(answer => { setNotice(["Removed the schedule.", ...answer.notes].join(" ")); render(); })
     .catch(error => showError(error)),
-  "backup-run": ({ uuid }) => runBackupDialog(uuid || null),
+  "backup-run": ({ uuid, stack }) => runBackupDialog(uuid || null, stack || null),
+  "backup-stack-info": ({ destination, name }) => backupStackInfoDialog(destination, name),
+  "backup-volume": ({ name }) => backupVolumeDialog(name),
+  "docker-stack-backup-settings": ({ name }) => saveStackBackupSettings(name),
+  "backup-restore-volume": ({ destination, name }) => backupRestoreVolumeDialog(destination, name),
+  "backup-restore-stack": ({ destination, name }) => backupRestoreStackDialog(destination, name),
+  "backup-replace-stack": ({ destination, name }) => backupReplaceStackDialog(destination, name),
+  "backup-rehearse-stack": ({ destination, name }) => backupRehearseStackDialog(destination, name),
+  "backup-verify": ({ destination, name }) => backupVerifyDialog(destination, name),
   "audit-refresh": () => refreshAudit(),
   "audit-more": () => refreshAudit(true),
   "audit-clear": () => filterAudit({}),
@@ -3601,11 +4746,42 @@ const actions = {
   },
   "volume-delete": ({ pool, name }) => volumeDeleteDialog(pool, name),
   "storage-download": ({ pool }) => downloadDialog(pool),
+  "download-virtio": ({ url }) => {
+    const input = dialogFields.querySelector('[name="url"]');
+    if (!input) return;
+    input.value = url;
+    dialogFields.querySelector('[name="filename"]').value = "virtio-win.iso";
+    input.focus();
+  },
+  "volume-checksum": ({ pool, name }) => sendStorage("/api/storage/checksum", { pool, name })
+    .then(() => { setNotice(`Working out the SHA-256 of ${name}. Compare it with the one its publisher lists.`); render(); })
+    .catch(error => showError(error)),
+  "volume-checksum-show": ({ path, name }) => {
+    const known = store.storage?.checksums?.[path];
+    if (!known) return;
+    openDialog({ title: `SHA-256 of ${name}`,
+      body: `<p class="wide"><code class="checksum-full">${esc(known.sha256)}</code></p>
+        <p class="wide dialog-note">${known.how === "checked against the one given"
+          ? "It matched the checksum given when it was downloaded."
+          : `${esc(known.how[0].toUpperCase() + known.how.slice(1))}. Compare it with the one on the download page.`}</p>` });
+  },
   "storage-upload": ({ pool }) => uploadDialog(pool),
   "storage-cancel": ({ job }) => sendStorage("/api/storage/jobs/cancel", { job })
     .then(() => render()).catch(error => showError(error)),
   "docker-stack-new": () => stackDialog(),
-  "docker-stack-edit": ({ name }) => stackDialog(name),
+  "docker-stack-edit": ({ name }) => editStack(name),
+  "docker-stack-edit-cancel": () => { store.stackDraft = null; render(); },
+  "docker-stack-check": () => checkStack(),
+  "docker-stack-diff": ({ name, older, newer }) => stackDiffDialog(name, Number(older), Number(newer)),
+  "docker-stack-rollback": ({ name, revision }) => stackRollbackDialog(name, Number(revision)),
+  "docker-stack-adopt": ({ name }) => stackAdoptDialog(name),
+  "docker-stack-git": ({ name }) => gitDialog(name || null),
+  "docker-stack-git-check": ({ name }) => gitCheckDialog(name),
+  "docker-stack-git-unlink": ({ name }) => gitUnlinkDialog(name),
+  "docker-stack-service": ({ name, service }) => serviceDialog(name, service),
+  "docker-stack-page-save": ({ then }) => saveStack(then),
+  "stack-page-publish-locally": () => stackPagePublishLocally(),
+  "stack-tab": ({ tab }) => { store.stackDraft.tab = tab; render(); view.querySelector("[data-stack-editor] textarea:not([hidden])")?.focus(); },
   "docker-stack-remove": ({ name }) => stackRemoveDialog(name),
   "docker-stack-delete-kept": ({ id, name }) => stackDeleteKeptDialog(id, name),
   "docker-stack-restore": ({ id }) => {
@@ -3769,6 +4945,37 @@ document.addEventListener("click", event => {
   if (target && Object.hasOwn(actions, target.dataset.action)) actions[target.dataset.action](target.dataset);
 });
 
+view.addEventListener("submit", event => {
+  const form = event.target.closest?.("[data-shell-options]");
+  if (!form) return;
+  event.preventDefault();
+  const id = form.dataset.shellOptions;
+  const field = name => form.querySelector(`[name="${name}"]`).value.trim();
+  store.shellOptions = { ...store.shellOptions,
+    [id]: { shell: field("shell"), user: field("user"), workDir: field("workDir"), session: shellOptions(id).session + 1 } };
+  render();
+});
+
+// A stack's files being edited on its page are kept as they're typed, so a redraw doesn't lose them.
+view.addEventListener("input", event => {
+  const editor = event.target.closest?.("[data-stack-editor]");
+  if (!editor || !store.stackDraft || !(event.target.name in STACK_DRAFT_FIELDS)) return;
+  store.stackDraft[event.target.name] = event.target.value;
+});
+view.addEventListener("change", event => {
+  const editor = event.target.closest?.("[data-stack-editor]");
+  if (!editor || !store.stackDraft || event.target.name !== "profile") return;
+  store.stackDraft.profiles = [...editor.querySelectorAll('[name="profile"]:checked')].map(box => box.value);
+});
+
+dialogFields.addEventListener("change", event => {
+  if (event.target.name === "firmware") {
+    const uuid = currentPage() === "guests" ? pageArgument().split("/")[0] : null;
+    const vm = uuid && vmByUuid(uuid);
+    if (vm) syncFirmware(vm);
+  }
+});
+
 dialogFields.addEventListener("input", event => {
   if (event.target.dataset?.serverInvalid !== undefined) {
     event.target.removeAttribute("aria-invalid");
@@ -3878,7 +5085,26 @@ dialogForm.addEventListener("submit", async event => {
   }
 });
 
+// The storage library's filter hides rows in place, so typing keeps its focus.
+function filterVolumes() {
+  for (const panel of view.querySelectorAll(".pool")) {
+    let shown = 0;
+    for (const row of panel.querySelectorAll("tr[data-volume]")) {
+      row.hidden = !volumeShown({ name: row.dataset.volume, iso: Boolean(row.dataset.iso) });
+      if (!row.hidden) shown += 1;
+    }
+    const empty = panel.querySelector(".filter-empty");
+    if (empty) empty.hidden = shown > 0;
+  }
+}
+
 view.addEventListener("input", event => {
+  if (event.target.id === "volume-filter" || event.target.id === "volume-filter-isos") {
+    volumeFilter.text = view.querySelector("#volume-filter").value;
+    volumeFilter.isos = view.querySelector("#volume-filter-isos").checked;
+    filterVolumes();
+    return;
+  }
   const form = event.target.closest("form[data-form]");
   if (!form || !pageValidator) return;
   if (event.target.name === "type") {
@@ -3973,6 +5199,8 @@ view.addEventListener("submit", async event => {
 
 window.addEventListener("hashchange", () => {
   if (!store.saved) return;
+  store.vmDefinitions = {};  // Read again when next asked for: the VM may have changed.
+  store.containerDetail = null;  // Likewise a container's detail, with any values shown hidden again.
   if (pageArgument() !== "new") newNetwork = null;
   if (keepNotice) keepNotice = false;
   else setNotice();

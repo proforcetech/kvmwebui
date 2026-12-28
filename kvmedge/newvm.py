@@ -184,7 +184,13 @@ class Creator:
             install = fields(install, ("kind", "pool", "name", "user", "sshKeys", "password"), "the cloud image")
             cloudinit.check(install["user"], install["sshKeys"], install["password"])
         elif kind == "iso":
-            install = fields(install, ("kind", "pool", "name", "guest"), "the installer")
+            keys = ("kind", "pool", "name", "guest") + (("drivers",) if "drivers" in install else ())
+            install = fields(install, keys, "the installer")
+            drivers = install.get("drivers")
+            if drivers is not None:
+                fields(drivers, ("pool", "name"), "the drivers ISO")
+                if (drivers["pool"], drivers["name"]) == (install["pool"], install["name"]):
+                    raise VmError("Choose a drivers ISO other than the installer.")
             if install["guest"] not in GUESTS:
                 raise VmError("Choose Linux (or another system with virtio drivers) or Windows.")
             if install["guest"] == "windows" and firmware != "uefi":
@@ -222,11 +228,16 @@ class Creator:
             else:
                 if source_kind != "iso" and not install["name"].lower().endswith(".iso"):
                     raise VmError(f"{install['name']} isn't an ISO.")
+                cdroms = [source_path]
+                if install.get("drivers"):
+                    drivers_path, drivers_kind, _ = self.volume(install["drivers"]["pool"], install["drivers"]["name"])
+                    if drivers_kind != "iso" and not install["drivers"]["name"].lower().endswith(".iso"):
+                        raise VmError(f"{install['drivers']['name']} isn't an ISO.")
+                    cdroms.append(drivers_path)
                 volume = self.free_name(disk["pool"], name, ".qcow2")
                 self.machines.must(f"Couldn't create {name}'s disk", "vol-create-as", disk["pool"], volume, f"{size}G",
                                    "--format", "qcow2")
                 made.append((disk["pool"], volume))
-                cdroms = [source_path]
                 guest = install["guest"]
                 tpm = guest == "windows" and bool(self.which("swtpm"))
                 if guest == "windows" and not tpm:

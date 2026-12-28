@@ -71,6 +71,41 @@ QEMU_XML = """<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/q
   <qemu:commandline><qemu:arg value='-no-hpet'/></qemu:commandline>
 </domain>"""
 
+# A q35 VM as virt-install makes it, with a few devices passed through.
+Q35_DEVICES = """<domain type='kvm'><name>lab</name><uuid>11111111-2222-3333-4444-555555555555</uuid>
+  <memory unit='KiB'>2097152</memory><vcpu placement='static'>2</vcpu>
+  <os><type arch='x86_64' machine='pc-q35-9.2'>hvm</type></os>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'><driver name='qemu' type='qcow2'/><source file='/pool/lab.qcow2'/>
+      <target dev='vda' bus='virtio'/><boot order='1'/></disk>
+    <disk type='file' device='cdrom'><driver name='qemu' type='raw'/><source file='/isos/debian.iso'/>
+      <target dev='sda' bus='sata'/><readonly/></disk>
+    <controller type='usb' index='0' model='qemu-xhci' ports='15'/>
+    <controller type='pci' index='0' model='pcie-root'/>
+    <controller type='pci' index='1' model='pcie-root-port'/>
+    <controller type='pci' index='2' model='pcie-root-port'/>
+    <controller type='sata' index='0'/>
+    <controller type='virtio-serial' index='0'/>
+    <interface type='network'><mac address='52:54:00:aa:bb:cc'/><source network='kvm-edge'/><model type='virtio'/>
+      <link state='down'/><boot order='2'/></interface>
+    <serial type='pty'><target type='isa-serial' port='0'/></serial>
+    <console type='pty'><target type='serial' port='0'/></console>
+    <channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel>
+    <input type='tablet' bus='usb'/>
+    <input type='mouse' bus='ps2'/>
+    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1' passwd='hunter2'><listen type='address' address='127.0.0.1'/></graphics>
+    <video><model type='virtio' heads='1' vram='16384'/></video>
+    <tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm>
+    <watchdog model='itco' action='reset'/>
+    <memballoon model='virtio'/>
+    <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>
+    <hostdev mode='subsystem' type='pci' managed='yes'><source><address domain='0x0000' bus='0x03' slot='0x00' function='0x0'/></source></hostdev>
+    <hostdev mode='subsystem' type='usb' managed='yes'><source><vendor id='0x046d'/><product id='0xc52b'/></source></hostdev>
+    <filesystem type='mount'><driver type='virtiofs'/><source dir='/srv/share'/><target dir='shared'/></filesystem>
+  </devices>
+</domain>"""
+
 # What `virsh domstats --state --cpu-total --balloon --interface --block` prints for a running QEMU VM.
 DOMSTATS = """Domain: 'web'
   state.state=1
@@ -119,6 +154,84 @@ class ReadingTests(unittest.TestCase):
             ("52:54:00:aa:bb:cc", "kvm-edge", None, "vnet3"), ("52:54:00:11:22:33", None, "br0", None)])
         self.assertEqual(vm["graphics"], ["vnc"])
         self.assertNotIn("secret", str(vm))
+
+    def test_every_device_is_listed(self):
+        vm = vms.parse_domain(Q35_DEVICES)
+        found = {item["key"]: (item["label"], item["detail"]) for item in vm["devices"]}
+        self.assertEqual(found, {
+            "controller:pci": ("PCI controllers", "3 (bus and ports)"),
+            "controller:usb:0": ("USB controller", "qemu-xhci"),
+            "controller:sata:0": ("SATA controller", ""),
+            "controller:virtio-serial:0": ("virtio-serial controller", ""),
+            "serial:0": ("Serial port", "pty"),
+            "console:0": ("Console", "pty"),
+            "channel:org.qemu.guest_agent.0": ("QEMU guest agent", "org.qemu.guest_agent.0"),
+            "input:tablet:usb": ("Tablet", "usb"),
+            "input:mouse:ps2": ("Mouse", "ps2"),
+            "graphics:vnc": ("Display", "VNC, listening on 127.0.0.1"),
+            "video:0": ("Video", "virtio, 16 MiB"),
+            "tpm:0": ("TPM", "tpm-crb, emulator, version 2.0"),
+            "watchdog:0": ("Watchdog", "itco, then reset"),
+            "memballoon": ("Memory balloon", "virtio"),
+            "rng:0": ("Random number generator", "virtio, from /dev/urandom"),
+            "hostdev:pci:0000:03:00.0": ("Host PCI device", "0000:03:00.0"),
+            "hostdev:usb:vendor 0x046d, product 0xc52b": ("Host USB device", "vendor 0x046d, product 0xc52b"),
+            "filesystem:shared": ("Shared folder", "/srv/share as shared (virtiofs)"),
+        })
+        self.assertEqual(vm["boot"], ["disk:vda", "nic:52:54:00:aa:bb:cc"])
+        self.assertEqual(vm["interfaces"][0]["link"], "down")
+        self.assertNotIn("hunter2", str(vm))
+        self.assertNotIn("hunter2", vms.sanitize(Q35_DEVICES))
+        self.assertIn("passwd='(hidden)'", vms.sanitize(Q35_DEVICES))
+        self.assertEqual(vms.boot_order(ET.fromstring(QEMU_XML.replace("<os firmware='efi'>",
+                                                                       "<os firmware='efi'><boot dev='cdrom'/><boot dev='hd'/>"))),
+                         ["dev:cdrom", "dev:hd"])
+
+    def test_disk_and_interface_settings_waiting_for_a_restart_read_in_words(self):
+        live = vms.parse_domain(Q35_DEVICES)
+        root = ET.fromstring(Q35_DEVICES)
+        disk = root.find("devices/disk")
+        disk.find("driver").set("cache", "none")
+        ET.SubElement(ET.SubElement(disk, "iotune"), "total_bytes_sec").text = str(50 * 1024 * 1024)
+        nic = root.find("devices/interface")
+        self.assertEqual(nic.find("link").get("state"), "down")  # The fixture's cable is unplugged: plug it in.
+        nic.remove(nic.find("link"))
+        ET.SubElement(nic, "mtu", size="9000")
+        ET.SubElement(ET.SubElement(nic, "bandwidth"), "inbound", average="12500")
+        texts = [item["text"] for item in vms.pending_changes(live, vms.parse_domain(ET.tostring(root, encoding="unicode")))]
+        target, mac = disk.find("target").get("dev"), nic.find("mac").get("address")
+        for expected in (f"Disk {target}: cache default now, none at next start",
+                         f"Disk {target}: throughput limit none now, 50 MiB/s at next start",
+                         f"Interface {mac}: cable unplugged now, plugged in at next start",
+                         f"Interface {mac}: MTU none now, 9000 at next start",
+                         f"Interface {mac}: download limit none now, 100 Mbit/s at next start"):
+            self.assertIn(expected, texts)
+
+    def test_what_changes_at_the_next_start_is_listed(self):
+        live = vms.parse_domain(Q35_DEVICES)
+        changed = (Q35_DEVICES.replace("<vcpu placement='static'>2</vcpu>", "<vcpu placement='static'>4</vcpu>")
+                   .replace("<source file='/isos/debian.iso'/>", "")
+                   .replace("<source network='kvm-edge'/>", "<source network='lab'/>")
+                   .replace("<model type='virtio' heads='1' vram='16384'/>", "<model type='qxl' vram='65536'/>")
+                   .replace("<watchdog model='itco' action='reset'/>", "")
+                   .replace("</devices>", "<disk type='file' device='disk'><source file='/pool/new.qcow2'/>"
+                                          "<target dev='vdc' bus='virtio'/></disk><sound model='ich9'/></devices>"))
+        changes = [item["text"] for item in vms.pending_changes(live, vms.parse_domain(changed))]
+        self.assertEqual(changes, [
+            "vCPUs: 2 now, 4 at next start",
+            "CD-ROM drive sda: /isos/debian.iso now, empty at next start",
+            "Disk vdc: added at next start",
+            "Interface 52:54:00:aa:bb:cc: on kvm-edge now, lab at next start",
+            "Video: virtio, 16 MiB now, qxl, 64 MiB at next start",
+            "Sound: added at next start",
+            "Watchdog: removed at next start",
+        ])
+        self.assertEqual(vms.pending_changes(live, live), [])
+        # Attached to the running VM alone: gone when it stops.
+        hotplugged = vms.parse_domain(Q35_DEVICES.replace("</devices>", "<interface type='network'><mac address='52:54:00:00:00:09'/>"
+                                                                        "<source network='lab'/></interface></devices>"))
+        self.assertEqual([item["text"] for item in vms.pending_changes(hotplugged, live)],
+                         ["Interface 52:54:00:00:00:09: attached until the VM stops, not in its saved settings"])
 
     def test_domstats_become_numbers_per_vm(self):
         stats = vms.parse_domstats(DOMSTATS)
@@ -449,6 +562,17 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual((status, answer["error"]), (409, "web is already running."))
         status, answer = self.call("POST", f"/api/vms/{WEB}/settings", {"autostart": True})
         self.assertEqual((status, answer["vms"][0]["autostart"]), (200, True))
+
+    def test_a_vms_definition_reads_without_secrets(self):
+        self.libvirt.domains[WEB]["xml"] = self.libvirt.domains[WEB]["xml"].replace(
+            "</devices>", "<graphics type='vnc' passwd='hunter2'/></devices>")
+        status, answer = self.call("GET", f"/api/vms/{WEB}/definition")
+        self.assertEqual(status, 200, answer)
+        self.assertIn("<name>web</name>", answer["live"])
+        self.assertNotIn("hunter2", answer["live"])
+        self.assertIsNone(answer["saved"])  # Shut off: the same as what runs.
+        status, _ = self.call("GET", "/api/vms/00000000-0000-0000-0000-000000000000/definition")
+        self.assertEqual(status, 404)
 
     def test_deleting_lists_disks_first(self):
         status, answer = self.call("GET", f"/api/vms/{WEB}/disks")
