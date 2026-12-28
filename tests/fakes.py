@@ -512,7 +512,7 @@ class FakeLibvirt:
         if name == "domrename":
             domain["name"] = plain[1]
             return Result(0)
-        if name in ("setvcpus", "setmem"):
+        if name in ("setvcpus", "setmem", "blkdeviotune"):
             return Result(0)
         if name in self.no_live and "--live" in flags:
             return Result(1, stderr="error: Operation not supported: hotplug isn't possible here")

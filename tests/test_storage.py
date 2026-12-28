@@ -410,6 +410,76 @@ class HardwareTests(unittest.TestCase):
         self.libvirt.domains[WEB]["state"] = "running"
         self.assertIn("from its next start", self.machines.boot(WEB, ["disk:vda"])["notes"][0])
 
+    def settings(self, target="vda", **changes):
+        values = {"bus": "virtio", "cache": "default", "io": "default", "discard": "default", "readonly": False,
+                  "serial": None, "iops": None, "bytesPerSec": None}
+        values.update(changes)
+        return self.machines.disk_settings(WEB, target, **values)
+
+    def test_a_disks_cache_discard_serial_and_limits_are_saved(self):
+        result = self.settings(cache="none", io="native", discard="unmap", serial="data-01", iops=500,
+                               bytesPerSec=100 * 1024 * 1024)
+        self.assertEqual((result["target"], result["notes"]), ("vda", []))
+        disk = self.saved()["disks"][0]
+        self.assertEqual({key: disk[key] for key in ("cache", "io", "discard", "serial", "iops", "bytesPerSec", "readonly")},
+                         {"cache": "none", "io": "native", "discard": "unmap", "serial": "data-01", "iops": 500,
+                          "bytesPerSec": 100 * 1024 * 1024, "readonly": False})
+        # Back to the defaults: the attributes and elements go.
+        self.settings(readonly=True)
+        disk = self.saved()["disks"][0]
+        self.assertEqual((disk["cache"], disk["discard"], disk["serial"], disk["iops"], disk["readonly"]),
+                         (None, None, None, None, True))
+        self.assertIsNone(ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("devices/disk/iotune"))
+
+    def test_a_running_vm_gets_new_limits_at_once_and_the_rest_later(self):
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.assertEqual(self.settings(iops=200)["notes"], ["The new I/O limits apply already."])
+        self.assertIn(["blkdeviotune", WEB, "vda", "--total-iops-sec", "200", "--total-bytes-sec", "0", "--live"],
+                      self.libvirt.commands)
+        self.assertIn("when it next starts", self.settings(iops=200, cache="writeback")["notes"][0])
+        with self.assertRaisesRegex(VmError, "Shut down web to move vda to another bus"):
+            self.settings(bus="sata")
+
+    def test_a_new_bus_renames_the_disk_and_adds_a_scsi_controller(self):
+        xml = self.libvirt.domains[WEB]["xml"].replace("bus='virtio'/>", "bus='virtio'/><boot order='1'/>"
+                                                       "<address type='pci' bus='0x04' slot='0x00'/>", 1)
+        self.libvirt.domains[WEB]["xml"] = xml
+        result = self.settings(bus="scsi")
+        self.assertEqual(result["target"], "sda")
+        self.assertIn("vda is now sda on the scsi bus", result["notes"][0])
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        disk = root.find("devices/disk")
+        self.assertEqual((disk.find("target").get("dev"), disk.find("target").get("bus")), ("sda", "scsi"))
+        self.assertIsNone(disk.find("address"))
+        self.assertEqual(disk.find("boot").get("order"), "1")  # The boot order follows the disk.
+        self.assertEqual([c.get("model") for c in root.findall("devices/controller") if c.get("type") == "scsi"], ["virtio-scsi"])
+        self.settings("sda", bus="sata")
+        self.assertEqual(len([c for c in ET.fromstring(self.libvirt.domains[WEB]["xml"]).findall("devices/controller")
+                              if c.get("type") == "scsi"]), 1)
+
+    def test_disk_settings_are_checked(self):
+        cases = [({"bus": "ide"}, "Choose a bus for vda: virtio, scsi, sata"),
+                 ({"cache": "unsafe"}, "Choose a cache mode"), ({"io": "native"}, "Native I/O needs"),
+                 ({"discard": "yes"}, "discard setting"), ({"readonly": "no"}, "read-only"),
+                 ({"serial": "x" * 21}, "serial"), ({"serial": "a b"}, "serial"), ({"iops": 0}, "IOPS limit"),
+                 ({"bytesPerSec": True}, "throughput limit")]
+        for changes, message in cases:
+            with self.subTest(changes), self.assertRaisesRegex(VmError, message):
+                self.settings(**changes)
+        with self.assertRaisesRegex(VmError, "no disk or drive called vdz"):
+            self.settings("vdz")
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        with self.assertRaisesRegex(VmError, "Choose a bus for sda: sata, scsi"):
+            self.settings("sda", bus="virtio", readonly=True)
+        with self.assertRaisesRegex(VmError, "always read-only"):
+            self.settings("sda", bus="sata")
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        ET.SubElement(ET.SubElement(root.find("devices/disk"), "iotune"), "read_iops_sec").text = "10"
+        self.libvirt.domains[WEB]["xml"] = ET.tostring(root, encoding="unicode")
+        with self.assertRaisesRegex(VmError, "limits KVM Edge doesn't edit \\(read_iops_sec\\)"):
+            self.settings(iops=5)
+        self.settings(cache="none")  # Leaving the limits alone is fine.
+
     def test_interfaces_are_added_moved_and_removed(self):
         mac = self.machines.nic_add(WEB, "kvm-edge")["mac"]
         self.assertRegex(mac, r"52:54:00(:[0-9a-f]{2}){3}")

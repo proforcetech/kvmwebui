@@ -321,6 +321,30 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('[data-action="vm-cdrom-remove"]').count(), 1)
         self.assertEqual(self.errors, [])
 
+    def test_a_disks_settings(self):
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        self.page.click('[data-action="vm-disk-settings"][data-target="vdb"]')
+        self.page.select_option("#f-dk-cache", "none")
+        self.page.select_option("#f-dk-discard", "unmap")
+        self.page.fill("#f-dk-serial", "data-01")
+        self.page.fill("#f-dk-iops", "500")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Saved vdb's settings.")
+        self.wait_for_text("#view", "cache none · discard · serial data-01 · 500 IOPS")
+        # Native I/O without bypassing the host's cache is refused, and the dialog says why.
+        self.page.click('[data-action="vm-disk-settings"][data-target="vdb"]')
+        self.page.select_option("#f-dk-cache", "writeback")
+        self.page.select_option("#f-dk-io", "native")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#editor", "Native I/O needs")
+        self.page.select_option("#f-dk-io", "default")
+        self.page.select_option("#f-dk-bus", "sata")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "vdb is now sda")
+        self.page.wait_for_selector('[data-action="vm-disk-settings"][data-target="sda"]')
+        self.errors = [error for error in self.errors if "409 (Conflict)" not in error]  # The refusal above.
+        self.assertEqual(self.errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

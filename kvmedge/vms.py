@@ -164,6 +164,36 @@ def boot_order(root):
     return [f"dev:{item.get('dev')}" for item in root.findall("os/boot") if item.get("dev")]
 
 
+def shown(field, value):
+    """A disk setting in words, for the list of what changes at the next start."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if value is None:
+        return "default" if field in ("cache", "io", "discard", "bus", "format") else "none"
+    if field == "bytesPerSec":
+        return f"{value // (1024 * 1024)} MiB/s"
+    return str(value)
+
+
+def disk_tuning(disk):
+    """A disk's cache and I/O settings, serial, and I/O limits, as KVM Edge shows and edits them."""
+    driver = disk.find("driver")
+    iotune = disk.find("iotune")
+    limits = {child.tag: child.text for child in (iotune if iotune is not None else [])}
+    number = lambda tag: int(limits[tag]) if (limits.get(tag) or "").strip().isdigit() and int(limits[tag]) else None  # noqa: E731
+    serial = disk.findtext("serial")
+    return {
+        "cache": driver.get("cache") if driver is not None else None,
+        "io": driver.get("io") if driver is not None else None,
+        "discard": driver.get("discard") if driver is not None else None,
+        "serial": serial.strip() if serial else None,
+        "iops": number("total_iops_sec"),
+        "bytesPerSec": number("total_bytes_sec"),
+        # Limits split by reads and writes, or by burst, are left to virsh: KVM Edge edits totals only.
+        "otherLimits": sorted(tag for tag in limits if tag not in ("total_iops_sec", "total_bytes_sec")),
+    }
+
+
 def parse_domain(text):
     """The parts of a domain definition the UI shows and edits, or None."""
     try:
@@ -194,6 +224,7 @@ def parse_domain(text):
             "format": driver.get("type") if driver is not None else None,
             "readonly": disk.find("readonly") is not None,
             "source": disk_source(disk),
+            **disk_tuning(disk),
         })
     interfaces = []
     for interface in root.findall("devices/interface"):
@@ -375,10 +406,12 @@ def pending_changes(live, saved):
             if media(now) != media(later):
                 changes.append({"key": key, "text": f"{what} {target}: {media(now) or 'empty'} now, "
                                                     f"{media(later) or 'empty'} at next start"})
-            for field, label in (("bus", "bus"), ("format", "format"), ("readonly", "read-only")):
+            for field, label in (("bus", "bus"), ("format", "format"), ("readonly", "read-only"), ("cache", "cache"),
+                                 ("io", "I/O mode"), ("discard", "discard"), ("serial", "serial"), ("iops", "IOPS limit"),
+                                 ("bytesPerSec", "throughput limit")):
                 if now.get(field) != later.get(field):
-                    changes.append({"key": key, "text": f"{what} {target}: {label} {now.get(field)} now, "
-                                                        f"{later.get(field)} at next start"})
+                    changes.append({"key": key, "text": f"{what} {target}: {label} {shown(field, now.get(field))} now, "
+                                                        f"{shown(field, later.get(field))} at next start"})
     running = {nic["mac"]: nic for nic in live["interfaces"]}
     stored = {nic["mac"]: nic for nic in saved["interfaces"]}
     for mac in sorted(set(running) | set(stored), key=str):

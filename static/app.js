@@ -12,7 +12,7 @@ import {
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import {
-  VM_TABS, bootKeys, deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+  VM_TABS, bootKeys, deleteBody, diskSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
 } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
@@ -1488,7 +1488,9 @@ function diskDetachDialog(uuid, target) {
   hardwareDialog({
     uuid, title: `Detach ${target} from ${vm.name}?`, submitLabel: "Detach", danger: true,
     body: `<p class="wide">${esc(vm.name)} loses this disk${vm.state === "running" ? " (unmount it inside the guest first)" : ""}.
-      The volume itself stays in its pool, so you can attach it again or delete it from Storage.</p>`,
+      The volume itself stays in its pool, so you can attach it again or delete it from Storage.</p>
+      ${bootKeys(vm)[0] === `disk:${target}` || (!bootKeys(vm).length && vm.disks.find(disk => disk.device === "disk")?.target === target)
+        ? `<p class="wide callout warn">${esc(vm.name)} boots from ${esc(target)}. Without it, it won't start its system.</p>` : ""}`,
     request: () => ["disk-detach", { target }],
     done: () => `Detached ${target} from ${vm.name}.`,
   });
@@ -1514,6 +1516,35 @@ async function cdromDialog(uuid, target) {
       return ["cdrom", { target: target || null, pool, name: rest.join("/") }];
     },
     done: answer => `Inserted it in ${answer.target}.`,
+  });
+}
+
+function diskSettingsDialog(uuid, target) {
+  const vm = vmByUuid(uuid);
+  const disk = vm?.disks.find(item => item.target === target);
+  if (!disk) return;
+  hardwareDialog({
+    uuid, title: `${target} settings`, submitLabel: "Save",
+    body: diskSettingsBody(vm, disk, field, selectField, checkField),
+    request: () => {
+      const iops = dialogFields.querySelector('[name="iops"]');
+      const mbps = dialogFields.querySelector('[name="mbps"]');
+      const limits = iops ? { iops: number(dialogFields, "iops"), bytesPerSec: number(dialogFields, "mbps") === null ? null
+        : Math.round(number(dialogFields, "mbps") * 1024 ** 2) } : { iops: disk.iops, bytesPerSec: disk.bytesPerSec };
+      for (const [input, limit] of [[iops, limits.iops], [mbps, limits.bytesPerSec]]) {
+        if (input && limit !== null && (!Number.isInteger(limit) || limit < 1)) {
+          failure(dialogError, { message: "Limits are whole numbers above zero, or empty for none." });
+          input.focus();
+          return [null];
+        }
+      }
+      return ["disk-settings", {
+        target, bus: value(dialogFields, "bus"), cache: value(dialogFields, "cache"), io: value(dialogFields, "io"),
+        discard: value(dialogFields, "discard"), serial: value(dialogFields, "serial") || null,
+        readonly: disk.device === "cdrom" ? true : checked(dialogFields, "readonly"), ...limits,
+      }];
+    },
+    done: answer => answer.target !== target ? `Saved; ${target} is now ${answer.target}.` : `Saved ${target}'s settings.`,
   });
 }
 
@@ -3534,6 +3565,7 @@ const actions = {
   "vm-disk-resize": ({ uuid, target }) => diskResizeDialog(uuid, target),
   "vm-disk-detach": ({ uuid, target }) => diskDetachDialog(uuid, target),
   "vm-cdrom": ({ uuid, target }) => cdromDialog(uuid, target),
+  "vm-disk-settings": ({ uuid, target }) => diskSettingsDialog(uuid, target),
   "vm-cdrom-remove": ({ uuid, target }) => sendVm(uuid, "cdrom-remove", { target })
     .then(answer => { store.storage = null; setNotice([`Removed the CD-ROM drive ${target}.`, ...answer.notes].join(" ")); render(); })
     .catch(error => showError(error)),
