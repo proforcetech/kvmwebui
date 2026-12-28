@@ -64,6 +64,7 @@ ACTIONS = {
     # action: (what the job says, the compose arguments)
     "up": ("Starting", ["up", "--detach", "--remove-orphans"]),
     "update": ("Updating", None),  # pull, then up
+    "build": ("Building and starting", ["up", "--detach", "--build", "--remove-orphans"]),
     "pull": ("Pulling images for", ["pull"]),
     "restart": ("Restarting", ["restart"]),
     "stop": ("Stopping", ["stop"]),
@@ -357,7 +358,11 @@ class Stacks:
         stack = self.get(name)
         directory = self.directory / name
         config, notes = self.read_config(name, str(directory), None, directory)
-        return {"stack": stack, **self.described(name, config, notes, str(directory), None)}
+        source = self.settings(name).get("source")
+        return {"stack": stack, **self.described(name, config, notes, str(directory), None),
+                "source": {key: value for key, value in source.items() if key != "token"} | {"token": bool(source.get("token"))}
+                if isinstance(source, dict) else None,
+                "projectDirectory": self.project_directory(name)}
 
     def check(self, name, compose, env, override, profiles, create, projects=()):
         """What saving these files would make of a stack, without saving them."""
@@ -408,10 +413,12 @@ class Stacks:
 
     # ---------- changing
 
-    def save(self, name, compose, env, create, projects=(), public=None, override="", profiles=None, reason=None):
+    def save(self, name, compose, env, create, projects=(), public=None, override="", profiles=None, reason=None,
+             project=None):
         """Write a stack's files after Compose has read them without complaint, and anything it opens to
         other networks has been accepted: `public` names what's accepted now, as exposures() keys them.
-        The override file is deleted when it's saved empty; profiles None keeps the stack's."""
+        The override file is deleted when it's saved empty; profiles None keeps the stack's. project sets the
+        project directory of a stack whose relative paths are elsewhere (a Git checkout)."""
         check_name(name)
         compose, env, override = self.checked_texts(compose, env, override)
         public = check_accepted([] if public is None else public)
@@ -433,7 +440,7 @@ class Stacks:
         # Checked as a project of its own beside the stack, so .env and env_file: .env are the new ones.
         with tempfile.TemporaryDirectory(dir=self.directory, prefix=".check-") as scratch:
             files = drafts(scratch, compose, override, env)
-            config, notes = self.read_config(name, scratch, files, directory, profiles)
+            config, notes = self.read_config(name, scratch, files, directory, profiles, project=project)
             found = exposures(config) if config is not None else []
             accepted = (self.accepted(name) if exists else set()) | public
             missing = [item for item in found if item["kind"] in OPEN and item["key"] not in accepted]
@@ -446,9 +453,10 @@ class Stacks:
                 (directory / OVERRIDE_FILE).unlink(missing_ok=True)
         opened = sorted(item["key"] for item in found if item["kind"] in OPEN)
         settings = directory / SETTINGS_FILE
-        if opened or profiles or settings.exists():
-            kept = {key: value for key, value in self.settings(name).items() if key in ("projectDirectory", "adopted")}
-            self.write_settings(name, {"public": opened, **({"profiles": profiles} if profiles else {}), **kept})
+        if opened or profiles or project or settings.exists():
+            kept = {key: value for key, value in self.settings(name).items() if key in ("projectDirectory", "adopted", "source")}
+            self.write_settings(name, {"public": opened, **({"profiles": profiles} if profiles else {}), **kept,
+                                       **({"projectDirectory": project} if project else {})})
         revision = self.history.record(name, {"compose": compose, "override": override, "env": env, "profiles": profiles},
                                        reason or ("Created" if create else "Saved"), self.actor())
         self.log(f"Docker stack {name}: {'created' if create else 'saved'} as revision {revision}")
@@ -674,7 +682,7 @@ class Stacks:
     def working(self, job):
         name = job.stack
         state, error = "failed", "It stopped unexpectedly."
-        deployment = self.deploying(job) if job.action in ("up", "update") else None
+        deployment = self.deploying(job) if job.action in ("up", "update", "build") else None
         try:
             volumes, files = REMOVALS.get(job.action, (False, False))
             if job.action == "delete-kept":

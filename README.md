@@ -543,6 +543,16 @@ Each shows what goes before anything does.
 - **Adopting** copies the files into a stack of its own. The project keeps its directory, so `./data` and the data in it stay where they are. The originals aren't changed, and changes made in KVM Edge don't change them. Files that changed after the review are refused, so review again.
 - **Removing it later** sets aside KVM Edge's copy only.
 
+**Stacks from a Git repository.** **From Git**, beside **New stack**, or **Deploy from Git** on a stack's page, takes the compose file from a repository:
+- **What to give:** an `https://` address, a branch or tag, the directory the compose file is in, and for a private repository a user name and a read-only token, kept encrypted.
+- **Review:** KVM Edge fetches the branch one commit deep and shows that commit: what it changes in the compose files, Compose's reading of them, and what it opens.
+- **Create** or **Deploy** then deploys exactly that commit, by its ID. A branch that moved on since asks for a new review.
+- **Where it runs from:** the stack runs from the checkout, so the files the compose file uses, such as a config file or a Dockerfile, are there. The `.env` stays KVM Edge's.
+- **Nothing deploys by itself:** **Check for updates** fetches again and shows the new commit, to deploy or not.
+- **Unlink** keeps the stack running from the files checked out.
+
+Stacks from Git need `git` (`apt install git`), which the installer adds with Docker.
+
 The history is kept in the stack's directory (`.kvm-edge-history`), so it goes with the stack when it's removed and kept, or restored. The last 50 revisions and 100 deployments are kept. Without `openssl` (`apt install openssl`), only the `.env`'s variable names are kept.
 
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.

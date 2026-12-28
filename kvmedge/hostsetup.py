@@ -289,6 +289,7 @@ def plan(facts, kvm=True, docker=True, caddy=True, packages=True, available=None
         if not (engines or snap_docker or "podman-docker" in installed or facts["commands"].get("docker")):
             want("optional", ["docker.io"], "Docker")
             want("optional", ["docker-compose-v2"], "Compose stacks")
+            want("optional", ["git"], "stacks deployed from a Git repository")
         elif not facts["composeV2"]:
             # Compose from the same place the engine came from.
             if "docker.io" in engines:
@@ -447,7 +448,8 @@ def main(arguments=None, runner=None, out=sys.stdout):
               "packages": options.packages == "yes"}
     available = None
     if wanted["packages"]:
-        everything = BASE + KVM_X86 + TPM + BACKUP_TOOLS + ["docker.io", "docker-compose-v2", "docker-compose-plugin", "caddy"]
+        everything = BASE + KVM_X86 + TPM + BACKUP_TOOLS + ["docker.io", "docker-compose-v2", "docker-compose-plugin", "git",
+                                                             "caddy"]
         available = candidates(runner, [name for name in everything if name not in facts["packages"]])
     result = plan(facts, available=available, **wanted)
     if wanted["packages"] and available is None and facts["commands"].get("apt-get"):

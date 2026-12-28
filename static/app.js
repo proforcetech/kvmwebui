@@ -23,7 +23,7 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  connectBody, containerBody, containerById, containerSpec, containersPage, adoptBody, diffBody, exposedBody, imageBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
+  connectBody, containerBody, containerById, containerSpec, containersPage, adoptBody, diffBody, exposedBody, gitReviewBody, gitSourceFields, imageBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
   openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
   specChanges, stackBody,
 } from "./containers.js";
@@ -467,6 +467,88 @@ async function stackDiffDialog(name, older, newer, title = `Changes in revision 
   }
   openDialog({ title, submitLabel: "Close", body: diffBody(answer.diff), submit: () => true });
   wideDialog();
+}
+
+// Deploy a stack from a repository: a first press reviews the branch's head, a second deploys that commit.
+function gitDialog(name = null) {
+  const source = name && store.stackDetail?.name === name ? store.stackDetail.detail?.source : null;
+  const controller = new AbortController();
+  let review = null;
+  const fields = () => ({ name: name || value(dialogFields, "name").trim(), url: value(dialogFields, "url").trim(),
+    ref: value(dialogFields, "ref").trim(), path: value(dialogFields, "path").trim(), username: value(dialogFields, "username").trim(),
+    token: dialogFields.querySelector('[name="token"]').value, create: !name });
+  dockerDialog({
+    title: name ? `Deploy ${name} from Git` : "New stack from Git", submitLabel: "Review",
+    body: gitSourceFields(name, source),
+    send: async () => {
+      if (!review) {
+        review = (await sendDocker("stack-git-review", fields())).review;
+        dialogFields.querySelector("[data-git-review]").innerHTML = gitReviewBody(review, diffBody);
+        document.getElementById("dialog-submit").textContent = name ? "Deploy" : "Create";
+        return null;
+      }
+      const accept = checked(dialogFields, "acceptExposed");
+      if (review.unaccepted.length && !accept) throw new Error("This commit opens ports to other networks: tick the box to deploy it with them open.");
+      const answer = await sendDocker("stack-git-deploy", { ...fields(), commit: review.commit, start: checked(dialogFields, "start"),
+        public: accept ? review.unaccepted.map(item => item.key) : [] });
+      controller.abort();
+      const target = fields().name;
+      if (!name) {
+        keepNotice = true;
+        location.hash = `#containers/stack/${target}`;
+      } else loadStackDetail(name);
+      return answer;
+    },
+  });
+  wideDialog();
+  // A change to the source after a review needs a new one.
+  dialogFields.addEventListener("input", event => {
+    if (!review || event.target.closest("[data-git-review]")) return;
+    review = null;
+    dialogFields.querySelector("[data-git-review]").innerHTML = "";
+    document.getElementById("dialog-submit").textContent = "Review";
+  }, { signal: controller.signal });
+  dialog.addEventListener("close", () => controller.abort(), { once: true });
+}
+
+async function gitCheckDialog(name) {
+  let review;
+  try {
+    review = (await sendDocker("stack-git-check", { name })).review;
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  if (review.upToDate) {
+    setNotice(`${name} is up to date with ${review.ref}: ${review.commit.slice(0, 12)} ${review.subject}`);
+    render();
+    return;
+  }
+  dockerDialog({
+    title: `Deploy ${review.commit.slice(0, 12)} to ${name}?`, submitLabel: "Deploy", body: `<div class="wide">${gitReviewBody(review, diffBody)}</div>`,
+    send: async () => {
+      const accept = checked(dialogFields, "acceptExposed");
+      if (review.unaccepted.length && !accept) throw new Error("This commit opens ports to other networks: tick the box to deploy it with them open.");
+      const answer = await sendDocker("stack-git-deploy", { name, url: review.url, ref: review.ref, path: review.path, username: "",
+        token: "", commit: review.commit, create: false, start: checked(dialogFields, "start"),
+        public: accept ? review.unaccepted.map(item => item.key) : [] });
+      loadStackDetail(name);
+      return answer;
+    },
+  });
+  wideDialog();
+}
+
+function gitUnlinkDialog(name) {
+  dockerDialog({
+    title: `Unlink ${name} from its repository?`, submitLabel: "Unlink",
+    body: '<p class="wide">It keeps running from the files checked out now, which aren\'t updated any more. Its compose file stays as it is, to edit here.</p>',
+    send: async () => {
+      const answer = await sendDocker("stack-git-unlink", { name });
+      loadStackDetail(name);
+      return answer;
+    },
+  });
 }
 
 async function stackAdoptDialog(name) {
@@ -4474,6 +4556,9 @@ const actions = {
   "docker-stack-diff": ({ name, older, newer }) => stackDiffDialog(name, Number(older), Number(newer)),
   "docker-stack-rollback": ({ name, revision }) => stackRollbackDialog(name, Number(revision)),
   "docker-stack-adopt": ({ name }) => stackAdoptDialog(name),
+  "docker-stack-git": ({ name }) => gitDialog(name || null),
+  "docker-stack-git-check": ({ name }) => gitCheckDialog(name),
+  "docker-stack-git-unlink": ({ name }) => gitUnlinkDialog(name),
   "docker-stack-page-save": ({ then }) => saveStack(then),
   "stack-page-publish-locally": () => stackPagePublishLocally(),
   "stack-tab": ({ tab }) => { store.stackDraft.tab = tab; render(); view.querySelector("[data-stack-editor] textarea:not([hidden])")?.focus(); },

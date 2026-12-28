@@ -32,7 +32,7 @@ class PlanTests(unittest.TestCase):
         result = plan(facts())
         self.assertEqual(result["required"], ["nftables", "libvirt-daemon-system", "libvirt-clients", "dnsmasq-base",
                                               "qemu-system-x86", "qemu-utils", "ovmf"])
-        self.assertEqual(result["optional"], ["swtpm", "swtpm-tools", "zstd", "docker.io", "docker-compose-v2", "caddy"])
+        self.assertEqual(result["optional"], ["swtpm", "swtpm-tools", "zstd", "docker.io", "docker-compose-v2", "git", "caddy"])
         self.assertEqual((result["warnings"], result["errors"]), ([], []))
         self.assertIn("Ubuntu 24.04.3 LTS, x86_64", result["notes"])
 
@@ -86,7 +86,7 @@ class PlanTests(unittest.TestCase):
 
     def test_caddy_comes_from_its_own_source_where_the_system_has_none(self):
         available = {name: True for name in hostsetup.BASE + hostsetup.KVM_X86 + hostsetup.TPM + hostsetup.BACKUP_TOOLS
-                     + ["docker.io", "docker-compose-v2"]}
+                     + ["docker.io", "docker-compose-v2", "git"]}
         jammy = facts(os=hostsetup.parse_os_release(UBUNTU_2404.replace("24.04", "22.04")))
         result = plan(jammy, available=available)
         self.assertEqual((result["sources"], result["optional"][-1]), (["caddy"], "caddy"))
@@ -156,7 +156,7 @@ class PlanTests(unittest.TestCase):
 
     def test_packages_apt_cant_find_are_reported(self):
         available = {name: True for name in hostsetup.BASE + hostsetup.KVM_X86 + hostsetup.TPM + hostsetup.BACKUP_TOOLS
-                     + ["docker.io", "docker-compose-v2"]}
+                     + ["docker.io", "docker-compose-v2", "git"]}
         jammy = facts(os=hostsetup.parse_os_release(UBUNTU_2404.replace("24.04", "22.04")))
         available.update({"qemu-system-x86": False, "qemu-utils": False, "zstd": False})
         result = plan(jammy, available=available)
@@ -260,7 +260,7 @@ class DetectTests(unittest.TestCase):
             (Path(root) / "var/lib/apt/lists/archive.ubuntu.com_ubuntu_dists_noble_main_binary-amd64_Packages").write_text("")
             runner = FakeRunner(root, {"apt-cache policy " + " ".join(
                 name for name in hostsetup.BASE + hostsetup.KVM_X86 + hostsetup.TPM + hostsetup.BACKUP_TOOLS
-                + ["docker.io", "docker-compose-v2", "docker-compose-plugin", "caddy"]):
+                + ["docker.io", "docker-compose-v2", "docker-compose-plugin", "git", "caddy"]):
                 (0, "".join(f"{name}:\n  Candidate: 1\n" for name in hostsetup.BASE + hostsetup.KVM_X86 + ["openssl"]))})
             out = io.StringIO()
             plan_file = Path(root) / "plan"
