@@ -10,6 +10,7 @@ import shutil
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from xml.etree import ElementTree as ET
@@ -940,7 +941,15 @@ class StackBackupTests(unittest.TestCase):
         stacks.write_settings("shop", settings)
         self.engine = docker or FakeDockerForStacks(root=self.root)
         self.backups.stacks, self.backups.docker = (lambda: stacks), (lambda: self.engine)
+        # A restore that starts the stack runs Compose on a thread of its own: it finishes before the
+        # temporary directory goes (cleanups run last-added first).
+        self.addCleanup(self.settle, stacks)
         return stacks
+
+    def settle(self, stacks):
+        deadline = time.monotonic() + 10
+        while any(job.state in ("queued", "running") for job in stacks.jobs) and time.monotonic() < deadline:
+            time.sleep(0.02)
 
     def opened(self, name):
         """The members of a backup, decrypted as anyone with the passphrase could."""

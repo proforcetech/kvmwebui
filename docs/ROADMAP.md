@@ -1311,3 +1311,30 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
 - **The UI:** Replace and Rehearse on stack backups; the Replace dialog previews, then asks for the name.
 - **Tests:** a replace restoring a changed volume, both binds and the `.env`, leaving nothing beside them; a replace failing at the last step putting everything back; recovery of a swap cut short; a rehearsal that passes and one whose containers exit, both deleted; a browser test.
 - With this, the ordered backlog in `docs/FEATURE_EXPANSION.md` §5 is done.
+
+## Phase 16a: Host hardware inventory (done)
+
+- **Reading the host (`kvmedge/hardware.py`).**
+  - **Where from:** sysfs, `/proc` and udev's records, through a `Tree` rooted at `/`, so tests build a host in a directory (`tests/fakehardware.py`). Links that lead out of the tree, or to nothing, aren't followed. Addresses come from `ip -j address` when it answers.
+  - **Disks:** partitions, size, model, serial, transport, filesystem and label, by-id and by-path names, and the stable name to give a VM: model and serial before WWN.
+  - **Interfaces:** kind (physical, wireless, bridge, bond, VLAN, tap, veth, loopback), MAC, state, speed, MTU, driver, PCI address, the bridge it's in and its ports, and the owner of Docker's and libvirt's bridges.
+  - **PCI devices:** IDs and names from `pci.ids`, falling back to the class, the driver, the IOMMU group, the boot display, and the other devices in the group.
+  - **USB devices:** IDs, names, kind, bus and device numbers, and the controller they're on. Root hubs are left out.
+- **What uses each device.**
+  - **The host:**
+    - mounts (by device number, or by source for btrfs) and swap, followed through partitions and LVM, RAID and dm-crypt holders;
+    - the default route's interface and the interfaces under it;
+    - the PCI controllers and USB devices behind those;
+    - the boot display, PCI bridges and USB hubs.
+  - **VMs:** saved and running definitions (`Machines.definitions`). This covers block disks by any name, PCI and USB host devices (by vendor and product, and by address when one is given), taps, direct interfaces, and bridges.
+  - **IOMMU groups:** a device whose group holds one the host needs is marked held.
+  - **When unsure:** if libvirt doesn't list the VMs, `vmsKnown` is false and nothing is called free.
+- **Agent and API:** `host-hardware` (no arguments), `GET /api/hardware`.
+- **UI:** the Host page has tabs, **Software and health** and **Hardware** (`#host/hardware`). The Hardware tab has tables of disks with their partitions, interfaces, PCI devices with the IOMMU state, and USB devices, each with a Host, VM or Free column.
+- **Tests:**
+  - a fake host covering the root disk on LVM, a spare disk, a USB disk, an NVMe drive given to a VM, a management bridge, two GPUs in separate groups, a NIC and a USB device given to VMs, and a hub;
+  - escaped mount points, btrfs mounts, no IOMMU, libvirt not answering, an empty host, and a link out of the tree;
+  - the agent command and the API;
+  - a browser test of the tab.
+- **Left for later:** giving VMs physical disks (16c), USB devices (16d) and PCI devices (16e), which will check against this inventory; SMART health (16i).
+

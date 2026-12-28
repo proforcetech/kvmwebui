@@ -399,6 +399,21 @@ async function refreshHealth() {
 // What this host can do. The pages it gates redraw once it's known, unless a form is being filled in.
 const GATED_PAGES = ["host", "guests", "storage", "backups"];
 let loadingCapabilities = false;
+let loadingHardware = false;
+
+// The host's hardware, read when its tab is opened, and again on request.
+async function refreshHardware() {
+  if (loadingHardware) return;
+  loadingHardware = true;
+  try {
+    store.hardware = await getJSON("/api/hardware");
+  } catch (error) {
+    store.hardware = { available: false, reason: error.message };
+  } finally {
+    loadingHardware = false;
+  }
+  if (currentPage() === "host" && pageArgument() === "hardware") render();
+}
 
 async function refreshCapabilities(force = false) {
   if (loadingCapabilities) return;
@@ -3060,7 +3075,8 @@ function render() {
           : onShell ? `${pages[page]} / ${containerById(containerId)?.name || "Container"} / Shell`
             : containerId === "stack" && containerSub ? `${pages[page]} / Stacks / ${containerSub}`
             : containerId ? `${pages[page]} / ${containerById(containerId)?.name || store.containerDetail?.container?.name || "Container"}`
-            : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
+            : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic`
+              : page === "host" && pageArgument() === "hardware" ? `${pages[page]} / Hardware` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -3074,7 +3090,7 @@ function render() {
     guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
       : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine, sub || "") : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
-    host: hostPage,
+    host: () => hostPage(pageArgument()),
     tasks: tasksPage,
     audit: auditPage,
     backups: () => backupsPage(pageArgument()),
@@ -3105,6 +3121,7 @@ function render() {
   if (panel) activeConsole = new ConsoleSession(panel, onShell ? shellTarget(shellContainer) : consoleVm, mode);
   // Bar widths come from script: the page's security policy refuses inline styles.
   for (const element of view.querySelectorAll("[data-width]")) element.style.width = `${element.dataset.width}%`;
+  if (page === "host" && pageArgument() === "hardware" && !store.hardware) refreshHardware();
   const storageShown = page === "storage" || machine === NEW_VM;
   if (storageShown && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
   else if (storageShown && !storageTimer) scheduleStorage();
@@ -4870,6 +4887,11 @@ const actions = {
   "status-refresh": async () => {
     await Promise.allSettled([refreshDns(true), refreshStatus(true)]);
     if (safeToRender()) render();
+  },
+  "hardware-refresh": async () => {
+    store.hardware = null;
+    render();
+    await refreshHardware();
   },
   "capabilities-refresh": async () => {
     store.capabilities = null;

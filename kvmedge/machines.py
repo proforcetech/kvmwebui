@@ -412,6 +412,20 @@ class Machines:
                         used[path].append(parsed["name"])
         return used
 
+    def definitions(self):
+        """[(VM name, [saved XML, running XML])] for every VM, for what they use of the host's hardware."""
+        listed = self.virsh("list", "--all", "--uuid")
+        if listed.returncode != 0:
+            raise VmError(f"libvirt didn't list the VMs: {libvirt_message(listed)}")
+        found = []
+        for uuid in [line.strip() for line in listed.stdout.splitlines() if line.strip()]:
+            texts = [result.stdout for result in (self.virsh("dumpxml", *flags, uuid) for flags in (["--inactive"], []))
+                     if result.returncode == 0]
+            parsed = parse_domain(texts[0]) if texts else None
+            if parsed:
+                found.append((parsed["name"], texts))
+        return found
+
     @staticmethod
     def free_target(disks, prefix):
         taken = {disk["target"] for disk in disks}
