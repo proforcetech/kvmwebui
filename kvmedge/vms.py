@@ -223,6 +223,31 @@ def interface_tuning(interface):
             "outboundKBps": limits["outbound"]}
 
 
+def secure_boot(os_element):
+    """Whether UEFI firmware boots with Secure Boot: asked for by feature, or a secure loader."""
+    if os_element is None:
+        return False
+    for feature in os_element.findall("firmware/feature"):
+        if feature.get("name") == "secure-boot":
+            return feature.get("enabled") == "yes"
+    loader = os_element.find("loader")
+    return loader is not None and loader.get("secure") == "yes"
+
+
+def boot_keys(parsed):
+    """The boot sequence as device keys, with <os><boot dev> expanded: "hd" is the disks,
+    "cdrom" the drives, and "network" the interfaces, each in definition order."""
+    kinds = {"hd": [f"disk:{disk['target']}" for disk in parsed["disks"] if disk["device"] == "disk"],
+             "cdrom": [f"disk:{disk['target']}" for disk in parsed["disks"] if disk["device"] == "cdrom"],
+             "network": [f"nic:{nic['mac']}" for nic in parsed["interfaces"] if nic["mac"]]}
+    keys = []
+    for key in parsed["boot"]:
+        for item in kinds.get(key[4:], []) if key.startswith("dev:") else [key]:
+            if item not in keys:
+                keys.append(item)
+    return keys
+
+
 def parse_domain(text):
     """The parts of a domain definition the UI shows and edits, or None."""
     try:
@@ -282,6 +307,9 @@ def parse_domain(text):
         "memoryMiB": mib(to_bytes(root.find("currentMemory")) or to_bytes(root.find("memory"))),
         "maxMemoryMiB": mib(to_bytes(root.find("memory"))),
         "firmware": "UEFI" if efi else "BIOS",
+        "secureBoot": secure_boot(os_element),
+        "nvram": (os_element.findtext("nvram") or "").strip() or None if os_element is not None else None,
+        "tpm": root.find("devices/tpm") is not None,
         "machine": os_type.get("machine") if os_type is not None else None,
         "arch": os_type.get("arch") if os_type is not None else None,
         "disks": disks,

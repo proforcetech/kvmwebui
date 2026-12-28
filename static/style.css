@@ -685,3 +685,10 @@ body.popout .console-heading { margin: 0; padding: 8px 12px; }
 body.popout .console-heading h1 { font-size: 20px; }
 body.popout .console-panel { border: 0; border-radius: 0; }
 body.popout .console-screen { height: calc(100vh - 112px); min-height: 200px; }
+
+/* The boot order editor. */
+.boot-list { list-style: decimal inside; display: grid; gap: 6px; margin: 0; padding: 0; }
+.boot-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: #fbfcff; }
+.boot-list label { display: flex; align-items: center; gap: 8px; flex: 1; }
+.boot-list .text-button { font-size: 16px; padding: 0 6px; }

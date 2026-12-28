@@ -37,7 +37,8 @@ const ACTIONS = {
   "vm.disk-settings": "Change a disk's settings", "vm.cdrom": "Change a CD-ROM", "vm.cdrom-remove": "Remove a CD-ROM drive", "vm.boot": "Change the boot order",
   "vm.nic-add": "Add a network card", "vm.nic-remove": "Remove a network card",
   "vm.nic-move": "Move a network card", "vm.nic-settings": "Change a network card's settings",
-  "vm.clipboard": "Turn console copy and paste on or off", "vm.snapshot-create": "Take a snapshot", "vm.snapshot-revert": "Revert to a snapshot",
+  "vm.clipboard": "Turn console copy and paste on or off", "vm.boot-once": "Start a VM once from a device",
+  "vm.firmware": "Change a VM's firmware or machine type", "vm.snapshot-create": "Take a snapshot", "vm.snapshot-revert": "Revert to a snapshot",
   "vm.snapshot-delete": "Delete a snapshot", "vm.console": "Open a VM's console",
   "task.cancel": "Cancel a task", "audit.export": "Export the audit log",
 };

@@ -81,6 +81,8 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "nic-remove": ("vm-nic-remove", {"mac": None}),
     "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
     "clipboard": ("vm-clipboard", {"enabled": None}),
+    "boot-once": ("vm-boot-once", {"key": None}),
+    "firmware": ("vm-firmware", {"firmware": None, "secureBoot": False, "machine": "keep"}),
     "nic-settings": ("vm-nic-settings", {"mac": None, "model": None, "link": "up", "newMac": None, "inboundMbps": None,
                                          "outboundMbps": None, "mtu": None}),
     "snapshot-create": ("vm-snapshot-create", {"name": None, "description": ""}),
@@ -241,6 +243,7 @@ VM_AUDITED = {
     "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",),
     "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
     "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"), "clipboard": ("enabled",),
+    "boot-once": ("key",), "firmware": ("firmware", "secureBoot", "machine"),
     "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
 }
 AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
@@ -250,13 +253,15 @@ AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
 TEXT, NUMBER, BOOL, LIST, OBJECT = (str,), (int,), (bool,), (list,), (dict,)
 FIELD_TYPES = {
     "action": TEXT, "bus": TEXT, "cache": TEXT, "discard": TEXT, "io": TEXT, "serial": TEXT, "link": TEXT, "model": TEXT,
+    "key": TEXT, "machine": TEXT,
     "newMac": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
     "firmware": TEXT, "format": TEXT, "host": TEXT, "id": TEXT, "image": TEXT, "job": TEXT, "kind": TEXT, "mac": TEXT,
     "name": TEXT, "network": TEXT, "passphrase": TEXT, "path": TEXT, "pool": TEXT, "reference": TEXT, "sha256": TEXT,
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
     "iops": NUMBER, "bytesPerSec": NUMBER, "inboundMbps": NUMBER, "outboundMbps": NUMBER, "mtu": NUMBER,
-    "autostart": BOOL, "create": BOOL, "enabled": BOOL, "readonly": BOOL, "files": BOOL, "replace": BOOL, "start": BOOL, "volumes": BOOL,
+    "autostart": BOOL, "create": BOOL, "enabled": BOOL, "readonly": BOOL, "secureBoot": BOOL, "files": BOOL, "replace": BOOL,
+    "start": BOOL, "volumes": BOOL,
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.

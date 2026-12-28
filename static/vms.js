@@ -1,7 +1,7 @@
 // Virtual machines as libvirt runs them: power, settings, disks, interfaces, and
 // live use. Every value from libvirt passes through esc().
 
-import { esc, store } from "./api.js";
+import { esc, feature, store } from "./api.js";
 import { button, heading } from "./views.js";
 
 const STATE_BADGES = {
@@ -403,7 +403,9 @@ const DISK_KINDS = { disk: "Disk", cdrom: "CD-ROM drive", floppy: "Floppy drive"
 // Every device in one table: disks and drives, network interfaces, then the rest, which KVM Edge shows but doesn't edit yet.
 function hardwarePanel(vm) {
   const off = vm.state === "shut-off" || vm.state === "crashed";
-  const actions = vm.persistent ? `${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
+  const actions = vm.persistent ? `${button("Boot order", "vm-boot-order", { uuid: vm.uuid }, "small")}
+    ${off ? button("Start once from…", "vm-boot-once", { uuid: vm.uuid }, "small") : ""}
+    ${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
     ${off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}
     ${button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small")}` : "";
   const disks = vm.disks.map(disk => `<tr>
@@ -466,6 +468,68 @@ function diskActions(vm, disk) {
     <button class="text-button remove" type="button" data-action="vm-disk-detach" ${data}>Detach</button>`;
 }
 
+// Every disk, drive and interface the VM could boot from, with a label for each.
+export function bootDevices(vm) {
+  const kinds = { disk: "Disk", cdrom: "CD-ROM drive" };
+  return [...vm.disks.filter(disk => kinds[disk.device]).map(disk => ({ key: `disk:${disk.target}`,
+    label: `${kinds[disk.device]} ${disk.target}`, detail: disk.source.path?.split("/").at(-1)
+      || disk.source.volume || (disk.device === "cdrom" ? "empty" : "") })),
+  ...vm.interfaces.filter(nic => nic.mac).map(nic => ({ key: `nic:${nic.mac}`, label: `Network ${nic.mac}`,
+    detail: nic.network || nic.bridge || "" }))];
+}
+
+export function bootOrderBody(vm) {
+  const order = bootKeys(vm);
+  const devices = bootDevices(vm).sort((a, b) => {
+    const [x, y] = [order.indexOf(a.key), order.indexOf(b.key)];
+    return (x < 0 ? 99 : x) - (y < 0 ? 99 : y);
+  });
+  return `<ol class="boot-list wide" data-boot-list>${devices.map(item => `<li data-boot-item="${esc(item.key)}">
+      <label><input type="checkbox" data-boot-key="${esc(item.key)}"${order.includes(item.key) ? " checked" : ""}>
+        <strong>${esc(item.label)}</strong> <small class="muted">${esc(item.detail)}</small></label>
+      <span><button class="text-button" type="button" data-action="boot-move" data-key="${esc(item.key)}" data-by="-1" aria-label="Earlier">↑</button>
+        <button class="text-button" type="button" data-action="boot-move" data-key="${esc(item.key)}" data-by="1" aria-label="Later">↓</button></span>
+    </li>`).join("")}</ol>
+    <p class="wide dialog-note">Ticked devices are tried from the top. A network interface boots over PXE when the network offers it.
+      ${vm.state === "shut-off" || vm.state === "crashed" ? "" : `${esc(vm.name)} gets the new order when it next starts.`}</p>`;
+}
+
+export function firmwarePanel(vm) {
+  const off = vm.state === "shut-off" || vm.state === "crashed";
+  return `<section class="panel"><div class="panel-head"><div><h2>Firmware and machine</h2>
+      <p>How the VM starts, before its operating system.${off || !vm.persistent ? "" : " Shut it down to change these."}</p></div>
+      ${off && vm.persistent ? `<div class="heading-actions">${button("Change", "vm-firmware", { uuid: vm.uuid }, "small")}</div>` : ""}</div>
+    <dl class="details">
+      <div><dt>Firmware</dt><dd>${esc(vm.firmware)}${vm.firmware === "UEFI" ? `, Secure Boot ${vm.secureBoot ? "on" : "off"}` : ""}</dd></div>
+      ${vm.machine ? `<div><dt>Machine type</dt><dd><code>${esc(vm.machine)}</code></dd></div>` : ""}
+      ${vm.nvram ? `<div><dt>Firmware variables</dt><dd><code>${esc(vm.nvram)}</code> <small class="muted">boot entries and Secure Boot keys</small></dd></div>` : ""}
+      <div><dt>TPM</dt><dd>${vm.tpm ? "Emulated TPM 2.0 <small class=\"muted\">keys such as BitLocker's are kept in it, and go when the VM is deleted</small>" : "None"}</dd></div>
+    </dl></section>`;
+}
+
+export function firmwareBody(vm) {
+  const uefi = feature("vm.uefi").available !== false;
+  const secure = feature("vm.secureBoot").available !== false;
+  const q35 = (vm.machine || "").includes("q35");
+  return `<div class="field wide"><label for="f-fw-firmware">Firmware</label>
+      <select id="f-fw-firmware" name="firmware">
+        <option value="bios"${vm.firmware === "BIOS" ? " selected" : ""}>BIOS</option>
+        <option value="uefi"${vm.firmware === "UEFI" ? " selected" : ""}${uefi ? "" : " disabled"}>UEFI${uefi ? "" : " (not on this host)"}</option>
+      </select></div>
+    <div class="field check wide"><label for="f-fw-secure"><input id="f-fw-secure" name="secureBoot" type="checkbox"${vm.secureBoot ? " checked" : ""}
+      ${secure && q35 ? "" : " disabled"}><span>Secure Boot</span></label>
+      <small class="hint">${!q35 ? "Needs a q35 machine type." : !secure ? esc(feature("vm.secureBoot").reason || "") : "Only signed boot loaders start, as Windows 11 expects. UEFI only."}</small></div>
+    <div class="field check wide"><label for="f-fw-machine"><input id="f-fw-machine" name="machine" type="checkbox">
+      <span>Update the machine type to the newest ${q35 ? "q35" : "i440fx (pc)"} version</span></label>
+      <small class="hint">Now <code>${esc(vm.machine || "unknown")}</code>. Newer versions fix bugs and add features; Windows may ask to be activated again.</small></div>
+    <div class="wide callout warn" data-firmware-warning hidden><p>A system installed with ${esc(vm.firmware)} won't start with other firmware:
+      it boots the way it was installed. Change it back to start it again.</p></div>
+    ${vm.nvram ? `<p class="wide dialog-note">New firmware, or Secure Boot turned on or off, starts with fresh firmware variables: the old
+      file is kept beside it, renamed. Boot entries the installer made are rebuilt from the disk at the next start.</p>` : ""}
+    ${vm.tpm ? `<p class="wide dialog-note">${esc(vm.name)} has a TPM. Disk encryption tied to it, such as BitLocker, may ask for its
+      recovery key after a firmware change: have it to hand.</p>` : ""}`;
+}
+
 // On the Overview tab: the hardware at a glance, with the full table a tab away.
 function summaryPanel(vm) {
   const drives = vm.disks.filter(disk => disk.device === "cdrom");
@@ -505,7 +569,7 @@ export function vmPage(uuid, tab = "") {
     ${stalledNotice(vm)}
     ${restartNotice(vm, chosen)}
     ${chosen === "snapshots" ? "" : installNotice(vm)}`;
-  if (chosen === "hardware") return `${top}<div class="vm-detail single">${hardwarePanel(vm)}${definitionPanel(vm)}</div>`;
+  if (chosen === "hardware") return `${top}<div class="vm-detail single">${hardwarePanel(vm)}${firmwarePanel(vm)}${definitionPanel(vm)}</div>`;
   if (chosen === "snapshots") return `${top}<div class="vm-detail single">${snapshotsPanel(vm)}${backupsPanel(vm)}</div>`;
   return `${top}
     <div class="vm-detail">
@@ -602,7 +666,9 @@ export function deleteBody(vm, disks, guests) {
   const removable = disks.filter(disk => disk.removable);
   const kept = disks.filter(disk => !disk.removable);
   return `<div class="wide"><p>This removes <strong>${esc(vm.name)}</strong> from libvirt, with its firmware variables,
-      saved state, and snapshot list. It can't be undone.</p></div>
+      ${vm.tpm ? "its emulated TPM, " : ""}saved state, and snapshot list. It can't be undone.</p>
+      ${vm.tpm ? `<p class="callout warn">Keys kept in its TPM go too, such as BitLocker's: a disk you keep and attach elsewhere
+        will ask for its recovery key.</p>` : ""}</div>
     ${removable.length ? `<fieldset class="wide disk-choices"><legend>Also delete these disks</legend>
       ${removable.map(disk => `<label class="check-row"><input type="checkbox" name="disk" value="${esc(disk.target)}">
         <span><code>${esc(disk.target)}</code> ${esc(disk.path)}${disk.capacity ? ` · ${esc(formatBytes(disk.capacity))}` : ""}</span></label>`).join("")}

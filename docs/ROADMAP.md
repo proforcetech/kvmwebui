@@ -735,3 +735,34 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
 - **Tests:**
   - **Browser:** a test against a fake RFB server, checking a key combination arriving in order, view only holding keys back and being remembered, clipboard text both ways, adding the clipboard agent, and pop-out into a window without the sidebar.
   - **Unit:** the per-VM viewer limit, the viewer count, the clipboard channel, and the capability on old and new hosts.
+
+## Phase 13c: Boot order, one-time boot, and firmware (done)
+
+- **Boot order editor:**
+  - **The dialog:** every disk, drive and interface, ticked to boot from and moved up or down, saved through Phase 13f's `vm-boot` as per-device `<boot order>`.
+  - **Expansion:** `vms.boot_keys` expands `<os><boot dev>`, as `bootKeys` does in the browser.
+- **One-time boot (`vm-boot-once`):** libvirt has no one-time boot, so KVM Edge emulates it.
+  - **How:** it saves the definition, puts the device first, starts the VM, and defines the original again. The running VM keeps the order it started with, and later starts use the usual one.
+  - **If the start fails:** the order is still put back.
+  - **Limits:** shut-off VMs only.
+- **Firmware (`vm-firmware`)**, for shut-off VMs:
+  - **Firmware:** BIOS or UEFI.
+  - **Secure Boot:** UEFI on q35 only, with `<features><smm>` added.
+  - **Machine type:** kept, or updated to the newest of its family. `pc`/`q35` aliases are expanded by libvirt.
+  - **How the definition changes:** a firmware change drops the explicit `<loader>`, `<nvram>` and `<firmware>`, so libvirt selects firmware again by its features.
+  - **Fresh firmware variables:** the old NVRAM file is renamed beside it (`<file>.<UTC time>.old`), only for a plain file directly in `/var/lib/libvirt/qemu/nvram`, so libvirt makes fresh variables from the new firmware's template. Old Secure Boot keys don't linger.
+- **Warnings:**
+  - **Changing firmware:** BIOS and UEFI aren't interchangeable for an installed system. The dialog warns before, and the notes after.
+  - **The TPM:** a firmware change can make disk encryption tied to the TPM ask for its recovery key. Deleting a VM deletes its TPM, which the delete dialog now says.
+  - **The machine type:** a newer version can make Windows ask to be activated again.
+- **The Hardware tab:** a Firmware and machine panel shows the firmware, Secure Boot, machine type, NVRAM path and TPM.
+- **Tests:**
+  - **One-time boot:** it runs from the chosen device and keeps the saved order, and the order comes back after a failed start.
+  - **Firmware:**
+    - UEFI to Secure Boot, with the NVRAM set aside and SMM on;
+    - to BIOS, with the machine type updated;
+    - every refusal;
+    - Secure Boot needing q35;
+    - NVRAM outside libvirt's directory left alone.
+  - **Browser:** a test of the editor, Start once, and the firmware dialog with its warning.
+- **Left for later:** adding or removing a TPM, and choosing a specific firmware file.
