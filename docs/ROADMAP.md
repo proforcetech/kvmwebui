@@ -591,3 +591,35 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - an API test: `exposed` reaches the browser;
   - a browser test: exposure prompt, publish locally, accept, remove with data kept, restore.
 - **Left for later:** a default bind address for containers KVM Edge creates (14b), rewriting long-form ports, and deleting volumes left by removed stacks (14f).
+
+## Phase 13a: VM detail tabs, the hardware table, and what waits for a restart (done)
+
+- **Tabs.** A VM's page has Overview (power, use, settings, a hardware summary, delete), Hardware, and Snapshots and backups, at `#guests/<uuid>`, `/hardware` and `/snapshots`. The breadcrumb names the tab.
+- **Every device (`vms.devices`).**
+  - **Each device is a row:** the definition's devices other than disks and interfaces become rows with a stable key. Covered: controllers, video, graphics, sound, input, channels (the guest agent named), serial ports and consoles, RNG, watchdog, TPM, memory balloon, host PCI and USB devices, shared folders, and any other element by its tag.
+  - **PCI controllers:** a q35 machine's many PCI controllers are one row.
+  - **Interfaces:** they report their link state.
+  - **Boot order:** comes from per-device `<boot order>` or `<os><boot dev>` (`vms.boot_order`).
+  - **The Hardware tab:** shows disks, interfaces and everything else in one table, with the existing actions (add disk, CD-ROM drive and interface; grow, detach, change, eject, move, remove).
+- **What waits for a restart (`vms.pending_changes`).**
+  - **The comparison:** for a running VM, the live and saved definitions are compared.
+    - vCPUs, memory, name, firmware and machine type;
+    - each disk by target (media, bus, format, read-only);
+    - each interface by MAC (network, model);
+    - each other device by key;
+    - the boot order.
+  - **The result:** `pending` lists each difference in words, and `restartNeeded` says there are any.
+  - **On the page:**
+    - a Restart needed badge, wherever a VM's state shows;
+    - a callout on the VM page;
+    - a count on the Hardware tab;
+    - "At next start" on each device that changes.
+  - **Live-only devices:** a device attached to the running VM alone is "attached until the VM stops".
+- **Definition (`GET /api/vms/<uuid>/definition`).** The live and saved XML through libvirt's read-only socket, which leaves out passwords, with `passwd`, `password` and key attributes blanked as well. Shown on request on the Hardware tab.
+- **Tests:**
+  - a q35 definition with every kind of device;
+  - the pending diff, including hotplugged devices;
+  - redaction;
+  - the definition endpoint;
+  - a browser test of the tabs, the restart notice and the definition.
+- **Left for later:** editing the devices shown read-only (13c–13g, 16b), a constrained XML editor, and choosing the boot order (13c).

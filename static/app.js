@@ -11,7 +11,9 @@ import {
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
-import { deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape } from "./vms.js";
+import {
+  VM_TABS, deleteBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+} from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
@@ -2034,7 +2036,7 @@ function render() {
   $("#breadcrumb").textContent = setup ? "Get started"
     : editing ? `${pages[page]} / ${network ? network.name : "New network"}`
       : machine === NEW_VM ? `${pages[page]} / New VM`
-        : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : ""}`
+        : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : VM_TABS[sub] ? ` / ${VM_TABS[sub]}` : ""}`
           : onShell ? `${pages[page]} / ${containerById(containerId)?.name || "Container"} / Shell`
             : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
   renderRevisionChip();
@@ -2048,7 +2050,7 @@ function render() {
   const renderers = {
     overview: setup ? setupPage : overview,
     guests: () => (machine === NEW_VM ? newVmPage(network => suggestedIp(network, null))
-      : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine) : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
+      : onConsole ? consoleView(machine, mode) : machine ? vmPage(machine, sub || "") : guestsPage()), forwards: forwardsPage, routes: routesPage, dns: dnsPage, network: networkView,
     access: accessPage, deploy: deployPage, storage: storagePage, firewall: () => firewallPage(pageArgument()),
     host: hostPage,
     tasks: tasksPage,
@@ -3506,6 +3508,14 @@ const actions = {
   "fw-net-rule": ({ id }) => firewallNetworkRuleDialog({ id }),
   "fw-net-rule-remove": ({ id }) => firewallRemove("networkRules", id),
   "snapshot-create": ({ uuid }) => snapshotCreateDialog(uuid),
+  "vm-definition": async ({ uuid }) => {
+    try {
+      store.vmDefinitions[uuid] = await getJSON(`/api/vms/${encodeURIComponent(uuid)}/definition`);
+    } catch (error) {
+      store.vmDefinitions[uuid] = { error: error.message };
+    }
+    if (safeToRender()) render();
+  },
   "snapshot-revert": ({ uuid, name }) => snapshotRevertDialog(uuid, name),
   "snapshot-delete": ({ uuid, name }) => snapshotDeleteDialog(uuid, name),
   "vm-disk-resize": ({ uuid, target }) => diskResizeDialog(uuid, target),
@@ -3973,6 +3983,7 @@ view.addEventListener("submit", async event => {
 
 window.addEventListener("hashchange", () => {
   if (!store.saved) return;
+  store.vmDefinitions = {};  // Read again when next asked for: the VM may have changed.
   if (pageArgument() !== "new") newNetwork = null;
   if (keepNotice) keepNotice = false;
   else setNotice();

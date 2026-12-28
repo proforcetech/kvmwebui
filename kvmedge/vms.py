@@ -49,6 +49,121 @@ def disk_source(disk):
     return {"kind": kind, "path": source.get("file") or source.get("dev") or source.get("dir")}
 
 
+CHANNELS = {"org.qemu.guest_agent.0": "QEMU guest agent", "com.redhat.spice.0": "SPICE agent"}
+# Devices listed elsewhere in the hardware table, or not worth a row.
+LISTED = {"disk", "interface", "emulator"}
+
+
+def text_of(element, path, attribute):
+    found = element.find(path) if path else element
+    return found.get(attribute) if found is not None else None
+
+
+def device(kind, key, label, detail, **extra):
+    return {"kind": kind, "key": key, "label": label, "detail": detail, **extra}
+
+
+def describe_device(element, index):
+    """One device other than a disk or network interface, for the hardware table."""
+    tag = element.tag
+    if tag == "controller":
+        kind, model = element.get("type"), element.get("model")
+        return device("controller", f"controller:{kind}:{element.get('index', index)}",
+                      f"{(kind or 'unknown').upper() if kind in ('usb', 'sata', 'scsi', 'ide', 'pci') else kind} controller",
+                      model or "", type=kind, model=model)
+    if tag == "video":
+        model = text_of(element, "model", "type")
+        vram = text_of(element, "model", "vram")
+        return device("video", f"video:{index}", "Video", f"{model or 'default'}"
+                      + (f", {int(vram) // 1024} MiB" if vram and vram.isdigit() and int(vram) >= 1024 else ""), model=model)
+    if tag == "graphics":
+        kind = element.get("type")
+        listen = element.get("listen") or text_of(element, "listen", "address")
+        return device("graphics", f"graphics:{kind}", "Display", f"{(kind or '').upper()}"
+                      + (f", listening on {listen}" if listen else ""), type=kind, listen=listen)
+    if tag == "sound":
+        return device("sound", f"sound:{index}", "Sound", element.get("model") or "", model=element.get("model"))
+    if tag == "input":
+        kind, bus = element.get("type"), element.get("bus")
+        return device("input", f"input:{kind}:{bus}", (kind or "input").capitalize(), bus or "", type=kind, bus=bus)
+    if tag == "channel":
+        name = text_of(element, "target", "name")
+        return device("channel", f"channel:{name or index}", CHANNELS.get(name, "Channel"), name or element.get("type") or "",
+                      name=name)
+    if tag in ("serial", "console", "parallel"):
+        port = text_of(element, "target", "port") or str(index)
+        return device(tag, f"{tag}:{port}", {"serial": "Serial port", "console": "Console", "parallel": "Parallel port"}[tag],
+                      element.get("type") or "", type=element.get("type"))
+    if tag == "rng":
+        backend = element.find("backend")
+        return device("rng", f"rng:{index}", "Random number generator",
+                      f"{element.get('model') or ''}, from {(backend.text or '').strip() if backend is not None else 'the host'}",
+                      model=element.get("model"))
+    if tag == "watchdog":
+        return device("watchdog", f"watchdog:{index}", "Watchdog",
+                      f"{element.get('model') or ''}, then {element.get('action') or 'reset'}", model=element.get("model"))
+    if tag == "tpm":
+        backend = element.find("backend")
+        version = backend.get("version") if backend is not None else None
+        return device("tpm", f"tpm:{index}", "TPM", ", ".join(item for item in (
+            element.get("model"), backend.get("type") if backend is not None else None,
+            f"version {version}" if version else None) if item), model=element.get("model"))
+    if tag == "memballoon":
+        return device("memballoon", "memballoon", "Memory balloon", element.get("model") or "", model=element.get("model"))
+    if tag == "hostdev":
+        kind = element.get("type")
+        source = element.find("source")
+        if kind == "usb" and source is not None:
+            what = f"vendor {text_of(source, 'vendor', 'id')}, product {text_of(source, 'product', 'id')}"
+        elif source is not None and source.find("address") is not None:
+            address = source.find("address")
+            what = ":".join(address.get(part, "?").replace("0x", "") for part in ("domain", "bus", "slot")) \
+                + "." + address.get("function", "0").replace("0x", "")
+        else:
+            what = ""
+        return device("hostdev", f"hostdev:{kind}:{what or index}", f"Host {(kind or '').upper()} device", what, type=kind)
+    if tag == "filesystem":
+        return device("filesystem", f"filesystem:{text_of(element, 'target', 'dir') or index}", "Shared folder",
+                      f"{text_of(element, 'source', 'dir') or '?'} as {text_of(element, 'target', 'dir') or '?'}"
+                      + (f" ({text_of(element, 'driver', 'type')})" if text_of(element, "driver", "type") else ""))
+    return device(tag, f"{tag}:{index}", tag.capitalize(), element.get("model") or element.get("type") or "")
+
+
+def devices(root):
+    """Every device but disks and interfaces, which are listed on their own. PCI controllers, of
+    which a q35 machine has many, are one row."""
+    found, pci = [], 0
+    counts = {}
+    for element in root.find("devices") if root.find("devices") is not None else []:
+        if element.tag in LISTED:
+            continue
+        if element.tag == "controller" and element.get("type") == "pci":
+            pci += 1
+            continue
+        index = counts.get(element.tag, 0)
+        counts[element.tag] = index + 1
+        found.append(describe_device(element, index))
+    if pci:
+        found.insert(0, device("controller", "controller:pci", "PCI controllers", f"{pci} (bus and ports)", type="pci"))
+    return found
+
+
+def boot_order(root):
+    """The boot sequence: per-device <boot order>, else <os><boot dev>."""
+    ordered = []
+    for disk in root.findall("devices/disk"):
+        order = text_of(disk, "boot", "order")
+        if order and order.isdigit():
+            ordered.append((int(order), f"disk:{text_of(disk, 'target', 'dev')}"))
+    for interface in root.findall("devices/interface"):
+        order = text_of(interface, "boot", "order")
+        if order and order.isdigit():
+            ordered.append((int(order), f"nic:{(text_of(interface, 'mac', 'address') or '').lower()}"))
+    if ordered:
+        return [key for _, key in sorted(ordered)]
+    return [f"dev:{item.get('dev')}" for item in root.findall("os/boot") if item.get("dev")]
+
+
 def parse_domain(text):
     """The parts of a domain definition the UI shows and edits, or None."""
     try:
@@ -86,6 +201,7 @@ def parse_domain(text):
         source = interface.find("source")
         model = interface.find("model")
         target = interface.find("target")
+        link = interface.find("link")
         interfaces.append({
             "mac": (mac.get("address") or "").lower() if mac is not None else None,
             "type": interface.get("type"),
@@ -93,6 +209,7 @@ def parse_domain(text):
             "bridge": source.get("bridge") if source is not None else None,
             "model": model.get("type") if model is not None else None,
             "tap": target.get("dev") if target is not None else None,
+            "link": link.get("state") if link is not None else None,
         })
     return {
         "uuid": uuid,
@@ -109,6 +226,8 @@ def parse_domain(text):
         "disks": disks,
         "interfaces": interfaces,
         "graphics": [item.get("type") for item in root.findall("devices/graphics") if item.get("type")],
+        "devices": devices(root),
+        "boot": boot_order(root),
         # Layouts KVM Edge doesn't edit: changing the CPU or memory count would need them redone.
         "fixedLayout": {
             "vcpus": root.find("vcpus") is not None,
@@ -225,6 +344,72 @@ def lines(output):
     return [line.strip() for line in (output or "").splitlines() if line.strip()]
 
 
+def media(disk):
+    source = disk["source"]
+    if source.get("kind") == "volume":
+        return f"{source.get('pool')}/{source.get('volume')}"
+    return source.get("path") or source.get("name")
+
+
+def pending_changes(live, saved):
+    """What differs between the running definition and the saved one, which the VM gets when it's
+    shut down and started again: each {"key", "text"}, as the hardware table keys devices."""
+    changes = []
+    labels = {"vcpus": "vCPUs", "memoryMiB": "Memory", "name": "Name", "firmware": "Firmware", "machine": "Machine type"}
+    for key, label in labels.items():
+        if saved.get(key) != live.get(key):
+            unit = " MiB" if key == "memoryMiB" else ""
+            changes.append({"key": key, "text": f"{label}: {live.get(key)}{unit} now, {saved.get(key)}{unit} at next start"})
+    kinds = {"disk": "Disk", "cdrom": "CD-ROM drive", "floppy": "Floppy drive", "lun": "LUN"}
+    running = {disk["target"]: disk for disk in live["disks"]}
+    stored = {disk["target"]: disk for disk in saved["disks"]}
+    for target in sorted(set(running) | set(stored)):
+        now, later = running.get(target), stored.get(target)
+        what = kinds.get((later or now)["device"], "Disk")
+        key = f"disk:{target}"
+        if now is None:
+            changes.append({"key": key, "text": f"{what} {target}: added at next start"})
+        elif later is None:
+            changes.append({"key": key, "text": f"{what} {target}: attached until the VM stops, not in its saved settings"})
+        else:
+            if media(now) != media(later):
+                changes.append({"key": key, "text": f"{what} {target}: {media(now) or 'empty'} now, "
+                                                    f"{media(later) or 'empty'} at next start"})
+            for field, label in (("bus", "bus"), ("format", "format"), ("readonly", "read-only")):
+                if now.get(field) != later.get(field):
+                    changes.append({"key": key, "text": f"{what} {target}: {label} {now.get(field)} now, "
+                                                        f"{later.get(field)} at next start"})
+    running = {nic["mac"]: nic for nic in live["interfaces"]}
+    stored = {nic["mac"]: nic for nic in saved["interfaces"]}
+    for mac in sorted(set(running) | set(stored), key=str):
+        now, later = running.get(mac), stored.get(mac)
+        key = f"nic:{mac}"
+        if now is None:
+            changes.append({"key": key, "text": f"Interface {mac}: added at next start"})
+        elif later is None:
+            changes.append({"key": key, "text": f"Interface {mac}: attached until the VM stops, not in its saved settings"})
+        else:
+            where = lambda nic: nic["network"] or nic["bridge"] or nic["type"]  # noqa: E731
+            if where(now) != where(later):
+                changes.append({"key": key, "text": f"Interface {mac}: on {where(now)} now, {where(later)} at next start"})
+            if now.get("model") != later.get("model"):
+                changes.append({"key": key, "text": f"Interface {mac}: model {now.get('model')} now, "
+                                                    f"{later.get('model')} at next start"})
+    running = {item["key"]: item for item in live["devices"]}
+    stored = {item["key"]: item for item in saved["devices"]}
+    for key in [item["key"] for item in saved["devices"]] + [k for k in running if k not in stored]:
+        now, later = running.get(key), stored.get(key)
+        if now is None:
+            changes.append({"key": key, "text": f"{later['label']}: added at next start"})
+        elif later is None:
+            changes.append({"key": key, "text": f"{now['label']}: removed at next start"})
+        elif now["detail"] != later["detail"]:
+            changes.append({"key": key, "text": f"{now['label']}: {now['detail']} now, {later['detail']} at next start"})
+    if live.get("boot") != saved.get("boot"):
+        changes.append({"key": "boot", "text": "Boot order: changes at next start"})
+    return changes
+
+
 def describe(live, saved, state, stats, autostart, persistent, usage):
     """One VM for the UI: the running definition, and what changes at its next start."""
     vm = {**live, "state": state, "autostart": autostart, "persistent": persistent}
@@ -232,10 +417,13 @@ def describe(live, saved, state, stats, autostart, persistent, usage):
     for disk in vm["disks"]:
         disk.update(sizes.get(disk["target"], {}))
     vm["next"] = {}
+    vm["pending"] = []
     if saved and state not in ("shut-off", "crashed"):
         for key in ("vcpus", "memoryMiB", "name"):
             if saved[key] != live[key]:
                 vm["next"][key] = saved[key]
+        vm["pending"] = pending_changes(live, saved)
+    vm["restartNeeded"] = bool(vm["pending"])
     if saved:
         vm["fixedLayout"] = saved["fixedLayout"]
     vm["usage"] = None
@@ -343,3 +531,20 @@ class Reader:
 
     def disks(self, uuid):
         return removable_disks(uuid, self.get()["vms"], self.virsh)
+
+    def definition(self, uuid):
+        """The VM's running and saved definitions as libvirt's read-only socket gives them, which leaves
+        out passwords, with any that slip through blanked. None if there's no such VM."""
+        if not any(vm["uuid"] == uuid for vm in self.get()["vms"]):
+            return None
+        live = sanitize(self.virsh("dumpxml", uuid))
+        saved = sanitize(self.virsh("dumpxml", "--inactive", uuid))
+        return {"live": live, "saved": saved if saved != live else None}
+
+
+SECRET_ATTRIBUTES = re.compile(r"""\b(passwd|password|secret_key|key)=(['"])[^'"]*\2""")
+
+
+def sanitize(text):
+    return SECRET_ATTRIBUTES.sub(lambda match: f"{match.group(1)}={match.group(2)}(hidden){match.group(2)}", text) \
+        if text else None

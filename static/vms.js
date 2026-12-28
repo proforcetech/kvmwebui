@@ -36,7 +36,8 @@ function rate(bytes) {
 
 export function stateBadge(vm) {
   const [label, tone] = STATE_BADGES[vm.state] || STATE_BADGES.unknown;
-  return `<span class="badge ${tone}">${label}</span>`;
+  return `<span class="badge ${tone}">${label}</span>${vm.restartNeeded
+    ? ' <span class="badge warning" title="Some changes take effect when it\'s shut down and started again">Restart needed</span>' : ""}`;
 }
 
 export function vmByUuid(uuid) {
@@ -224,6 +225,106 @@ function diskSource(disk) {
   return `<code>${esc(source.path)}</code>`;
 }
 
+// The VM page's tabs: #guests/<uuid>, then /hardware or /snapshots.
+export const VM_TABS = { "": "Overview", hardware: "Hardware", snapshots: "Snapshots and backups" };
+
+function vmTabs(vm, tab) {
+  const link = ([key, label]) => `<a role="tab" href="#guests/${esc(vm.uuid)}${key ? `/${key}` : ""}"
+    aria-selected="${key === tab}"${key === tab ? ' aria-current="page"' : ""}>${label}${key === "hardware" && vm.pending?.length
+      ? ` <span class="tab-count" title="Changes waiting for a restart">${vm.pending.length}</span>` : ""}</a>`;
+  return `<nav class="console-tabs vm-tabs" role="tablist" aria-label="${esc(vm.name)}">${Object.entries(VM_TABS).map(link).join("")}</nav>`;
+}
+
+// Changes saved in libvirt that the running VM doesn't have yet, and devices it has only until it stops.
+function restartNotice(vm, tab) {
+  if (!vm.pending?.length) return "";
+  const shown = tab === "hardware" ? vm.pending : vm.pending.slice(0, 4);
+  return `<div class="callout warn" role="status"><p><strong>Restart needed.</strong> ${esc(vm.name)} runs with settings
+      that differ from those saved in libvirt. They take effect when it's shut down and started again; a reboot from inside
+      the guest isn't enough.</p>
+    <ul>${shown.map(item => `<li>${esc(item.text)}</li>`).join("")}</ul>
+    ${shown.length < vm.pending.length ? `<p><a href="#guests/${esc(vm.uuid)}/hardware">${vm.pending.length - shown.length} more on the Hardware tab</a></p>` : ""}</div>`;
+}
+
+const ORDINALS = ["1st", "2nd", "3rd"];
+
+function bootPosition(vm, key) {
+  const index = (vm.boot || []).indexOf(key);
+  return index < 0 ? "" : ` <span class="badge neutral" title="Boot order">Boots ${ORDINALS[index] || `${index + 1}th`}</span>`;
+}
+
+function pendingMark(vm, key) {
+  const items = (vm.pending || []).filter(item => item.key === key);
+  return items.length ? ` <span class="badge warning" title="${esc(items.map(item => item.text).join("; "))}">At next start</span>` : "";
+}
+
+function nicDetail(nic) {
+  const guest = store.saved.config.guests.find(item => item.mac === nic.mac);
+  const where = nic.network ? `Network <code>${esc(nic.network)}</code>` : nic.bridge ? `Bridge <code>${esc(nic.bridge)}</code>` : esc(nic.type);
+  const address = guest ? ` · KVM Edge address <a href="#guests"><strong>${esc(guest.name)}</strong></a> <code>${esc(guest.ip)}</code>` : "";
+  return `${where}${address}
+    ${nic.link === "down" ? ' <span class="badge neutral" title="The virtual cable is unplugged">Unplugged</span>' : ""}`;
+}
+
+function nicActions(vm, nic) {
+  const guest = store.saved.config.guests.find(item => item.mac === nic.mac);
+  const reserve = !guest && store.saved.config.networks.length
+    ? `<button class="text-button" type="button" data-action="vm-reserve" data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Give it an address</button>` : "";
+  return `${reserve}${vm.persistent && nic.mac ? `<button class="text-button" type="button" data-action="vm-nic-move"
+    data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Move</button>
+    <button class="text-button remove" type="button" data-action="vm-nic-remove" data-uuid="${esc(vm.uuid)}"
+    data-mac="${esc(nic.mac)}">Remove</button>` : ""}`;
+}
+
+const DISK_KINDS = { disk: "Disk", cdrom: "CD-ROM drive", floppy: "Floppy drive", lun: "LUN" };
+
+// Every device in one table: disks and drives, network interfaces, then the rest, which KVM Edge shows but doesn't edit yet.
+function hardwarePanel(vm) {
+  const off = vm.state === "shut-off" || vm.state === "crashed";
+  const hasDrive = vm.disks.some(disk => disk.device === "cdrom");
+  const actions = vm.persistent ? `${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
+    ${!hasDrive && off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}
+    ${button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small")}` : "";
+  const disks = vm.disks.map(disk => `<tr>
+    <td><strong>${esc(DISK_KINDS[disk.device] || disk.device)}</strong> <code>${esc(disk.target)}</code>${bootPosition(vm, `disk:${disk.target}`)}${pendingMark(vm, `disk:${disk.target}`)}</td>
+    <td>${diskSource(disk)}${disk.capacity ? `<br><small class="muted">${esc(formatBytes(disk.capacity))}${disk.allocation !== undefined
+      && disk.device === "disk" ? `, ${esc(formatBytes(disk.allocation))} used on the host` : ""}</small>` : ""}</td>
+    <td>${esc(disk.bus || "")}${disk.format ? ` <small class="muted">${esc(disk.format)}</small>` : ""}${disk.readonly
+      && disk.device !== "cdrom" ? " <small>read-only</small>" : ""}</td>
+    <td class="row-actions">${diskActions(vm, disk)}</td></tr>`);
+  const nics = vm.interfaces.map(nic => `<tr>
+    <td><strong>Network interface</strong> <code>${esc(nic.mac)}</code>${bootPosition(vm, `nic:${nic.mac}`)}${pendingMark(vm, `nic:${nic.mac}`)}</td>
+    <td>${nicDetail(nic)}</td><td>${esc(nic.model || "")}</td><td class="row-actions">${nicActions(vm, nic)}</td></tr>`);
+  const others = (vm.devices || []).map(item => `<tr>
+    <td><strong>${esc(item.label)}</strong>${pendingMark(vm, item.key)}</td><td>${esc(item.detail) || '<span class="muted">—</span>'}</td>
+    <td></td><td class="row-actions"></td></tr>`);
+  const upcoming = (vm.pending || []).filter(item => / added at next start$/.test(item.text) && !item.key.startsWith("disk:")
+    && !item.key.startsWith("nic:"));
+  return `<section class="panel"><div class="panel-head"><div><h2>Hardware</h2>
+      <p>${vm.persistent ? "What the VM runs with. Disks come from your storage pools."
+        : "This VM only exists while it runs, so libvirt keeps no settings for it."}
+        ${!hasDrive && !off && vm.persistent ? " Shut it down to add a CD-ROM drive." : ""}</p></div>
+      <div class="heading-actions">${actions}</div></div>
+    <div class="table-wrap"><table class="hardware"><thead><tr><th scope="col">Device</th><th scope="col">Details</th>
+      <th scope="col">Bus or model</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${[...disks, ...nics, ...others].join("") || '<tr><td colspan="4">No devices.</td></tr>'}</tbody></table></div>
+    ${upcoming.length ? `<p class="hint panel-note">Also added at next start: ${upcoming.map(item => esc(item.text.replace(/: added at next start$/, ""))).join(", ")}.</p>` : ""}
+  </section>`;
+}
+
+// The VM's libvirt definition, read-only, as libvirt's read-only socket gives it: without passwords.
+function definitionPanel(vm) {
+  const found = store.vmDefinitions?.[vm.uuid];
+  const body = !found ? `<p class="panel-note">${button("Show the definition", "vm-definition", { uuid: vm.uuid }, "small")}</p>`
+    : found.error ? `<div class="panel-note"><div class="callout bad">${esc(found.error)}</div></div>`
+      : `<div class="panel-note"><h3 class="small-heading">${found.saved ? "Running now" : "Running and saved"}</h3>
+          <pre class="container-logs definition" tabindex="0">${esc(found.live)}</pre>
+          ${found.saved ? `<h3 class="small-heading">Saved, for its next start</h3><pre class="container-logs definition" tabindex="0">${esc(found.saved)}</pre>` : ""}</div>`;
+  return `<section class="panel"><div class="panel-head"><div><h2>Definition</h2>
+      <p>libvirt's XML for this VM, for reference. KVM Edge changes it only through the actions above; passwords are left out.</p></div></div>
+    ${body}</section>`;
+}
+
 function diskActions(vm, disk) {
   if (!vm.persistent) return "";
   const data = `data-uuid="${esc(vm.uuid)}" data-target="${esc(disk.target)}"`;
@@ -236,51 +337,18 @@ function diskActions(vm, disk) {
     <button class="text-button remove" type="button" data-action="vm-disk-detach" ${data}>Detach</button>`;
 }
 
-function disksPanel(vm) {
-  const kinds = { disk: "Disk", cdrom: "CD-ROM", floppy: "Floppy", lun: "LUN" };
-  const off = vm.state === "shut-off" || vm.state === "crashed";
-  const hasDrive = vm.disks.some(disk => disk.device === "cdrom");
-  const actions = vm.persistent ? `${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
-    ${!hasDrive && off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}` : "";
-  const rows = vm.disks.map(disk => `<tr>
-    <td><code>${esc(disk.target)}</code></td>
-    <td>${esc(kinds[disk.device] || disk.device)}${disk.readonly && disk.device !== "cdrom" ? " (read-only)" : ""}</td>
-    <td>${diskSource(disk)}</td>
-    <td>${disk.capacity ? `${esc(formatBytes(disk.capacity))}${disk.allocation !== undefined && disk.device === "disk"
-      ? `<br><small class="muted">${esc(formatBytes(disk.allocation))} used on the host</small>` : ""}` : '<span class="muted">—</span>'}</td>
-    <td>${esc(disk.bus || "")}${disk.format ? ` <small class="muted">${esc(disk.format)}</small>` : ""}</td>
-    <td class="row-actions">${diskActions(vm, disk)}</td>
-  </tr>`).join("");
-  return `<section class="panel"><div class="panel-head"><div><h2>Disks</h2>
-      <p>${!hasDrive && !off && vm.persistent ? "Shut the VM down to add a CD-ROM drive." : "Disks come from your storage pools."}</p></div>
-      <div class="heading-actions">${actions}</div></div>
-    <div class="table-wrap"><table><thead><tr><th scope="col">Device</th><th scope="col">Kind</th><th scope="col">Source</th>
-      <th scope="col">Size</th><th scope="col">Bus</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="6">No disks.</td></tr>'}</tbody></table></div></section>`;
-}
-
-function interfacesPanel(vm) {
-  const guests = store.saved.config.guests;
-  const rows = vm.interfaces.map(nic => {
-    const guest = guests.find(item => item.mac === nic.mac);
-    return `<tr>
-      <td><code>${esc(nic.mac)}</code></td>
-      <td>${nic.network ? `Network <code>${esc(nic.network)}</code>` : nic.bridge ? `Bridge <code>${esc(nic.bridge)}</code>` : esc(nic.type)}</td>
-      <td>${guest ? `<a href="#guests"><strong>${esc(guest.name)}</strong></a> <code>${esc(guest.ip)}</code>`
-        : store.saved.config.networks.length ? `<button class="text-button" type="button" data-action="vm-reserve" data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Give it an address</button>` : "—"}</td>
-      <td>${esc(nic.model || "")}</td>
-      <td class="row-actions">${vm.persistent && nic.mac ? `<button class="text-button" type="button" data-action="vm-nic-move"
-        data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Move</button>
-        <button class="text-button remove" type="button" data-action="vm-nic-remove" data-uuid="${esc(vm.uuid)}"
-        data-mac="${esc(nic.mac)}">Remove</button>` : ""}</td>
-    </tr>`;
-  }).join("");
-  return `<section class="panel"><div class="panel-head"><div><h2>Network interfaces</h2>
-      <p>A KVM Edge address gives an interface a fixed IP, port forwards, and websites.</p></div>
-      <div class="heading-actions">${vm.persistent ? button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small") : ""}</div></div>
-    <div class="table-wrap"><table><thead><tr><th scope="col">MAC address</th><th scope="col">Connected to</th>
-      <th scope="col">KVM Edge address</th><th scope="col">Model</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="5">No network interfaces.</td></tr>'}</tbody></table></div></section>`;
+// On the Overview tab: the hardware at a glance, with the full table a tab away.
+function summaryPanel(vm) {
+  const drives = vm.disks.filter(disk => disk.device === "cdrom");
+  const disks = vm.disks.filter(disk => disk.device === "disk");
+  const size = disks.reduce((total, disk) => total + (disk.capacity || 0), 0);
+  return `<section class="panel"><div class="panel-head"><div><h2>Hardware</h2>
+      <p>${disks.length} disk${disks.length === 1 ? "" : "s"}${size ? `, ${esc(formatBytes(size))} in all` : ""} ·
+        ${vm.interfaces.length} network interface${vm.interfaces.length === 1 ? "" : "s"}
+        ${drives.length ? ` · CD-ROM: ${drives.map(disk => disk.source.path ? `<code>${esc(disk.source.path.split("/").at(-1))}</code>` : "empty").join(", ")}` : ""}</p></div>
+      <a class="button small" href="#guests/${esc(vm.uuid)}/hardware">All hardware</a></div>
+    ${vm.interfaces.length ? `<dl class="details">${vm.interfaces.map(nic => `<div><dt><code>${esc(nic.mac)}</code></dt><dd>${nicDetail(nic)}</dd></div>`).join("")}</dl>` : ""}
+  </section>`;
 }
 
 function stalledNotice(vm) {
@@ -290,27 +358,30 @@ function stalledNotice(vm) {
     ${button("Force off", "vm-power", { uuid: vm.uuid, power: "forceoff" }, "danger small")}</div>` : "";
 }
 
-export function vmPage(uuid) {
+export function vmPage(uuid, tab = "") {
   const back = '<a class="back-link" href="#guests"><span aria-hidden="true">←</span> Virtual machines</a>';
   if (!store.vms) return `${back}<p>Loading the VM…</p>`;
   const vm = vmByUuid(uuid);
   if (!vm) {
     return `${back}${heading("VM not found", "It may have been deleted or renamed outside KVM Edge.")}`;
   }
+  const chosen = Object.hasOwn(VM_TABS, tab) ? tab : "";
   const subtitle = [vm.title, `${vm.vcpus} vCPU${vm.vcpus === 1 ? "" : "s"}`, formatMemory(vm.memoryMiB), vm.firmware]
     .filter(Boolean).map(esc).join(" · ");
-  return `${back}
+  const top = `${back}
     <div class="page-heading vm-heading"><div><h1>${esc(vm.name)} ${stateBadge(vm)}</h1><p>${subtitle}</p></div>
       <div class="heading-actions power-actions">${["running", "paused", "shutting-down"].includes(vm.state)
         ? `<a class="button" href="#guests/${esc(vm.uuid)}/console">Console</a>` : ""}${powerButtons(vm)}</div></div>
+    ${vmTabs(vm, chosen)}
     ${stalledNotice(vm)}
+    ${restartNotice(vm, chosen)}`;
+  if (chosen === "hardware") return `${top}<div class="vm-detail single">${hardwarePanel(vm)}${definitionPanel(vm)}</div>`;
+  if (chosen === "snapshots") return `${top}<div class="vm-detail single">${snapshotsPanel(vm)}${backupsPanel(vm)}</div>`;
+  return `${top}
     <div class="vm-detail">
       ${usagePanel(vm)}
       ${settingsPanel(vm)}
-      ${disksPanel(vm)}
-      ${interfacesPanel(vm)}
-      ${snapshotsPanel(vm)}
-      ${backupsPanel(vm)}
+      ${summaryPanel(vm)}
       ${vm.persistent ? `<section class="panel danger-zone"><div class="panel-head"><div><h2>Delete this VM</h2>
         <p>${vm.state === "shut-off" || vm.state === "crashed" ? "Removes it from libvirt. You choose which of its disks go too."
           : "Shut it down first."}</p></div>

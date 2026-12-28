@@ -286,11 +286,26 @@ Caddy terminates TLS and forwards plain HTTP to the guest, unless the website co
 
 The **Virtual machines** page also shows every VM libvirt runs on the host (`qemu:///system`), not just the ones with a KVM Edge address. Each VM card shows the VM's state, CPU and memory use, and a **Start** or **Shut down** button. VMs without a KVM Edge address, such as ones made before KVM Edge was installed or in virt-manager or Cockpit, are listed under **Other VMs on this host**. **Bring onto KVM Edge** opens the Add existing VM dialog with the VM's name and MAC address filled in. When its interface is on another network (libvirt's `default`, say, or a bridge), the dialog also offers to connect it to the KVM Edge network you chose, right after saving: KVM Edge changes the VM's definition, keeping its MAC address, and a running VM switches at once when libvirt allows it, or at its next start. The guest then needs a new DHCP lease, or a reboot. The network has to be on the host already, so for a network you've only just added, apply first. **Move** on a VM's page does the same for any interface, at any time.
 
-**Manage** opens a VM's own page:
+**Manage** opens a VM's own page, in three tabs:
+
+- **Overview:** power, use, settings, a summary of its hardware, and delete.
+- **Hardware:** every device in one table, and the VM's definition.
+- **Snapshots and backups.**
+
+The page has:
 
 - **Power:** start, shut down, reboot, pause and resume, plus **Force reset** and **Force off**, which ask first because the guest loses anything it hasn't written to disk. Shutting down asks the guest operating system, which decides when. If the VM is still running after 30 seconds, the page offers **Force off**; a guest needs ACPI support or the QEMU guest agent to act on shutdown requests.
 - **Use**, updated every few seconds while the VM runs: CPU as a share of the VM's vCPUs, memory in use, and disk and network traffic. Memory comes from the guest when its balloon driver reports it (Linux has one built in); otherwise the page shows what the VM holds on the host, and says so.
 - **Settings:** name, vCPUs, memory, and whether the VM starts with the host. New vCPU and memory counts are saved in libvirt, and take effect at once when the VM runs and the new value fits within what it started with. Otherwise the page shows the new value "at next start": shut the VM down and start it again (rebooting from inside the guest isn't enough). A running VM can't be renamed. A VM that describes its vCPUs one by one or splits its memory into NUMA cells has to be changed with `virsh edit`, and the page says so.
+- **Hardware**, every device in one table:
+  - disks and CD-ROM drives, and network interfaces, with the actions below;
+  - then everything else: controllers, display and video, input devices, serial ports and consoles, the guest agent channel, TPM, watchdog, random number generator, memory balloon, devices passed through from the host, and shared folders. KVM Edge shows these, and later phases add ways to change them.
+
+  Each disk or interface the VM boots from shows its place in the boot order. An interface whose virtual cable is unplugged says so.
+- **Restart needed.** A running VM's settings can differ from those saved in libvirt, for example after a change it couldn't take at once, or one made with `virsh edit`.
+  - **Where it shows:** a **Restart needed** badge beside its state, and a list of each difference, such as "vCPUs: 2 now, 4 at next start", "CD-ROM drive sda: debian.iso now, empty at next start", or a device added or removed. A device attached to the running VM alone is "attached until the VM stops". The Hardware tab marks each device that changes **At next start**.
+  - **What to do:** shut the VM down and start it again; a reboot from inside the guest isn't enough.
+- **Definition:** libvirt's XML for the VM, read-only and for reference, as it runs and, if different, as saved. libvirt leaves passwords out of it, and KVM Edge blanks any that slip through.
 - **Disks:** **Add disk** creates a new qcow2 volume in a storage pool (it only takes space as the guest fills it) or attaches a spare volume; **Grow** enlarges a disk that's a pool volume (disks never shrink: afterwards, grow the partition inside the guest, which cloud images do themselves at boot); **Detach** removes a disk from the VM but keeps its volume. CD-ROM drives take an ISO from your storage pools with **Insert** and **Eject**; **Add CD-ROM drive** needs the VM shut down, because running VMs can't gain one.
 - **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**.
 
