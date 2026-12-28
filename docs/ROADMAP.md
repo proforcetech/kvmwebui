@@ -902,3 +902,27 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - **Unit tests:** stream marking and filtering, split frames, processes, and shell choices with their refusals.
   - **Browser:** stderr marking, search, times, stream, download, processes, and a shell opened with options.
 - **Left for later:** streaming logs over a WebSocket instead of polling, and `ps` arguments.
+
+## Phase 14g: Images in detail, tags, updates and cleanup (done)
+
+- **`kvmedge/images.py`:**
+  - **`docker-image-detail`:** inspect and history (up to 200 layers, with each step's command, cleaned of `#(nop)`), and the containers using the image.
+  - **`docker-image-tag`:** a reference checked against Docker's pattern, never a bare ID, with `latest` by default.
+  - **`docker-image-updates`:** up to 30 tags, 6 at a time.
+    - **How:** Docker's distribution endpoint, which asks the registry with the daemon's credentials. The tag's current digest is compared with the image's `RepoDigests`.
+    - **Each tag** is `current`, `newer` or `unknown` with the reason (a local build, or a registry refusing).
+  - **`docker-build-cache`:** the build cache's size and how much is in use, from `/system/df`.
+- **Cleanup:** `docker-prune` gained two reviewed kinds:
+  - **`unused-images`:** every image no container uses, named or not;
+  - **`build-cache`:** `/build/prune`, previewed with the size of what isn't in use.
+- **Requests:** `docker.request` can now send headers, for registry credentials (14h).
+- **The UI:**
+  - **Image rows:** Details and Tag on each.
+  - **Check for updates:** badges per tag, with Pull it on a newer one.
+  - **Under the list:** Remove unnamed, Remove unused and Clear build cache.
+- **Tests:**
+  - **Unit tests:** detail with layers and users; tags and refusals; update states, including an unauthorized registry; registry names; the new prunes and their previews.
+  - **Browser:** detail, tag, updates and pull, and the reviewed cache clear.
+- **Left for later:**
+  - saving images to a tar file and loading them, which need a file transfer path through the agent;
+  - architecture lists of multi-platform images.

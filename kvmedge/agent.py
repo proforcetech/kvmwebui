@@ -34,7 +34,7 @@ from .volumes import Storage
 from .backups import Backups
 from .destinations import DestinationError
 from .docker import Docker, DockerError
-from . import containers, dockerobjects
+from . import containers, dockerobjects, images
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
@@ -149,6 +149,10 @@ COMMANDS = {
     "docker-volume-usage": (),
     "docker-pull": ("reference",),
     "docker-image-remove": ("image",),
+    "docker-image-detail": ("image",),
+    "docker-image-tag": ("image", "reference"),
+    "docker-image-updates": (),
+    "docker-build-cache": (),
     "docker-prune": ("what",),
     "docker-shell": ("id", "cols", "rows", "shell", "user", "workDir"),
     "docker-shell-resize": ("exec", "cols", "rows"),
@@ -650,6 +654,18 @@ class Agent:
 
     def docker_volume_usage(self):
         return dockerobjects.usage(self.docker)
+
+    def docker_image_detail(self, image):
+        return images.detail(self.docker, image)
+
+    def docker_image_tag(self, image, reference):
+        return images.tag(self.docker, image, reference)
+
+    def docker_image_updates(self):
+        return images.check_updates(self.docker)
+
+    def docker_build_cache(self):
+        return images.build_cache(self.docker)
 
     def docker_logs(self, id, tail, stream):
         return self.docker.logs(id, tail, stream)

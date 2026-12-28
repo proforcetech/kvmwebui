@@ -34,6 +34,7 @@ const ACTIONS = {
   "docker-volume.create": "Create a Docker volume", "docker-volume.remove": "Delete a Docker volume",
   "container.rename": "Rename a container", "container.recreate": "Recreate a container", "container.rollback": "Roll a container back", "container.shell": "Open a shell in a container",
   "image.pull": "Pull an image", "image.remove": "Remove an image", "docker.prune": "Prune Docker",
+  "image.tag": "Tag an image", "image.check-updates": "Check images for updates",
   "stack.save": "Save a stack", "stack.action": "Change a stack", "stack.remove": "Remove a stack",
   "stack.restore": "Restore a removed stack", "stack.delete-kept": "Delete a removed stack's kept files",
   "agent.maintenance": "Hold new tasks back, or let them start",

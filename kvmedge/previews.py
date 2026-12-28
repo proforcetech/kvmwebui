@@ -123,6 +123,26 @@ class Previews:
             changes.append(item(KEEP, "Every image with a name, and every image a container uses"))
             title = "Remove unnamed images"
             warnings = [f"About {size // 1024 ** 2} MiB is freed."] if gone else []
+        elif what == "unused-images":
+            used = {container.get("ImageID") for container in containers}
+            images = docker.request("GET", "/images/json")
+            gone = sorted((image["Id"], ", ".join(tag for tag in image.get("RepoTags") or [] if tag != "<none>:<none>"))
+                          for image in images if image["Id"] not in used)
+            size = sum(image.get("Size") or 0 for image in images if image["Id"] not in used)
+            changes = [item(DELETE, f"Image {tags}" if tags else f"Unnamed image {image.removeprefix('sha256:')[:12]}")
+                       for image, tags in gone]
+            changes.append(item(KEEP, "Every image a container uses, even a stopped one"))
+            title = "Remove unused images"
+            warnings = [f"About {size // 1024 ** 2} MiB is freed. Images you need again are pulled again."] if gone else []
+        elif what == "build-cache":
+            cache = (docker.request("GET", "/system/df", timeout=120) or {}).get("BuildCache") or []
+            unused = [entry for entry in cache if not entry.get("InUse")]
+            size = sum(entry.get("Size") or 0 for entry in unused)
+            changes = ([item(DELETE, f"{len(unused)} build cache entr{'y' if len(unused) == 1 else 'ies'}, about "
+                                     f"{size // 1024 ** 2} MiB")] if unused else [])
+            changes.append(item(KEEP, "Images, and cache a build is using now"))
+            title = "Clear the build cache"
+            warnings = ["The next builds start from scratch, and take longer."] if unused else []
         elif what == "containers":
             stopped = sorted(((docker.name(container), container.get("Image") or "",
                                (container.get("Labels") or {}).get("com.docker.compose.project"))
@@ -135,7 +155,7 @@ class Previews:
             warnings = [f"Stack{'s' if len(stacks) > 1 else ''} {', '.join(stacks)} "
                         f"{'lose' if len(stacks) > 1 else 'loses'} stopped containers. Starting a stack makes them again."] if stacks else []
         else:
-            raise DockerError("Choose images or containers to clean up.")
+            raise DockerError("Choose what to clean up: images, unused-images, build-cache or containers.")
         if len(changes) == 1:
             warnings.append("There's nothing to remove.")
         return {"title": title, "changes": changes, "warnings": warnings, "state": {}}

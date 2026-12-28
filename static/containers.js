@@ -317,24 +317,68 @@ function shortId(id) {
   return id.replace("sha256:", "").slice(0, 12);
 }
 
+// Whether a tag's registry has a newer image, once checked.
+function updateBadge(tag) {
+  const update = store.dockerUpdates?.[tag];
+  if (!update) return "";
+  if (update.status === "newer") {
+    return ` <span class="badge warning">Newer image</span> <button class="text-button" type="button" data-action="docker-pull-update"
+      data-reference="${esc(tag)}">Pull it</button>`;
+  }
+  if (update.status === "current") return ' <span class="badge good">Up to date</span>';
+  return ` <span class="badge neutral" title="${esc(update.error || "")}">Couldn't check</span>`;
+}
+
 function imagesPanel(docker) {
-  const rows = docker.images.map(image => `<tr>
-      <td>${image.tags.length ? image.tags.map(tag => `<code>${esc(tag)}</code>`).join("<br>") : '<span class="muted">Unnamed</span>'}
+  const rows = docker.images.map(image => {
+    const label = image.tags[0] || shortId(image.id);
+    const ref = image.tags[0] || image.id;
+    return `<tr>
+      <td>${image.tags.length ? image.tags.map(tag => `<code>${esc(tag)}</code>${updateBadge(tag)}`).join("<br>") : '<span class="muted">Unnamed</span>'}
         <br><small class="muted">${esc(shortId(image.id))}</small></td>
       <td>${esc(formatBytes(image.size))}</td>
       <td>${image.usedBy.length ? esc(image.usedBy.join(", ")) : '<span class="muted">Not in use</span>'}</td>
-      <td class="row-actions">${image.usedBy.length ? "" : `<button class="text-button remove" type="button" data-action="docker-image-remove"
-        data-image="${esc(image.tags[0] || image.id)}" data-label="${esc(image.tags[0] || shortId(image.id))}">Remove</button>`}</td>
-    </tr>`).join("");
+      <td class="row-actions"><button class="text-button" type="button" data-action="docker-image-detail" data-image="${esc(ref)}">Details</button>
+        <button class="text-button" type="button" data-action="docker-image-tag" data-image="${esc(ref)}" data-label="${esc(label)}">Tag</button>
+        ${image.usedBy.length ? "" : `<button class="text-button remove" type="button" data-action="docker-image-remove"
+        data-image="${esc(ref)}" data-label="${esc(label)}">Remove</button>`}</td>
+    </tr>`;
+  }).join("");
   const dangling = docker.images.some(image => !image.tags.length && !image.usedBy.length);
+  const unused = docker.images.some(image => !image.usedBy.length);
+  const tagged = docker.images.some(image => image.tags.length);
   return `<section class="panel"><div class="panel-head"><div><h2>Images</h2>
       <p>${esc(formatBytes(docker.images.reduce((total, image) => total + (image.size || 0), 0)))} in all. Layers images share are counted for each.</p></div>
       <div class="heading-actions">${button("Pull image", "docker-pull", {}, "small")}
-        ${dangling ? button("Remove unnamed", "docker-prune", { what: "images" }, "small") : ""}</div></div>
+        ${tagged ? button("Check for updates", "docker-image-updates", {}, "small") : ""}</div></div>
     ${jobsPanel(docker)}
     <div class="table-wrap"><table><thead><tr><th scope="col">Image</th><th scope="col">Size</th><th scope="col">Used by</th>
       <th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="4">No images.</td></tr>'}</tbody></table></div></section>`;
+      <tbody>${rows || '<tr><td colspan="4">No images.</td></tr>'}</tbody></table></div>
+    <div class="panel-foot power-actions">${dangling ? button("Remove unnamed", "docker-prune", { what: "images" }, "small") : ""}
+      ${unused ? button("Remove unused", "docker-prune", { what: "unused-images" }, "small") : ""}
+      ${button("Clear build cache", "docker-prune", { what: "build-cache" }, "small")}</div></section>`;
+}
+
+export function imageBody(image) {
+  const list = items => items.map(item => `<code>${esc(item)}</code>`).join(" ") || '<span class="muted">None</span>';
+  return `<dl class="details wide">
+      ${row("Tags", list(image.tags))}
+      ${row("Digests", image.digests.length ? image.digests.map(digest => `<code class="digest">${esc(digest)}</code>`).join("<br>")
+        : '<span class="muted">None: built here, or not pushed or pulled</span>')}
+      ${row("Platform", esc(image.platform))}
+      ${row("Created", dockerTime(image.created) && esc(dockerTime(image.created)))}
+      ${row("Size", esc(formatBytes(image.size)))}
+      ${row("Command", argv([...(image.entrypoint || []), ...(image.command || [])]))}
+      ${row("Ports", image.ports.length ? list(image.ports) : null)}
+      ${row("Volumes", image.volumes.length ? list(image.volumes) : null)}
+      ${row("User", image.user && `<code>${esc(image.user)}</code>`)}
+      ${row("Used by", image.usedBy.length ? image.usedBy.map(esc).join(", ") : '<span class="muted">No container</span>')}
+    </dl>
+    ${image.env.length ? `<details class="wide labels"><summary>${image.env.length} environment variable${image.env.length === 1 ? "" : "s"} set by the image</summary>
+      <pre class="container-logs">${image.env.map(esc).join("\n")}</pre></details>` : ""}
+    <div class="wide table-wrap"><table class="layers"><thead><tr><th scope="col">Layer: how it was made</th><th scope="col">Size</th></tr></thead>
+      <tbody>${image.layers.map(layer => `<tr><td><code>${esc(layer.step || "—")}</code></td><td>${layer.size ? esc(formatBytes(layer.size)) : '<span class="muted">—</span>'}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 // A shell's options, as chosen on its page; a new choice is a new session.

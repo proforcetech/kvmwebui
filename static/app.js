@@ -23,7 +23,7 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  connectBody, containerBody, containerById, containerSpec, containersPage, exposedBody, logLines, logsBody, networkBody,
+  connectBody, containerBody, containerById, containerSpec, containersPage, exposedBody, imageBody, logLines, logsBody, networkBody,
   openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
   specChanges, stackBody,
 } from "./containers.js";
@@ -591,6 +591,41 @@ function downloadLogs() {
   link.download = `${logs.name}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.log`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function imageDetailDialog(image) {
+  let answer;
+  try {
+    answer = await sendDocker("image-detail", { image });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  openDialog({ title: answer.image.tags[0] || image.replace(/^sha256:/, "").slice(0, 12), submitLabel: "Close",
+    body: imageBody(answer.image), submit: () => true });
+  wideDialog();
+}
+
+function imageTagDialog(image, label) {
+  dockerDialog({
+    title: `Tag ${label}`, submitLabel: "Tag",
+    body: field({ scope: "it", name: "reference", label: "New name", wide: true, placeholder: "registry.example.com/team/app:2.1",
+      maxlength: 255, hint: "Another name for the same image: to push it to a registry, or keep this version under a name of its own." }),
+    send: () => sendDocker("image-tag", { image, reference: value(dialogFields, "reference").trim() }),
+  });
+}
+
+async function checkImageUpdates() {
+  setNotice("Asking each image's registry which image its tag names now…");
+  try {
+    store.dockerUpdates = (await sendDocker("image-updates", {})).updates;
+    const newer = Object.values(store.dockerUpdates).filter(update => update.status === "newer").length;
+    setNotice(newer ? `${newer} tag${newer === 1 ? " has a newer image" : "s have newer images"}. Pull to update the image;
+      containers using it change once recreated.` : "Every tag that could be checked is up to date.");
+  } catch (error) {
+    showError(error);
+  }
+  render();
 }
 
 async function processesDialog(id) {
@@ -4037,6 +4072,12 @@ const actions = {
   "docker-logs": ({ id }) => logsDialog(id),
   "docker-logs-download": () => downloadLogs(),
   "docker-processes": ({ id }) => processesDialog(id),
+  "docker-image-detail": ({ image }) => imageDetailDialog(image),
+  "docker-image-tag": ({ image, label }) => imageTagDialog(image, label),
+  "docker-image-updates": () => checkImageUpdates(),
+  "docker-pull-update": ({ reference }) => sendDocker("pull", { reference })
+    .then(() => { setNotice(`Pulling ${reference}. Its progress shows under Images.`); delete store.dockerUpdates?.[reference]; render(); refreshDocker(); })
+    .catch(showError),
   "docker-container-new": () => containerCreateDialog(),
   "docker-network-new": () => networkCreateDialog(),
   "docker-network-connect": ({ network }) => networkConnectDialog(network),
@@ -4080,10 +4121,13 @@ const actions = {
   }),
   "docker-prune": ({ what }) => {
     dockerDialog({
-      title: what === "images" ? "Remove unnamed images?" : "Remove stopped containers?", submitLabel: "Remove", danger: true,
-      body: `<p class="wide">${what === "images"
-        ? "Images without a name that no container uses are deleted: usually old versions left behind by pulls and builds."
-        : "Every stopped container is deleted with its own files. Volumes are kept."}</p>${REVIEW_LOADING}`,
+      title: { images: "Remove unnamed images?", "unused-images": "Remove unused images?", "build-cache": "Clear the build cache?" }[what]
+        || "Remove stopped containers?", submitLabel: "Remove", danger: true,
+      body: `<p class="wide">${{
+        images: "Images without a name that no container uses are deleted: usually old versions left behind by pulls and builds.",
+        "unused-images": "Every image no container uses, even a stopped one, is deleted, named or not. Ones you need again are pulled again.",
+        "build-cache": "Docker's cache of build steps is deleted, but for what a build is using now. Later builds take longer.",
+      }[what] || "Every stopped container is deleted with its own files. Volumes are kept."}</p>${REVIEW_LOADING}`,
       send: () => sendDocker("prune", reviewed({ what })),
     });
     startReview("/api/docker/prune", () => ({ what }));

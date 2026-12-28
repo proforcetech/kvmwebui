@@ -321,10 +321,10 @@ class Docker:
         self.agreed = f"{chosen[0]}.{chosen[1]}"
         return self.agreed
 
-    def send(self, method, url, body=None, timeout=30):
+    def send(self, method, url, body=None, timeout=30, headers=None):
         connection = UnixConnection(self.socket_path, timeout)
         try:
-            headers = {"Content-Type": "application/json"} if body is not None else {}
+            headers = {**({"Content-Type": "application/json"} if body is not None else {}), **(headers or {})}
             connection.request(method, url, body=json.dumps(body) if body is not None else None, headers=headers)
             response = connection.getresponse()
             return response.status, response.headers, response.read()
@@ -342,17 +342,17 @@ class Docker:
             message = data.decode(errors="replace").strip()
         return message or f"Docker answered {status}."
 
-    def request(self, method, path, query=None, body=None, timeout=30, raw=False):
+    def request(self, method, path, query=None, body=None, timeout=30, raw=False, headers=None):
         if not os.path.exists(self.socket_path):
             raise DockerError("Docker isn't running on this host.")
         suffix = path + (f"?{urllib.parse.urlencode(query)}" if query else "")
-        status, _, data = self.send(method, f"/v{self.api()}{suffix}", body, timeout)
+        status, _, data = self.send(method, f"/v{self.api()}{suffix}", body, timeout, headers)
         if status == 400:
             message = self.message(status, data)
             if VERSION_REFUSED.search(message):  # Docker changed since the version was agreed: agree again, once.
                 minimum = MINIMUM_API.search(message)
                 self.agreed = None
-                status, _, data = self.send(method, f"/v{self.api(minimum and minimum.group(1))}{suffix}", body, timeout)
+                status, _, data = self.send(method, f"/v{self.api(minimum and minimum.group(1))}{suffix}", body, timeout, headers)
         if status >= 400:
             raise DockerError(self.message(status, data))
         if raw:
@@ -598,15 +598,24 @@ class Docker:
             answer = self.request("POST", "/images/prune", {"filters": json.dumps({"dangling": ["true"]})}, timeout=300)
             count = len(answer.get("ImagesDeleted") or [])
             noun = "unnamed image layer"
+        elif what == "unused-images":
+            answer = self.request("POST", "/images/prune", {"filters": json.dumps({"dangling": ["false"]})}, timeout=300)
+            count = len(answer.get("ImagesDeleted") or [])
+            noun = "image layer"
+        elif what == "build-cache":
+            answer = self.request("POST", "/build/prune", timeout=300)
+            count = len(answer.get("CachesDeleted") or [])
+            noun = "build cache entr"
         elif what == "containers":
             answer = self.request("POST", "/containers/prune", timeout=120)
             count = len(answer.get("ContainersDeleted") or [])
             noun = "stopped container"
         else:
-            raise DockerError("Choose images or containers to clean up.")
+            raise DockerError("Choose what to clean up: images, unused-images, build-cache or containers.")
         freed = answer.get("SpaceReclaimed") or 0
         self.log(f"Docker prune {what}: {count} removed, {freed} bytes")
-        return {"notes": [], "message": f"Removed {count} {noun}{'' if count == 1 else 's'}, freeing {freed // 1024 ** 2} MiB."}
+        plural = ("y" if count == 1 else "ies") if noun.endswith("entr") else ("" if count == 1 else "s")
+        return {"notes": [], "message": f"Removed {count} {noun}{plural}, freeing {freed // 1024 ** 2} MiB."}
 
     def pull(self, reference):
         check_image(reference)
