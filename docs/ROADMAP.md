@@ -846,3 +846,37 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
     - recovery after an interrupted recreate.
   - **Browser:** edit with the diff, recreate, roll back and rename.
 - **Left for later:** building from a Dockerfile (14i), and keeping more than one previous version.
+
+## Phase 14e/14f: Docker networks and volumes (done)
+
+- **In Docker's state:** `docker.list_networks` and `docker.list_volumes` put networks and volumes in Docker's state, read with the containers it already lists, so the page needs no extra request.
+  - **Networks:** each has its subnets and gateways, the containers on it, whether it's Docker's own, internal, or a stack's.
+  - **Volumes:** each has the containers that mount it (where, read-only, running), its stack, whether it's unnamed, and whether nothing uses it.
+- **Networks (`kvmedge/dockerobjects.py`):**
+  - **`docker-network-create`:** bridge networks, optionally internal.
+    - **A chosen subnet:** IPv4, /8–/29, private, and with no host bits.
+    - **Overlaps:** it may not overlap Docker's other networks, or the host's interfaces, routes and libvirt networks, from `discovery.in_use_networks`, skipping Docker's own bridges.
+    - **The gateway:** inside the subnet.
+  - **`docker-network-remove`:** refuses Docker's own networks, stacks' networks, and networks with containers on them, naming the containers.
+  - **`docker-network-connect`:** aliases (up to 8 DNS labels), and a fixed IPv4 address. The address has to be in the network's subnet, and not the network, broadcast or gateway address.
+    - **Refused:** `host` and `none`; aliases or addresses on the default bridge; a container that's on the network already.
+  - **`docker-network-disconnect`:** notes when that leaves the container on no network.
+- **Volumes:**
+  - **`docker-volume-create`:** local volumes.
+  - **`docker-volume-usage`:** sizes from `/system/df?type=volume`, or the full `/system/df` on older Docker, on request.
+  - **`docker-volume-remove`:** a reviewed change (`previews.docker_volume_remove`). It's blocked while any container, even a stopped one, mounts the volume, and warns when it's a stack's.
+  - **No file browser,** as planned: files are reached through a container's shell.
+- **Audit:** everything but reading sizes is recorded.
+- **The UI:**
+  - **Networks panel:** New network, Connect with aliases and a fixed address, × to disconnect, and Remove.
+  - **Volumes panel:** Not used markers, Measure sizes, New volume, and a reviewed Delete.
+- **Tests:**
+  - **Fake engine:** it answers networks, volumes and `/system/df`.
+  - **Unit tests:**
+    - listing with users;
+    - subnet checks, with every refusal;
+    - connect with aliases and an address, every refusal, disconnect, and remove refusals;
+    - volume create, delete refused in use, and delete;
+    - through the UI server: the review before a volume delete.
+  - **Browser:** the whole flow.
+- **Left for later:** macvlan and ipvlan networks, IPv6 subnets, volume drivers other than local, and scoped file upload and download.

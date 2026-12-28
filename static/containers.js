@@ -396,7 +396,8 @@ export function containersPage(argument = "") {
   }
   return `${heading("Containers", `${intro} Docker ${esc(docker.version)}.`, button("Refresh", "docker-refresh", {}, "small"))}
     ${exposedNotice(docker)}
-    <div class="page-panels">${stacksPanel(docker)}${keptPanel(docker)}${containersPanel(docker)}${imagesPanel(docker)}</div>`;
+    <div class="page-panels">${stacksPanel(docker)}${keptPanel(docker)}${containersPanel(docker)}${imagesPanel(docker)}
+      ${networksPanel(docker)}${volumesPanel(docker)}</div>`;
 }
 
 export function logsBody(answer) {
@@ -715,4 +716,85 @@ export function specChanges(before, after) {
   };
   return Object.keys(SPEC_WORDS).filter(key => !same(key)).map(key => (key === "env"
     ? "Environment: changed" : `${SPEC_WORDS[key]}: ${shown(key, before[key])} → ${shown(key, after[key])}`));
+}
+
+// ---------- networks and volumes
+
+function networksPanel(docker) {
+  const networks = docker.networks || [];
+  const idOf = name => docker.containers.find(item => item.name === name)?.id;
+  const rows = networks.map(net => {
+    const badges = [net.builtin && '<span class="badge neutral">Docker\'s own</span>',
+      net.internal && '<span class="badge neutral" title="No way out to other networks or the internet">Internal</span>',
+      net.project && `<span class="badge neutral">Stack ${esc(net.project)}</span>`].filter(Boolean).join(" ");
+    const removable = !net.builtin && !net.project && !net.containers.length;
+    const joinable = !["host", "none"].includes(net.name);
+    return `<tr>
+      <td><strong>${esc(net.name)}</strong> ${badges}<br><small class="muted">${esc(net.driver || "")}</small></td>
+      <td>${net.subnets.map(item => `<code>${esc(item.subnet)}</code>${item.gateway ? ` <small class="muted">via ${esc(item.gateway)}</small>` : ""}`).join("<br>")
+        || '<span class="muted">—</span>'}</td>
+      <td>${net.containers.map(name => `<span class="chip">${esc(name)}${joinable && idOf(name)
+        ? `<button class="text-button" type="button" data-action="docker-network-disconnect" data-network="${esc(net.name)}"
+            data-container="${esc(idOf(name))}" aria-label="Disconnect ${esc(name)} from ${esc(net.name)}" title="Disconnect">×</button>` : ""}</span>`).join(" ")
+        || '<span class="muted">None</span>'}</td>
+      <td class="row-actions">${joinable ? button("Connect", "docker-network-connect", { network: net.name }, "small") : ""}
+        ${removable ? `<button class="text-button remove" type="button" data-action="docker-network-remove" data-network="${esc(net.name)}">Remove</button>` : ""}</td>
+    </tr>`;
+  }).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Networks</h2>
+      <p>Containers on the same network reach each other by name. A network of your own gives aliases and fixed addresses;
+        an internal one has no way out.</p></div>
+      <div class="heading-actions">${button("New network", "docker-network-new", {}, "small")}</div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Network</th><th scope="col">Subnet</th><th scope="col">Containers</th>
+      <th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="4">No networks.</td></tr>'}</tbody></table></div></section>`;
+}
+
+export function networkBody() {
+  return `<div class="field wide"><label for="f-dn-name">Name</label>
+      <input id="f-dn-name" name="name" maxlength="128" placeholder="apps" data-required autocomplete="off" spellcheck="false"></div>
+    <div class="field"><label for="f-dn-subnet">Subnet <span class="optional">optional</span></label>
+      <input id="f-dn-subnet" name="subnet" placeholder="Docker picks one" autocomplete="off" spellcheck="false" aria-describedby="f-dn-subnet-hint">
+      <small class="hint" id="f-dn-subnet-hint">A private range such as 172.30.0.0/24. It's checked against Docker's other networks,
+        and the host's interfaces, routes and libvirt networks. Fixed addresses need one.</small></div>
+    <div class="field"><label for="f-dn-gateway">Gateway <span class="optional">optional</span></label>
+      <input id="f-dn-gateway" name="gateway" placeholder="The subnet's first address" autocomplete="off" spellcheck="false"></div>
+    <label class="check-inline wide"><input type="checkbox" name="internal"> Internal: containers on it reach each other, but nothing else</label>`;
+}
+
+export function connectBody(docker, network) {
+  const net = (docker.networks || []).find(item => item.name === network);
+  const choices = docker.containers.filter(item => !net?.containers.includes(item.name));
+  const own = network !== "bridge";
+  return `<div class="field wide"><label for="f-dc-container">Container</label>
+      <select id="f-dc-container" name="container">${choices.map(item => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("")}</select></div>
+    ${own ? `<div class="field"><label for="f-dc-aliases">Aliases <span class="optional">optional</span></label>
+      <input id="f-dc-aliases" name="aliases" placeholder="db, postgres" autocomplete="off" spellcheck="false" aria-describedby="f-dc-aliases-hint">
+      <small class="hint" id="f-dc-aliases-hint">Other names it's reached by on ${esc(network)}, besides its own.</small></div>
+    <div class="field"><label for="f-dc-address">Fixed address <span class="optional">optional</span></label>
+      <input id="f-dc-address" name="address" placeholder="${net?.subnets.length ? `In ${esc(net.subnets[0].subnet)}` : "Needs a subnet"}"
+        ${net?.subnets.length ? "" : "disabled"} autocomplete="off" spellcheck="false"></div>`
+      : '<p class="wide dialog-note">Docker\'s default bridge has no aliases or fixed addresses: make a network of your own for them.</p>'}`;
+}
+
+function volumesPanel(docker) {
+  const volumes = docker.volumes || [];
+  const sizes = store.dockerUsage;
+  const orphans = volumes.filter(volume => volume.orphan).length;
+  const rows = volumes.map(volume => `<tr>
+      <td><strong class="volume-name">${esc(volume.anonymous ? `${volume.name.slice(0, 12)}…` : volume.name)}</strong>
+        ${volume.anonymous ? '<span class="badge neutral" title="Made by Docker for a container, without a name">Unnamed</span>' : ""}
+        ${volume.project ? `<span class="badge neutral">Stack ${esc(volume.project)}</span>` : ""}</td>
+      <td>${volume.usedBy.map(use => `${esc(use.container)} <small class="muted">at <code>${esc(use.destination)}</code>${use.readOnly ? ", read-only" : ""}${use.running ? "" : ", stopped"}</small>`).join("<br>")
+        || '<span class="badge warning">Not used</span>'}</td>
+      <td>${sizes ? (sizes[volume.name]?.size != null ? esc(formatBytes(sizes[volume.name].size)) : '<span class="muted">—</span>') : '<span class="muted">…</span>'}</td>
+      <td class="row-actions">${volume.orphan ? `<button class="text-button remove" type="button" data-action="docker-volume-remove" data-name="${esc(volume.name)}">Delete</button>` : ""}</td>
+    </tr>`).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Volumes</h2>
+      <p>${volumes.length} volume${volumes.length === 1 ? "" : "s"}${orphans ? `, ${orphans} that no container uses: candidates to delete, once you're sure nothing needs their data` : ""}.
+        Their files are reached through a container that mounts them.</p></div>
+      <div class="heading-actions">${button("Measure sizes", "docker-volume-usage", {}, "small")}${button("New volume", "docker-volume-new", {}, "small")}</div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Volume</th><th scope="col">Used by</th><th scope="col">Size</th>
+      <th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="4">No volumes.</td></tr>'}</tbody></table></div></section>`;
 }

@@ -473,6 +473,18 @@ KVM Edge labels the containers it creates `kvm-edge.managed=1`.
 
 Containers of a Compose project are changed in their stack instead; they can be cloned.
 
+**Networks.** The **Networks** panel lists Docker's networks with their subnets and the containers on each. Containers on the same network reach each other by name.
+- **New network** makes a bridge network. It can be **internal**, so containers on it reach each other but nothing else. Its subnet and gateway are yours to choose, or Docker's. A subnet you choose has to be private, and clear of Docker's other networks and of the host's interfaces, routes and libvirt networks, so containers can still reach the LAN and the VMs.
+- **Connect** adds a running or stopped container to a network, with aliases (other names it's reached by there) and a fixed address in the network's subnet. The × beside a container disconnects it.
+- **Remove** removes a network nothing is on. Docker's own networks, and a stack's (which Compose removes with it), stay.
+
+**Volumes.** The **Volumes** panel lists Docker's volumes with the containers that mount them, and where. Volumes no container uses, even a stopped one, are marked **Not used**: candidates to delete once you're sure nothing needs their data.
+- **Measure sizes** asks Docker for each volume's size. It's on request because Docker reads every file to work it out.
+- **New volume** makes an empty one.
+- **Delete** deletes an unused volume and its files. Like other deletions, it shows what goes first. A volume in use can't be deleted.
+
+KVM Edge doesn't browse a volume's files: reach them through a container that mounts it, with its **Shell**.
+
 **Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
 
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
