@@ -105,7 +105,7 @@ export function exposedBody(exposed, what = "This stack", fix = "stack-publish-l
     <ul>${exposed.map(item => `<li>${esc(item.text)}</li>`).join("")}</ul>
     <p>Docker's rules for published ports come before KVM Edge's host firewall, so it doesn't stop them. To keep a port
       on this host, publish it on 127.0.0.1 and add a website for it, or reach it through an SSH tunnel.</p>
-    <div class="power-actions">${button("Publish ports on 127.0.0.1 instead", fix, {}, "small")}</div>
+    ${fix ? `<div class="power-actions">${button("Publish ports on 127.0.0.1 instead", fix, {}, "small")}</div>` : ""}
     <label class="check-inline"><input type="checkbox" name="acceptExposed"> Save it with these open, as they are</label></div>`;
 }
 
@@ -1044,7 +1044,68 @@ function stackPage(name) {
     ${detail.warnings.length ? `<div class="callout warn"><p><strong>Worth a second look:</strong></p><ul>${detail.warnings.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
     ${detail.notes.map(note => `<p class="muted">${esc(note)}</p>`).join("")}
     <div class="page-panels">${draft ? stackEditor(draft, detail) : ""}${servicesTable(detail, members)}${dependencyMap(detail)}
+      ${historyPanel(name, store.stackHistory?.name === name ? store.stackHistory : null)}
       ${detail.config ? `<section class="panel"><details class="compose-reading"><summary><strong>Compose's reading</strong>
         <small class="muted">the files merged, with .env filled in; environment values, build arguments and secret-looking labels hidden</small></summary>
         <pre class="container-logs">${esc(JSON.stringify(detail.config, null, 2))}</pre></details></section>` : ""}</div>`;
+}
+
+// ---------- a stack's history: its revisions, and its deployments with the images they ran
+
+const DEPLOY_STATES = { running: ["neutral", "Running"], done: ["good", "Done"], failed: ["bad", "Failed"], cancelled: ["warning", "Cancelled"] };
+
+function deploymentBadge(item) {
+  const [tone, label] = DEPLOY_STATES[item.state] || ["neutral", item.state];
+  return `<span class="badge ${tone}">${esc(label)}</span>`;
+}
+
+function deploymentImages(images) {
+  if (!images) return "";
+  return Object.entries(images).map(([service, image]) => `<small>${esc(service)}: <code>${esc(image.image || "")}</code>
+    <span class="muted">${esc((image.id || "").replace("sha256:", "").slice(0, 12))}</span></small>`).join("<br>");
+}
+
+function historyPanel(name, history) {
+  if (!history) return '<section class="panel"><div class="panel-head"><div><h2>History</h2><p>Reading it…</p></div></div></section>';
+  if (history.error) return `<section class="panel"><div class="panel-head"><div><h2>History</h2><p class="error-text">${esc(history.error)}</p></div></div></section>`;
+  const latestOf = id => history.deployments.find(item => item.revision === id);
+  const rows = history.revisions.map((revision, index) => {
+    const deployed = latestOf(revision.id);
+    const previous = history.revisions[index + 1];
+    return `<tr><td><strong>${revision.id}</strong>${revision.id === history.current ? ' <span class="badge neutral">Current</span>' : ""}</td>
+      <td>${esc(new Date(revision.time).toLocaleString())}${revision.actor ? `<br><small class="muted">by ${esc(revision.actor)}</small>` : ""}</td>
+      <td>${esc(revision.reason)}${revision.profiles.length ? `<br><small class="muted">Profiles ${revision.profiles.map(esc).join(", ")}</small>` : ""}
+        ${revision.envKept ? "" : '<br><small class="muted">.env values not kept</small>'}</td>
+      <td>${deployed ? `${deploymentBadge(deployed)} <small class="muted">${esc(new Date(deployed.started).toLocaleString())}</small>` : '<span class="muted">Not deployed</span>'}</td>
+      <td class="row-actions">${previous ? `<button class="text-button" type="button" data-action="docker-stack-diff" data-name="${esc(name)}"
+          data-older="${previous.id}" data-newer="${revision.id}">Changes</button>` : ""}
+        ${revision.id === history.current ? "" : `<button class="text-button" type="button" data-action="docker-stack-rollback" data-name="${esc(name)}"
+          data-revision="${revision.id}">Roll back</button>`}</td></tr>`;
+  }).join("");
+  const deployments = history.deployments.slice(0, 10).map(item => `<li><div>${deploymentBadge(item)}
+      <strong>${item.rollback ? `Roll back to ${item.rollback}` : item.action === "update" ? "Update" : "Start"}</strong>
+      with revision ${esc(String(item.revision ?? "?"))} <small class="muted">${esc(new Date(item.started).toLocaleString())}${item.actor ? ` by ${esc(item.actor)}` : ""}</small>
+      ${item.error ? `<br><small class="error-text">${esc(item.error)}</small>` : ""}</div>${deploymentImages(item.images)}</li>`).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>History</h2>
+      <p>Each save is a revision. The .env's values are kept encrypted, and only which variables changed is shown.
+        Rolling back saves an old revision again; deploying it puts back the images it last ran with, while they're still on this host.</p></div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Revision</th><th scope="col">Saved</th><th scope="col">What</th>
+      <th scope="col">Last deployed</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="5">No revisions.</td></tr>'}</tbody></table></div>
+    ${deployments ? `<div class="panel-body"><h3 class="sub-heading">Deployments</h3><ul class="deployments">${deployments}</ul></div>` : ""}</section>`;
+}
+
+export function diffBody(diff) {
+  const lines = items => items.length ? `<pre class="diff">${items.map(line => {
+    const kind = line.startsWith("@@") ? "hunk" : line.startsWith("+++") || line.startsWith("---") ? "file" : line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "";
+    return `<span class="${kind}">${esc(line)}</span>`;
+  }).join("\n")}</pre>` : "";
+  const names = (label, items) => items.length ? `<li>${label}: ${items.map(item => `<code>${esc(item)}</code>`).join(", ")}</li>` : "";
+  const env = `${names("Added", diff.env.added)}${names("Removed", diff.env.removed)}${names("Changed", diff.env.changed)}`;
+  const profiles = `${names("Chosen", diff.profiles.added)}${names("No longer chosen", diff.profiles.removed)}`;
+  const nothing = !diff.compose.length && !diff.override.length && !env && !profiles;
+  return `<div class="wide">${nothing ? "<p>The files are the same.</p>" : ""}
+    ${lines(diff.compose)}${lines(diff.override)}
+    ${profiles ? `<h3 class="sub-heading">Profiles</h3><ul>${profiles}</ul>` : ""}
+    ${env ? `<h3 class="sub-heading">.env variables</h3><p class="muted">Values aren't shown, only which changed.</p><ul>${env}</ul>` : ""}</div>`;
 }

@@ -991,3 +991,37 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - more than one override file;
   - `include:`;
   - a stack's page for projects started elsewhere (15c).
+
+## Phase 15b: Stack revisions, deployments and rollback (done)
+
+- **`kvmedge/stackhistory.py`:** revisions in `NAME/.kvm-edge-history/NNNNNN.json`, `0600`, written through a temporary file. They hold the compose and override files and the profiles.
+  - **The `.env`:**
+    - **Encryption:** it's encrypted by openssl (AES-256-CBC, PBKDF2) with a random key in `stacks/.history.key` (`0600`, made once, passed as `-pass file:`, so never on a command line).
+    - **Authentication:** an HMAC under the same key. A changed record, or a replaced key, is refused.
+    - **Diffs:** each variable's value is also kept as an HMAC, so a diff names what changed without decrypting.
+    - **Without openssl,** only names are kept, and the save says so.
+  - **Recording:** a save that changes nothing makes no revision. The last 50 are kept.
+  - **`deployments.jsonl`:** a line as each start or update begins, and another as it ends. Each says which revision ran, who ran it, how it ended, and each service's image name, ID and registry digests, read from Docker afterwards. The last 100 are kept.
+- **`Stacks`:**
+  - **Saving:** every save records a revision, with the actor, and returns its number. A stack from before gets its files as they were as revision 1 first.
+  - **`stack_history`** and **`diff`:** a unified diff of each file, the profiles added or removed, and the `.env` variables added, removed or changed.
+  - **`rollback`:** saves a revision's files again (`Rolled back to revision N`), through the same checks and exposure acceptance as any save. With `deploy`, it tags the images the revision last ran well with back under their names, when they're still on the host, and runs `up` without pulling; images no longer there are named.
+- **Commands:** `docker-stack-history`, `docker-stack-diff` and `docker-stack-rollback`. The audit log keeps `stack.rollback` with the revision, whether it was deployed, and what was accepted.
+- **The UI:**
+  - **The stack page's History panel:** revisions with their last deployment, Changes, and Roll back.
+  - **Deployments:** outcomes and images. The history is read again as the stack's jobs end.
+  - **Diffs:** coloured lines; `.env` changes by name only.
+  - **The rollback dialog:** it shows what changes from now.
+- **Tests:**
+  - **Unit tests:**
+    - revisions sealed, deduplicated and diffed;
+    - a tampered `.env` refused;
+    - no openssl;
+    - a stack from before history;
+    - deployments with outcome and images;
+    - a rollback that puts files and images back, and one that doesn't deploy.
+  - **Browser:** changes, a deployment, and a rollback.
+- **Left for later:**
+  - pinning images by digest in the compose file itself;
+  - rolling back automatically when an update fails;
+  - pruning images old revisions still need.

@@ -166,6 +166,9 @@ COMMANDS = {
     "docker-stack-get": ("name",),
     "docker-stack-save": ("name", "compose", "env", "create", "public", "override", "profiles"),
     "docker-stack-inspect": ("name",),
+    "docker-stack-history": ("name",),
+    "docker-stack-diff": ("name", "older", "newer"),
+    "docker-stack-rollback": ("name", "revision", "public", "deploy"),
     "docker-stack-check": ("name", "compose", "env", "override", "profiles", "create"),
     "docker-stack-action": ("name", "action"),
     "docker-stack-remove": ("name", "volumes", "files"),
@@ -265,6 +268,7 @@ class Agent:
         # Registry logins, in the Docker client settings Compose uses too (stacks.environment).
         self.registries = Registries(Path(agent_state).parent / "docker-config", lambda: self.docker)
         self.docker.auth = self.registries.auth_header
+        self.stacks.engine = lambda: self.docker
         # One registry for every module's tasks, so they can't race each other.
         for owner in (self.storage, self.backups, self.docker, self.stacks):
             owner.tasks = self.tasks
@@ -737,6 +741,17 @@ class Agent:
 
     def docker_stack_inspect(self, name):
         return self.stacks.inspect(name)
+
+    def docker_stack_history(self, name):
+        return self.stacks.stack_history(name)
+
+    def docker_stack_diff(self, name, older, newer):
+        return self.stacks.diff(name, older, newer)
+
+    def docker_stack_rollback(self, name, revision, public, deploy):
+        if not isinstance(public, list):
+            raise DockerError("Say which public ports to accept, as a list of their keys.")
+        return self.stacks.rollback(name, revision, public, deploy)
 
     def docker_stack_check(self, name, compose, env, override, profiles, create):
         if type(create) is not bool:
