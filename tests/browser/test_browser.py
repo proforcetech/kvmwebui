@@ -583,6 +583,29 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(((directory / "compose.yaml").read_text(), (directory / ".env").read_text()), (GOOD, "TOKEN=one\n"))
         self.assertEqual(self.errors, [])
 
+    def test_a_project_started_elsewhere_is_adopted(self):
+        from tests.test_docker_engine import WEB, Engine
+        engine = self.with_docker()
+        working = engine.path.parent / "srv" / "site"
+        working.mkdir(parents=True)
+        (working / "compose.yaml").write_text("services:\n  web:\n    image: nginx:1.27\n")
+        (working / ".env").write_text("SECRET=sekrit\n")
+        Engine.state["containers"][WEB]["summary"]["Labels"].update({
+            "com.docker.compose.service": "web", "com.docker.compose.project.working_dir": str(working),
+            "com.docker.compose.project.config_files": str(working / "compose.yaml")})
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-stack-adopt"][data-name="site"]')
+        self.wait_for_text("#editor", f"from {working / 'compose.yaml'}")
+        editor = self.page.inner_text("#editor")
+        self.assertIn("1 variable", editor)
+        self.assertNotIn("sekrit", editor)
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Adopted site. KVM Edge manages it now.")
+        self.wait_for_text("#breadcrumb", "Containers / Stacks / site")
+        self.wait_for_text("#view", f"Adopted from {working / 'compose.yaml'}")
+        self.assertEqual((engine.path.parent / "stacks" / "site" / ".env").read_text(), "SECRET=sekrit\n")
+        self.assertEqual(self.errors, [])
+
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()
         self.page.goto(f"{self.base}/#containers")

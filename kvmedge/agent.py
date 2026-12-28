@@ -34,7 +34,7 @@ from .volumes import Storage
 from .backups import Backups
 from .destinations import DestinationError
 from .docker import Docker, DockerError
-from . import containers, dockerobjects, images
+from . import adoption, containers, dockerobjects, images
 from .registries import Registries
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
@@ -167,6 +167,8 @@ COMMANDS = {
     "docker-stack-save": ("name", "compose", "env", "create", "public", "override", "profiles"),
     "docker-stack-inspect": ("name",),
     "docker-stack-history": ("name",),
+    "docker-stack-adopt-plan": ("name",),
+    "docker-stack-adopt": ("name", "digest", "public"),
     "docker-stack-diff": ("name", "older", "newer"),
     "docker-stack-rollback": ("name", "revision", "public", "deploy"),
     "docker-stack-check": ("name", "compose", "env", "override", "profiles", "create"),
@@ -744,6 +746,12 @@ class Agent:
 
     def docker_stack_history(self, name):
         return self.stacks.stack_history(name)
+
+    def docker_stack_adopt_plan(self, name):
+        return {"plan": adoption.public_plan(adoption.plan(self.stacks, name))}
+
+    def docker_stack_adopt(self, name, digest, public):
+        return adoption.adopt(self.stacks, name, digest, public)
 
     def docker_stack_diff(self, name, older, newer):
         return self.stacks.diff(name, older, newer)

@@ -474,5 +474,120 @@ class HistoryTests(StackCase):
         self.assertEqual(self.stacks.put_back({"web": {"image": "nginx:1.27", "id": "sha256:gone"}}), ([], ["nginx:1.27"]))
 
 
+class ProjectEngine:
+    """Docker with a Compose project started elsewhere: its containers, labelled as Compose labels them."""
+
+    def __init__(self, working, files, image="nginx:1.27", mounts=()):
+        self.containers = [{"Id": "c1", "Names": ["/blog-web-1"], "Image": image, "ImageID": "sha256:new", "Labels": {
+            "com.docker.compose.project": "blog", "com.docker.compose.service": "web",
+            "com.docker.compose.project.working_dir": str(working),
+            "com.docker.compose.project.config_files": ",".join(str(file) for file in files)}}]
+        self.mounts = list(mounts)
+
+    def request(self, method, path, query=None, **_):
+        if path == "/containers/json":
+            return self.containers
+        if path.startswith("/containers/"):
+            return {"Config": {"Image": self.containers[0]["Image"]}, "Mounts": self.mounts}
+        raise DockerError("No such image")
+
+
+class AdoptionTests(StackCase):
+    """A project started elsewhere is taken in only when asked, from the files its containers name."""
+
+    def setUp(self):
+        super().setUp()
+        self.working = self.root / "srv" / "blog"
+        self.working.mkdir(parents=True)
+        config = {"services": {"web": {"image": "nginx:1.27", "volumes": [
+            {"type": "bind", "source": str(self.working / "html"), "target": "/usr/share/nginx/html"},
+            {"type": "volume", "source": "cache", "target": "/cache"}]}}}
+        self.compose = f"services:\n  web:\n    image: nginx:1.27\n# config: {json.dumps(config)}\n"
+        (self.working / "compose.yaml").write_text(self.compose)
+        (self.working / ".env").write_text("PASSWORD=sekrit\n")
+        self.engine = ProjectEngine(self.working, [self.working / "compose.yaml"], mounts=[
+            {"Type": "bind", "Source": str(self.working / "html"), "Destination": "/usr/share/nginx/html"},
+            {"Type": "volume", "Name": "blog_cache", "Destination": "/cache"}])
+        self.stacks.engine = lambda: self.engine
+
+    def test_a_project_is_planned_then_adopted_where_it_is(self):
+        from kvmedge import adoption
+        found = adoption.public_plan(adoption.plan(self.stacks, "blog"))
+        self.assertEqual((found["workingDir"], found["envKeys"], found["differences"], found["containers"]),
+                         (str(self.working), ["PASSWORD"], [], 1))
+        self.assertEqual(found["files"], [{"path": str(self.working / "compose.yaml"), "as": "compose.yaml",
+                                           "size": len(self.compose.encode())}])
+        self.assertNotIn("sekrit", json.dumps(found))
+        self.assertFalse((self.root / "stacks" / "blog").exists())
+        answer = adoption.adopt(self.stacks, "blog", found["digest"], [])
+        self.assertEqual(answer["message"], "Adopted blog. KVM Edge manages it now.")
+        directory = self.root / "stacks" / "blog"
+        self.assertEqual(((directory / "compose.yaml").read_text(), (directory / ".env").read_text()),
+                         (self.compose, "PASSWORD=sekrit\n"))
+        self.assertEqual(stat.S_IMODE((directory / ".env").stat().st_mode), 0o600)
+        self.assertEqual(self.stacks.project_directory("blog"), str(self.working))
+        # Its commands keep its directory, for ./data and the like, with KVM Edge's copy of the files.
+        self.wait(self.stacks.act("blog", "up")["job"]["id"])
+        argv = self.calls()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--project-directory"):argv.index("up")], [
+            "--project-directory", str(self.working), "--env-file", str(directory / ".env"),
+            "--file", str(directory / "compose.yaml")])
+        self.assertEqual(self.stacks.stack_history("blog")["revisions"][0]["reason"],
+                         f"Adopted from {self.working / 'compose.yaml'}")
+        # The originals are left as they were, and saving keeps the project's directory.
+        self.stacks.save("blog", self.compose + "# changed\n", "PASSWORD=sekrit\n", False)
+        self.assertEqual(((self.working / "compose.yaml").read_text(), self.stacks.project_directory("blog")),
+                         (self.compose, str(self.working)))
+        with self.assertRaisesRegex(DockerError, "already a stack named blog"):
+            adoption.plan(self.stacks, "blog")
+
+    def test_differences_from_what_runs_are_shown(self):
+        from kvmedge import adoption
+        self.engine.containers[0]["Image"] = "nginx:1.26"
+        self.engine.mounts = [{"Type": "bind", "Source": "/srv/old", "Destination": "/usr/share/nginx/html"},
+                              {"Type": "volume", "Name": "blog_cache", "Destination": "/cache"}]
+        self.assertEqual(adoption.plan(self.stacks, "blog")["differences"], [
+            "blog-web-1 runs nginx:1.26, but the files say nginx:1.27: deploying it would change that.",
+            f"The files mount {self.working / 'html'} at /usr/share/nginx/html in web, but blog-web-1 doesn't.",
+            "blog-web-1 mounts /srv/old at /usr/share/nginx/html, but the files don't."])
+
+    def test_files_changed_since_the_plan_are_refused(self):
+        from kvmedge import adoption
+        digest = adoption.plan(self.stacks, "blog")["digest"]
+        (self.working / ".env").write_text("PASSWORD=other\n")
+        with self.assertRaisesRegex(DockerError, "changed since you reviewed them"):
+            adoption.adopt(self.stacks, "blog", digest, [])
+        self.assertFalse((self.root / "stacks" / "blog").exists())
+
+    def test_what_cant_be_adopted_says_why(self):
+        from kvmedge import adoption
+        with self.assertRaisesRegex(DockerError, "No containers belong to Compose project other"):
+            adoption.plan(self.stacks, "other")
+        self.engine.containers.append({**self.engine.containers[0], "Id": "c2", "Labels": {
+            **self.engine.containers[0]["Labels"], "com.docker.compose.project.working_dir": "/elsewhere"}})
+        with self.assertRaisesRegex(DockerError, "disagree about which directory"):
+            adoption.plan(self.stacks, "blog")
+        self.engine.containers.pop()
+        (self.working / "compose.yaml").unlink()
+        with self.assertRaisesRegex(DockerError, "isn't there any more"):
+            adoption.plan(self.stacks, "blog")
+        del self.engine.containers[0]["Labels"]["com.docker.compose.project.config_files"]
+        with self.assertRaisesRegex(DockerError, "don't say which compose files"):
+            adoption.plan(self.stacks, "blog")
+
+    def test_what_it_opens_is_accepted_first(self):
+        from kvmedge import adoption
+        config = {"services": {"web": {"image": "nginx:1.27", "ports": [
+            {"host_ip": "", "published": "80", "target": 80, "protocol": "tcp"}]}}}
+        (self.working / "compose.yaml").write_text(f"services: {{}}\n# config: {json.dumps(config)}\n")
+        self.engine.mounts = []
+        found = adoption.plan(self.stacks, "blog")
+        with self.assertRaises(stacks_module.Exposed) as caught:
+            adoption.adopt(self.stacks, "blog", found["digest"], [])
+        self.assertIn("Project blog would be reachable", str(caught.exception))
+        adoption.adopt(self.stacks, "blog", found["digest"], ["web *:80->80/tcp"])
+        self.assertEqual(self.stacks.accepted("blog"), {"web *:80->80/tcp"})
+
+
 if __name__ == "__main__":
     unittest.main()

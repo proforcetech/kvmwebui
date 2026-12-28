@@ -1025,3 +1025,40 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - pinning images by digest in the compose file itself;
   - rolling back automatically when an update fails;
   - pruning images old revisions still need.
+
+## Phase 15c: Adopting Compose projects started elsewhere (done)
+
+- **`kvmedge/adoption.py`:**
+  - **`plan(name)`** reads the project's containers (with inspect, for mounts) and their Compose labels: `working_dir`, `config_files` and `environment_file`.
+    - **Agreement:** every container has to agree on them.
+    - **The files:** up to two compose files (a compose file and an override), plus the `.env` (the label's, or the working directory's). Each is read where it is: a plain file the agent can read, within the size limits. A home directory or `/root` is refused with how to move the project.
+    - **Compose's reading:** the copies are read with the project's own directory (`--project-directory` plus `--env-file`), and described as on a stack's page.
+    - **Comparison** with what runs:
+      - services the files don't have;
+      - other images;
+      - bind and named volume mounts that differ, with named volumes named as Compose names them.
+    - **The digest** covers the paths and contents.
+  - **`adopt(name, digest, public)`:**
+    - **Checks:** it plans again and refuses a different digest. Open ports have to be accepted, as on any save.
+    - **The copies:** it writes the files `0600` into `stacks/NAME/`, and keeps `projectDirectory` and where they came from in `.kvm-edge.json`.
+    - **History:** it records the first revision, `Adopted from …`.
+  - **Not shown to the UI:** the files' texts and the `.env`, only names, paths and sizes.
+- **`Stacks`:**
+  - **Commands of an adopted stack** keep its project directory, with `--env-file` naming KVM Edge's copy of the `.env`. Drafts are checked the same way.
+  - **Saving** keeps `projectDirectory` and `adopted` in the settings.
+- **Commands:** `docker-stack-adopt-plan`, and `docker-stack-adopt` (audited as `stack.adopt`, with what was accepted).
+- **The UI:**
+  - **Adopt** on projects started elsewhere, which are otherwise left alone as before.
+  - **The dialog:** the files, `.env` variables counted, services, differences, warnings and open ports. Then it goes to the new stack's page.
+- **Tests:**
+  - **Unit tests:**
+    - a plan, then adoption in place, with commands, history, saving and the originals checked;
+    - differences;
+    - files changed since the plan;
+    - what can't be adopted;
+    - open ports accepted first.
+  - **Browser:** adoption end to end.
+- **Left for later:**
+  - projects from the old `docker-compose`, which doesn't label its source;
+  - more than two compose files;
+  - moving an adopted project's data under KVM Edge.
