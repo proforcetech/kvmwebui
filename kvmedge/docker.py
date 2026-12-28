@@ -63,6 +63,10 @@ MAX_JOBS = 10
 EXEC_ID = re.compile(r"[0-9a-f]{64}")
 # bash where the image has it, sh otherwise. Images without a shell (distroless ones) can't have one.
 SHELL = ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash; fi; exec /bin/sh"]
+SHELLS = ("auto", "bash", "sh", "ash", "zsh")
+USER = re.compile(r"(?:[a-z_][a-z0-9_.-]{0,31}|[0-9]{1,10})(?::(?:[a-z_][a-z0-9_.-]{0,31}|[0-9]{1,10}))?")
+WORKDIR = re.compile(r"/[A-Za-z0-9._@+/ -]{0,254}")
+STREAMS = ("both", "out", "err")
 MAX_HEADER = 16384
 
 
@@ -121,6 +125,34 @@ def split_reference(reference):
         image, tag = reference.rsplit(":", 1)
         return image, tag
     return reference, "latest"
+
+
+def frames(data):
+    """[(stream, bytes)] of a non-TTY container's logs, which Docker frames with 8-byte headers: 1 is stdout, 2 stderr.
+    None if they aren't framed."""
+    out, offset = [], 0
+    while offset + 8 <= len(data):
+        kind, size = data[offset], struct.unpack(">I", data[offset + 4:offset + 8])[0]
+        if kind not in (0, 1, 2) or data[offset + 1:offset + 4] != b"\0\0\0":
+            return None
+        out.append((kind, data[offset + 8:offset + 8 + size]))
+        offset += 8 + size
+    return out
+
+
+def log_lines(data, tty):
+    """[{"stream": "out" or "err", "text"}], a line each, from the logs Docker sent."""
+    found = None if tty else frames(data)
+    lines, partial = [], {}
+    for kind, chunk in found if found is not None else [(1, data)]:
+        stream = "err" if kind == 2 else "out"
+        text = partial.pop(stream, "") + chunk.decode(errors="replace")
+        *whole, rest = text.split("\n")
+        lines += [{"stream": stream, "text": line.rstrip("\r")} for line in whole]
+        if rest:
+            partial[stream] = rest
+    lines += [{"stream": stream, "text": rest} for stream, rest in partial.items()]
+    return lines
 
 
 def demultiplex(data):
@@ -415,24 +447,52 @@ class Docker:
         with ThreadPoolExecutor(max_workers=8) as pool:
             return {"stats": {key: value for key, value in pool.map(measure, containers[:64]) if value}}
 
-    def logs(self, container_id, tail):
+    def logs(self, container_id, tail, stream="both"):
+        """The last lines a container wrote, each marked stdout or stderr (one stream only with a terminal), with
+        Docker's timestamps."""
         check_container(container_id)
         if type(tail) is not int or not 1 <= tail <= MAX_LOG_LINES:
             raise DockerError(f"Ask for 1 to {MAX_LOG_LINES} lines.")
+        if stream not in STREAMS:
+            raise DockerError("Choose both streams, stdout or stderr.")
         inspect = self.request("GET", f"/containers/{container_id}/json")
         data = self.request("GET", f"/containers/{container_id}/logs",
-                            {"stdout": "1", "stderr": "1", "tail": str(tail), "timestamps": "1"}, raw=True)
-        if not (inspect.get("Config") or {}).get("Tty"):
-            data = demultiplex(data)
-        text = data[-MAX_LOG_BYTES:].decode(errors="replace")
-        return {"name": inspect.get("Name", "").lstrip("/"), "logs": text}
+                            {"stdout": "0" if stream == "err" else "1", "stderr": "0" if stream == "out" else "1",
+                             "tail": str(tail), "timestamps": "1"}, raw=True)
+        tty = bool((inspect.get("Config") or {}).get("Tty"))
+        lines, size = [], 0
+        for line in reversed(log_lines(data, tty)):  # The newest, up to the size limit.
+            size += len(line["text"]) + 1
+            if size > MAX_LOG_BYTES:
+                break
+            lines.append(line)
+        lines.reverse()
+        return {"name": inspect.get("Name", "").lstrip("/"), "tty": tty, "lines": lines,
+                "logs": "".join(f"{line['text']}\n" for line in lines)}
+
+    def processes(self, container_id):
+        """What runs in a container, as ps shows it."""
+        check_container(container_id)
+        inspect = self.request("GET", f"/containers/{container_id}/json")
+        name = inspect.get("Name", "").lstrip("/") or container_id[:12]
+        if not (inspect.get("State") or {}).get("Running"):
+            raise DockerError(f"{name} isn't running, so nothing runs in it.")
+        found = self.request("GET", f"/containers/{container_id}/top")
+        return {"name": name, "titles": found.get("Titles") or [], "processes": (found.get("Processes") or [])[:500]}
 
     # ---------- shells
 
-    def shell(self, container_id, cols, rows):
-        """({"name", "exec"}, fd): a shell in a running container, on a socket the caller owns."""
+    def shell(self, container_id, cols, rows, shell="auto", user="", workDir=""):
+        """({"name", "exec"}, fd): a shell in a running container, on a socket the caller owns: bash if the image has
+        it, or the one chosen, as the container's user or another, in its working directory or another."""
         check_container(container_id)
         check_size(cols, rows)
+        if shell not in SHELLS:
+            raise DockerError(f"Choose a shell: {', '.join(SHELLS)}.")
+        if not isinstance(user, str) or (user and not USER.fullmatch(user)):
+            raise DockerError("Give the user as a name or number, optionally with :group, or leave it empty.")
+        if not isinstance(workDir, str) or (workDir and (not WORKDIR.fullmatch(workDir) or "/.." in workDir)):
+            raise DockerError("Give the working directory as an absolute path, or leave it empty.")
         inspect = self.request("GET", f"/containers/{container_id}/json")
         name = inspect.get("Name", "").lstrip("/") or container_id[:12]
         state = inspect.get("State") or {}
@@ -442,7 +502,8 @@ class Docker:
             raise DockerError(f"{name} isn't running. Start it to open a shell.")
         created = self.request("POST", f"/containers/{container_id}/exec", body={
             "AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": True,
-            "Env": ["TERM=xterm"], "Cmd": SHELL,
+            "Env": ["TERM=xterm"], "Cmd": SHELL if shell == "auto" else [shell],
+            **({"User": user} if user else {}), **({"WorkingDir": workDir} if workDir else {}),
         })
         exec_id = created["Id"]
         connection = self.upgrade(f"/v{self.api()}/exec/{exec_id}/start", {"Detach": False, "Tty": True})
@@ -455,7 +516,8 @@ class Docker:
         except BaseException:
             connection.close()
             raise
-        self.log(f"Docker container {name} ({container_id[:12]}): shell opened")
+        self.log(f"Docker container {name} ({container_id[:12]}): shell opened"
+                 f"{f' ({shell})' if shell != 'auto' else ''}{f' as {user}' if user else ''}")
         return {"name": name, "exec": exec_id}, connection.detach()
 
     def upgrade(self, path, body):

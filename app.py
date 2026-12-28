@@ -122,7 +122,8 @@ BACKUP_ACTIONS = {
 }
 DOCKER_ACTIONS = {
     "/api/docker/container": ("docker-container", {"id": None, "action": None}),
-    "/api/docker/logs": ("docker-logs", {"id": None, "tail": 200}),
+    "/api/docker/logs": ("docker-logs", {"id": None, "tail": 200, "stream": "both"}),
+    "/api/docker/processes": ("docker-processes", {"id": None}),
     "/api/docker/inspect": ("docker-inspect", {"id": None}),
     "/api/docker/inspect-reveal": ("docker-inspect-reveal", {"id": None}),
     "/api/docker/container-create": ("docker-container-create", {"spec": None, "public": []}),
@@ -232,6 +233,7 @@ AUDITED = {
     "/api/backups/restore": audited("backup.restore", "backup", "name", "name", ("destination", "vmName", "pool", "replace")),
     "/api/docker/container": audited("container.action", "container", "id", keep=("action",)),
     "/api/docker/logs": None,
+    "/api/docker/processes": None,
     "/api/docker/inspect": None,
     "/api/docker/inspect-reveal": audited("container.reveal", "container", "id"),
     "/api/docker/container-create": audited("container.create", "container", "spec.name", "spec.name",
@@ -266,7 +268,7 @@ AUDITED = {
     "/api/tasks/cancel": audited("task.cancel", "task", "id"),
     "/api/preview": None,
     "restore": audited("config.restore", "config", reply=("revision",)),  # /api/revisions/<n>/restore
-    "shell": audited("container.shell", "container"),  # /api/docker/containers/<id>/shell
+    "shell": audited("container.shell", "container", keep=("shell", "user", "workDir")),  # /api/docker/containers/<id>/shell
     "/api/bundle": audited("config.export", "config"),  # GET
     "/api/audit": audited("audit.export", keep=("format",) + auditing.FILTERS),  # GET, as a download
 }
@@ -293,6 +295,7 @@ FIELD_TYPES = {
     "firmware": TEXT, "format": TEXT, "host": TEXT, "id": TEXT, "image": TEXT, "job": TEXT, "kind": TEXT, "mac": TEXT,
     "name": TEXT, "network": TEXT, "passphrase": TEXT, "path": TEXT, "pool": TEXT, "reference": TEXT, "sha256": TEXT,
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
+    "stream": TEXT, "shell": TEXT, "user": TEXT,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
     "iops": NUMBER, "bytesPerSec": NUMBER, "inboundMbps": NUMBER, "outboundMbps": NUMBER, "mtu": NUMBER, "stopTimeout": NUMBER,
     "autostart": BOOL, "create": BOOL, "enabled": BOOL, "readonly": BOOL, "secureBoot": BOOL, "files": BOOL, "replace": BOOL,
@@ -1540,11 +1543,14 @@ class Handler(BaseHTTPRequestHandler):
                            "vm-console", uuid=uuid, kind=payload["kind"])
 
     def open_shell(self, container_id, payload):
-        """Have the agent start a shell in a container, and hand back a ticket for the WebSocket."""
-        if not isinstance(payload, dict) or set(payload) != {"cols", "rows"}:
-            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object with: cols, rows."})
-        self.issue_console(container_id, "shell", lambda reply: "shell",
-                           "docker-shell", id=container_id, cols=payload["cols"], rows=payload["rows"])
+        """Have the agent start a shell in a container, and hand back a ticket for the WebSocket. The shell, user
+        and working directory are optional; the agent checks each."""
+        if not isinstance(payload, dict) or not {"cols", "rows"} <= set(payload) <= {"cols", "rows", "shell", "user", "workDir"}:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY,
+                                  {"error": "Send a JSON object with: cols, rows, and optionally shell, user, workDir."})
+        self.issue_console(container_id, "shell", lambda reply: "shell", "docker-shell", id=container_id,
+                           cols=payload["cols"], rows=payload["rows"], shell=payload.get("shell", "auto"),
+                           user=payload.get("user", ""), workDir=payload.get("workDir", ""))
 
     def issue_console(self, target, key, kind_of, command, **arguments):
         try:

@@ -162,6 +162,7 @@ export class ConsoleSession {
     this.uuid = target.uuid;
     this.name = target.name;
     this.shell = Boolean(target.shell);
+    this.options = target.options;  // A shell's choice of shell, user and working directory.
     this.kind = this.shell ? "shell" : mode === TEXT ? "serial" : "graphics";
     this.key = target.key || consoleKey(target.uuid, mode);
     this.endpoint = target.endpoint || `/api/vms/${target.uuid}/console`;
@@ -211,7 +212,7 @@ export class ConsoleSession {
     let answer;
     try {
       answer = await sendJSON(this.endpoint, "POST", this.shell
-        ? { cols: this.terminal?.cols || 80, rows: this.terminal?.rows || 24 } : { kind: this.kind });
+        ? { cols: this.terminal?.cols || 80, rows: this.terminal?.rows || 24, ...(this.options || {}) } : { kind: this.kind });
     } catch (error) {
       this.ended(error.message);
       return;

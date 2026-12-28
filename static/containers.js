@@ -337,13 +337,19 @@ function imagesPanel(docker) {
       <tbody>${rows || '<tr><td colspan="4">No images.</td></tr>'}</tbody></table></div></section>`;
 }
 
+// A shell's options, as chosen on its page; a new choice is a new session.
+export function shellOptions(id) {
+  return store.shellOptions?.[id] || { shell: "auto", user: "", workDir: "", session: 0 };
+}
+
 export function shellKey(id) {
-  return `shell/${id}`;
+  return `shell/${id}/${shellOptions(id).session}`;
 }
 
 export function shellTarget(container) {
+  const { shell, user, workDir } = shellOptions(container.id);
   return { uuid: container.id, key: shellKey(container.id), name: container.name, shell: true,
-    endpoint: `/api/docker/containers/${container.id}/shell` };
+    endpoint: `/api/docker/containers/${container.id}/shell`, options: { shell, user, workDir } };
 }
 
 export function shellHeading(container) {
@@ -363,6 +369,7 @@ function shellPage(id) {
         : `<button class="button primary" type="button" data-action="docker-container" data-id="${esc(id)}" data-do="start">Start</button>`}</div></section>`;
   }
   const tool = (label, action, hidden = false) => `<button class="button small" type="button" data-console-do="${action}"${hidden ? " hidden" : ""}>${label}</button>`;
+  const options = shellOptions(id);
   return `${back}${shellHeading(container)}
     <section class="console-panel" data-console="${esc(shellKey(id))}">
       <div class="console-bar">
@@ -373,6 +380,16 @@ function shellPage(id) {
       <form class="console-form" data-console-form="credentials" hidden><input name="password" type="hidden"></form>
       <div class="console-screen console-text" data-console-screen></div>
     </section>
+    <details class="shell-options"><summary>Shell options</summary>
+      <form class="shell-options-form" data-shell-options="${esc(id)}">
+        <label>Shell <select name="shell">${["auto", "bash", "sh", "ash", "zsh"].map(item => `<option value="${item}"${options.shell === item ? " selected" : ""}>${item === "auto" ? "bash, or sh" : item}</option>`).join("")}</select></label>
+        <label>User <input name="user" value="${esc(options.user)}" placeholder="The image's" maxlength="64" autocomplete="off" spellcheck="false"></label>
+        <label>Working directory <input name="workDir" value="${esc(options.workDir)}" placeholder="The image's" maxlength="255" autocomplete="off" spellcheck="false"></label>
+        <button class="button small" type="submit">Open a new shell</button>
+      </form>
+      <p class="hint">A user is a name or number in the container, such as <code>www-data</code> or <code>1000:1000</code>.
+        Each window has a shell of its own: <a href="?popout#containers/${esc(id)}/shell" target="_blank" rel="noopener">open another in a new window</a>.</p>
+    </details>
     <p class="hint console-hint">Click the shell to type into it. Ctrl+Shift+C and Ctrl+Shift+V copy and paste.
       It's bash when the image has it, sh otherwise; images without a shell can't have one. What you change here is lost
       when the container is made again, as Compose does on updates: keep data in volumes.</p>`;
@@ -400,8 +417,38 @@ export function containersPage(argument = "") {
       ${networksPanel(docker)}${volumesPanel(docker)}</div>`;
 }
 
+// The logs dialog: its controls, then the lines, which logLines() fills.
 export function logsBody(answer) {
-  return `<pre class="wide container-logs" tabindex="0">${esc(answer.logs) || "No output."}</pre>`;
+  return `<div class="wide log-controls">
+      <label>Lines <select name="tail">${[100, 200, 1000, 2000].map(n => `<option value="${n}"${n === 200 ? " selected" : ""}>${n}</option>`).join("")}</select></label>
+      ${answer.tty ? '<span class="muted" title="A container with a terminal mixes both streams">One stream (terminal)</span>'
+        : `<label>Stream <select name="stream"><option value="both">Both</option><option value="out">Output (stdout)</option>
+          <option value="err">Errors (stderr)</option></select></label>`}
+      <label class="check-inline"><input type="checkbox" name="timestamps" checked> Times</label>
+      <label class="check-inline"><input type="checkbox" name="follow"> Follow</label>
+      <input type="search" name="search" placeholder="Search" aria-label="Search the logs" autocomplete="off" spellcheck="false">
+      <span class="muted" data-log-count></span>
+      ${button("Download", "docker-logs-download", {}, "small")}
+    </div>
+    <pre class="wide container-logs" tabindex="0" data-logs></pre>`;
+}
+
+// The lines as shown: errors marked, times hidden if asked, and only those with the search's text.
+export function logLines(lines, { timestamps = true, search = "" } = {}) {
+  const wanted = search.trim().toLowerCase();
+  const shown = lines.map(line => ({ ...line, text: timestamps ? line.text : line.text.replace(/^\S+Z /, "") }))
+    .filter(line => !wanted || line.text.toLowerCase().includes(wanted));
+  return {
+    html: shown.map(line => `<span class="log-line${line.stream === "err" ? " stderr" : ""}">${esc(line.text)}</span>`).join("\n")
+      || (wanted ? "Nothing matches." : "No output."),
+    count: shown.length,
+  };
+}
+
+export function processesBody(answer) {
+  return `<div class="wide table-wrap"><table class="processes"><thead><tr>${answer.titles.map(title => `<th scope="col">${esc(title)}</th>`).join("")}</tr></thead>
+    <tbody>${answer.processes.map(row => `<tr>${row.map(cell => `<td><code>${esc(cell)}</code></td>`).join("")}</tr>`).join("")
+      || `<tr><td colspan="${answer.titles.length || 1}">Nothing runs in it.</td></tr>`}</tbody></table></div>`;
 }
 
 // ---------- one container in detail
@@ -560,7 +607,9 @@ function detailPage(id) {
   return `${back}
     <div class="page-heading"><div><h1>${esc(item.name)} <span class="badge ${tone}">${esc(label)}</span></h1>
       <p><code>${esc(item.image)}</code> · ${esc(shortId(item.id))}${item.managed ? " · Created in KVM Edge" : ""}</p></div>
-      <div class="heading-actions power-actions">${summary ? actions(summary) : ""}${button("Refresh", "docker-detail-refresh", { id }, "small")}</div></div>
+      <div class="heading-actions power-actions">${summary ? actions(summary) : ""}
+        ${item.state.status === "running" ? button("Processes", "docker-processes", { id }, "small") : ""}
+        ${button("Refresh", "docker-detail-refresh", { id }, "small")}</div></div>
     ${changePanel(item)}
     <div class="vm-detail">${overviewPanel(item)}${commandPanel(item)}${portsPanel(item)}${storagePanel(item)}${limitsPanel(item)}${environmentPanel(item)}</div>`;
 }
