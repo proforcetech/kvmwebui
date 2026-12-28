@@ -583,6 +583,39 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('[name="serviceAction"][value="rebuild"]').count(), 0)
         self.assertEqual(self.errors, [])
 
+    def test_a_stack_is_backed_up_and_listed_beside_vms(self):
+        from unittest import mock
+        from kvmedge import backups, volumes
+        engine = self.with_docker()
+        self.agent.stacks.save("shop", "services:\n  web:\n    image: nginx:1.27\n", "TOKEN=abc", True)
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")  # The destination is in /tmp.
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (engine.path.parent / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS",
+                                                           "path": str(engine.path.parent / "dest")})["id"]
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.page.click('[data-action="backup-run"][data-stack="shop"]')
+        self.wait_for_text("#editor", "Back up stack shop")
+        self.assertTrue(self.page.is_checked('[name="stack"][value="shop"]'))
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Backing up")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.wait_for_text("#view", "Stack shop")
+        self.page.click('[data-action="backup-stack-info"]')
+        self.wait_for_text("#editor", "Stack shop's backup")
+        self.assertIn("compose.yaml", self.page.inner_text("#editor"))
+        self.page.keyboard.press("Escape")
+        self.page.goto(f"{self.base}/#backups")
+        self.wait_for_text("#view", "History")
+        self.assertIn("Stack shop", self.page.inner_text("#view"))
+        self.assertEqual(self.errors, [])
+
     def test_a_stacks_history_deployments_and_rollback(self):
         from tests.test_stacks import GOOD
         engine = self.with_docker()

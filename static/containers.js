@@ -1056,6 +1056,7 @@ function stackPage(name) {
       <p><code>${esc(summary.directory)}</code>${detail?.stack.override ? " · with an override file" : ""}</p></div>
       <div class="heading-actions power-actions">${draft || !detail ? "" : button("Edit", "docker-stack-edit", { name }, "small primary")}
         ${summary.running ? `${act("Update", "update")}${act("Restart", "restart")}${act("Stop", "stop")}` : act("Start", "up")}
+        ${button("Back up", "backup-run", { stack: name }, "small")}
         <button class="text-button remove" type="button" data-action="docker-stack-remove" data-name="${esc(name)}"${busy ? " disabled" : ""}>Remove</button></div></div>
     ${jobs.length ? `<ul class="docker-jobs stack-jobs">${jobs.map(stackJob).join("")}</ul>` : ""}`;
   if (loaded.error) {

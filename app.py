@@ -113,6 +113,7 @@ BACKUP_ACTIONS = {
     "/api/backups/schedules": ("backup-schedule-save", {"schedule": None}),
     "/api/backups/schedules/remove": ("backup-schedule-remove", {"id": None}),
     "/api/backups/run": ("backup-run", {"uuids": None, "destination": None}),
+    "/api/backups/run-stacks": ("backup-run-stacks", {"stacks": None, "destination": None}),
     "/api/backups/cancel": ("backup-cancel", {"job": None}),
     "/api/backups/list": ("backup-list", {"destination": None}),
     "/api/backups/info": ("backup-info", {"destination": None, "name": None}),
@@ -252,6 +253,7 @@ AUDITED = {
                                        "schedule.time", "schedule.keep")),
     "/api/backups/schedules/remove": audited("backup.schedule-remove", "schedule", "id"),
     "/api/backups/run": audited("backup.run", "destination", "destination", keep=("uuids",)),
+    "/api/backups/run-stacks": audited("backup.run-stacks", "destination", "destination", keep=("stacks",)),
     "/api/backups/cancel": audited("backup.cancel", "task", "job"),
     "/api/backups/list": None,
     "/api/backups/info": None,
@@ -356,7 +358,7 @@ FIELD_TYPES = {
     "autostart": BOOL, "create": BOOL, "enabled": BOOL, "readonly": BOOL, "secureBoot": BOOL, "files": BOOL, "replace": BOOL,
     "start": BOOL, "volumes": BOOL, "pull": BOOL, "internal": BOOL,
     "subnet": TEXT, "gateway": TEXT, "container": TEXT, "address": TEXT, "aliases": LIST,
-    "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST,
+    "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST, "stacks": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }

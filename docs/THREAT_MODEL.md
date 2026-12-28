@@ -94,6 +94,7 @@ Controls:
 - **Registry logins** are kept where Docker's client keeps them, `docker-config/config.json` in the agent's state (`0600`, written through a temporary file), so Compose reads them too. Docker checks each one with the registry before it's kept. The browser sees registries and user names only, and the audit log keeps the user name, never the password (`kvmedge/registries.py`). They're base64 in that file, as `docker login` leaves them: anyone who can read root's files can read them. Access tokens with only the rights needed limit what one can do.
 - **Stack history** never keeps a `.env` as text. Its values are encrypted by openssl with a random key in `stacks/.history.key` (`0600`, root), authenticated with an HMAC, and compared by HMAC to show which changed (`kvmedge/stackhistory.py`). The key is beside the stacks, so this protects copies of the history, not a root who can read both.
 - **Backups** are encrypted before they leave the host (AES-256-CBC, PBKDF2) and authenticated with an HMAC over the encrypted stream.
+- **A stack's backup** (18a) holds its `.env` in the clear inside that encryption, so a restore on another host can use it. Anyone with the passphrase can read the stack's secrets, as they can a VM's disks. A Git token is left out: it's sealed with this host's key and would be useless elsewhere.
 
 The review changed nothing here.
 
