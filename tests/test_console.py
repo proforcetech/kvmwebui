@@ -419,7 +419,8 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual((status, answer["console"]), (200, {"kind": "serial", "name": "web"}))
         sock, head, key = self.upgrade(answer["ticket"])
         self.addCleanup(sock.close)
-        self.assertTrue(head.startswith("HTTP/1.0 101") or head.startswith("HTTP/1.1 101"), head)
+        # HTTP/1.1, as RFC 6455 says: Firefox refuses a WebSocket answered with HTTP/1.0.
+        self.assertTrue(head.startswith("HTTP/1.1 101 "), head)
         self.assertIn(f"Sec-WebSocket-Accept: {websocket.accept_key(key)}", head)
         self.assertIn("Sec-WebSocket-Protocol: binary", head)
         vm = self.vm_side[0]

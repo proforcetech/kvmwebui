@@ -1514,6 +1514,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
         try:
+            # RFC 6455 answers an upgrade with an HTTP/1.1 status line. Firefox refuses any other (Chromium doesn't),
+            # and the server's default is HTTP/1.0. The connection closes when the console does, so nothing else changes.
+            self.protocol_version = "HTTP/1.1"
             self.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
             self.send_header("Upgrade", "websocket")
             self.send_header("Connection", "Upgrade")
