@@ -400,6 +400,7 @@ async function refreshHealth() {
 const GATED_PAGES = ["host", "guests", "storage", "backups"];
 let loadingCapabilities = false;
 let loadingHardware = false;
+let loadingDiskHealth = false;
 
 let loadingTopology = false;
 let loadingSystem = false;
@@ -468,6 +469,20 @@ async function refreshHardware() {
     store.hardware = { available: false, reason: error.message };
   } finally {
     loadingHardware = false;
+  }
+  if (currentPage() === "host" && pageArgument() === "hardware") render();
+}
+
+// The disks' SMART health, which the agent keeps for a while: read with the hardware.
+async function refreshDiskHealth(force = false) {
+  if (loadingDiskHealth) return;
+  loadingDiskHealth = true;
+  try {
+    store.diskHealth = await getJSON(`/api/hardware/health${force ? "?refresh=1" : ""}`);
+  } catch (error) {
+    store.diskHealth = { available: false, reason: error.message, disks: [] };
+  } finally {
+    loadingDiskHealth = false;
   }
   if (currentPage() === "host" && pageArgument() === "hardware") render();
 }
@@ -3251,6 +3266,7 @@ function render() {
   // Bar widths come from script: the page's security policy refuses inline styles.
   for (const element of view.querySelectorAll("[data-width]")) element.style.width = `${element.dataset.width}%`;
   if (page === "host" && pageArgument() === "hardware" && !store.hardware) refreshHardware();
+  if (page === "host" && pageArgument() === "hardware" && !store.diskHealth) refreshDiskHealth();
   if (page === "host" && pageArgument() === "network" && !store.topology) refreshTopology();
   if (page === "host" && !pageArgument() && !store.system) refreshSystem();
   const storageShown = page === "storage" || machine === NEW_VM;
@@ -5032,6 +5048,12 @@ const actions = {
     store.hardware = null;
     render();
     await refreshHardware();
+  },
+  "disk-health-refresh": async () => {
+    const reading = refreshDiskHealth(true);  // Before render, which would start an ordinary reading.
+    store.diskHealth = null;
+    render();
+    await reading;
   },
   "capabilities-refresh": async () => {
     store.system = null;

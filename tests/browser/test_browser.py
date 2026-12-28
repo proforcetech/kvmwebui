@@ -292,6 +292,37 @@ class BrowserTests(unittest.TestCase):
         self.assertNotIn("Free", self.text('[data-disk="sdb"]'))
         self.assertEqual(self.errors, [])
 
+    def test_the_disks_health(self):
+        import json
+        from kvmedge import hardware, smart
+        from tests import fakehardware
+        from tests.fakes import Result
+        from tests.test_smart import ata, nvme
+        root = fakehardware.build(self.root / "hardware")
+        self.agent.hardware = lambda: hardware.gather(hardware.Tree(root), lambda: fakehardware.DEFINITIONS)
+        bridge = {"smartctl": {"exit_status": 1, "messages": [{"string": "Unknown USB bridge"}]}}
+        answers = {"nvme0n1": nvme(), "sda": ata(), "sdc": bridge, "sdb": ata([(5, "Reallocated_Sector_Ct", 98, 8, "")])}
+        reads = []
+
+        def smartctl(*command, check=True):
+            reads.append(command[-1])
+            return Result(0, json.dumps(answers[command[-1].rsplit("/", 1)[-1]]))
+        self.agent.disk_health = smart.Health(lambda: smart.read_all(hardware.Tree(root), smartctl))
+        self.page.goto(f"{self.base}/#host/hardware")
+        health = "word => document.querySelector('[data-disk=sdb] [data-health]')?.innerText.includes(word)"
+        self.page.wait_for_function(health, arg="Warning")
+        self.assertIn("8 reallocated sectors.", self.text('[data-disk="sdb"] [data-health]'))
+        self.assertIn("Healthy 41 °C, 900 hours on, 3% worn", self.text('[data-disk="nvme0n1"] [data-health]'))
+        self.assertIn("Unknown USB bridge", self.text('[data-disk="sdc"] [data-health]'))
+        self.assertIn("without waking disks that sleep", self.text("#view"))
+        # Read again on request.
+        answers["sdb"] = ata([(5, "Reallocated_Sector_Ct", 5, 3000, "now")], passed=False)
+        self.agent.disk_health.started -= smart.MIN_GAP
+        self.page.click('[data-action="disk-health-refresh"]')
+        self.page.wait_for_function(health, arg="Failing")
+        self.assertEqual(len(reads), 8)
+        self.assertEqual(self.errors, [])
+
     def test_the_network_map_and_its_conflicts(self):
         from tests.test_topology import host_facts
         facts = host_facts()

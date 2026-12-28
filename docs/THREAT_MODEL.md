@@ -48,6 +48,7 @@ The review changed:
     - no applied network change is waiting to be confirmed.
 
     It lists what stops and what comes back, and it's checked again just before acting. `systemctl` runs a few seconds after the answer, so the request is in the audit log as `host.power`. The risk is to availability, and a shutdown can only be undone at the machine.
+  - **`host-disk-health` only reads (16i).** It runs `smartctl --json -a -n standby` on the physical disks 16a lists, by their kernel names, as root. It takes only `refresh`, and a refresh within a minute of the last reading gets the last, so it can't be used to keep disks busy. It never wakes a sleeping disk or starts a self-test.
   - **`vm-device` changes a VM's other devices (16b).** It builds the XML itself from fixed choices. A shared folder gives the VM read-write access to a host directory as the files' owners, through `virtiofsd`. So the directory must pass the same checks as a pool's: no system, home or KVM Edge directories, nothing too broad, after following links. It also can't hold or sit inside a storage pool, or a VM could change other VMs' disks.
   - **`kvm-edge check` runs as root and reads every file KVM Edge keeps.** It only reads them. It opens them with `O_NOFOLLOW` and reads regular files of up to 64 MiB. It prints what's wrong with each file, and a summary such as the account's user name, but never a password, token or passphrase.
 

@@ -781,6 +781,14 @@ def hardware_state(agent):
         return {"available": False, "reason": str(error)}
 
 
+def disk_health_state(agent, refresh=False):
+    """The disks' SMART health as the agent last read it, or why it can't say."""
+    try:
+        return agent.call("host-disk-health", refresh=refresh)["health"]
+    except (AgentUnavailable, AgentRefused) as error:
+        return {"available": False, "reason": str(error), "disks": []}
+
+
 def installed_version():
     try:
         return (ROOT / "VERSION").read_text().strip() or None
@@ -1208,6 +1216,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, topology_state(self.server, refresh="refresh" in query))
             if path == "/api/hardware":
                 return self.send_json(HTTPStatus.OK, hardware_state(self.server.agent))
+            if path == "/api/hardware/health":
+                return self.send_json(HTTPStatus.OK, disk_health_state(self.server.agent, "refresh" in query))
             if path == "/api/tasks":
                 return self.send_json(HTTPStatus.OK, tasks_state(self.server.agent))
             if path == "/api/audit":

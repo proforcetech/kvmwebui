@@ -271,6 +271,7 @@ Anything that can't be told, for example without the agent, is offered as before
 The Host page's **Hardware** tab lists what's in the host, and what uses each part. It only reads: nothing on it changes the host.
 
 - **Disks and their partitions:** type (SSD, HDD, NVMe, USB), size, model and serial, filesystem, and the stable name to give a VM, from `/dev/disk/by-id`. That name stays the same when disks are added, unlike `sdb`.
+- **Disk health:** each disk's SMART or NVMe health, read with `smartctl` when smartmontools is installed (`sudo apt install smartmontools`). It shows Healthy, Warning or Failing, with the temperature, hours powered on and wear, and what's wrong: reallocated or unreadable sectors, a failed self-test, attributes below their threshold, NVMe critical warnings, media errors and worn-out spare blocks. A disk that's spun down isn't woken; it says it's asleep. The reading is kept for six hours, and **Read again** reads it now. A disk that warns or fails also shows in the Overview's health checks.
 - **Network interfaces:** physical ports, bridges, bonds and VLANs, taps and Docker's and libvirt's bridges, with their MAC, addresses, driver, link state, and traffic and errors since boot.
 - **PCI devices:** each with its vendor and device, driver, and IOMMU group, and whether the IOMMU is on, with how to turn it on if not.
 - **USB devices:** with their vendor and product IDs, and what kind of device each is.

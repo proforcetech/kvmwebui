@@ -149,18 +149,45 @@ function names(item) {
   return item.stableId ? `<br><code class="muted">${esc(item.stableId)}</code>` : "";
 }
 
+// A disk's SMART health, as the agent last read it with smartctl.
+const HEALTH_BADGES = {
+  ok: ["good", "Healthy"], warning: ["warning", "Warning"], problem: ["bad", "Failing"], standby: ["neutral", "Asleep"],
+  unsupported: ["neutral", "No SMART"], unknown: ["neutral", "Unknown"],
+};
+
+function healthCell(disk) {
+  const reading = store.diskHealth;
+  if (!reading) return '<span class="muted">Reading…</span>';
+  if (!reading.available) return '<span class="muted">—</span>';
+  const found = reading.disks.find(item => item.name === disk.name);
+  if (!found) return '<span class="muted">—</span>';
+  const [tone, label] = HEALTH_BADGES[found.status] || HEALTH_BADGES.unknown;
+  const facts = [found.temperature !== null && `${found.temperature} °C`,
+    found.hours !== null && `${found.hours.toLocaleString()} hours on`, found.wear !== null && `${found.wear}% worn`].filter(Boolean);
+  return `<span class="badge ${tone}">${label}</span>${facts.length ? `<br><span class="muted">${esc(facts.join(", "))}</span>` : ""}${
+    found.problems.length ? `<ul class="health-problems">${found.problems.map(text => `<li>${esc(text)}</li>`).join("")}</ul>` : ""}`;
+}
+
+function diskHealthNote() {
+  const reading = store.diskHealth;
+  if (!reading) return "";
+  if (!reading.available) return `<p class="panel-note muted">Health: ${esc(reading.reason)}</p>`;
+  return `<p class="panel-note muted">Health read with smartctl ${esc(new Date(reading.checked * 1000).toLocaleString())}, without waking disks that sleep.
+    ${button("Read again", "disk-health-refresh", {}, "small")}</p>`;
+}
+
 function diskRows(disk) {
   const what = [disk.model, disk.serial && `serial ${disk.serial}`].filter(Boolean).map(esc).join(", ");
   const rows = [`<tr data-disk="${esc(disk.name)}">
     <td><strong>${esc(disk.name)}</strong>${what ? `<br><span class="muted">${what}</span>` : ""}${names(disk)}</td>
     <td>${esc(disk.kind)}${disk.removable ? " (removable)" : ""}</td>
     <td class="nowrap">${disk.size ? formatBytes(disk.size) : '<span class="muted">No media</span>'}</td>
-    <td>${useCell(disk)}</td></tr>`];
+    <td>${useCell(disk)}</td><td data-health>${healthCell(disk)}</td></tr>`];
   for (const part of disk.partitions) {
     const filesystem = [part.fsType, part.label && `“${part.label}”`].filter(Boolean).map(esc).join(" ");
     rows.push(`<tr class="sub-row" data-disk="${esc(part.name)}">
       <td>↳ ${esc(part.name)}${names(part)}</td><td>${filesystem || '<span class="muted">—</span>'}</td>
-      <td class="nowrap">${formatBytes(part.size)}</td><td>${useCell(part)}</td></tr>`);
+      <td class="nowrap">${formatBytes(part.size)}</td><td>${useCell(part)}</td><td></td></tr>`);
   }
   return rows.join("");
 }
@@ -196,11 +223,11 @@ function usbRow(device) {
     <td>${esc(device.kind)}</td><td>${useCell(device)}</td></tr>`;
 }
 
-function hardwareTable(title, note, head, rows, empty) {
+function hardwareTable(title, note, head, rows, empty, after = "") {
   return `<section class="panel"><div class="panel-head"><div><h2>${title}</h2>${note ? `<p>${note}</p>` : ""}</div></div>
     ${rows ? `<div class="table-wrap"><table class="hardware">
       <thead><tr>${head.map(cell => `<th scope="col">${cell}</th>`).join("")}</tr></thead>
-      <tbody>${rows}</tbody></table></div>` : `<p class="panel-note muted">${empty}</p>`}</section>`;
+      <tbody>${rows}</tbody></table></div>` : `<p class="panel-note muted">${empty}</p>`}${after}</section>`;
 }
 
 function hardwareTab() {
@@ -214,7 +241,7 @@ function hardwareTab() {
   return `${unknown}
     <p class="state-line muted">Read only: nothing here changes the host. <strong>Host</strong> marks what the host itself needs, which won't be given to a VM.</p>
     ${hardwareTable("Disks", "Physical disks and their partitions. A VM should be given a disk by its stable name, shown under it, which stays the same when disks are added.",
-    ["Disk", "Type", "Size", "In use"], found.disks.map(diskRows).join(""), "No disks found.")}
+    ["Disk", "Type", "Size", "In use", "Health"], found.disks.map(diskRows).join(""), "No disks found.", diskHealthNote())}
     ${hardwareTable("Network interfaces", "", ["Interface", "Kind", "Address", "State", "In use"], found.nics.map(nicRow).join(""), "No interfaces found.")}
     ${hardwareTable("PCI devices", iommu, ["Address", "IOMMU group", "Device", "Driver", "In use"], found.pci.map(pciRow).join(""), "No PCI devices found.")}
     ${hardwareTable("USB devices", "", ["Device", "ID", "Kind", "In use"], found.usb.map(usbRow).join(""), "No USB devices found.")}`;

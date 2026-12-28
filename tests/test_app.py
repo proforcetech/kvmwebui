@@ -258,6 +258,25 @@ class AppTests(unittest.TestCase):
         self.assertFalse(body["available"])
         self.assertTrue(body["reason"])
 
+    def test_the_disks_health(self):
+        asked = []
+        reading = {"available": True, "checked": 1, "disks": [{"name": "sdb", "status": "ok", "problems": []}]}
+        working = self.agent.disk_health
+        self.agent.disk_health = type("Fixed", (), {"get": lambda _, refresh=False: asked.append(refresh) or reading})()
+        try:
+            self.assertEqual(self.call("GET", "/api/hardware/health"), (200, reading))
+            self.assertEqual(self.call("GET", "/api/hardware/health?refresh=1")[1], reading)
+        finally:
+            self.agent.disk_health = working
+        self.assertEqual(asked, [False, True])
+        client = self.server.agent
+        self.server.agent = app.AgentClient(Path(self.handle.name) / "missing.sock")
+        try:
+            body = self.call("GET", "/api/hardware/health")[1]
+        finally:
+            self.server.agent = client
+        self.assertEqual((body["available"], body["disks"]), (False, []))
+
     def test_the_network_map(self):
         from tests.test_topology import host_facts
         with mock.patch("kvmedge.discovery.host_facts", return_value=host_facts()) as facts:
