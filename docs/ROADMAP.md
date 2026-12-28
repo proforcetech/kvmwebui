@@ -1421,3 +1421,16 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
 - **Tests:** each kind's edits and refusals, the shared folder's checks, the saved definition through the fake libvirt, what the agent says the host offers, and a browser test.
 - **Left for later:** parallel ports, other input devices, sound and video settings beyond the model, and read-only shared folders.
 
+## Phase 16i: Physical disk health (done)
+
+- **`kvmedge/smart.py`.** It reads each physical disk (HDD, SSD, NVMe, USB) with `smartctl --json -a -n standby`, so a spun-down disk isn't woken. smartmontools is optional: without `smartctl`, the reading says how to install it, and nothing else changes.
+  - **`parse()`** gives each disk a status (ok, warning, problem, standby, unsupported or unknown) and the reasons, with temperature, power-on hours and wear.
+  - **Problems:** SMART's overall verdict is failing; an attribute is below its threshold now; NVMe critical warnings; spare blocks under their threshold; smartctl's "disk failing" bit.
+  - **Warnings:** reallocated, pending or unreadable sectors; attributes that failed in the past; a failed last self-test; NVMe media errors; SCSI grown defects; 90% or more of rated endurance used; SMART turned off.
+  - **`Health`** keeps the last reading for six hours. A refresh within a minute of the last gets the last, and only one reading runs at a time.
+- **Agent:** `host-disk-health` (with `refresh`) returns the reading. `health` adds a check for each disk that warns or fails, from the last reading; a stale reading is read again in the background. So failing disks show in the Overview's health and in `sudo kvm-edge status`.
+- **UI:** `GET /api/hardware/health`. The Hardware tab's disk table has a Health column, with **Read again**.
+- **Storage utilization:** the free-space checks for pools, KVM Edge's directories and local backup destinations (12f) already cover it. Alerts that notify are for 19b.
+- **Tests:** smartctl JSON for healthy, worn, failing, sleeping, unsupported and unreadable ATA and NVMe disks; odd values; reading every disk of a fake host; the kept reading; the agent command and health checks; the endpoint; a browser test.
+- **Left for later:** running self-tests, a disk's full attribute table, temperature history (19a), and volume snapshots and clones on backends that support them (16g).
+

@@ -41,7 +41,7 @@ from .registries import Registries
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
-from . import hardware as host_hardware, hostinfo
+from . import hardware as host_hardware, hostinfo, smart
 from .origincerts import OriginCertificates, OriginError, wanted
 from .renderers import DEFAULT_UI_PORT
 from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
@@ -70,6 +70,7 @@ COMMANDS = {
     "firewall-counters": (),
     "capabilities": ("refresh",),
     "host-hardware": (),
+    "host-disk-health": ("refresh",),
     "host-power": ("action", "hostname"),
     # Background work of every kind: pulls, stack actions, downloads and uploads, backups and restores.
     "task-list": (),
@@ -276,7 +277,7 @@ class AgentState:
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
                  ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None,
-                 origin=None, capabilities=None, tasks=None, audit=None, hardware=None):
+                 origin=None, capabilities=None, tasks=None, audit=None, hardware=None, disk_health=None):
         self.applier = applier
         self.origin = origin or OriginCertificates(applier.origin_dir)
         self.audit = audit or Audit(Path(agent_state).parent / "audit.jsonl")
@@ -315,6 +316,8 @@ class Agent:
         self.power_switch = lambda action: threading.Timer(POWER_DELAY, lambda: applier.host.run(
             "systemctl", action, check=False)).start()
         self.host_tree = host_hardware.Tree()
+        # The disks' SMART health, read with smartctl when it's installed, and kept a while.
+        self.disk_health = disk_health or smart.Health(lambda: smart.read_all(self.host_tree, self.smartctl))
         self.unit_enabled = lambda unit: (hostinfo.command("systemctl", "is-enabled", unit) or "").strip() == "enabled"
         self.ui_port = ui_port
         self.state_dir = state_dir
@@ -415,6 +418,17 @@ class Agent:
     def host_hardware(self):
         return {"hardware": self.hardware()}
 
+    def host_disk_health(self, refresh):
+        if refresh is not None and not isinstance(refresh, bool):
+            raise AgentError("refresh must be true or false.")
+        return {"health": self.disk_health.get(refresh=bool(refresh))}
+
+    def smartctl(self, *command, **options):
+        if not shutil.which("smartctl"):
+            raise HostError("smartctl isn't installed, so disks' health can't be read. Install it with: "
+                            "sudo apt install smartmontools")
+        return self.applier.host.run(*command, **options)
+
     def host_power(self, action, hostname):
         """Restart or shut down the host. It's previewed: the review lists what stops, and what comes back."""
         self.previews.host_power(action, hostname)  # Its checks, again, even without a review.
@@ -480,6 +494,7 @@ class Agent:
                 places[f"Backup destination {destination.get('name')}"] = destination["path"]
         for label, path in places.items():
             found.append(checks.data_space(f"space-{label.lower().replace(' ', '-')}", label, path))
+        found += smart.checks(self.disk_health.cached(), checks.check)
         try:
             version = VERSION_FILE.read_text().strip() or None
         except OSError:

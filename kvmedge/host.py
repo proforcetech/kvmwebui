@@ -29,7 +29,7 @@ DOCKER_CHAIN = "DOCKER-USER"
 DOCKER_COMMENT = "kvm-edge"
 TIMEOUT = 90
 PACKAGES = {"virsh": "libvirt-clients", "nft": "nftables", "caddy": "caddy", "ip": "iproute2", "sysctl": "procps",
-            "iptables": "iptables"}
+            "iptables": "iptables", "smartctl": "smartmontools"}
 
 
 class HostError(RuntimeError):
