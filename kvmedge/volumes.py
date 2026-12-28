@@ -61,8 +61,10 @@ def under(path, tree):
     return path == tree or path.startswith(tree.rstrip("/") + "/")
 
 
-def pool_dir(text, what="the directory"):
-    """A directory a pool may use: absolute, plain, and away from system files, also after following links."""
+def pool_dir(text, what="the directory", use="pool"):
+    """A directory a pool may use, or one shared with a VM (use="shared"): absolute, plain, and away
+    from system files, also after following links."""
+    shared = use == "shared"
     if not isinstance(text, str) or not text.strip():
         raise VmError(f"Enter {what}, such as /srv/vms.")
     text = text.strip().rstrip("/") or "/"
@@ -73,20 +75,23 @@ def pool_dir(text, what="the directory"):
     if any(part in ("", ".", "..") for part in parts):
         raise VmError(f"Write {what} without //, . or .. in it.")
     if any(part.startswith(".") for part in parts):
-        raise VmError("Hidden directories can't be pools.")
+        raise VmError(f"Hidden directories can't be {'shared' if shared else 'pools'}.")
     for path in dict.fromkeys((text, os.path.realpath(text))):
         if path in TOO_BROAD:
-            raise VmError(f"{path} is too broad to be a pool: every file in it would become a volume. "
+            raise VmError(f"{path} is too broad to share: share a directory inside it, such as {path.rstrip('/')}/shared."
+                          if shared else f"{path} is too broad to be a pool: every file in it would become a volume. "
                           f"Use a directory inside it, such as {path.rstrip('/')}/vms.")
         if any(under(path, tree) for tree in SYSTEM_TREES):
-            raise VmError(f"{path} holds files the system or KVM Edge needs, so it can't be a pool.")
+            raise VmError(f"{path} holds files the system or KVM Edge needs, so it can't be "
+                          f"{'shared' if shared else 'a pool'}.")
         if under(path, "/home"):
             # The agent runs with systemd's ProtectHome, so it can't see inside them.
             raise VmError(f"KVM Edge's agent can't use home directories. Use a directory such as /srv/vms; "
                           "a second disk can be mounted there.")
         if under(path, "/var") and not (under(path, "/var/lib/libvirt") and path.split("/")[4:5] != []
                                          and path.split("/")[4] not in LIBVIRT_INTERNAL):
-            raise VmError(f"Under /var, pools go in /var/lib/libvirt, such as /var/lib/libvirt/{path.rsplit('/', 1)[-1]}.")
+            raise VmError(f"Under /var, {'shared folders' if shared else 'pools'} go in /var/lib/libvirt, such as "
+                          f"/var/lib/libvirt/{path.rsplit('/', 1)[-1]}.")
     return text
 
 

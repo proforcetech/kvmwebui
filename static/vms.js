@@ -400,14 +400,39 @@ export function diskSettingsBody(vm, disk, field, selectField, checkField) {
 
 const DISK_KINDS = { disk: "Disk", cdrom: "CD-ROM drive", floppy: "Floppy drive", lun: "LUN" };
 
-// Every device in one table: disks and drives, network interfaces, then the rest, which KVM Edge shows but doesn't edit yet.
+// What can be done to one of the other devices: vm-device's kinds, each changed or removed in the saved definition.
+function deviceActions(vm, item) {
+  if (!vm.persistent) return "";
+  const off = vm.state === "shut-off" || vm.state === "crashed";
+  const act = (label, kind, action, extra = {}) => `<button class="text-button${action === "remove" ? " remove" : ""}" type="button"
+    data-action="vm-device" data-uuid="${esc(vm.uuid)}" data-kind="${kind}" data-do="${action}"${Object.entries(extra)
+      .map(([key, value]) => ` data-${key}="${esc(value)}"`).join("")}>${label}</button>`;
+  if (item.clipboard !== undefined) {
+    return `<button class="text-button remove" type="button" data-action="vm-clipboard" data-uuid="${esc(vm.uuid)}" data-enabled="false">Remove</button>`;
+  }
+  const kind = item.kind;
+  if (kind === "video") return act("Change", "video", "change", { model: item.model || "" });
+  if (kind === "sound") return `${act("Change", "sound", "change", { model: item.model || "" })} ${act("Remove", "sound", "remove")}`;
+  if (kind === "rng") return act("Remove", "rng", "remove");
+  if (kind === "watchdog") return `${act("Change", "watchdog", "change", { model: item.model || "" })} ${act("Remove", "watchdog", "remove")}`;
+  if (kind === "input" && item.type === "tablet") return act("Remove", "tablet", "remove");
+  if (kind === "serial" && item.type === "pty") return act("Remove", "serial", "remove");
+  if (kind === "controller" && item.type === "usb") return act("Change", "usb", "change", { model: item.model || "" });
+  if (kind === "controller" && item.type === "scsi" && item.model === "virtio-scsi") return act("Remove", "scsi", "remove");
+  if (kind === "tpm" && off) return act("Remove", "tpm", "remove");
+  if (kind === "filesystem" && item.key.startsWith("filesystem:")) return act("Remove", "filesystem", "remove", { tag: item.key.slice(11) });
+  return "";
+}
+
+// Every device in one table: disks and drives, network interfaces, then the rest.
 function hardwarePanel(vm) {
   const off = vm.state === "shut-off" || vm.state === "crashed";
   const actions = vm.persistent ? `${button("Boot order", "vm-boot-order", { uuid: vm.uuid }, "small")}
     ${off ? button("Start once from…", "vm-boot-once", { uuid: vm.uuid }, "small") : ""}
     ${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
     ${off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}
-    ${button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small")}` : "";
+    ${button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small")}
+    ${button("Add device", "vm-device-add", { uuid: vm.uuid }, "small")}` : "";
   const disks = vm.disks.map(disk => `<tr>
     <td><strong>${esc(DISK_KINDS[disk.device] || disk.device)}</strong> <code>${esc(disk.target)}</code>${bootPosition(vm, `disk:${disk.target}`)}${pendingMark(vm, `disk:${disk.target}`)}</td>
     <td>${diskSource(disk)}${disk.capacity ? `<br><small class="muted">${esc(formatBytes(disk.capacity))}${disk.allocation !== undefined
@@ -418,10 +443,9 @@ function hardwarePanel(vm) {
   const nics = vm.interfaces.map(nic => `<tr>
     <td><strong>Network interface</strong> <code>${esc(nic.mac)}</code>${bootPosition(vm, `nic:${nic.mac}`)}${pendingMark(vm, `nic:${nic.mac}`)}</td>
     <td>${nicDetail(nic)}</td><td>${esc(nic.model || "")}</td><td class="row-actions">${nicActions(vm, nic)}</td></tr>`);
-  const others = (vm.devices || []).map(item => `<tr>
+  const others = (vm.devices || []).map(item => `<tr data-device="${esc(item.key)}">
     <td><strong>${esc(item.label)}</strong>${pendingMark(vm, item.key)}</td><td>${esc(item.detail) || '<span class="muted">—</span>'}</td>
-    <td></td><td class="row-actions">${item.clipboard !== undefined && vm.persistent ? `<button class="text-button remove" type="button"
-      data-action="vm-clipboard" data-uuid="${esc(vm.uuid)}" data-enabled="false">Remove</button>` : ""}</td></tr>`);
+    <td></td><td class="row-actions">${deviceActions(vm, item)}</td></tr>`);
   const upcoming = (vm.pending || []).filter(item => / added at next start$/.test(item.text) && !item.key.startsWith("disk:")
     && !item.key.startsWith("nic:"));
   return `<section class="panel"><div class="panel-head"><div><h2>Hardware</h2>

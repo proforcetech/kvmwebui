@@ -47,7 +47,7 @@ const ACTIONS = {
   "agent.maintenance": "Hold new tasks back, or let them start",
   "vm.create": "Create a VM", "vm.power": "Start or stop a VM", "vm.settings": "Change a VM's settings",
   "vm.delete": "Delete a VM", "vm.disk-add": "Add a disk", "vm.disk-resize": "Resize a disk", "vm.disk-detach": "Detach a disk",
-  "vm.disk-settings": "Change a disk's settings", "vm.cdrom": "Change a CD-ROM", "vm.cdrom-remove": "Remove a CD-ROM drive", "vm.boot": "Change the boot order",
+  "vm.disk-settings": "Change a disk's settings", "vm.cdrom": "Change a CD-ROM", "vm.cdrom-remove": "Remove a CD-ROM drive", "vm.boot": "Change the boot order", "vm.device": "Change a VM's device",
   "vm.nic-add": "Add a network card", "vm.nic-remove": "Remove a network card",
   "vm.nic-move": "Move a network card", "vm.nic-settings": "Change a network card's settings",
   "vm.clipboard": "Turn console copy and paste on or off", "vm.boot-once": "Start a VM once from a device",

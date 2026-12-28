@@ -622,7 +622,7 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - redaction;
   - the definition endpoint;
   - a browser test of the tabs, the restart notice and the definition.
-- **Left for later:** editing the devices shown read-only (13c–13g, 16b), a constrained XML editor, and choosing the boot order (13c).
+- **Left for later:** editing the devices shown read-only (13c–13g; most are editable since 16b), a constrained XML editor, and choosing the boot order (13c).
 
 ## Phase 13f: The virtual media library (done)
 
@@ -1403,4 +1403,21 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - the endpoint, with its review and audit record;
   - a browser test.
 - **Left for later:** a host maintenance mode that stops workloads first; temperature and service alerts (19b).
+
+## Phase 16b: More virtual devices (done)
+
+- **`vm-device` (`kvmedge/vmdevices.py`, `POST /api/vms/<uuid>/device`).** It takes a `kind`, an `action` (add, change or remove) and a few `settings`, and changes the saved definition in place. No XML comes from the browser: each kind has fixed choices and its own checks.
+  - **Video:** virtio, QXL, VGA, Bochs, ramfb or none, with a note when the console will show nothing.
+  - **Sound:** ICH9, ICH6, AC97 or USB; USB audio needs a USB controller.
+  - **USB controller:** qemu-xhci, nec-xhci, EHCI or none. None is refused while a tablet, USB disk, host USB device, redirection or USB sound card needs it.
+  - **Random number generator:** virtio, from `/dev/urandom`.
+  - **Watchdog:** i6300esb, or iTCO on q35, and what it does.
+  - **Tablet** and **serial console** (with its console, which the text console needs).
+  - **virtio SCSI controller:** removal is refused while a disk is on the SCSI bus.
+  - **TPM:** emulated, version 2.0, CRB on q35 and TIS otherwise, on a shut-off VM, when the host has `swtpm`. Removing it warns that its keys are gone.
+  - **Shared folder (virtiofs):** on a shut-off VM, when the host has `virtiofsd`. The directory passes the pool checks (no system, home or KVM Edge directories, nothing too broad), must exist, and can't hold or be inside a storage pool. A tag of up to 36 characters names it. The VM's memory becomes shared memfd memory, which virtiofs needs.
+  - A running VM gets the change at its next start, and the answer says so. It's audited as `vm.device`.
+- **UI:** **Add device** on the Hardware tab opens a chooser, and each device's row has **Change** or **Remove** where `vm-device` handles it.
+- **Tests:** each kind's edits and refusals, the shared folder's checks, the saved definition through the fake libvirt, what the agent says the host offers, and a browser test.
+- **Left for later:** parallel ports, other input devices, sound and video settings beyond the model, and read-only shared folders.
 

@@ -724,6 +724,19 @@ class Machines:
         self.log(f"VM {vm['name']} ({uuid}): clipboard agent {'added' if enabled else 'removed'}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
 
+    def device(self, uuid, kind, action, settings, facts):
+        """Add, change or remove one of the VM's other devices (vmdevices) in its saved definition."""
+        from . import vmdevices
+        vm = self.editable(uuid)
+        root = ET.fromstring(self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info",
+                                       uuid))
+        notes = vmdevices.edit(root, kind, action, settings, {**facts, "running": vm["state"] not in INACTIVE})
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        self.log(f"VM {vm['name']} ({uuid}): {action} {kind} {sorted(settings.items())}")
+        if vm["state"] not in INACTIVE:
+            notes.insert(0, f"{vm['name']} gets this change when it next starts: shut it down, then start it.")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
     def boot_once(self, uuid, key):
         """Start a shut-off VM from one disk, drive or interface this time only: the boot order is
         set with it first, the VM started, and the order put back as it was for later starts."""
