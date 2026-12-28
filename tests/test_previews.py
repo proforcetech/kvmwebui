@@ -151,12 +151,14 @@ class AgentPreviewTests(unittest.TestCase):
         self.agent.tasks.finish(task, "done")
 
     def test_reverting_to_a_snapshot(self):
-        self.agent.handle({"command": "vm-snapshot-create", "uuid": WEB, "name": "s1", "description": ""})
+        self.agent.handle({"command": "vm-snapshot-create", "uuid": WEB, "name": "s1", "description": "",
+                           "memory": None, "quiesce": None})
         reply = self.preview("vm-snapshot-revert", uuid=WEB, name="s1")
         self.assertEqual(self.changes(reply), [
             ("change", "web's disks and settings go back to snapshot s1"),
             ("delete", "Everything changed in web since that snapshot, unless you take a snapshot first")])
-        self.agent.handle({"command": "vm-snapshot-create", "uuid": WEB, "name": "s2", "description": ""})
+        self.agent.handle({"command": "vm-snapshot-create", "uuid": WEB, "name": "s2", "description": "",
+                           "memory": None, "quiesce": None})
         refused = self.agent.handle({"command": "vm-snapshot-revert", "uuid": WEB, "name": "s1",
                                      "context": {"expect": reply["digest"]}})
         self.assertEqual((refused["changed"], refused["error"]), (True, "What this changes is different now. Review it again."))

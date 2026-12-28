@@ -2447,14 +2447,24 @@ function snapshotCreateDialog(uuid) {
   const listing = store.snapshots[uuid];
   if (!vm || !listing?.method) return;
   const running = vm.state === "running" || vm.state === "paused";
+  // An external snapshot of a running VM may leave its memory out, and then freeze its filesystems first.
+  const choose = running && listing.method === "external";
+  const agent = listing.guestAgent === "connected";
+  const choices = choose ? `${selectField({ scope: "snap", name: "snapshotKeeps", label: "What it keeps", wide: true, value: "memory",
+      options: [["memory", "Disks and memory: reverting resumes it where it was"], ["disks", "Disks only: reverting starts it from them, shut off"]],
+      hint: "Memory takes room on the host, as much as the VM's memory, and pauses the VM while it's saved." })}
+    ${checkField({ scope: "snap", name: "quiesce", label: "Freeze the guest's filesystems while it's taken", checked: agent,
+      hint: agent ? "The guest agent flushes and freezes them for a moment, so they're consistent."
+        : "Needs the guest agent running in the VM (qemu-guest-agent); it isn't answering now." })}` : "";
   hardwareDialog({
     uuid, title: `Take a snapshot of ${vm.name}`, submitLabel: "Take snapshot",
     body: `${field({ scope: "snap", name: "snapshot", label: "Name", value: snapshotName(), wide: true, maxlength: 64,
         hint: "Letters, numbers, dots, hyphens, and underscores." })}
       ${field({ scope: "snap", name: "description", label: "Description", optional: true, wide: true, maxlength: 500,
         placeholder: "Before upgrading to Debian 13" })}
-      <p class="wide dialog-note">${running
-        ? `${esc(vm.name)} is running, so the snapshot includes its memory. The VM pauses while that's saved, for a few seconds per GiB.`
+      ${choices}
+      <p class="wide dialog-note">${choose ? `${esc(vm.name)} is running.`
+        : running ? `${esc(vm.name)} is running, so the snapshot includes its memory. The VM pauses while that's saved, for a few seconds per GiB.`
         : `${esc(vm.name)} is shut off, so the snapshot holds its disks and settings.`}${listing.method === "external"
         ? " Each disk continues in a new file next to it, so the disks' pool needs room for what changes from now on." : ""}</p>`,
     request: () => {
@@ -2463,10 +2473,14 @@ function snapshotCreateDialog(uuid) {
         failure(dialogError, new Error("Name the snapshot with letters, numbers, dots, hyphens, and underscores, starting with a letter or number."));
         return [null];
       }
-      return ["snapshot-create", { name, description: value(dialogFields, "description").trim() }];
+      const disksOnly = choose && value(dialogFields, "snapshotKeeps") === "disks";
+      return ["snapshot-create", { name, description: value(dialogFields, "description").trim(),
+        memory: choose ? !disksOnly : null, quiesce: disksOnly ? dialogFields.querySelector('[name="quiesce"]').checked : null }];
     },
-    done: answer => `Took snapshot ${answer.snapshot.name} of ${vm.name}.`,
+    done: answer => `Took snapshot ${answer.snapshot.name} of ${vm.name}${answer.snapshot.memory ? ", with its memory" : running ? ", disks only" : ""}.`,
   });
+  const freeze = dialogFields.querySelector('[data-field="quiesce"]');
+  if (freeze) freeze.hidden = true;  // Only for disks only.
 }
 
 function snapshotRevertDialog(uuid, name) {
@@ -2486,16 +2500,42 @@ function snapshotRevertDialog(uuid, name) {
   startReview(`/api/vms/${encodeURIComponent(uuid)}/snapshot-revert`, () => ({ name }));
 }
 
+// A snapshot whose files libvirt is merging: its row says so until the task ends, then the list is read again.
+async function followMerge(uuid, name, id) {
+  store.snapshotMerges[uuid] = { ...(store.snapshotMerges[uuid] || {}), [name]: id };
+  let task = null;
+  for (;;) {
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    try {
+      task = (await getJSON("/api/tasks")).tasks.find(item => item.id === id) || null;
+    } catch {
+      continue;  // The agent may be restarting: ask again.
+    }
+    if (!task || !["queued", "running"].includes(task.state)) break;
+  }
+  delete store.snapshotMerges[uuid][name];
+  await loadSnapshots(uuid);
+  if (task?.state === "done") setNotice(`Deleted snapshot ${name} of ${task.resource?.name || "the VM"}.`);
+  else if (task) setNotice(`Snapshot ${name} wasn't deleted: ${task.error || task.state}`);
+  if (currentPage() === "guests" && pageArgument() === uuid && safeToRender()) render();
+}
+
 function snapshotDeleteDialog(uuid, name) {
   const vm = vmByUuid(uuid);
   const item = store.snapshots[uuid]?.snapshots.find(snapshot => snapshot.name === name);
   if (!vm || !item) return;
   hardwareDialog({
     uuid, title: `Delete snapshot ${name}?`, submitLabel: "Delete snapshot", danger: true,
-    body: `<p class="wide">${esc(vm.name)} stays as it is now; you just can't go back to ${esc(name)} any more.${item.external
-      ? " libvirt merges the snapshot's files into the disks, which takes a while for large disks." : ""}</p>`,
+    body: `<p class="wide">${esc(vm.name)} stays as it is now; you just can't go back to ${esc(name)} any more.${item.children
+      ? ` The ${item.children === 1 ? "snapshot that follows from it stays" : `${item.children} snapshots that follow from it stay`}${
+        item.parent ? `, and follow from ${esc(item.parent)} instead` : ""}.` : ""}${item.external
+      ? " libvirt merges the snapshot's files into the disks, which takes a while for large disks: it runs as a task, on the Tasks page." : ""}</p>`,
     request: () => ["snapshot-delete", { name }],
-    done: () => `Deleted snapshot ${name} of ${vm.name}.`,
+    done: answer => {
+      if (!answer.task) return `Deleted snapshot ${name} of ${vm.name}.`;
+      followMerge(uuid, name, answer.task.id);
+      return `Deleting snapshot ${name} of ${vm.name}.`;
+    },
   });
 }
 
@@ -5223,6 +5263,9 @@ dialogFields.addEventListener("change", event => {
     for (const part of dialogFields.querySelectorAll("[data-restore]")) part.hidden = part.dataset.restore !== event.target.value;
     $("#dialog-submit").textContent = event.target.value === "replace" ? "Replace" : "Restore";
     $("#dialog-submit").classList.toggle("danger", event.target.value === "replace");
+  }
+  if (event.target.name === "snapshotKeeps") {
+    dialogFields.querySelector('[data-field="quiesce"]').hidden = event.target.value !== "disks";
   }
   if (event.target.name === "source") {
     dialogFields.querySelector("[data-new]").hidden = event.target.value !== "new";

@@ -428,7 +428,8 @@ class AgentTaskTests(Folder):
         agent = self.make()
         uuid = "11111111-2222-3333-4444-555555555555"
         backup = agent.tasks.add(Task("Back up web to NAS", {f"vm:{uuid}": SHARED}))
-        refused = {"vm-delete": {"disks": []}, "vm-snapshot-create": {"name": "s", "description": ""},
+        refused = {"vm-delete": {"disks": []},
+                   "vm-snapshot-create": {"name": "s", "description": "", "memory": None, "quiesce": None},
                    "vm-snapshot-revert": {"name": "s"}, "vm-snapshot-delete": {"name": "s"},
                    "vm-disk-add": {"pool": "default", "name": "d", "sizeGiB": 1},
                    "vm-disk-resize": {"target": "vda", "sizeGiB": 9}, "vm-disk-detach": {"target": "vdb"}}

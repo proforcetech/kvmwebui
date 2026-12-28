@@ -208,7 +208,8 @@ class BrowserTests(unittest.TestCase):
                                     arg=[selector, text])
 
     def snapshot(self, name):
-        reply = self.agent.handle({"command": "vm-snapshot-create", "uuid": WEB, "name": name, "description": ""})
+        reply = self.agent.handle({"command": "vm-snapshot-create", "uuid": WEB, "name": name, "description": "",
+                                   "memory": None, "quiesce": None})
         self.assertTrue(reply["ok"], reply)
 
     def test_every_page_opens_without_errors(self):
@@ -250,6 +251,43 @@ class BrowserTests(unittest.TestCase):
         self.assertNotIn(WEB, self.libvirt.domains)
         self.assertNotIn("/images/web.qcow2", self.libvirt.volumes)
         self.assertIn("/images/data.qcow2", self.libvirt.volumes)
+        self.assertEqual(self.errors, [])
+
+    def test_the_snapshot_tree_disks_only_and_a_merge_as_a_task(self):
+        for key in ("xml", "live"):  # UEFI: external snapshots, kept in files of their own.
+            self.libvirt.domains[WEB][key] = self.libvirt.domains[WEB][key].replace("<os>", "<os firmware='efi'>")
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.page.goto(f"{self.base}/#guests/{WEB}/snapshots")
+        # Disks only: freezing the guest is offered, but its agent isn't answering.
+        self.page.click('[data-action="snapshot-create"]')
+        self.assertTrue(self.page.locator('[data-field="quiesce"]').is_hidden())
+        self.page.select_option("#f-snap-snapshotKeeps", "disks")
+        self.assertTrue(self.page.locator('[data-field="quiesce"]').is_visible())
+        self.assertIn("isn't answering now", self.text('[data-field="quiesce"]'))
+        self.page.fill('#dialog-fields [name="snapshot"]', "base")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "Took snapshot base of web, disks only.")
+        self.assertIn("--disk-only", next(words for words in reversed(self.libvirt.commands) if words[0] == "snapshot-create-as"))
+        self.page.click('[data-action="snapshot-create"]')
+        self.page.fill('#dialog-fields [name="snapshot"]', "next")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "Took snapshot next of web, with its memory.")
+        # The tree, and the files the disks are built on.
+        self.wait_for_text('[data-snapshot="base"]', "1 snapshot follows from it")
+        self.assertIn("↳", self.text('[data-snapshot="next"]'))
+        self.assertIn("vda: web.next → web.base → web.qcow2", self.text(".snapshot-chains"))
+        # Deleting base merges its files: a task, with the row marked until it's done.
+        hold = threading.Event()
+        self.libvirt.before["snapshot-delete"] = lambda: hold.wait(10)
+        self.page.click('[data-snapshot="base"] [data-action="snapshot-delete"]')
+        self.assertIn("The snapshot that follows from it stays.", self.text("#dialog-fields"))
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "Deleting snapshot base of web.")
+        self.wait_for_text('[data-snapshot="base"]', "Merging")
+        self.assertEqual(self.agent.tasks.active[0].kind, "snapshot-delete")
+        hold.set()
+        self.wait_for_text("#notice", "Deleted snapshot base of web.")
+        self.page.wait_for_selector('[data-snapshot="base"]', state="detached")
         self.assertEqual(self.errors, [])
 
     def test_the_audit_log_shows_what_was_done(self):

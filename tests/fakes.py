@@ -267,6 +267,8 @@ class FakeLibvirt:
         self.networks = {"kvm-edge", "default"}
         self.commands = []
         self.refuse = {}    # virsh subcommand -> error message
+        self.before = {}    # virsh subcommand -> called first, to hold it or change what it finds
+        self.blockjobs = {}  # disk target -> what `virsh blockjob --info` says about it
         self.no_live = set()  # subcommands a running VM can't take with --live
         self.version = "11.3.0"
 
@@ -312,7 +314,7 @@ class FakeLibvirt:
                 return uuid, domain
         return None, None
 
-    def run(self, *command, check=True, env=None):
+    def run(self, *command, check=True, env=None, timeout=None):
         assert command[:4] == ("virsh", "-q", "-c", "qemu:///system"), command
         return self.virsh(list(command[4:]))
 
@@ -323,8 +325,13 @@ class FakeLibvirt:
     def virsh(self, words):
         self.commands.append(words)
         name, rest = words[0], words[1:]
+        if name in self.before:
+            self.before[name]()
         if name in self.refuse:
             return Result(1, stderr=f"error: Failed\nerror: {self.refuse[name]}")
+        if name == "blockjob":
+            target = [word for word in rest if not word.startswith("--")][-1]
+            return Result(0, self.blockjobs.get(target, f"No current block job for {target}"))
         flags = {word for word in rest if word.startswith("--")}
         plain = [word for word in rest if not word.startswith("--")]
         if name == "list":

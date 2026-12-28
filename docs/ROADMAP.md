@@ -1434,3 +1434,37 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
 - **Tests:** smartctl JSON for healthy, worn, failing, sleeping, unsupported and unreadable ATA and NVMe disks; odd values; reading every disk of a fake host; the kept reading; the agent command and health checks; the endpoint; a browser test.
 - **Left for later:** running self-tests, a disk's full attribute table, temperature history (19a), and volume snapshots and clones on backends that support them (16g).
 
+## Phase 18g: The snapshot tree, disk-only snapshots and merges as tasks (done)
+
+- **Reading (`snapshots.read`):**
+  - **The tree.** `tree()` puts each snapshot after the one it was taken from, oldest first, with its depth and how many follow from it. A parent libvirt doesn't list, or a loop, puts the snapshot at the top level, and none are lost.
+  - **Backing chains.** `chains()` lists, for each disk a snapshot covers, its file and the files beneath it. A running VM's `backingStore` gives them; otherwise each volume's `vol-dumpxml` does. It follows at most 16 files, and stops at a loop.
+  - **`guestAgent`:** connected, disconnected, or none, from the guest agent channel's state.
+- **Taking one (`vm-snapshot-create`)** has `memory` and `quiesce`:
+  - an external snapshot of a running VM can be disk-only (`memory: false`, `--disk-only`, with no memory file);
+  - `quiesce` adds `--quiesce` to a disk-only one, and needs the guest agent connected;
+  - refused: disk-only internal snapshots of a running VM (libvirt can't), freezing with memory, and freezing a shut-off VM;
+  - the answer says whether it kept memory or was frozen, with a note for a crash-consistent one.
+- **Deleting an external snapshot is a task (`snapshot-delete`)** that holds the VM exclusively:
+  - virsh runs with a six-hour timeout (`Machines.virsh(long=True)`, `Host.run(timeout=)`), since a merge outlasts the usual 90 seconds;
+  - a second thread reads `virsh blockjob --info` every second for the task's progress;
+  - on failure, the error lists what each disk is on now;
+  - after an agent restart, the task says to check the snapshots, since libvirt finishes or abandons the merge itself.
+
+  Internal snapshots, which libvirt deletes at once, are still deleted directly.
+- **UI:**
+  - the Snapshots panel shows the tree indented, how many follow from each snapshot, and the disks' files;
+  - the create dialog offers **Disks and memory** or **Disks only**, and **Freeze the guest's filesystems**, for an external snapshot of a running VM;
+  - the delete dialog says what happens to the snapshots that follow;
+  - a merging snapshot is marked **Merging** until its task ends, and the Tasks page links to the VM.
+- **Tests:**
+  - the tree, the chains from either source, and the guest agent's state;
+  - each memory and freezing choice, and what's refused;
+  - a merge as a task with its progress, holding the VM, and a failed merge's report;
+  - a browser test.
+- **Left for later:**
+  - deleting a snapshot with the ones that follow it;
+  - reverting without the snapshot's memory;
+  - pausing or cancelling a merge (libvirt has no clean way);
+  - quiescing internal snapshots.
+

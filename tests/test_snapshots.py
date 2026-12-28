@@ -17,6 +17,7 @@ from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
 from kvmedge.machines import Machines, VmError
 from kvmedge.snapshots import Snapshots, method, parse_version
+from kvmedge.tasks import Tasks
 from tests.fakes import FakeHost, FakeLibvirt, domain_xml
 
 WEB = "11111111-2222-3333-4444-555555555555"
@@ -56,6 +57,39 @@ class MethodTests(unittest.TestCase):
         self.assertIn("disks that aren't files", method(block, (11, 3, 0))[1])
 
 
+class TreeTests(unittest.TestCase):
+    def snapshot(self, name, parent, created):
+        return {"name": name, "parent": parent, "created": created}
+
+    def test_children_follow_their_parent(self):
+        ordered = snapshots.tree([self.snapshot("base", None, 1), self.snapshot("b", "base", 3), self.snapshot("a", "base", 2),
+                                  self.snapshot("a1", "a", 4), self.snapshot("lost", "gone", 5)])
+        self.assertEqual([(item["name"], item["depth"], item["children"]) for item in ordered],
+                         [("base", 0, 2), ("a", 1, 1), ("a1", 2, 0), ("b", 1, 0), ("lost", 0, 0)])
+        looped = snapshots.tree([self.snapshot("x", "y", 1), self.snapshot("y", "x", 2)])
+        self.assertEqual(sorted(item["name"] for item in looped), ["x", "y"])
+
+    def test_backing_chains_and_the_guest_agent(self):
+        root = root_of(domain_xml("web", WEB, disks=QCOW).replace(
+            "<source file='/pool/web.qcow2'/>",
+            "<source file='/pool/web.s2'/><backingStore type='file'><source file='/pool/web.s1'/>"
+            "<backingStore type='file'><source file='/pool/web.qcow2'/><backingStore/></backingStore></backingStore>"))
+        self.assertEqual(snapshots.chains(root, lambda *_: None),
+                         [{"target": "vda", "files": ["/pool/web.s2", "/pool/web.s1", "/pool/web.qcow2"]}])
+        plain = root_of(domain_xml("web", WEB, disks=QCOW))
+        volumes = {"/pool/web.qcow2": "<volume><backingStore><path>/pool/base.qcow2</path></backingStore></volume>",
+                   "/pool/base.qcow2": "<volume/>"}
+        self.assertEqual(snapshots.chains(plain, lambda _, path: volumes.get(path)),
+                         [{"target": "vda", "files": ["/pool/web.qcow2", "/pool/base.qcow2"]}])
+        looped = {"/pool/web.qcow2": "<volume><backingStore><path>/pool/web.qcow2</path></backingStore></volume>"}
+        self.assertEqual(snapshots.chains(plain, lambda _, path: looped.get(path))[0]["files"], ["/pool/web.qcow2"])
+        self.assertIsNone(snapshots.guest_agent(plain))
+        channel = "<channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'{}/></channel>"
+        for state, expected in (("", "disconnected"), (" state='connected'", "connected")):
+            with_agent = root_of(domain_xml("web", WEB, extra="").replace("</devices>", channel.format(state) + "</devices>"))
+            self.assertEqual(snapshots.guest_agent(with_agent), expected)
+
+
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
         self.handle = tempfile.TemporaryDirectory()
@@ -82,14 +116,14 @@ class SnapshotTests(unittest.TestCase):
     def test_internal_snapshot_of_a_running_vm(self):
         answer = self.snapshots.create(WEB, "before-upgrade", "Before the upgrade to 13")
         self.assertEqual((answer["snapshot"], answer["notes"]),
-                         ({"name": "before-upgrade", "method": "internal", "memory": True}, []))
+                         ({"name": "before-upgrade", "method": "internal", "memory": True, "quiesced": False}, []))
         self.assertEqual(self.last("snapshot-create-as"), ["snapshot-create-as", WEB, "--name", "before-upgrade", "--atomic",
                                                            "--description", "Before the upgrade to 13"])
         listing = self.listing(WEB)
         self.assertEqual((listing["method"], listing["reason"], listing["current"]), ("internal", None, "before-upgrade"))
         self.assertEqual(listing["snapshots"], [{
             "name": "before-upgrade", "description": "Before the upgrade to 13", "state": "running", "parent": None,
-            "created": 1_766_000_000, "memory": True, "external": False}])
+            "created": 1_766_000_000, "memory": True, "external": False, "depth": 0, "children": 0}])
 
     def test_external_snapshot_of_a_running_uefi_vm_keeps_its_memory_outside_the_pools(self):
         answer = self.snapshots.create(WIN, "clean-install", "")
@@ -145,6 +179,81 @@ class SnapshotTests(unittest.TestCase):
         self.libvirt.domains[WEB]["state"] = "in shutdown"
         with self.assertRaisesRegex(VmError, "Wait until"):
             self.snapshots.create(WEB, "s2", "")
+
+    def test_memory_or_disks_only_and_freezing_the_guest(self):
+        with self.assertRaisesRegex(VmError, "can't take one of those without memory while it runs"):
+            self.snapshots.create(WEB, "s1", "", memory=False)
+        with self.assertRaisesRegex(VmError, "memory and quiesce are true or false"):
+            self.snapshots.create(WIN, "s1", "", memory="no")
+        with self.assertRaisesRegex(VmError, "only be frozen for a snapshot of its disks alone"):
+            self.snapshots.create(WIN, "s1", "", quiesce=True)
+        with self.assertRaisesRegex(VmError, "guest agent isn't answering"):
+            self.snapshots.create(WIN, "s1", "", memory=False, quiesce=True)
+        answer = self.snapshots.create(WIN, "disks", "", memory=False)
+        self.assertEqual(self.last("snapshot-create-as")[-1], "--disk-only")
+        self.assertNotIn("--memspec", self.last("snapshot-create-as"))
+        self.assertEqual((answer["snapshot"]["memory"], answer["snapshot"]["quiesced"]), (False, False))
+        self.assertIn("as if the power had been cut", answer["notes"][-1])
+        self.assertFalse((self.memory / WIN).exists())
+        channel = "<channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0' state='connected'/></channel>"
+        self.libvirt.domains[WIN]["live"] = self.libvirt.domains[WIN]["live"].replace("</devices>", channel + "</devices>")
+        answer = self.snapshots.create(WIN, "frozen", "", memory=False, quiesce=True)
+        self.assertEqual(self.last("snapshot-create-as")[-2:], ["--disk-only", "--quiesce"])
+        self.assertIn("froze its filesystems", answer["notes"][-1])
+        self.assertEqual(self.listing(WIN)["guestAgent"], "connected")
+        self.libvirt.domains[WIN]["state"] = "shut off"
+        with self.assertRaisesRegex(VmError, "nothing to freeze"):
+            self.snapshots.create(WIN, "s3", "", quiesce=True)
+        self.snapshots.create(WIN, "s3", "", memory=True)  # Memory is moot when it's shut off.
+        self.assertEqual(self.last("snapshot-create-as")[-1], "--disk-only")
+        listing = self.listing(WIN)
+        self.assertEqual([(item["name"], item["depth"]) for item in listing["snapshots"]],
+                         [("disks", 0), ("frozen", 1), ("s3", 2)])
+        self.assertEqual(listing["chains"], [{"target": "sda", "files": ["/pool/win.s3", "/pool/win.frozen", "/pool/win.disks",
+                                                                          "/pool/win.qcow2"]}])
+
+    def merge(self, name="clean-install"):
+        tasks = Tasks(log=lambda _: None)
+        self.snapshots.create(WIN, name, "")
+        answer = self.snapshots.delete(WIN, name, tasks)
+        job = tasks.active[0] if tasks.active else None
+        self.assertEqual(answer["task"]["kind"], "snapshot-delete")
+        self.assertIn("It's on the Tasks page", answer["notes"][0])
+        return tasks, job, answer
+
+    def wait_for(self, condition):
+        for _ in range(200):
+            if condition():
+                return
+            threading.Event().wait(0.02)
+        self.fail("It didn't happen.")
+
+    def test_deleting_an_external_snapshot_is_a_task_with_progress(self):
+        hold, holding = threading.Event(), threading.Event()
+        self.libvirt.before["snapshot-delete"] = lambda: holding.set() or hold.wait(10)
+        self.libvirt.blockjobs["sda"] = "Active Block Commit: [ 42 %]"
+        tasks, job, answer = self.merge()
+        self.assertTrue(holding.wait(5))
+        self.assertEqual(answer["task"]["resource"], {"type": "vm", "id": WIN, "name": "win"})
+        self.wait_for(lambda: job.done == 42)
+        self.assertEqual(job.phase, "Merging sda")
+        with self.assertRaises(VmError):  # The VM is the task's until it's done.
+            tasks.check({f"vm:{WIN}": "shared"}, error=VmError)
+        hold.set()
+        self.wait_for(lambda: job.state == "done")
+        self.assertEqual(self.listing(WIN)["snapshots"], [])
+        self.assertIn(["blockjob", WIN, "sda", "--info"], self.libvirt.commands)
+        # Without a task registry, and for internal snapshots, it's done at once.
+        self.snapshots.create(WEB, "s1", "")
+        self.assertEqual(self.snapshots.delete(WEB, "s1", tasks), {})
+
+    def test_a_failed_merge_says_what_the_disks_are_on(self):
+        self.libvirt.refuse["snapshot-delete"] = "block commit failed"
+        tasks, job, _ = self.merge()
+        self.wait_for(lambda: job.state == "failed")
+        self.assertIn("Couldn't delete snapshot clean-install of win: block commit failed", job.error)
+        self.assertIn("Its disks are now on: sda: win.clean-install → win.qcow2.", job.error)
+        self.assertIn("open the VM's Snapshots", Snapshots.recover({"kind": "snapshot-delete"}))
 
     def test_revert_and_delete(self):
         self.snapshots.create(WEB, "s1", "")
@@ -220,7 +329,9 @@ class AgentTests(unittest.TestCase):
 
     def test_endpoints(self):
         status, answer = self.call("GET", f"/api/vms/{WEB}/snapshots")
-        self.assertEqual((status, answer), (200, {"snapshots": [], "current": None, "method": "internal", "reason": None}))
+        self.assertEqual((status, answer), (200, {"snapshots": [], "current": None, "method": "internal", "reason": None,
+                                                  "chains": [{"target": "vda", "files": ["/pool/web.qcow2"]}],
+                                                  "guestAgent": None}))
         status, answer = self.call("POST", f"/api/vms/{WEB}/snapshot-create", {"name": "s1", "description": "first"})
         self.assertEqual((status, [item["name"] for item in answer["snapshots"]["snapshots"]], answer["vms"][0]["name"]),
                          (200, ["s1"], "web"))

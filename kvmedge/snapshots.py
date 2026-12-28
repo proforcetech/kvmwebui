@@ -6,15 +6,22 @@ in a raw file, and raw disks can't hold snapshots) get external snapshots: each
 disk continues in a new qcow2 file on top of the old one, next to it in its pool.
 libvirt reverts to external snapshots from version 9.9 on, so older hosts can only
 snapshot the first kind. A snapshot of a running VM includes its memory, so
-reverting to it brings the VM back running where it was.
+reverting to it brings the VM back running where it was, unless it's external and
+taken disk-only, optionally with the guest agent freezing the guest's filesystems.
+
+Deleting an external snapshot merges its files into the disks, which takes a while:
+the agent runs it as a task, with libvirt's block job progress, and says what the
+disks are on if it fails.
 """
 
 import os
 from pathlib import Path
 import re
+import threading
 from xml.etree import ElementTree as ET
 
 from .machines import INACTIVE, VmError, libvirt_message
+from .tasks import EXCLUSIVE, Task
 
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -23,6 +30,9 @@ MAX_SNAPSHOTS = 100
 EXTERNAL_REVERT = (9, 9, 0)
 # Memory of external snapshots of running VMs, by VM UUID. Root-only, outside any pool.
 MEMORY_DIR = Path("/var/lib/libvirt/qemu/snapshot-memory")
+MAX_CHAIN = 16  # Backing files followed per disk.
+GUEST_AGENT = "org.qemu.guest_agent.0"
+PERCENT = re.compile(r"\[\s*(\d+(?:\.\d+)?)\s*%\s*\]")
 
 
 def parse_version(text):
@@ -96,7 +106,73 @@ def parse_snapshot(text):
         "memory": memory is not None and memory.get("snapshot") in ("internal", "external"),
         "external": external,
         "memoryFile": memory.get("file") if memory is not None and memory.get("snapshot") == "external" else None,
+        "disks": [disk.get("name") for disk in disks if disk.get("name") and disk.get("snapshot") != "no"],
     }
+
+
+def guest_agent(root):
+    """connected, disconnected, or None when the VM has no guest agent channel. Only a running
+    VM's definition says whether the agent answers; a shut-off one's has no state."""
+    for channel in root.findall("devices/channel"):
+        target = channel.find("target")
+        if target is not None and target.get("name") == GUEST_AGENT:
+            return target.get("state") or "disconnected"
+    return None
+
+
+def chains(root, virsh):
+    """[{target, files}] for each disk a snapshot covers: its file, then the files it's built on,
+    top first. A running VM's definition lists them; otherwise each volume says what it's on."""
+    found = []
+    for target, disk, covered in writable_disks(root):
+        source = disk.find("source")
+        top = source.get("file") if source is not None else None
+        if not covered or not top:
+            continue
+        files, store = [top], disk.find("backingStore")
+        while store is not None and len(files) < MAX_CHAIN:
+            below = store.find("source")
+            if below is None or not below.get("file"):
+                break
+            files.append(below.get("file"))
+            store = store.find("backingStore")
+        while len(files) == 1 or (store is None and len(files) < MAX_CHAIN):
+            xml = virsh("vol-dumpxml", files[-1])
+            try:
+                below = ET.fromstring(xml).findtext("backingStore/path") if xml else None
+            except ET.ParseError:
+                below = None
+            if not below or below in files:
+                break
+            files.append(below)
+        found.append({"target": target, "files": files})
+    return found
+
+
+def tree(snapshots):
+    """The snapshots in tree order: each followed by the ones taken from it, oldest first, with
+    its depth and how many follow from it."""
+    known = {item["name"] for item in snapshots}
+    children = {}
+    for item in snapshots:
+        children.setdefault(item["parent"] if item["parent"] in known else None, []).append(item)
+    ordered, seen = [], set()
+
+    def visit(parent, depth):
+        for item in sorted(children.get(parent, []), key=lambda entry: (entry["created"] or 0, entry["name"])):
+            if item["name"] in seen:
+                continue
+            seen.add(item["name"])
+            ordered.append({**item, "depth": depth, "children": len(children.get(item["name"], []))})
+            visit(item["name"], depth + 1)
+    visit(None, 0)
+    # A loop in libvirt's metadata would leave some out: they go last, at the top level.
+    ordered += [{**item, "depth": 0, "children": 0} for item in snapshots if item["name"] not in seen]
+    return ordered
+
+
+def chains_text(found):
+    return "; ".join(f"{item['target']}: {' → '.join(os.path.basename(path) for path in item['files'])}" for item in found)
 
 
 def names(output):
@@ -115,9 +191,16 @@ def read(uuid, virsh):
                                    for name in names(virsh("snapshot-list", uuid, "--name"))) if item]
     for item in snapshots:
         item.pop("memoryFile")
-    snapshots.sort(key=lambda item: (item["created"] or 0, item["name"]))
+        item.pop("disks")
     current = (virsh("snapshot-current", uuid, "--name") or "").strip() or None
-    return {"snapshots": snapshots, "current": current, "method": how, "reason": reason}
+    return {"snapshots": tree(snapshots), "current": current, "method": how, "reason": reason,
+            "chains": chains(root, virsh), "guestAgent": guest_agent(root)}
+
+
+class Merge(Task):
+    """Deleting an external snapshot: libvirt merges its files into the disks."""
+
+    kind = "snapshot-delete"
 
 
 class Snapshots:
@@ -152,8 +235,13 @@ class Snapshots:
 
     # ---------- commands
 
-    def create(self, uuid, name, description):
+    def create(self, uuid, name, description, memory=None, quiesce=None):
+        """memory: whether a running VM's snapshot keeps its memory (the default), or only its disks,
+        which external snapshots allow. quiesce: freeze the guest's filesystems first, through its
+        guest agent, for a disk-only snapshot."""
         vm = self.machines.find(uuid)
+        if memory is not None and not isinstance(memory, bool) or quiesce is not None and not isinstance(quiesce, bool):
+            raise VmError("memory and quiesce are true or false.")
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise VmError("Name the snapshot with up to 64 letters, numbers, dots, hyphens, and underscores, "
                           "starting with a letter or number.")
@@ -172,27 +260,47 @@ class Snapshots:
         how, reason = method(root, version)
         if how is None:
             raise VmError(reason)
+        running = vm["state"] not in INACTIVE
+        keep_memory = running and memory is not False
+        if running and how == "internal" and memory is False:
+            raise VmError(f"{vm['name']}'s snapshots are kept inside its disks, and libvirt can't take one of those "
+                          "without memory while it runs. Shut it down for a snapshot of its disks alone.")
+        if quiesce:
+            if not running:
+                raise VmError(f"{vm['name']} is shut off, so its disks are already consistent: there's nothing to freeze.")
+            if keep_memory:
+                raise VmError("The guest's filesystems can only be frozen for a snapshot of its disks alone, without memory.")
+            if guest_agent(root) != "connected":
+                raise VmError(f"{vm['name']}'s guest agent isn't answering, so its filesystems can't be frozen. "
+                              "Install and start qemu-guest-agent in it, or take the snapshot without freezing.")
         arguments = ["snapshot-create-as", uuid, "--name", name, "--atomic"]
         if description.strip():
             arguments += ["--description", description.strip()]
-        running = vm["state"] not in INACTIVE
         if how == "external":
             for target, _disk, covered in writable_disks(root):
                 arguments += ["--diskspec", f"{target},snapshot={'external' if covered else 'no'}"]
-            if running:
+            if keep_memory:
                 folder = self.memory_dir / uuid
                 folder.mkdir(mode=0o700, parents=True, exist_ok=True)
                 arguments += ["--memspec", f"file={folder / (name + '.mem')},snapshot=external"]
             else:
                 arguments.append("--disk-only")
+            if quiesce:
+                arguments.append("--quiesce")
         self.machines.must(f"Couldn't take a snapshot of {vm['name']}", *arguments)
         if how == "external":
             self.refresh_pools()
-        self.log(f"VM {vm['name']} ({uuid}): took {how} snapshot {name}")
+        self.log(f"VM {vm['name']} ({uuid}): took {how} snapshot {name}"
+                 + (" without memory" if running and not keep_memory else "") + (", quiesced" if quiesce else ""))
         notes = []
         if how == "external":
             notes.append(f"Each of {vm['name']}'s disks now continues in a new file next to it, on top of the snapshot.")
-        return {"snapshot": {"name": name, "method": how, "memory": running}, "notes": notes}
+        if quiesce:
+            notes.append("The guest agent froze its filesystems while it was taken, so they're consistent.")
+        elif running and not keep_memory:
+            notes.append("It holds the disks only, as if the power had been cut then: reverting to it starts the VM "
+                         "from them, shut off, and files open at the time may need checking.")
+        return {"snapshot": {"name": name, "method": how, "memory": keep_memory, "quiesced": bool(quiesce)}, "notes": notes}
 
     def revert(self, uuid, name):
         vm, snapshot = self.snapshot(uuid, name)
@@ -204,11 +312,34 @@ class Snapshots:
         self.log(f"VM {vm['name']} ({uuid}): reverted to snapshot {name}")
         return {"vm": self.machines.find(uuid)}
 
-    def delete(self, uuid, name):
+    def delete(self, uuid, name, tasks=None):
+        """Delete a snapshot. An external one's files are merged into the disks: with tasks, that
+        runs as a task, and the answer is the task."""
         vm, snapshot = self.snapshot(uuid, name)
-        result = self.machines.virsh("snapshot-delete", uuid, name)
+        if not (snapshot["external"] and tasks is not None):
+            self.remove(vm, uuid, name, snapshot)
+            return {}
+        job = Merge(f"Delete snapshot {name} of {vm['name']}", locks={f"vm:{uuid}": EXCLUSIVE},
+                    resource={"type": "vm", "id": uuid, "name": vm["name"]})
+        job.phase, job.total = "Merging its files into the disks", 100
+        tasks.add(job, error=VmError)
+        tasks.remember(job, vm=uuid, snapshot=name)
+        threading.Thread(target=self.merge, args=(job, tasks, vm, uuid, name, snapshot), daemon=True,
+                         name="snapshot-merge").start()
+        return {"task": job.summary(), "notes": [f"libvirt is merging {name}'s files into {vm['name']}'s disks. "
+                                                 "It's on the Tasks page until it's done."]}
+
+    def remove(self, vm, uuid, name, snapshot, job=None):
+        result = self.machines.virsh("snapshot-delete", uuid, name, **({"long": True} if job else {}))
         if result.returncode != 0:
-            raise VmError(f"Couldn't delete snapshot {name} of {vm['name']}: {libvirt_message(result)}")
+            message = f"Couldn't delete snapshot {name} of {vm['name']}: {libvirt_message(result)}"
+            if snapshot["external"]:
+                self.refresh_pools()
+                xml = self.machines.virsh("dumpxml", uuid)
+                found = chains(ET.fromstring(xml.stdout), self.read_only) if xml.returncode == 0 else []
+                if found:
+                    message += f" Its disks are now on: {chains_text(found)}."
+            raise VmError(message)
         memory = snapshot["memoryFile"]
         # libvirt may leave an external snapshot's memory behind; remove it if it's one KVM Edge made.
         if memory and Path(memory).parent == self.memory_dir / uuid:
@@ -216,7 +347,41 @@ class Snapshots:
         if snapshot["external"]:
             self.refresh_pools()
         self.log(f"VM {vm['name']} ({uuid}): deleted snapshot {name}")
-        return {}
+
+    def read_only(self, *arguments):
+        result = self.machines.virsh(*arguments)
+        return result.stdout if result.returncode == 0 else None
+
+    def merge(self, job, tasks, vm, uuid, name, snapshot):
+        """The task's thread: delete the snapshot while another thread reads the block jobs' progress."""
+        finished = threading.Event()
+        targets = snapshot["disks"]
+
+        def watch():
+            while not finished.wait(1):
+                for target in targets:
+                    output = self.read_only("blockjob", uuid, target, "--info") or ""
+                    match = PERCENT.search(output)
+                    if match:
+                        job.phase, job.done = f"Merging {target}", int(float(match.group(1)))
+                        break
+        watcher = threading.Thread(target=watch, daemon=True, name="snapshot-merge-progress")
+        watcher.start()
+        try:
+            self.remove(vm, uuid, name, snapshot, job)
+            job.phase, job.done = None, 100
+            tasks.finish(job, "done")
+        except Exception as error:  # Reported in the task list; the thread must not die silently.
+            tasks.finish(job, "failed", str(error))
+            self.log(f"VM {vm['name']} ({uuid}): deleting snapshot {name} failed: {error}")
+        finally:
+            finished.set()
+
+    @staticmethod
+    def recover(record):
+        """After a restart during a merge: libvirt carries on with it, or stops it, by itself."""
+        return ("The agent stopped while libvirt was merging the snapshot. libvirt finishes or abandons the merge "
+                "itself: open the VM's Snapshots to see whether the snapshot is still there, and delete it again if so.")
 
     def check_delete_vm(self, uuid):
         """Deleting a VM with external snapshots would leave their files behind, unused but kept."""

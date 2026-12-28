@@ -624,24 +624,33 @@ function snapshotsPanel(vm) {
   const listing = store.snapshots[vm.uuid];
   const how = !listing ? "Loading…"
     : listing.method === "internal" ? "Kept inside the VM's qcow2 disks. A snapshot of a running VM includes its memory."
-      : listing.method === "external" ? "Kept in new files next to the VM's disks, because it uses UEFI or raw disks. A snapshot of a running VM includes its memory."
+      : listing.method === "external" ? "Kept in new files next to the VM's disks, because it uses UEFI or raw disks. A snapshot of a running VM can include its memory, or hold its disks only."
         : esc(listing.reason);
-  const rows = (listing?.snapshots || []).slice().reverse().map(item => `<tr>
-      <td><strong>${esc(item.name)}</strong>${item.name === listing.current ? ' <span class="badge neutral">Current</span>' : ""}
-        ${item.description ? `<br><small class="muted snapshot-description">${esc(item.description)}</small>` : ""}</td>
+  const merging = (store.snapshotMerges || {})[vm.uuid] || {};
+  // In tree order: each snapshot followed by the ones taken from it, indented under it.
+  const rows = (listing?.snapshots || []).map(item => `<tr data-snapshot="${esc(item.name)}">
+      <td><div class="snapshot-node" style="--depth: ${Math.min(Number(item.depth) || 0, 8)}">${item.depth ? '<span class="muted" aria-hidden="true">↳ </span>' : ""}<strong>${esc(item.name)}</strong>${item.name === listing.current ? ' <span class="badge neutral">Current</span>' : ""}
+        ${merging[item.name] ? ' <span class="badge warning">Merging</span>' : ""}
+        ${item.description ? `<br><small class="muted snapshot-description">${esc(item.description)}</small>` : ""}
+        ${item.children ? `<br><small class="muted">${item.children === 1 ? "1 snapshot follows from it" : `${item.children} snapshots follow from it`}</small>` : ""}</div></td>
       <td>${esc(formatTime(item.created))}</td>
       <td>${esc(snapshotState(item))}${item.external ? ' <small class="muted">separate files</small>' : ""}</td>
-      <td class="row-actions"><button class="text-button" type="button" data-action="snapshot-revert" data-uuid="${esc(vm.uuid)}"
+      <td class="row-actions">${merging[item.name] ? "" : `<button class="text-button" type="button" data-action="snapshot-revert" data-uuid="${esc(vm.uuid)}"
         data-name="${esc(item.name)}">Revert</button>
         <button class="text-button remove" type="button" data-action="snapshot-delete" data-uuid="${esc(vm.uuid)}"
-        data-name="${esc(item.name)}">Delete</button></td>
+        data-name="${esc(item.name)}">Delete</button>`}</td>
     </tr>`).join("");
   const canTake = listing?.method && vm.persistent && ["running", "paused", "shut-off", "crashed"].includes(vm.state);
+  const files = path => esc(path.split("/").pop());
+  const chains = (listing?.chains || []).filter(chain => chain.files.length > 1);
+  const chainNote = chains.length ? `<div class="panel-note"><h3 class="small-heading">What the disks are built on</h3>
+      <ul class="snapshot-chains">${chains.map(chain => `<li><code>${esc(chain.target)}</code>: ${chain.files.map(files).join(" → ")}</li>`).join("")}</ul>
+      <p class="muted">Each file holds what changed since the one after it. They stay until the snapshots that need them are deleted.</p></div>` : "";
   return `<section class="panel snapshots"><div class="panel-head"><div><h2>Snapshots</h2><p>${how}</p></div>
       <div class="heading-actions">${canTake ? button("Take snapshot", "snapshot-create", { uuid: vm.uuid }, "small") : ""}</div></div>
     ${listing ? `<div class="table-wrap"><table><thead><tr><th scope="col">Snapshot</th><th scope="col">Taken</th>
       <th scope="col">State</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="4">No snapshots yet.</td></tr>'}</tbody></table></div>` : ""}</section>`;
+      <tbody>${rows || '<tr><td colspan="4">No snapshots yet.</td></tr>'}</tbody></table></div>${chainNote}` : ""}</section>`;
 }
 
 function backupsPanel(vm) {

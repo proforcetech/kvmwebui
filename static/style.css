@@ -768,3 +768,6 @@ pre.diff .file { color: #94a3b8; }
 .device-choices .tile span { color: var(--muted); font-size: 12px; }
 .health-problems { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--muted); }
 td[data-health] { min-width: 210px; }
+.snapshot-node { padding-left: calc(var(--depth, 0) * 18px); }
+.snapshot-chains { margin: 4px 0 6px; padding-left: 18px; font-size: 13px; }
+.snapshot-chains li { overflow-wrap: anywhere; }
