@@ -76,6 +76,12 @@ def api_key(version):
     return (int(match.group(1)), int(match.group(2))) if match else None
 
 
+def health_of(status):
+    """healthy, unhealthy or starting, from Docker's status text ("Up 2 hours (healthy)"), or None."""
+    match = re.search(r"\((healthy|unhealthy|health: starting)\)", status or "")
+    return match and match.group(1).removeprefix("health: ")
+
+
 class DockerError(RuntimeError):
     """Something to tell the user about Docker."""
 
@@ -430,6 +436,7 @@ class Docker:
             "ownAddresses": own,
             "id": item["Id"], "name": self.name(item), "image": item.get("Image"), "imageId": item.get("ImageID"),
             "state": item.get("State"), "status": item.get("Status"), "created": item.get("Created"),
+            "health": health_of(item.get("Status")),
             "ports": sorted(unique, key=lambda port: (port["public"] or 0, port["private"] or 0)),
             "project": labels.get("com.docker.compose.project"), "service": labels.get("com.docker.compose.service"),
             "projectDirectory": labels.get("com.docker.compose.project.working_dir"),

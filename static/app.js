@@ -23,7 +23,7 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  connectBody, containerBody, containerById, containerSpec, containersPage, adoptBody, diffBody, exposedBody, gitReviewBody, gitSourceFields, imageBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
+  connectBody, containerBody, containerById, containerSpec, containersPage, adoptBody, diffBody, exposedBody, gitReviewBody, gitSourceFields, imageBody, serviceBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
   openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
   specChanges, stackBody,
 } from "./containers.js";
@@ -537,6 +537,22 @@ async function gitCheckDialog(name) {
     },
   });
   wideDialog();
+}
+
+function serviceDialog(name, service) {
+  const detail = store.stackDetail?.name === name ? store.stackDetail.detail : null;
+  const spec = detail?.services.find(item => item.name === service);
+  if (!spec) return;
+  const members = (store.docker?.containers || []).filter(item => item.project === name && item.service === service);
+  dockerDialog({
+    title: `${service} in ${name}`, submitLabel: "Go",
+    body: serviceBody(spec, members),
+    send: async () => {
+      const action = dialogFields.querySelector('[name="serviceAction"]:checked')?.value;
+      const count = action === "scale" ? Number(value(dialogFields, "count")) : null;
+      return sendDocker("stack-service", { name, service, action, count });
+    },
+  });
 }
 
 function gitUnlinkDialog(name) {
@@ -4559,6 +4575,7 @@ const actions = {
   "docker-stack-git": ({ name }) => gitDialog(name || null),
   "docker-stack-git-check": ({ name }) => gitCheckDialog(name),
   "docker-stack-git-unlink": ({ name }) => gitUnlinkDialog(name),
+  "docker-stack-service": ({ name, service }) => serviceDialog(name, service),
   "docker-stack-page-save": ({ then }) => saveStack(then),
   "stack-page-publish-locally": () => stackPagePublishLocally(),
   "stack-tab": ({ tab }) => { store.stackDraft.tab = tab; render(); view.querySelector("[data-stack-editor] textarea:not([hidden])")?.focus(); },

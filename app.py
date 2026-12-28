@@ -173,6 +173,7 @@ DOCKER_ACTIONS = {
     "/api/docker/stack-check": ("docker-stack-check", {"name": None, "compose": None, "env": "", "override": "",
                                                         "profiles": [], "create": False}),
     "/api/docker/stack-action": ("docker-stack-action", {"name": None, "action": None}),
+    "/api/docker/stack-service": ("docker-stack-service", {"name": None, "service": None, "action": None, "count": None}),
     "/api/docker/stack-remove": ("docker-stack-remove", {"name": None, "volumes": False, "files": False}),
     "/api/docker/stack-restore": ("docker-stack-restore", {"id": None}),
     "/api/docker/stack-delete-kept": ("docker-stack-delete-kept", {"id": None}),
@@ -309,6 +310,7 @@ AUDITED = {
     "/api/docker/stack-rollback": audited("stack.rollback", "stack", "name", "name", ("revision", "deploy", "public")),
     "/api/docker/stack-check": None,
     "/api/docker/stack-action": audited("stack.action", "stack", "name", "name", ("action",)),
+    "/api/docker/stack-service": audited("stack.service", "stack", "name", "name", ("service", "action", "count")),
     "/api/docker/stack-remove": audited("stack.remove", "stack", "name", "name", ("volumes", "files")),
     "/api/docker/stack-restore": audited("stack.restore", "stack", "id", "id"),
     "/api/docker/stack-delete-kept": audited("stack.delete-kept", "stack", "id", "id"),
@@ -346,7 +348,7 @@ FIELD_TYPES = {
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "stream": TEXT, "shell": TEXT, "user": TEXT, "server": TEXT, "username": TEXT, "password": TEXT, "repository": TEXT,
     "override": TEXT, "profiles": LIST, "older": NUMBER, "newer": NUMBER, "revision": NUMBER, "digest": TEXT,
-    "ref": TEXT, "token": TEXT,
+    "ref": TEXT, "token": TEXT, "service": TEXT, "count": NUMBER,
     "commit": TEXT,
     "deploy": BOOL,
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
@@ -1540,7 +1542,7 @@ class Handler(BaseHTTPRequestHandler):
                        "docker-network-connect", "docker-network-disconnect", "docker-volume-create", "docker-volume-remove",
                        "docker-pull", "docker-push", "docker-image-remove", "docker-image-tag", "docker-prune",
                        "docker-stack-save", "docker-stack-rollback", "docker-stack-adopt", "docker-stack-git-deploy",
-                       "docker-stack-action", "docker-stack-remove", "docker-stack-restore",
+                       "docker-stack-action", "docker-stack-service", "docker-stack-remove", "docker-stack-restore",
                        "docker-stack-delete-kept"):
             try:
                 answer["docker"] = self.server.agent.call("docker-state")["docker"]

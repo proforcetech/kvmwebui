@@ -136,6 +136,46 @@ class StackTests(StackCase):
         with self.assertRaisesRegex(DockerError, "no stack named"):
             self.stacks.act("other", "up")
 
+    def test_one_service_is_acted_on_alone(self):
+        self.stacks.save("demo", compose_with({
+            "web": {"image": "nginx:1.27", "ports": [{"target": 80, "published": "8080", "host_ip": "127.0.0.1"}]},
+            "worker": {"image": "shop-worker", "build": {"context": "/x"}},
+            "cache": {"image": "redis:7", "container_name": "cache"},
+            "queue": {"image": "rabbitmq:3", "ports": [{"target": 5672, "host_ip": "127.0.0.1"}]}}), "", True)
+        expected = {
+            ("web", "restart", None): ["restart", "web"],
+            ("worker", "rebuild", None): ["build", "--pull", "worker"],
+            ("cache", "pull", None): ["pull", "cache"],
+            ("cache", "recreate", None): ["up", "--detach", "--no-deps", "--force-recreate", "cache"],
+            ("queue", "scale", 3): ["up", "--detach", "--no-deps", "--no-recreate", "--scale", "queue=3", "queue"],
+            ("web", "stop", None): ["stop", "web"],
+            ("web", "start", None): ["up", "--detach", "web"],
+        }
+        for (service, action, count), argv in expected.items():
+            with self.subTest(action):
+                answer = self.stacks.service_action("demo", service, action, count)
+                job = self.wait(answer["job"]["id"])
+                self.assertEqual((job["state"], job["service"], job["count"]), ("done", service, count), job)
+                self.assertEqual(self.calls()[-1]["argv"][9:], argv)
+        self.assertEqual(answer["message"], "Starting web.")
+        self.assertEqual(self.stacks.service_action("demo", "queue", "scale", 1)["message"], "Scaling queue to 1 container.")
+        self.assertEqual(self.stacks.service_action("demo", "web", "scale", 0)["message"], "Scaling web to 0 containers.")
+        for args, message in [(("web", "scale", 2), "publishes host port 8080"),
+                              (("cache", "scale", 2), "fixed container name, cache"),
+                              (("queue", "scale", 21), "between 0 and 20"), (("queue", "scale", True), "between 0 and 20"),
+                              (("web", "restart", 2), "Only scaling"), (("web", "rebuild", None), "isn't built here"),
+                              (("nope", "restart", None), "no service nope"), (("web", "exec", None), "Choose one of")]:
+            with self.subTest(message), self.assertRaisesRegex(DockerError, message):
+                self.stacks.service_action("demo", *args)
+        # Acting on one service isn't a deployment.
+        self.assertEqual(self.stacks.stack_history("demo")["deployments"], [])
+
+    def test_health_is_read_from_dockers_status(self):
+        from kvmedge.docker import health_of
+        self.assertEqual([health_of(text) for text in ("Up 2 hours (healthy)", "Up 1 second (health: starting)",
+                                                       "Up 5 minutes (unhealthy)", "Up 2 hours", "Exited (0) 1 hour ago", None)],
+                         ["healthy", "starting", "unhealthy", None, None, None])
+
     def test_a_failing_step_is_reported(self):
         self.stacks.save("demo", GOOD + "# fail-on: up\n", "", True)
         job = self.wait(self.stacks.act("demo", "up")["job"]["id"])

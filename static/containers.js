@@ -28,6 +28,25 @@ export const openOutputs = new Set();  // Stack jobs whose output is shown.
 const STACK_RUNNING = { up: "starting", update: "updating", build: "building and starting", pull: "pulling images", restart: "restarting",
   stop: "stopping", down: "taking down", remove: "removing", "remove-volumes": "removing", "remove-files": "removing",
   "remove-all": "removing", "delete-kept": "deleting kept data" };
+const SERVICE_WORDS = { start: ["starting", "started"], restart: ["restarting", "restarted"], stop: ["stopping", "stopped"],
+  pull: ["pulling the image of", "image pulled for"], rebuild: ["rebuilding", "rebuilt"], recreate: ["recreating", "recreated"],
+  scale: ["scaling", "scaled"] };
+export const SERVICE_ACTIONS = {
+  start: "Start it, with what it waits for", restart: "Restart its containers", stop: "Stop its containers",
+  pull: "Pull its image again, without restarting it", rebuild: "Build its image again (pulling the base image), without restarting it",
+  recreate: "Recreate its containers from the image they should run, leaving the others alone",
+  scale: "Run it as this many containers",
+};
+
+function jobWords(job) {
+  if (job.service) {
+    const [doing, done] = SERVICE_WORDS[job.action] || [job.action, job.action];
+    return `${job.state === "done" ? done : doing} ${job.service}${job.action === "scale" ? ` to ${job.count}` : ""}`;
+  }
+  const words = job.state === "done" ? STACK_ACTIONS : STACK_RUNNING;
+  return words[job.action] || job.action;
+}
+
 function recent(job) {
   return job.state === "running" || Date.now() / 1000 - (job.finished || 0) < 600;
 }
@@ -37,8 +56,7 @@ function stackJob(job) {
     : job.state === "done" ? '<span class="badge good">Done</span>'
       : job.state === "cancelled" ? '<span class="badge warning">Cancelled</span>' : '<span class="badge bad">Failed</span>';
   const lines = job.output.split("\n");
-  const words = job.state === "running" ? STACK_RUNNING : job.state === "done" ? STACK_ACTIONS : STACK_RUNNING;
-  return `<li><div><strong>${esc(job.stack)}</strong>: ${esc(words[job.action] || job.action)}
+  return `<li><div><strong>${esc(job.stack)}</strong>: ${esc(jobWords(job))}
       ${badge} ${job.error ? `<small class="error-text">${esc(job.error)}</small>` : job.state === "running" ? `<small class="muted">${esc(lines.at(-1))}</small>` : ""}</div>
     <details data-job-output="${esc(job.id)}"${job.state === "failed" || openOutputs.has(job.id) ? " open" : ""}><summary>Output</summary><pre class="container-logs stack-output">${esc(job.output) || "No output."}</pre></details></li>`;
 }
@@ -945,8 +963,11 @@ function serviceState(members) {
   const running = members.filter(item => item.state === "running").length;
   const tone = running === members.length ? "good" : running ? "warning" : "neutral";
   const health = members.map(item => item.health).filter(Boolean);
+  const worst = ["unhealthy", "starting", "healthy"].find(item => health.includes(item));
+  const healthTone = { unhealthy: "bad", starting: "warning", healthy: "good" }[worst];
+  const counted = health.length > 1 ? ` ${health.filter(item => item === worst).length} of ${health.length}` : "";
   return `<span class="badge ${tone}">${members.length === 1 ? esc(STATES[members[0].state]?.[1] || members[0].state)
-    : `${running} of ${members.length} running`}</span>${health.length ? ` <small class="muted">${esc([...new Set(health)].join(", "))}</small>` : ""}`;
+    : `${running} of ${members.length} running`}</span>${worst ? ` <span class="badge ${healthTone}">${esc(worst)}${counted}</span>` : ""}`;
 }
 
 function servicePorts(service) {
@@ -966,14 +987,15 @@ function servicesTable(detail, members) {
       <td>${service.dependsOn.map(item => `${esc(item.service)} <small class="muted">${esc(CONDITIONS[item.condition] || item.condition)}</small>`).join("<br>")
         || '<span class="muted">Nothing</span>'}</td>
       <td>${service.mounts.map(mount => `<small><code>${esc(mount.source || "anonymous")}</code> → <code>${esc(mount.target)}</code>${mount.readOnly ? " (read-only)" : ""}</small>`).join("<br>")
-        || '<span class="muted">None</span>'}</td></tr>`;
+        || '<span class="muted">None</span>'}</td>
+      <td>${button("Actions", "docker-stack-service", { name: detail.stack.name, service: service.name }, "small")}</td></tr>`;
   }).join("");
   return `<section class="panel"><div class="panel-head"><div><h2>Services</h2>
       <p>As Compose reads the files${detail.stack.profiles.length ? `, with profile${detail.stack.profiles.length === 1 ? "" : "s"} ${detail.stack.profiles.map(esc).join(", ")}` : ""}.
         A service in a profile that isn't chosen isn't listed.</p></div></div>
     <div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">State</th><th scope="col">Ports</th>
-      <th scope="col">Waits for</th><th scope="col">Mounts</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="5">No services.</td></tr>'}</tbody></table></div></section>`;
+      <th scope="col">Waits for</th><th scope="col">Mounts</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="6">No services.</td></tr>'}</tbody></table></div></section>`;
 }
 
 // Services in columns by how far down the chain of dependencies they are, each naming what it waits for.
@@ -1175,4 +1197,17 @@ export function gitReviewBody(review, diffBody) {
     ${review.notes.map(note => `<p class="muted">${esc(note)}</p>`).join("")}
     ${review.unaccepted.length ? exposedBody(review.unaccepted, "This commit", null).replace("Save it with these open", "Deploy it with these open") : ""}
     <label class="check-inline"><input type="checkbox" name="start" checked> Once deployed, ${review.build ? "build and start it" : "start it with its images pulled again"}</label>`;
+}
+
+// One service of a stack: what can be done to it, as choices.
+export function serviceBody(service, members) {
+  const choices = Object.entries(SERVICE_ACTIONS).filter(([action]) => action !== "rebuild" || service.build)
+    .filter(([action]) => action !== "pull" || service.image);
+  return `<fieldset class="wide choice-list"><legend>What to do with ${esc(service.name)}</legend>
+      ${choices.map(([action, words], index) => `<label class="check-inline"><input type="radio" name="serviceAction" value="${action}"${index ? "" : " checked"}
+        ${action === "scale" && !service.scalable ? " disabled" : ""}> ${esc(words)}${action === "scale" && !service.scalable
+          ? ` <small class="muted">(not this one: ${esc(service.unscalable)})</small>` : ""}</label>`).join("")}
+    </fieldset>
+    ${service.scalable ? field({ scope: "service", name: "count", label: "Containers", type: "number", value: String(members.length || 1),
+      hint: "For scaling: between 0 and 20. The stack's next update puts it back to what the files say." }) : ""}`;
 }

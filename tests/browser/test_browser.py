@@ -557,6 +557,32 @@ class BrowserTests(unittest.TestCase):
         self.page.wait_for_selector('[data-action="docker-stack-edit"]')
         self.assertEqual(self.errors, [])
 
+    def test_a_stacks_services_show_health_and_are_acted_on_one_by_one(self):
+        import json
+        from tests.test_docker_engine import WEB, Engine
+        from tests.test_stacks import THREE
+        self.with_docker()
+        self.agent.stacks.save("shop", f"services:\n  web:\n    image: nginx\n# config: {json.dumps(THREE)}\n", "", True)
+        Engine.state["containers"][WEB]["summary"].update({"Status": "Up 2 minutes (unhealthy)", "Labels": {
+            "com.docker.compose.project": "shop", "com.docker.compose.service": "app"}})
+        self.page.goto(f"{self.base}/#containers/stack/shop")
+        self.wait_for_text("#view", "Start order")
+        self.assertEqual(self.page.inner_text("td .badge.bad"), "unhealthy")
+        self.page.click('[data-action="docker-stack-service"][data-service="app"]')
+        self.wait_for_text("#editor", "What to do with app")
+        self.assertIn("Build its image again", self.page.inner_text("#editor"))
+        self.page.check('[name="serviceAction"][value="scale"]')
+        self.page.fill("#f-service-count", "3")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Scaling app to 3 containers.")
+        self.wait_for_text("#view", "scaled app to 3")
+        # web publishes a fixed host port, so it can't be scaled up, and isn't built here.
+        self.page.click('[data-action="docker-stack-service"][data-service="web"]')
+        self.wait_for_text("#editor", "What to do with web")
+        self.assertTrue(self.page.is_disabled('[name="serviceAction"][value="scale"]'))
+        self.assertEqual(self.page.locator('[name="serviceAction"][value="rebuild"]').count(), 0)
+        self.assertEqual(self.errors, [])
+
     def test_a_stacks_history_deployments_and_rollback(self):
         from tests.test_stacks import GOOD
         engine = self.with_docker()

@@ -178,6 +178,7 @@ COMMANDS = {
     "docker-stack-rollback": ("name", "revision", "public", "deploy"),
     "docker-stack-check": ("name", "compose", "env", "override", "profiles", "create"),
     "docker-stack-action": ("name", "action"),
+    "docker-stack-service": ("name", "service", "action", "count"),
     "docker-stack-remove": ("name", "volumes", "files"),
     "docker-stack-restore": ("id",),
     "docker-stack-delete-kept": ("id",),
@@ -776,6 +777,9 @@ class Agent:
 
     def docker_stack_adopt_plan(self, name):
         return {"plan": adoption.public_plan(adoption.plan(self.stacks, name))}
+
+    def docker_stack_service(self, name, service, action, count):
+        return self.stacks.service_action(name, service, action, count)
 
     def docker_stack_adopt(self, name, digest, public):
         return adoption.adopt(self.stacks, name, digest, public)
