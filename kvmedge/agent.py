@@ -80,6 +80,8 @@ COMMANDS = {
     "vm-disk-resize": ("uuid", "target", "sizeGiB"),
     "vm-disk-detach": ("uuid", "target"),
     "vm-cdrom": ("uuid", "target", "pool", "name"),
+    "vm-cdrom-remove": ("uuid", "target"),
+    "vm-boot": ("uuid", "order"),
     "vm-nic-add": ("uuid", "network"),
     "vm-nic-remove": ("uuid", "mac"),
     "vm-nic-move": ("uuid", "mac", "network"),
@@ -98,6 +100,7 @@ COMMANDS = {
     "storage-download": ("pool", "url", "name", "sha256"),
     "storage-import": ("upload", "pool", "name"),
     "storage-jobs": (),
+    "volume-checksum": ("pool", "name"),
     "storage-cancel": ("job",),
     "storage-cloud-image": ("image",),
     # Backups. Making and restoring them run one at a time in the background.
@@ -491,6 +494,12 @@ class Agent:
     def vm_cdrom(self, uuid, target, pool, name):
         return self.machines.cdrom(uuid, target, pool, name)
 
+    def vm_cdrom_remove(self, uuid, target):
+        return self.machines.cdrom_remove(uuid, target)
+
+    def vm_boot(self, uuid, order):
+        return self.machines.boot(uuid, order)
+
     def vm_nic_add(self, uuid, network):
         return self.machines.nic_add(uuid, network)
 
@@ -535,6 +544,9 @@ class Agent:
 
     def storage_jobs(self):
         return self.storage.list_jobs()
+
+    def volume_checksum(self, pool, name):
+        return self.storage.checksum(pool, name)
 
     def storage_cancel(self, job):
         return self.storage.cancel(job)

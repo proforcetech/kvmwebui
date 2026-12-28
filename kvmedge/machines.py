@@ -516,6 +516,58 @@ class Machines:
         self.log(f"VM {vm['name']} ({uuid}): CD-ROM {target} = {path or 'empty'}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "target": target, "notes": notes}
 
+    def cdrom_remove(self, uuid, target):
+        """Take a CD-ROM drive out of a shut-off VM. Running VMs can't lose one, as they can't gain one."""
+        vm = self.editable(uuid)
+        self.disk(vm, target, devices=("cdrom",))
+        if vm["state"] not in INACTIVE:
+            raise VmError(f"Shut down {vm['name']} to remove a CD-ROM drive: running VMs can't lose one.")
+        self.must(f"Couldn't remove {target}", "detach-disk", uuid, target, "--config")
+        self.log(f"VM {vm['name']} ({uuid}): CD-ROM drive {target} removed")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": []}
+
+    def boot(self, uuid, order):
+        """Set the boot sequence: disks by target and interfaces by MAC, first to last, as per-device
+        <boot order>. Devices left out aren't booted from; <os><boot dev> goes, as libvirt can't have both.
+        A running VM gets it at its next start."""
+        vm = self.editable(uuid)
+        if not isinstance(order, list) or not 1 <= len(order) <= 8 or len(set(map(str, order))) != len(order) \
+                or not all(isinstance(key, str) for key in order):
+            raise VmError("Choose up to eight disks, drives or interfaces to boot from, in order, each once.")
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        devices = {}
+        for disk in root.findall("devices/disk"):
+            target = disk.find("target")
+            if target is not None and target.get("dev"):
+                devices[f"disk:{target.get('dev')}"] = disk
+        for interface in root.findall("devices/interface"):
+            mac = interface.find("mac")
+            if mac is not None and mac.get("address"):
+                devices[f"nic:{mac.get('address').lower()}"] = interface
+        missing = [key for key in order if key not in devices]
+        if missing:
+            raise VmError(f"{vm['name']} has no {missing[0].split(':', 1)[0] == 'nic' and 'interface' or 'disk or drive'} "
+                          f"{missing[0].split(':', 1)[-1]}.")
+        for element in root.iter():
+            for boot in element.findall("boot"):
+                if element.tag != "os":
+                    element.remove(boot)
+        os_element = root.find("os")
+        if os_element is not None:
+            for boot in os_element.findall("boot"):
+                os_element.remove(boot)
+        for position, key in enumerate(order, 1):
+            element = devices[key]
+            boot = ET.Element("boot", order=str(position))
+            # libvirt wants <boot> after <target>/<source>: at the end is accepted for disks and interfaces.
+            element.append(boot)
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        self.log(f"VM {vm['name']} ({uuid}): boot order {', '.join(order)}")
+        notes = [f"{vm['name']} boots in this order from its next start."] if vm["state"] not in INACTIVE else []
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
     def network(self, name):
         if not isinstance(name, str) or not NETWORK.fullmatch(name):
             raise VmError("Choose a libvirt network.")

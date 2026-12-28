@@ -3,7 +3,7 @@
 
 import { esc, feature, lacks, store } from "./api.js";
 import { cardChoice, field, heading, selectField } from "./views.js";
-import { isoVolumes } from "./storage.js";
+import { isoVolumes, virtioDrivers } from "./storage.js";
 import { formatBytes } from "./vms.js";
 
 export const NEW_VM = "new";
@@ -142,6 +142,11 @@ export function newVmPage(suggestIp) {
           ${selectField({ scope: "nv", name: "guest", label: "System", value: "linux",
             options: [["linux", "Linux or BSD (virtio devices)"], ["windows", "Windows 10 or 11"]],
             hint: windowsHint() })}
+          <div class="wide" data-drivers hidden>${selectField({ scope: "nv", name: "drivers", label: "Drivers ISO", wide: true,
+            value: virtioDrivers() ? `${virtioDrivers().pool}/${virtioDrivers().name}` : "",
+            options: [["", "None"], ...isos.map(volume => [`${volume.pool}/${volume.name}`, `${volume.name} · ${volume.pool}`])],
+            hint: virtioDrivers() ? "In a second CD-ROM drive, for the VirtIO drivers Windows installs afterwards (balloon, guest agent, faster disks)."
+              : "Optional. Download the VirtIO drivers ISO on the Storage page to add it as a second CD-ROM drive." })}</div>
         </div>
       </section>
       <section>

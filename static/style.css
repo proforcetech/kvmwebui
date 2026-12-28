@@ -657,3 +657,13 @@ table.audit td small { overflow-wrap: anywhere; }
 .impact-group li { overflow-wrap: anywhere; }
 .impact .callout { margin-bottom: 0; }
 .impact .hint { color: var(--muted); font-size: 12px; line-height: 1.45; }
+
+/* The storage library's filter, and checksums. */
+.library-filter { display: flex; gap: 16px; align-items: center; margin: 0 0 16px; }
+.library-filter input[type="search"] { flex: 1; max-width: 420px; min-height: 39px; border: 1px solid #ced9e9; border-radius: 6px;
+  padding: 7px 9px; background: #fff; color: #162640; }
+.library-filter .check { display: flex; gap: 6px; align-items: center; font-weight: 600; }
+.small-text { font-size: 12px; }
+.checksum code { font-size: 11px; }
+.checksum-full { display: block; overflow-wrap: anywhere; font-size: 13px; }
+.install-boot p + p { margin-top: 8px; }

@@ -45,16 +45,42 @@ function meter(used, total) {
   return `<div class="meter" role="presentation"><i data-width="${share}"></i></div>`;
 }
 
+const JOB_KINDS = { download: "Download into", upload: "Upload into", checksum: "Checksum in" };
+
 function jobRow(job) {
   const share = job.total ? Math.min(100, Math.round(job.done / job.total * 100)) : null;
   const states = { running: share === null ? `${formatBytes(job.done)}` : `${share}% · ${formatBytes(job.done)} of ${formatBytes(job.total)}`,
     done: "Done", failed: "Failed", cancelled: "Cancelled" };
   return `<li class="job ${esc(job.state)}">
-    <div class="job-head"><strong>${esc(job.name)}</strong><span class="muted">${job.kind === "upload" ? "Upload" : "Download"} into ${esc(job.pool)}</span>
+    <div class="job-head"><strong>${esc(job.name)}</strong><span class="muted">${esc(JOB_KINDS[job.kind] || job.kind)} ${esc(job.pool)}</span>
       ${job.state === "running" ? `<button class="text-button remove" type="button" data-action="storage-cancel" data-job="${esc(job.id)}">Cancel</button>` : ""}</div>
     ${job.state === "running" ? meter(job.done, job.total || 0) : ""}
     <p class="job-state">${esc(states[job.state] || job.state)}${job.error ? `: ${esc(job.error)}` : ""}</p>
   </li>`;
+}
+
+// The library's filter: words to match in a volume's name, and whether to show ISOs only.
+export const volumeFilter = { text: "", isos: false };
+
+export function volumeShown(volume) {
+  if (volumeFilter.isos && !volume.iso) return false;
+  const words = volumeFilter.text.toLowerCase().split(/\s+/).filter(Boolean);
+  return words.every(word => volume.name.toLowerCase().includes(word));
+}
+
+// A volume's SHA-256, once worked out (or checked while downloading), to compare with the one its publisher lists.
+function checksumCell(pool, volume) {
+  const known = store.storage?.checksums?.[volume.path];
+  if (known) {
+    return `<br><small class="muted checksum" title="SHA-256, ${esc(known.how)}">SHA-256 <code>${esc(known.sha256.slice(0, 16))}…</code>
+      <button class="text-button" type="button" data-action="volume-checksum-show" data-path="${esc(volume.path)}"
+        data-name="${esc(volume.name)}">Show</button></small>`;
+  }
+  if (!volume.path || volume.format === "dir") return "";
+  const running = runningJobs().some(job => job.kind === "checksum" && job.pool === pool.name && job.name === volume.name);
+  return running ? '<br><small class="muted">Working out its checksum…</small>'
+    : `<br><button class="text-button small-text" type="button" data-action="volume-checksum" data-pool="${esc(pool.name)}"
+      data-name="${esc(volume.name)}">Check its SHA-256</button>`;
 }
 
 function volumeRow(pool, volume) {
@@ -64,8 +90,8 @@ function volumeRow(pool, volume) {
   });
   const bases = volume.baseOf.map(name => `base of ${esc(name)}`);
   const busy = users.length || bases.length;
-  return `<tr>
-    <td><strong>${esc(volume.name)}</strong>${volume.iso ? ' <span class="pill">ISO</span>' : ""}</td>
+  return `<tr data-volume="${esc(volume.name)}" data-iso="${volume.iso ? "1" : ""}"${volumeShown(volume) ? "" : " hidden"}>
+    <td><strong>${esc(volume.name)}</strong>${volume.iso ? ' <span class="pill">ISO</span>' : ""}${volume.iso ? checksumCell(pool, volume) : ""}</td>
     <td>${esc(formatBytes(volume.capacity))}${volume.allocation !== null && !volume.iso
       ? `<br><small class="muted">${esc(formatBytes(volume.allocation))} on disk</small>` : ""}</td>
     <td>${esc(volume.format || "—")}</td>
@@ -92,7 +118,9 @@ function poolPanel(pool) {
     ${pool.active ? `<div class="table-wrap"><table><thead><tr><th scope="col">Volume</th><th scope="col">Size</th>
       <th scope="col">Format</th><th scope="col">Used by</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>${pool.volumes.map(volume => volumeRow(pool, volume)).join("")
-        || '<tr><td colspan="5" class="muted">No volumes yet.</td></tr>'}</tbody></table></div>`
+        || '<tr><td colspan="5" class="muted">No volumes yet.</td></tr>'}
+        ${pool.volumes.length ? `<tr class="filter-empty"${pool.volumes.some(volumeShown) ? " hidden" : ""}><td colspan="5"
+          class="muted">None match the filter.</td></tr>` : ""}</tbody></table></div>`
       : `<p class="muted-pad">Start it to see its volumes.${pool.type === "netfs" ? " Starting mounts the share, so the NFS server must be reachable." : ""}</p>`}
   </section>`;
 }
@@ -120,9 +148,15 @@ export function storagePage() {
       Check that libvirt is installed and running.</p></section>`;
   }
   const jobs = store.storage.jobs || [];
+  const volumes = store.storage.pools.reduce((total, pool) => total + pool.volumes.length, 0);
   return `${heading("Storage", intro, button("Add pool", "pool-add", {}, "primary"))}
     ${missingPools()}
-    ${jobs.length ? `<section class="panel jobs"><div class="panel-head"><div><h2>Downloads and uploads</h2></div></div>
+    ${volumes > 4 ? `<div class="library-filter" role="search">
+      <label class="sr-only" for="volume-filter">Find a volume</label>
+      <input id="volume-filter" type="search" placeholder="Find a volume by name" value="${esc(volumeFilter.text)}" autocomplete="off" data-keep-focus>
+      <label class="check"><input id="volume-filter-isos" type="checkbox"${volumeFilter.isos ? " checked" : ""}> ISOs only</label>
+    </div>` : ""}
+    ${jobs.length ? `<section class="panel jobs"><div class="panel-head"><div><h2>Downloads, uploads and checksums</h2></div></div>
       <ul class="job-list">${jobs.slice(0, 8).map(jobRow).join("")}</ul></section>` : ""}
     <div class="pools">${store.storage.pools.map(poolPanel).join("")}</div>`;
 }
@@ -165,7 +199,18 @@ export function downloadBody(pool, field, selectField) {
       hint: "The host downloads it directly, so it doesn't pass through your browser." })}
     ${field({ scope: "dl", name: "filename", label: "Save as", optional: true, wide: true, placeholder: "Taken from the address" })}
     ${field({ scope: "dl", name: "sha256", label: "SHA-256 checksum", optional: true, wide: true, maxlength: 64,
-      hint: "From the download page's SHA256SUMS. KVM Edge deletes the file if it doesn't match." })}`;
+      hint: "From the download page's SHA256SUMS. KVM Edge deletes the file if it doesn't match." })}
+    ${virtioDrivers() ? "" : `<p class="wide dialog-note">Installing Windows? Its VirtIO drivers come as an ISO from the
+      Fedora project. <button class="text-button" type="button" data-action="download-virtio" data-url="${esc(VIRTIO_WIN_URL)}">Fill in its
+      address</button>, then add it to the VM as a second CD-ROM drive.</p>`}`;
+}
+
+// The Fedora project's stable VirtIO driver ISO for Windows guests. It publishes no checksum list beside it.
+export const VIRTIO_WIN_URL = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso";
+
+// An ISO of Windows VirtIO drivers already in a pool, by its usual name.
+export function virtioDrivers() {
+  return isoVolumes().find(volume => /^virtio-win/i.test(volume.name)) || null;
 }
 
 export function uploadBody(pool, selectField) {

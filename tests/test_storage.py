@@ -3,6 +3,7 @@
 from http.client import HTTPConnection
 import grp
 import hashlib
+import xml.etree.ElementTree as ET
 import io
 import json
 import os
@@ -238,6 +239,26 @@ class BringingFilesInTests(unittest.TestCase):
         self.assertEqual(wait(self.storage.list_jobs, job["id"])["state"], "done")
         self.assertEqual(oct((self.pool / "cloud.qcow2").stat().st_mode & 0o777), "0o600")
 
+    def test_a_volumes_checksum_is_worked_out_and_kept_while_the_file_is_unchanged(self):
+        job = self.storage.download("isos", "https://example.org/d/debian.iso", None, None)["job"]
+        wait(self.storage.list_jobs, job["id"])
+        path = str(self.pool / "debian.iso")
+        expected = hashlib.sha256(self.data).hexdigest()
+        self.assertEqual(self.storage.list_jobs()["checksums"][path],
+                         {"sha256": expected, "how": "worked out while downloading"})
+        (self.pool / "other.iso").write_bytes(b"other")
+        self.libvirt.add_volume(str(self.pool / "other.iso"), pool="isos", format="iso")
+        job = self.storage.checksum("isos", "other.iso")["job"]
+        done = wait(self.storage.list_jobs, job["id"])
+        self.assertEqual((done["state"], done["kind"], done["done"]), ("done", "checksum", 5))
+        self.assertEqual(self.storage.list_jobs()["checksums"][str(self.pool / "other.iso")]["sha256"],
+                         hashlib.sha256(b"other").hexdigest())
+        # Once the file changes, the checksum no longer describes it.
+        (self.pool / "other.iso").write_bytes(b"changed!")
+        self.assertNotIn(str(self.pool / "other.iso"), self.storage.list_jobs()["checksums"])
+        with self.assertRaisesRegex(VmError, "no volume called missing.iso"):
+            self.storage.checksum("isos", "missing.iso")
+
     def test_redirects_must_stay_on_https(self):
         handler = HttpsRedirects()
         request = urllib.request.Request("https://example.org/debian.iso")
@@ -359,6 +380,35 @@ class HardwareTests(unittest.TestCase):
         self.libvirt.domains[WEB]["state"] = "running"
         with self.assertRaisesRegex(VmError, "Shut down web to add a CD-ROM drive"):
             self.machines.cdrom(WEB, None, "isos", "debian.iso")
+
+    def test_a_vm_can_have_several_cdrom_drives_and_lose_one(self):
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        self.libvirt.add_volume("/isos/virtio-win.iso", pool="isos", format="iso")
+        self.assertEqual(self.machines.cdrom(WEB, None, "isos", "virtio-win.iso")["target"], "sdb")
+        self.machines.cdrom_remove(WEB, "sda")
+        self.assertEqual([d["target"] for d in self.saved()["disks"] if d["device"] == "cdrom"], ["sdb"])
+        with self.assertRaisesRegex(VmError, "no drive called vda"):
+            self.machines.cdrom_remove(WEB, "vda")
+        self.libvirt.domains[WEB]["state"] = "running"
+        with self.assertRaisesRegex(VmError, "Shut down web to remove a CD-ROM drive"):
+            self.machines.cdrom_remove(WEB, "sdb")
+
+    def test_the_boot_order_is_set_per_device(self):
+        self.machines.cdrom(WEB, None, "isos", "debian.iso")
+        result = self.machines.boot(WEB, ["disk:sda", "disk:vda"])
+        self.assertEqual(result["notes"], [])
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])),
+                         ["disk:sda", "disk:vda"])
+        self.assertIsNone(ET.fromstring(self.libvirt.domains[WEB]["xml"]).find("os/boot"))
+        self.machines.boot(WEB, ["nic:52:54:00:00:00:01", "disk:vda"])
+        self.assertEqual(vms.boot_order(ET.fromstring(self.libvirt.domains[WEB]["xml"])),
+                         ["nic:52:54:00:00:00:01", "disk:vda"])
+        for order, message in [([], "up to eight"), (["disk:vda", "disk:vda"], "each once"), (["disk:vdz"], "no disk or drive vdz"),
+                               (["nic:52:54:00:00:00:99"], "no interface 52:54:00:00:00:99"), ("disk:vda", "up to eight")]:
+            with self.subTest(order), self.assertRaisesRegex(VmError, message):
+                self.machines.boot(WEB, order)
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.assertIn("from its next start", self.machines.boot(WEB, ["disk:vda"])["notes"][0])
 
     def test_interfaces_are_added_moved_and_removed(self):
         mac = self.machines.nic_add(WEB, "kvm-edge")["mac"]

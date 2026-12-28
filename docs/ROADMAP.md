@@ -623,3 +623,35 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - the definition endpoint;
   - a browser test of the tabs, the restart notice and the definition.
 - **Left for later:** editing the devices shown read-only (13c–13g, 16b), a constrained XML editor, and choosing the boot order (13c).
+
+## Phase 13f: The virtual media library (done)
+
+- **The ISO library, on the Storage page.**
+  - **Finding volumes:** a search box finds them by name, and an ISOs-only switch hides disk images. Rows are hidden in place, so typing keeps focus, and the filter is kept across refreshes.
+  - **Usage:** each ISO's users show in the volume table and in the Insert dialog.
+- **Checksums.**
+  - **Working them out:** `volume-checksum` (`POST /api/storage/checksum`) works out a volume's SHA-256 as a background job. It's a cancellable task, sharing the file lock, in the same limit of four as downloads and uploads.
+  - **Downloads:** they record the SHA-256 they computed, and whether it matched one given.
+  - **What the UI gets:** `storage-jobs` returns the checksums, keyed by path. Each is valid only while the file's size and modification time are unchanged.
+  - **Not kept:** they're held in memory alone, as working one out again is cheap compared to a stale one.
+- **Several CD-ROM drives.**
+  - **Adding and removing:** a shut-off VM can gain more drives, and `vm-cdrom-remove` takes one out. Running VMs can do neither, so the page offers both only when the VM is shut off.
+- **Boot order (`vm-boot`).**
+  - **The order itself:** disks by target and interfaces by MAC, first to last, become per-device `<boot order>`. Any `<os><boot dev>` goes, since libvirt can't have both. A running VM gets it at its next start.
+  - **Booting from a disc:** **Boot from it** on a drive puts it first, with the VM's disks after it.
+  - **While the installer comes first:** the page says the VM starts from the installer, and offers **Boot from the disk first**.
+  - **VMs that only fall back to a disc** (`hd` then `cdrom`, as new VMs are made): the Hardware tab says so.
+  - **In the UI:** `bootKeys` expands `<os><boot dev>` into devices, so the Boots 1st/2nd badges show for both kinds of definition.
+- **VirtIO drivers for Windows.**
+  - **Downloading:** the Download dialog fills in the Fedora project's stable `virtio-win.iso` address, unless one is already in a pool. It publishes no checksum list.
+  - **New VMs:** a Windows VM can be created with a **Drivers ISO** in a second CD-ROM drive. It's checked before anything is made.
+- **Tests:**
+  - checksums: worked out, kept while unchanged, dropped once the file changes;
+  - several drives, and removing one;
+  - the boot order, with each way it can be refused;
+  - a Windows VM with the drivers ISO;
+  - a browser test of the filter, checksums, two drives, booting from the installer and back, and removing a drive.
+- **Left for later:**
+  - tags on ISOs;
+  - fetching a publisher's checksum list for any download;
+  - a full boot-order editor and one-time boot (13c).

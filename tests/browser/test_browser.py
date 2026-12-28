@@ -8,6 +8,7 @@ they're skipped, unless KVM_EDGE_BROWSER_TESTS=required, as in CI, which install
 """
 
 import grp
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ import unittest
 from unittest import mock
 
 import app
-from kvmedge import vms
+from kvmedge import storage, vms
 from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
 from kvmedge.docker import Docker
@@ -76,6 +77,7 @@ class BrowserTests(unittest.TestCase):
                                             ("vdb", "/images/data.qcow2", "disk", "qcow2")])
         self.libvirt.add_volume("/images/web.qcow2")
         self.libvirt.add_volume("/images/data.qcow2")
+        self.root = root
         machines = Machines(self.libvirt.run, capacity=lambda: {"cpus": 4, "memoryMiB": 8192}, log=lambda _: None)
         self.agent = Agent(Applier(FakeHost(), "/nft", "/caddy"), root / "ui", root / "agent" / "state.json", 60,
                            machines=machines, storage=Storage(self.libvirt.run, root / "uploads", log=lambda _: None),
@@ -97,6 +99,7 @@ class BrowserTests(unittest.TestCase):
         app.setup(server, root / "ui", root / "agent.sock")
         server.store.update({"revision": 0, "config": example_config()})
         server.vms = vms.Reader(self.libvirt.read)
+        server.storage = storage.Reader(server.vms, self.libvirt.read)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -262,6 +265,60 @@ class BrowserTests(unittest.TestCase):
         self.page.click('[data-action="vm-definition"]')
         self.wait_for_text("#view", "Saved, for its next start")
         self.assertIn("<name>web</name>", self.text("#view"))
+        self.assertEqual(self.errors, [])
+
+    def test_installer_media_drives_and_the_iso_library(self):
+        isos = self.root / "isos"
+        isos.mkdir()
+        self.libvirt.pools["default"] = {"path": "/images", "type": "dir", "active": True, "autostart": True}
+        self.libvirt.pools["isos"] = {"path": str(isos), "type": "dir", "active": True, "autostart": True}
+        for name in ("debian.iso", "virtio-win.iso", "rescue.iso"):
+            (isos / name).write_bytes(name.encode() * 100)
+            self.libvirt.add_volume(str(isos / name), pool="isos", format="iso")
+        # The library: filter by name or kind, and check a download against its publisher's checksum.
+        self.page.goto(f"{self.base}/#storage")
+        self.wait_for_text("#view", "rescue.iso")
+        shown = "n => document.querySelectorAll('tr[data-volume]:not([hidden])').length === n"
+        self.page.fill("#volume-filter", "virtio")
+        self.page.wait_for_function(shown, arg=1)
+        self.assertEqual(self.page.locator("tr[data-volume]:visible").all_inner_texts()[0].split()[0], "virtio-win.iso")
+        self.page.fill("#volume-filter", "")
+        self.page.wait_for_function(shown, arg=5)
+        # Typing survives the page redrawing itself, as it does every few seconds.
+        self.page.type("#volume-filter", "res")
+        self.page.evaluate("window.dispatchEvent(new HashChangeEvent('hashchange'))")
+        self.page.keyboard.type("cue")
+        self.assertEqual(self.page.input_value("#volume-filter"), "rescue")
+        self.page.wait_for_function(shown, arg=1)
+        self.page.fill("#volume-filter", "")
+        self.page.wait_for_function(shown, arg=5)
+        self.page.check("#volume-filter-isos")
+        self.page.wait_for_function(shown, arg=3)
+        self.page.click('[data-action="volume-checksum"][data-name="debian.iso"]')
+        self.page.wait_for_selector('[data-action="volume-checksum-show"][data-name="debian.iso"]')
+        self.assertTrue(self.page.locator("#volume-filter-isos").is_checked())  # Kept across the refresh.
+        self.page.click('[data-action="volume-checksum-show"][data-name="debian.iso"]')
+        self.wait_for_text("#editor", hashlib.sha256(b"debian.iso" * 100).hexdigest())
+        self.page.keyboard.press("Escape")
+        # Two drives on a shut-off VM: the installer, and Windows' drivers.
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        for count, iso in enumerate(("debian.iso", "virtio-win.iso"), 1):
+            self.page.click('.heading-actions [data-action="vm-cdrom"]')
+            self.page.select_option("#f-cd-iso", f"isos/{iso}")
+            self.page.click("#editor button[type=submit]")
+            self.page.wait_for_selector(f'[data-action="vm-cdrom-remove"] >> nth={count - 1}')
+        drives = self.page.locator('[data-action="vm-cdrom-remove"]')
+        self.assertEqual(drives.count(), 2)
+        first, second = (drives.nth(index).get_attribute("data-target") for index in (0, 1))
+        # Booting from the installer, then from the disk once it's installed.
+        self.page.click(f'[data-action="vm-boot-first"][data-key="disk:{first}"]')
+        self.wait_for_text("#view", "Starts from the installer")
+        self.assertIn("Boots 1st", self.page.locator(f'tr:has([data-target="{first}"])').first.inner_text())
+        self.page.click('.install-boot [data-action="vm-boot-first"]')
+        self.page.wait_for_selector(".install-boot", state="detached")
+        self.page.click(f'[data-action="vm-cdrom-remove"][data-target="{second}"]')
+        self.wait_for_text("#notice", f"Removed the CD-ROM drive {second}")
+        self.assertEqual(self.page.locator('[data-action="vm-cdrom-remove"]').count(), 1)
         self.assertEqual(self.errors, [])
 
 
