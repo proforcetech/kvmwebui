@@ -235,6 +235,29 @@ class AppTests(unittest.TestCase):
         self.assertEqual((body["available"], body["items"], body["features"]), (False, [], {}))
         self.assertTrue(body["reason"])
 
+    def test_the_hosts_hardware(self):
+        from kvmedge import hardware
+        from tests import fakehardware
+
+        root = fakehardware.build(Path(self.handle.name) / "hardware")
+        working = self.agent.hardware
+        self.agent.hardware = lambda: hardware.gather(hardware.Tree(root), lambda: fakehardware.DEFINITIONS)
+        try:
+            status, body = self.call("GET", "/api/hardware")
+        finally:
+            self.agent.hardware = working
+        self.assertEqual(status, 200)
+        self.assertTrue(body["available"])
+        self.assertEqual({disk["name"]: disk["vms"] for disk in body["disks"]}["nvme0n1"], ["db"])
+        client = self.server.agent
+        self.server.agent = app.AgentClient(Path(self.handle.name) / "missing.sock")
+        try:
+            body = self.call("GET", "/api/hardware")[1]
+        finally:
+            self.server.agent = client
+        self.assertFalse(body["available"])
+        self.assertTrue(body["reason"])
+
     def test_how_kvm_edge_is(self):
         from kvmedge import agent as agent_module
         from kvmedge.volumes import Storage

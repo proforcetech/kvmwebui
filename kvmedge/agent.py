@@ -40,6 +40,7 @@ from .registries import Registries
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
+from . import hardware as host_hardware
 from .origincerts import OriginCertificates, OriginError, wanted
 from .renderers import DEFAULT_UI_PORT
 from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
@@ -67,6 +68,7 @@ COMMANDS = {
     "certificates": ("names",),
     "firewall-counters": (),
     "capabilities": ("refresh",),
+    "host-hardware": (),
     # Background work of every kind: pulls, stack actions, downloads and uploads, backups and restores.
     "task-list": (),
     "task-cancel": ("id",),
@@ -266,7 +268,7 @@ class AgentState:
 class Agent:
     def __init__(self, applier, state_dir, agent_state, confirm_seconds=CONFIRM_SECONDS, clock=time.time,
                  ui_port=DEFAULT_UI_PORT, machines=None, storage=None, backups=None, docker=None, stacks=None,
-                 origin=None, capabilities=None, tasks=None, audit=None):
+                 origin=None, capabilities=None, tasks=None, audit=None, hardware=None):
         self.applier = applier
         self.origin = origin or OriginCertificates(applier.origin_dir)
         self.audit = audit or Audit(Path(agent_state).parent / "audit.jsonl")
@@ -299,6 +301,8 @@ class Agent:
             self.tasks.recovering(kind, recover)
         self.capability_report = capabilities or Capabilities(lambda: gather_capabilities(
             docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
+        # The host's disks, interfaces, PCI and USB devices, and what uses each: read, never changed.
+        self.hardware = hardware or (lambda: host_hardware.gather(definitions=self.machines.definitions, run=run))
         self.ui_port = ui_port
         self.state_dir = state_dir
         self.state = AgentState(agent_state)
@@ -394,6 +398,9 @@ class Agent:
         if not isinstance(refresh, bool):
             raise AgentError("refresh must be true or false.")
         return {"capabilities": self.capability_report.get(refresh=refresh)}
+
+    def host_hardware(self):
+        return {"hardware": self.hardware()}
 
     def task_list(self):
         return self.tasks.list()

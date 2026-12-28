@@ -757,6 +757,14 @@ def capabilities_state(agent, refresh=False):
         return {"available": False, "reason": str(error), "items": [], "features": {}}
 
 
+def hardware_state(agent):
+    """The host's hardware, as the agent reads it as root, or why it can't be read."""
+    try:
+        return {"available": True, **agent.call("host-hardware")["hardware"]}
+    except (AgentUnavailable, AgentRefused) as error:
+        return {"available": False, "reason": str(error)}
+
+
 def installed_version():
     try:
         return (ROOT / "VERSION").read_text().strip() or None
@@ -1178,6 +1186,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, health_state(self.server))
             if path == "/api/capabilities":
                 return self.send_json(HTTPStatus.OK, capabilities_state(self.server.agent, "refresh" in query))
+            if path == "/api/hardware":
+                return self.send_json(HTTPStatus.OK, hardware_state(self.server.agent))
             if path == "/api/tasks":
                 return self.send_json(HTTPStatus.OK, tasks_state(self.server.agent))
             if path == "/api/audit":

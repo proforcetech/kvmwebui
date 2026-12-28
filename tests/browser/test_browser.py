@@ -265,6 +265,33 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("Done", row)
         self.assertEqual(self.errors, [])
 
+    def test_the_hosts_hardware_and_what_uses_it(self):
+        from kvmedge import hardware
+        from tests import fakehardware
+        root = fakehardware.build(self.root / "hardware")
+        self.agent.hardware = lambda: hardware.gather(hardware.Tree(root), lambda: fakehardware.DEFINITIONS)
+        self.page.goto(f"{self.base}/#host")
+        self.page.click('.vm-tabs a[href="#host/hardware"]')
+        self.wait_for_text("#view", "Network interfaces")
+        self.assertEqual(self.text("#breadcrumb"), "Host / Hardware")
+        self.assertIn("the root filesystem, mounted at /", self.text('[data-disk="sda"]'))
+        self.assertIn("/dev/disk/by-id/ata-WDC_WD40EFRX_WD-WCC7K0", self.text('[data-disk="sdb"]'))
+        self.assertIn("Free", self.text('[data-disk="sdb"]'))
+        self.assertIn("VM db", self.text('[data-disk="nvme0n1"]'))
+        self.assertIn("carries the default route", self.text('[data-nic="br0"]'))
+        self.assertIn("GeForce RTX 3070", self.text('[data-pci="0000:02:00.0"]'))
+        self.assertIn("Shares its IOMMU group with 0000:01:00.0", self.text('[data-pci="0000:01:00.1"]'))
+        self.assertIn("VM home", self.text('[data-usb="1-4"]'))
+        self.assertIn("9 device groups", self.text("#view"))
+        # Read again on request: with libvirt not answering, nothing is called free.
+        def failing():
+            raise RuntimeError("libvirt isn't answering")
+        self.agent.hardware = lambda: hardware.gather(hardware.Tree(root), failing)
+        self.page.click('[data-action="hardware-refresh"]')
+        self.wait_for_text("#view", "nothing is called free")
+        self.assertNotIn("Free", self.text('[data-disk="sdb"]'))
+        self.assertEqual(self.errors, [])
+
     def test_maintenance_and_health_show_where_theyre_seen(self):
         self.page.goto(f"{self.base}/#host")
         self.wait_for_text("#view", "The agent")

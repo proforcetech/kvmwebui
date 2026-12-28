@@ -235,7 +235,7 @@ It then lists what KVM Edge relies on, with each version and, for anything missi
 - **Virtualization:**
   - KVM acceleration, libvirt and QEMU;
   - UEFI firmware, Secure Boot and an emulated TPM, which Windows 11 wants;
-  - IOMMU device groups, for passing devices through to VMs later.
+  - IOMMU device groups, for passing devices through to VMs later (see [Hardware](#hardware)).
 - **Storage:** NFS pools, which need libvirt's support and an NFS client, and the pool types libvirt here supports.
 - **Backups:** whether libvirt can back up a running VM (otherwise it has to be shut off, and every backup is full), and the tools backups use.
 - **Containers:** Docker Engine and its API version, and Docker Compose.
@@ -248,6 +248,26 @@ The agent gathers this as root, mostly from libvirt itself (`virsh domcapabiliti
 - **Backups page:** says when running VMs can't be backed up.
 
 Anything that can't be told, for example without the agent, is offered as before: only something known to be missing is held back.
+
+### Hardware
+
+The Host page's **Hardware** tab lists what's in the host, and what uses each part. It only reads: nothing on it changes the host.
+
+- **Disks and their partitions:** type (SSD, HDD, NVMe, USB), size, model and serial, filesystem, and the stable name to give a VM, from `/dev/disk/by-id`. That name stays the same when disks are added, unlike `sdb`.
+- **Network interfaces:** physical ports, bridges, bonds and VLANs, taps and Docker's and libvirt's bridges, with their MAC, addresses, driver and link state.
+- **PCI devices:** each with its vendor and device, driver, and IOMMU group, and whether the IOMMU is on, with how to turn it on if not.
+- **USB devices:** with their vendor and product IDs, and what kind of device each is.
+
+Each one says who has it:
+- **Host:** the host needs it, and why. That covers:
+  - a disk with a filesystem that's mounted, swap, or an LVM, RAID or encrypted volume built on it, followed down to what it holds (for example, `sda3: LVM volume vg0-root: the root filesystem`);
+  - the interface that carries the default route, which your connection to KVM Edge uses, and the ports of a bridge or bond it's built on;
+  - the disk and network controllers behind those, the display the host boots with, PCI bridges, USB hubs, and the USB device a mounted disk is on.
+- **VM:** the VMs whose saved or running definitions use it. This covers a disk by any of its names, a PCI or USB device given to a VM, a tap, a bridge with VMs on it, or an interface a VM uses directly.
+- **Free:** neither. If libvirt doesn't answer, it says so, and nothing is called free.
+- **IOMMU groups:** a PCI device can only go to a VM with the other devices in its IOMMU group, bridges aside. A device whose group holds one the host needs says so.
+
+The agent reads this as root from sysfs, `/proc`, udev's records and `/dev/disk`, names PCI devices from `pci.ids` when it's installed, and adds addresses from `ip -j address`. **Check again** reads it afresh.
 
 ## Security
 
