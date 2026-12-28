@@ -842,20 +842,49 @@ if __name__ == "__main__":
 
 
 class FakeDockerForStacks:
-    """The two Docker requests a stack's backup makes: its containers, and their images' digests."""
+    """What a stack's or volume's backup asks Docker: containers, images' digests, and volumes in directories here."""
 
-    def __init__(self, fail=False):
-        self.fail = fail
+    def __init__(self, fail=False, root=None):
+        self.fail, self.root = fail, root
+        self.volumes = {}   # name -> labels
+        self.users = {}     # volume -> [(container, running)]
 
-    def request(self, method, path, query=None, **_):
+    def add_volume(self, name, labels=None):
+        (self.root / "volumes" / name / "_data").mkdir(parents=True)
+        self.volumes[name] = labels or {}
+        return self.root / "volumes" / name / "_data"
+
+    def request(self, method, path, query=None, body=None, **_):
         from kvmedge.docker import DockerError
         if self.fail:
             raise DockerError("Docker isn't running")
+        filters = json.loads((query or {}).get("filters") or "{}")
+        if path == "/containers/json" and "volume" in filters:
+            return [{"Names": [f"/{name}"], "State": "running" if running else "exited"}
+                    for name, running in self.users.get(filters["volume"][0], [])]
         if path == "/containers/json":
-            assert json.loads(query["filters"]) == {"label": ["com.docker.compose.project=shop"]}
+            assert filters == {"label": ["com.docker.compose.project=shop"]}
             return [{"Image": "nginx:1.27", "ImageID": "sha256:abc", "Labels": {"com.docker.compose.service": "web"}}]
         if path == "/images/sha256:abc/json":
             return {"RepoDigests": ["nginx@sha256:0123"]}
+        if path == "/volumes" and method == "GET":
+            wanted = dict(item.split("=", 1) for item in filters.get("label", []))
+            return {"Volumes": [{"Name": name, "Driver": "local", "Labels": labels} for name, labels in self.volumes.items()
+                                if all(labels.get(key) == value for key, value in wanted.items())]}
+        if path == "/volumes/create":
+            self.add_volume(body["Name"], body["Labels"])
+            return {"Name": body["Name"]}
+        if path.startswith("/volumes/") and method == "DELETE":
+            name = path.split("/")[2]
+            shutil.rmtree(self.root / "volumes" / name)
+            del self.volumes[name]
+            return None
+        if path.startswith("/volumes/"):
+            name = path.split("/")[2]
+            if name not in self.volumes:
+                raise DockerError(f"get {name}: no such volume")
+            return {"Name": name, "Driver": "local", "Labels": self.volumes[name], "Options": None,
+                    "Mountpoint": str(self.root / "volumes" / name / "_data")}
         raise AssertionError(path)
 
 
@@ -875,7 +904,8 @@ class StackBackupTests(unittest.TestCase):
         settings["source"] = {"url": "https://git.example.test/shop.git", "ref": "main", "commit": "a" * 40,
                               "token": "sealed-token-text"}
         stacks.write_settings("shop", settings)
-        self.backups.stacks, self.backups.docker = (lambda: stacks), (lambda: docker or FakeDockerForStacks())
+        self.engine = docker or FakeDockerForStacks(root=self.root)
+        self.backups.stacks, self.backups.docker = (lambda: stacks), (lambda: self.engine)
         return stacks
 
     def opened(self, name):
@@ -919,7 +949,7 @@ class StackBackupTests(unittest.TestCase):
                          ("stack", {"name": "shop"}, [".env", "compose.yaml", "settings.json"]))
         self.assertEqual(info["chain"], [])
         self.assertEqual([item["workload"] for item in self.backups.state()["history"]], ["vm", "stack"])  # Newest first.
-        with self.assertRaisesRegex(VmError, "This is a stack's backup"):
+        with self.assertRaisesRegex(VmError, "This backup isn't a VM's"):
             self.backups.restore(destination, job.name, "x", "default", "")
         self.backups.delete(destination, job.name)
         self.assertEqual(sorted(os.listdir(self.root / "dest")), [vm.name, vm.name + ".json"])
@@ -932,11 +962,12 @@ class StackBackupTests(unittest.TestCase):
 
     def test_without_docker_the_files_are_still_backed_up(self):
         destination = self.ready()
-        self.stack(FakeDockerForStacks(fail=True))
+        self.stack(FakeDockerForStacks(fail=True, root=self.root))
         self.backups.run_stacks(["shop"], destination)
         [job] = self.drain()
         self.assertEqual(job.state, "done", job.error)
-        self.assertEqual(job.notes, ["Docker didn't answer (Docker isn't running), so the images it runs aren't recorded."])
+        self.assertEqual(job.notes, ["Docker didn't answer (Docker isn't running), so the images it runs aren't recorded.",
+                                     "Docker didn't answer (Docker isn't running), so the stack's volumes aren't in the backup."])
         self.assertEqual(json.loads(self.opened(job.name)["manifest.json"])["images"], [])
 
     def test_schedules_back_up_stacks_keep_their_last_and_alert(self):
@@ -999,3 +1030,145 @@ class StackBackupTests(unittest.TestCase):
         with self.assertRaisesRegex(VmError, "Stack shop is busy"):
             self.backups.run_stacks(["shop"], destination)
         self.assertTrue(stacks.names())
+
+    # ---------- volumes
+
+    def fill(self, root):
+        (root / "pgdata").mkdir(mode=0o700)
+        (root / "pgdata" / "PG_VERSION").write_text("16\n")
+        (root / "pgdata" / "base.bin").write_bytes(os.urandom(200_000))
+        os.chmod(root / "pgdata" / "PG_VERSION", 0o600)
+        (root / "current").symlink_to("pgdata/PG_VERSION")
+        (root / "outside").symlink_to("/etc/passwd")  # Data, never followed.
+        os.mkfifo(root / "pipe")
+
+    def restored(self, destination, name, volume, new_name="restored", passphrase=""):
+        self.backups.restore_volume(destination, name, volume, new_name, passphrase)
+        [job] = self.drain()
+        return job
+
+    def test_a_volume_is_backed_up_and_restored_as_a_new_one_with_its_modes_and_links(self):
+        destination = self.ready()
+        self.stack()
+        root = self.engine.add_volume("pgdata")
+        self.fill(root)
+        self.engine.users["pgdata"] = [("db", True), ("old", False)]
+        self.backups.run_volumes(["pgdata"], destination)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error, job.describe()["workload"]), ("done", None, "volume"))
+        self.assertRegex(job.name, r"^pgdata\.volume\.[0-9]{8}T[0-9]{6}Z\.manual\.kvmbackup$")
+        self.assertIn("db kept running while volume pgdata was copied", " ".join(job.notes))
+        self.assertIn("pipe", " ".join(job.notes))  # Left out, and said so.
+        info = self.backups.info(destination, job.name)["backup"]
+        [record] = info["volumes"]
+        self.assertEqual((info["workload"], info["consistency"], record["files"], record["usedBy"], record["runningDuringCopy"]),
+                         ("volume", "live", 2, ["db", "old"], ["db"]))
+        self.assertEqual([item["workload"] for item in self.backups.list(destination)["backups"]], ["volume"])
+        restore = self.restored(destination, job.name, "pgdata")
+        self.assertEqual((restore.state, restore.error), ("done", None))
+        self.assertIn("Restored 6 files, directories and links into the new volume restored.", " ".join(restore.notes))
+        new = self.root / "volumes" / "restored" / "_data"
+        self.assertEqual((new / "pgdata" / "base.bin").read_bytes(), (root / "pgdata" / "base.bin").read_bytes())
+        self.assertEqual(oct(os.stat(new / "pgdata").st_mode & 0o777), "0o700")
+        self.assertEqual(oct(os.stat(new / "pgdata" / "PG_VERSION").st_mode & 0o777), "0o600")
+        self.assertEqual((os.readlink(new / "current"), os.readlink(new / "outside")), ("pgdata/PG_VERSION", "/etc/passwd"))
+        self.assertFalse((new / "pipe").exists())
+        self.assertEqual(self.engine.volumes["restored"]["kvm-edge.restored-from"], job.name)
+        with self.assertRaisesRegex(VmError, "already a volume named restored"):
+            self.backups.restore_volume(destination, job.name, "pgdata", "restored", "")
+        with self.assertRaisesRegex(VmError, "holds no volume named other"):
+            self.backups.restore_volume(destination, job.name, "other", "x", "")
+        with self.assertRaisesRegex(VmError, "isn't the passphrase"):
+            self.backups.restore_volume(destination, job.name, "pgdata", "x", "a wrong passphrase here")
+
+    def test_a_stacks_backup_holds_its_volumes_and_one_can_be_restored(self):
+        destination = self.ready()
+        self.stack()
+        root = self.engine.add_volume("shop_data", {"com.docker.compose.project": "shop"})
+        (root / "orders.db").write_bytes(b"orders")
+        self.engine.add_volume("unrelated")
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        info = self.backups.info(destination, job.name)["backup"]
+        self.assertEqual([(item["name"], item["files"], item["consistency"]) for item in info["volumes"]],
+                         [("shop_data", 1, "stopped")])
+        self.assertEqual(info["consistency"], "stopped")
+        restore = self.restored(destination, job.name, "shop_data", "shop_data_copy")
+        self.assertEqual((restore.state, restore.error), ("done", None))
+        self.assertEqual((self.root / "volumes" / "shop_data_copy" / "_data" / "orders.db").read_bytes(), b"orders")
+
+    def test_a_damaged_backup_leaves_no_volume_behind(self):
+        destination = self.ready()
+        self.stack()
+        root = self.engine.add_volume("pgdata")
+        (root / "data.bin").write_bytes(os.urandom(300_000))
+        self.backups.run_volumes(["pgdata"], destination)
+        [job] = self.drain()
+        path = self.root / "dest" / job.name
+        data = bytearray(path.read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        path.write_bytes(bytes(data))
+        restore = self.restored(destination, job.name, "pgdata")
+        self.assertEqual(restore.state, "failed")
+        self.assertIn("The new volume restored was deleted, so nothing changed.", restore.notes)
+        self.assertNotIn("restored", self.engine.volumes)
+        # A truncated one too.
+        path.write_bytes(bytes(data[:len(data) // 3]))
+        restore = self.restored(destination, job.name, "pgdata")
+        self.assertEqual(restore.state, "failed")
+        self.assertNotIn("restored", self.engine.volumes)
+
+    def test_an_archive_that_reaches_outside_the_volume_is_refused(self):
+        from kvmedge import volumedata
+        evil = self.root / "evil"
+        evil.mkdir()
+        for members in ([("volumes/v/data", tarfile.DIRTYPE, ""), ("volumes/v/data/up", tarfile.SYMTYPE, str(self.root)),
+                         ("volumes/v/data/up/planted", tarfile.REGTYPE, "")],
+                        [("volumes/v/data", tarfile.DIRTYPE, ""), ("volumes/v/data/../planted", tarfile.REGTYPE, "")],
+                        [("volumes/v/data", tarfile.DIRTYPE, ""), ("volumes/v/data/dev", tarfile.CHRTYPE, "")]):
+            target = self.root / "target"
+            shutil.rmtree(target, ignore_errors=True)
+            target.mkdir()
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w") as tar:
+                for name, kind, link in members:
+                    item = tarfile.TarInfo(name)
+                    item.type, item.linkname = kind, link
+                    item.size, item.mode = (1 if kind == tarfile.REGTYPE else 0), 0o755
+                    tar.addfile(item, io.BytesIO(b"x") if kind == tarfile.REGTYPE else None)
+            buffer.seek(0)
+            extractor = volumedata.Extractor("v", str(target), as_root=False)
+            with self.subTest(members[-1][0]), self.assertRaises(volumedata.DataError):
+                with tarfile.open(fileobj=buffer, mode="r|") as tar:
+                    for member in tar:
+                        extractor.add(tar, member)
+            extractor.close()
+            self.assertFalse((self.root / "planted").exists())
+
+    def test_volumes_that_arent_plain_local_ones_are_refused(self):
+        destination = self.ready()
+        self.stack()
+        with self.assertRaisesRegex(VmError, "no such volume"):
+            self.backups.run_volumes(["missing"], destination)
+        with self.assertRaisesRegex(VmError, "Choose the volumes"):
+            self.backups.run_volumes(["../x"], destination)
+        self.engine.add_volume("nfs")
+        request = self.engine.request
+        self.engine.request = lambda method, path, *rest, **options: (
+            {**request(method, path, *rest, **options), "Options": {"type": "nfs"}} if path == "/volumes/nfs"
+            else request(method, path, *rest, **options))
+        with self.assertRaisesRegex(VmError, "isn't a plain local volume"):
+            self.backups.run_volumes(["nfs"], destination)
+
+    def test_a_volume_restore_the_agent_stopped_during_leaves_no_volume(self):
+        self.ready()
+        self.stack()
+        self.engine.add_volume("half")
+        note = self.backups.recover({"id": "j1", "kind": "restore", "state": "running",
+                                     "resource": {"type": "volume", "id": "half", "name": "half"},
+                                     "recovery": {"vm": "half", "destination": "NAS", "workload": "volume",
+                                                  "createdVolume": "half"}})
+        self.assertIn("The volume half it had begun restoring into was deleted.", note)
+        self.assertNotIn("half", self.engine.volumes)
+        self.assertEqual(self.backups.state()["history"][0]["workload"], "volume")

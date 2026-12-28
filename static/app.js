@@ -28,7 +28,7 @@ import {
   specChanges, stackBody,
 } from "./containers.js";
 import {
-  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody,
+  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody, volumeRestoreBody,
   scheduleBody, showDestinationKind, S3_PROVIDERS,
 } from "./backups.js";
 import {
@@ -1544,6 +1544,44 @@ async function runBackupDialog(uuid = null, stack = null) {
     done: () => (currentPage() === "backups" ? "Backing up. Progress shows below."
       : "Backing up. Follow it on the Backups page."),
   });
+}
+
+async function backupVolumeDialog(name) {
+  if (!store.backups) await refreshBackups();
+  if (!store.backups?.passphraseSet || !store.backups.destinations.length) {
+    openDialog({ title: "Back up", body: `<p class="wide">Set a passphrase and add a destination on the
+      <a href="#backups">Backups page</a> first.</p>` });
+    return;
+  }
+  backupDialog({
+    title: `Back up volume ${name}`, submitLabel: "Back up",
+    body: `${selectField({ scope: "bv", name: "destination", label: "Back up to", wide: true,
+      value: store.backups.destinations[0]?.id, options: store.backups.destinations.map(item => [item.id, item.name]) })}
+      <p class="wide dialog-note">Its files are copied with their owners and modes. Containers using it keep running, so a
+        database's files may be from different moments: stop it first for a consistent copy.</p>`,
+    send: () => sendBackups("run-volumes", { volumeNames: [name], destination: value(dialogFields, "destination") }),
+    done: () => "Backing up. Follow it on the Backups page.",
+  });
+}
+
+async function backupRestoreVolumeDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  const volumes = info.backup.volumes || [];
+  backupDialog({
+    title: "Restore a volume", submitLabel: volumes.length ? "Restore" : "Close",
+    body: volumeRestoreBody(field, selectField, info),
+    send: () => (volumes.length ? sendBackups("restore-volume", { destination, name,
+      volume: dialogFields.querySelector('[name="volume"]').value, newName: value(dialogFields, "newName").trim(),
+      passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }) : Promise.resolve({ notes: [] })),
+    done: () => (volumes.length ? "Restoring. Progress shows on the Backups page." : ""),
+  });
+  wideDialog();
 }
 
 async function backupStackInfoDialog(destination, name) {
@@ -4516,6 +4554,8 @@ const actions = {
     .catch(error => showError(error)),
   "backup-run": ({ uuid, stack }) => runBackupDialog(uuid || null, stack || null),
   "backup-stack-info": ({ destination, name }) => backupStackInfoDialog(destination, name),
+  "backup-volume": ({ name }) => backupVolumeDialog(name),
+  "backup-restore-volume": ({ destination, name }) => backupRestoreVolumeDialog(destination, name),
   "audit-refresh": () => refreshAudit(),
   "audit-more": () => refreshAudit(true),
   "audit-clear": () => filterAudit({}),

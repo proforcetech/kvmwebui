@@ -125,6 +125,8 @@ COMMANDS = {
     "backup-schedule-remove": ("id",),
     "backup-run": ("uuids", "destination"),
     "backup-run-stacks": ("stacks", "destination"),
+    "backup-run-volumes": ("volumeNames", "destination"),
+    "backup-restore-volume": ("destination", "name", "volume", "newName", "passphrase"),
     "backup-cancel": ("job",),
     "backup-list": ("destination",),
     "backup-info": ("destination", "name"),
@@ -852,6 +854,12 @@ class Agent:
 
     def backup_run_stacks(self, stacks, destination):
         return self.backups.run_stacks(stacks, destination)
+
+    def backup_run_volumes(self, volumeNames, destination):
+        return self.backups.run_volumes(volumeNames, destination)
+
+    def backup_restore_volume(self, destination, name, volume, newName, passphrase):
+        return self.backups.restore_volume(destination, name, volume, newName, passphrase)
 
     def backup_cancel(self, job):
         return self.backups.cancel(job)

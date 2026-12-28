@@ -616,6 +616,44 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("Stack shop", self.page.inner_text("#view"))
         self.assertEqual(self.errors, [])
 
+    def test_a_volume_is_backed_up_and_restored_as_a_new_one(self):
+        from unittest import mock
+        from kvmedge import backups, volumes
+        from tests.test_docker_engine import Engine
+        engine = self.with_docker()
+        root = engine.path.parent
+        Engine.state["volumeRoot"] = str(root / "docker-root")
+        Engine.state.setdefault("volumes", []).append({"Name": "pgdata", "Driver": "local", "Labels": {}})
+        data = root / "docker-root" / "volumes" / "pgdata" / "_data"
+        data.mkdir(parents=True)
+        (data / "PG_VERSION").write_text("16\n")
+        trees = tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp")
+        for module in (backups, volumes):
+            patch = mock.patch.object(module, "SYSTEM_TREES", trees)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (root / "dest").mkdir()
+        self.agent.backups.set_passphrase("correct horse battery staple", "")
+        destination = self.agent.backups.save_destination({"kind": "local", "name": "NAS", "path": str(root / "dest")})["id"]
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="backup-volume"][data-name="pgdata"]')
+        self.wait_for_text("#editor", "Back up volume pgdata")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Backing up")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.page.goto(f"{self.base}/#backups/{destination}")
+        self.wait_for_text("#view", "Volume pgdata")
+        self.page.click('[data-action="backup-restore-volume"]')
+        self.wait_for_text("#editor", "Not in use")
+        self.assertEqual(self.page.input_value("#f-vr-newName"), "pgdata-restored")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Restoring")
+        while self.agent.backups.queue:
+            self.agent.backups.execute(self.agent.backups.queue.pop(0))
+        self.assertEqual((root / "docker-root" / "volumes" / "pgdata-restored" / "_data" / "PG_VERSION").read_text(), "16\n")
+        self.assertEqual(self.errors, [])
+
     def test_a_stacks_history_deployments_and_rollback(self):
         from tests.test_stacks import GOOD
         engine = self.with_docker()

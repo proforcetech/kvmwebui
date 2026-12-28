@@ -903,7 +903,8 @@ function volumesPanel(docker) {
       <td>${volume.usedBy.map(use => `${esc(use.container)} <small class="muted">at <code>${esc(use.destination)}</code>${use.readOnly ? ", read-only" : ""}${use.running ? "" : ", stopped"}</small>`).join("<br>")
         || '<span class="badge warning">Not used</span>'}</td>
       <td>${sizes ? (sizes[volume.name]?.size != null ? esc(formatBytes(sizes[volume.name].size)) : '<span class="muted">—</span>') : '<span class="muted">…</span>'}</td>
-      <td class="row-actions">${volume.orphan ? `<button class="text-button remove" type="button" data-action="docker-volume-remove" data-name="${esc(volume.name)}">Delete</button>` : ""}</td>
+      <td class="row-actions"><button class="text-button" type="button" data-action="backup-volume" data-name="${esc(volume.name)}">Back up</button>
+        ${volume.orphan ? `<button class="text-button remove" type="button" data-action="docker-volume-remove" data-name="${esc(volume.name)}">Delete</button>` : ""}</td>
     </tr>`).join("");
   return `<section class="panel"><div class="panel-head"><div><h2>Volumes</h2>
       <p>${volumes.length} volume${volumes.length === 1 ? "" : "s"}${orphans ? `, ${orphans} that no container uses: candidates to delete, once you're sure nothing needs their data` : ""}.

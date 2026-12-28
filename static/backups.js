@@ -55,7 +55,8 @@ function vmNames(uuids) {
 
 // What a job or backup is of: a VM by its name, or "Stack shop".
 function what(item) {
-  const name = item.workload === "stack" ? `Stack ${item.stack || item.vm}` : item.vm;
+  const name = item.workload === "stack" ? `Stack ${item.stack || item.vm}`
+    : item.workload === "volume" ? `Volume ${item.volume || item.vm}` : item.vm;
   return item.kind === "restore" ? `Restore ${name}` : name;
 }
 
@@ -269,7 +270,11 @@ function destinationPage(state, id) {
         ? '<br><small class="muted">Changes only</small>' : ""}</td>
       <td>${item.complete ? "" : '<span class="badge warning">Unfinished</span>'}</td>
       <td class="row-actions">${!item.complete ? "" : item.workload === "stack" ? `<button class="text-button" type="button"
-        data-action="backup-stack-info" data-destination="${esc(id)}" data-name="${esc(item.name)}">Details</button>`
+        data-action="backup-stack-info" data-destination="${esc(id)}" data-name="${esc(item.name)}">Details</button>
+        <button class="text-button" type="button" data-action="backup-restore-volume" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Restore a volume</button>`
+        : item.workload === "volume" ? `<button class="text-button" type="button" data-action="backup-restore-volume"
+        data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>`
         : `<button class="text-button" type="button" data-action="backup-restore"
         data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>`}
         <button class="text-button remove" type="button" data-action="backup-delete" data-destination="${esc(id)}"
@@ -285,8 +290,8 @@ function destinationPage(state, id) {
     button("Refresh", "backup-list", { id }, "small"))}
     <section class="panel"><div class="panel-head"><div><h2>Backups here</h2>
       <p>Restoring makes a new VM from a backup, shut off, with its disks in a storage pool you choose. Unfinished backups
-        stopped part-way and can't be restored. A stack's backup holds its files and the images it ran; restoring
-        stacks comes in a later version.</p></div></div>${body}</section>`;
+        stopped part-way and can't be restored. A volume's backup, or one of a stack's volumes, restores as a new
+        volume; restoring whole stacks comes in a later version.</p></div></div>${body}</section>`;
 }
 
 // ---------- dialogs' contents
@@ -405,7 +410,7 @@ export function runBody(selectField, vms, chosen) {
     ${(store.backups.stacks || []).length ? stackChoices(store.backups.stacks, chosen, "") : ""}
     <p class="wide dialog-note">Running VMs keep running: libvirt copies their disks as they were when the backup starts,
       with the guest's filesystems frozen for that moment when the QEMU guest agent answers. A shut-off VM can't be started
-      while its disks are copied. A stack's backup is its files and the images it runs, not its volumes' data yet.</p>`;
+      while its disks are copied. A stack's backup is its files, the images it runs and its named volumes' files.</p>`;
 }
 
 // existing is the VM the backup was made from, when it's still on this host.
@@ -462,6 +467,34 @@ export function stackBackupBody(info) {
     ${backup.source ? `<p><strong>From Git:</strong> <code>${esc(backup.source.url)}</code>, ${esc(backup.source.ref)} at <code>${esc((backup.source.commit || "").slice(0, 12))}</code></p>` : ""}
     ${images ? `<div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">Image</th><th scope="col">Digests</th></tr></thead><tbody>${images}</tbody></table></div>`
       : '<p class="muted">No containers were running from it, so no images are recorded.</p>'}
-    <p class="dialog-note">Its volumes' data isn't in it. Restoring stacks comes in a later version; until then, the archive
-      decrypts with openssl and the backup passphrase.</p></div>`;
+    ${volumeRecords(backup.volumes || [])}
+    <p class="dialog-note">Restore one of its volumes as a new volume with <strong>Restore a volume</strong>. Restoring whole
+      stacks comes in a later version.</p></div>`;
+}
+
+const COPIES = { live: "Copied while in use: its files may be from different moments, so not a consistent copy of a database",
+  stopped: "No container was running from it" };
+
+function volumeRecords(volumes) {
+  if (!volumes.length) return '<p class="muted">No volumes\' data is in it.</p>';
+  return `<div class="table-wrap"><table><thead><tr><th scope="col">Volume</th><th scope="col">Files</th><th scope="col">Copy</th></tr></thead><tbody>
+    ${volumes.map(item => `<tr><td><strong>${esc(item.name)}</strong>${item.usedBy?.length ? `<br><small class="muted">used by ${esc(item.usedBy.join(", "))}</small>` : ""}</td>
+      <td>${esc(item.files)} file${item.files === 1 ? "" : "s"} · ${esc(formatBytes(item.bytes || 0))}${item.changed ? `<br><small class="error-text">${esc(item.changed)} changed during the copy</small>` : ""}</td>
+      <td><span class="badge ${item.consistency === "live" ? "warning" : "good"}">${item.consistency === "live" ? "Live" : "Not in use"}</span>
+        <br><small class="muted">${esc(COPIES[item.consistency] || "")}</small></td></tr>`).join("")}</tbody></table></div>`;
+}
+
+// Restoring one volume from a volume's or a stack's backup, as a new volume.
+export function volumeRestoreBody(field, selectField, info) {
+  const volumes = info.backup.volumes || [];
+  if (!volumes.length) return '<p class="wide">This backup holds no volumes\' data.</p>';
+  return `<div class="wide">${volumeRecords(volumes)}</div>
+    ${volumes.length > 1 ? selectField({ scope: "vr", name: "volume", label: "Volume", value: volumes[0].name,
+      options: volumes.map(item => [item.name, item.name]) }) : `<input type="hidden" name="volume" value="${esc(volumes[0].name)}">`}
+    ${field({ scope: "vr", name: "newName", label: "As the new volume", value: `${volumes[0].name}-restored`, maxlength: 128,
+      hint: "A volume that doesn't exist yet: restoring never writes over one. Mount it in a container to use it." })}
+    ${info.passphraseMatches ? "" : field({ scope: "vr", name: "passphrase", label: "Passphrase it was made with", type: "password",
+      wide: true, hint: "It was made with another passphrase than this host's." })}
+    <p class="wide dialog-note">Files keep their owners, modes and links. Setuid and setgid bits are dropped. If the backup
+      is damaged, or anything fails, the new volume is deleted.</p>`;
 }

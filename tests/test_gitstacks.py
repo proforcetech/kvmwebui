@@ -66,7 +66,8 @@ class GitStackTests(StackCase):
     def test_a_new_stack_is_reviewed_then_deployed_from_its_commit(self):
         found = self.review()
         head = self.git("rev-parse", "HEAD")
-        self.assertEqual((found["commit"], found["subject"], found["author"], found["upToDate"]), (head, "web: nginx 1.27", "Test", False))
+        self.assertEqual((found["commit"], found["subject"], found["author"], found["upToDate"]),
+                         (head, "web: nginx 1.27", "Test", False))
         self.assertTrue(all(line.startswith(("+", "@@")) for line in found["diff"]["compose"][2:]))  # After its headers.
         self.assertFalse((self.root / "stacks" / "shop").exists())  # Reviewing changes nothing.
         answer = self.gits.deploy("shop", URL, "main", "deploy", "", "", head, True, [], False)
@@ -138,9 +139,11 @@ class GitStackTests(StackCase):
 
     def test_git_runs_with_https_only_and_the_token_out_of_sight(self):
         env = Git(git="git").environment(Path("/tmp"), "robot", "t0ken")
-        settings = {env[f"GIT_CONFIG_KEY_{index}"]: env[f"GIT_CONFIG_VALUE_{index}"] for index in range(int(env["GIT_CONFIG_COUNT"]))}
+        settings = {env[f"GIT_CONFIG_KEY_{index}"]: env[f"GIT_CONFIG_VALUE_{index}"]
+                    for index in range(int(env["GIT_CONFIG_COUNT"]))}
         self.assertEqual((env["GIT_ALLOW_PROTOCOL"], env["GIT_TERMINAL_PROMPT"], settings["protocol.allow"],
-                          settings["http.followRedirects"], settings["core.hooksPath"]), ("https", "0", "never", "false", os.devnull))
+                          settings["http.followRedirects"], settings["core.hooksPath"]),
+                         ("https", "0", "never", "false", os.devnull))
         self.assertEqual(settings["http.extraHeader"], "Authorization: Basic cm9ib3Q6dDBrZW4=")
 
     @unittest.skipUnless(gitsource.shutil.which("openssl"), "openssl isn't installed")

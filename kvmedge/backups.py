@@ -46,10 +46,12 @@ import urllib.parse
 import uuid as uuids
 from xml.etree import ElementTree as ET
 
-from . import alerts, destinations, stackbackups
+from . import alerts, destinations, stackbackups, volumedata
 from .alerts import Alerts
 from .destinations import DestinationError
+from .docker import DockerError
 from .stackbackups import STACK_FORMAT, parse_stack_backup_name, stack_backup_name
+from .volumedata import VOLUME_FORMAT, parse_volume_backup_name, volume_backup_name
 from .machines import DISK_TARGET, INACTIVE, UUID, VM_NAME, VmError, libvirt_message, preserve_namespaces
 from .tasks import EXCLUSIVE, SHARED, Task, Tasks
 from .vms import parse_domain
@@ -225,6 +227,12 @@ class Job(Task):
         if workload == "stack":
             title = f"Back up stack {vm['name']} to {destination['name']}"
             locks = {f"stack:{vm['name']}": SHARED, f"destination:{destination['id']}": SHARED}
+        elif workload == "volume" and kind == "restore":
+            title = f"Restore volume {extra.get('source')} as {vm['name']} from {destination['name']}"
+            locks = {f"volume:{vm['name']}": EXCLUSIVE, f"destination:{destination['id']}": SHARED}
+        elif workload == "volume":
+            title = f"Back up volume {vm['name']} to {destination['name']}"
+            locks = {f"volume:{vm['name']}": SHARED, f"destination:{destination['id']}": SHARED}
         elif kind == "restore":
             title = f"Restore {vm['name']} {'over it' if extra.get('replace') else 'as ' + str(extra.get('restoreAs'))} " \
                     f"from {destination['name']}"
@@ -234,7 +242,7 @@ class Job(Task):
         else:
             title = f"Back up {vm['name']} to {destination['name']}"
             locks = {f"vm:{vm.get('uuid')}": SHARED, f"destination:{destination['id']}": SHARED}
-        resource = {"type": "stack", "id": vm["name"], "name": vm["name"]} if workload == "stack" \
+        resource = {"type": workload, "id": vm["name"], "name": vm["name"]} if workload in ("stack", "volume") \
             else {"type": "vm", "id": vm.get("uuid"), "name": vm["name"]}
         super().__init__(title, locks, resource, state="queued")
         self.workload = workload
@@ -398,7 +406,7 @@ class Backups:
         if not wanted or not (settings["webhook"] or settings["email"]):
             return None
         schedule = self.data["schedules"].get(job.extra.get("schedule") or "")
-        label = f"stack {job.vm['name']}" if job.workload == "stack" else job.vm["name"]
+        label = f"{job.workload} {job.vm['name']}" if job.workload in ("stack", "volume") else job.vm["name"]
         event = {"kind": "failed" if job.state == "failed" else "done", "host": os.uname().nodename, "vm": label,
                  "destination": job.destination["name"], "schedule": schedule["name"] if schedule else None,
                  "error": job.error, "time": iso(job.finished or self.clock()), "name": job.name, "size": job.done}
@@ -734,6 +742,13 @@ class Backups:
             notes.append(f"The disk files it had begun writing were removed: {', '.join(removed)}.")
         if info.get("swapping"):
             notes.append(f"It had begun replacing {vm.get('name')}'s disks: check them before starting it.")
+        made = info.get("createdVolume")
+        if isinstance(made, str) and volumedata.VOLUME.fullmatch(made) and self.docker():
+            try:
+                self.docker().request("DELETE", f"/volumes/{made}")
+                notes.append(f"The volume {made} it had begun restoring into was deleted.")
+            except DockerError as error:
+                notes.append(f"The volume {made} it had begun restoring into couldn't be deleted ({error}): delete it.")
         if record.get("kind") == "backup":
             notes.append("Its schedule runs it again next time." if info.get("schedule") else "Start it again.")
         else:
@@ -742,7 +757,7 @@ class Backups:
         job = Job(record.get("kind") if record.get("kind") in ("backup", "restore") else "backup",
                   {"name": vm.get("name") or info.get("vm") or "?", "uuid": uuid},
                   {"name": info.get("destination") or "?", "id": info.get("destinationId")}, schedule=info.get("schedule"),
-                  workload="stack" if info.get("workload") == "stack" else None)
+                  workload=info.get("workload") if info.get("workload") in ("stack", "volume") else None)
         job.id, job.state, job.phase, job.error, job.notes = record.get("id") or job.id, "interrupted", "Interrupted", error, notes
         job.finished = self.clock()
         self.add_history(job.describe(), 0)
@@ -817,6 +832,58 @@ class Backups:
                             lambda job: self.backup_stack(job),
                             busy=f"Stack {name} is busy with another job, so it can't be backed up now. "
                                  "Try again when it's done.")
+
+    def run_volumes(self, names, destination_id):
+        """Back up Docker volumes' files now."""
+        if not self.data["passphrase"]:
+            raise VmError("Set the backup passphrase first.")
+        if not self.tools.get("openssl"):
+            raise VmError("This host has no openssl, which backups are encrypted with. Install it (apt install openssl).")
+        destination = self.destination(destination_id)
+        if not isinstance(names, list) or not names or len(names) > 64 or not all(
+                isinstance(item, str) and volumedata.VOLUME.fullmatch(item) for item in names):
+            raise VmError("Choose the volumes to back up.")
+        for name in dict.fromkeys(names):
+            self.volume_root(name)  # Refuse what can't be backed up now, rather than in the job.
+        for name in dict.fromkeys(names):
+            self.enqueue(Job("backup", {"name": name}, destination, workload="volume"), lambda job: self.backup_volume(job),
+                         busy=f"Volume {name} is being restored, so it can't be backed up now.")
+        return {"notes": [], "backups": self.state()}
+
+    def volume_root(self, name):
+        docker = self.docker()
+        if docker is None:
+            raise VmError("Docker isn't available on this host.")
+        try:
+            return volumedata.mountpoint(docker, name)
+        except DockerError as error:
+            raise VmError(f"Couldn't read volume {name}: {error}") from error
+
+    def volume_users(self, name):
+        """The containers that mount a volume, and whether they run."""
+        try:
+            found = self.docker().request("GET", "/containers/json", {"all": "1", "filters": json.dumps({"volume": [name]})})
+        except DockerError:
+            return []
+        return [{"container": (item.get("Names") or ["?"])[0].lstrip("/"), "running": item.get("State") == "running"}
+                for item in found or []]
+
+    def volume_record(self, name, found, users):
+        running = [user["container"] for user in users if user["running"]]
+        return {"name": name, "driver": found.get("Driver"), "labels": found.get("Labels") or {},
+                "usedBy": [user["container"] for user in users],
+                # Copied while a container ran, files can be from different moments: never a consistent copy of a database.
+                "consistency": "live" if running else "stopped", "runningDuringCopy": running}
+
+    def add_volumes(self, job, tar, volumes):
+        """Each volume's files into the archive; returns their records, with what was found."""
+        done = []
+        for record, root in volumes:
+            job.phase = f"Copying volume {record['name']}"
+            summary, notes = volumedata.add_volume(tar, record["name"], root, cancelled=job.cancelled.is_set)
+            job.notes += notes
+            done.append({**record, **summary})
+        return done
 
     def scheduler(self):
         while not self.stopping.wait(30):
@@ -956,6 +1023,39 @@ class Backups:
         if job.extra.get("schedule"):
             self.prune(job)
 
+    def backup_volume(self, job):
+        """A Docker volume's files, with their owners and modes, as one encrypted file (see volumedata)."""
+        passphrase = self.data["passphrase"]
+        if not passphrase:
+            raise VmError("Set the backup passphrase first.")
+        name = job.vm["name"]
+        root, found = self.volume_root(name)
+        record = self.volume_record(name, found, self.volume_users(name))
+        if record["runningDuringCopy"]:
+            job.notes.append(f"{', '.join(record['runningDuringCopy'])} kept running while volume {name} was copied, so "
+                             "its files may be from different moments: not a consistent copy of a database.")
+        job.total = volumedata.scan(root)[0]
+        now = self.clock()
+        manifest = {"format": VOLUME_FORMAT, "type": "volume", "version": 1, "created": iso(now),
+                    "host": os.uname().nodename, "volumes": [record]}
+        backup = volume_backup_name(name, stamp(now), "manual")
+        done = []
+
+        def write(archive):
+            with tarfile.open(fileobj=archive, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+                self.add_member(tar, "manifest.json", json.dumps(manifest, indent=2).encode(), now)
+                done.extend(self.add_volumes(job, tar, [(record, root)]))
+
+        self.send(job, backup, write, passphrase, lambda: {
+            "format": VOLUME_FORMAT, "type": "volume", "version": 1, "name": backup, "created": manifest["created"],
+            "host": manifest["host"], "consistency": record["consistency"], "volumes": done, "schedule": None})
+        self.log(f"Backed up volume {name} to {job.destination['name']} as {backup} ({job.done} bytes)")
+
+    def add_member(self, tar, member, data, when):
+        info = tarfile.TarInfo(member)
+        info.size, info.mode, info.mtime = len(data), 0o600, int(when)
+        tar.addfile(info, _bytes_io(data))
+
     def backup_stack(self, job):
         """A stack's files, settings and the images it runs, as one encrypted file (see stackbackups)."""
         passphrase = self.data["passphrase"]
@@ -970,25 +1070,53 @@ class Backups:
         except Exception as error:  # A DockerError or OSError reading its files.
             raise VmError(f"Couldn't read stack {name}: {error}") from error
         job.notes += notes
+        volumes = self.stack_volumes(job, name)
         now = self.clock()
-        manifest.update({"created": iso(now), "host": os.uname().nodename})
-        job.total = sum(len(data) for data in members.values())
+        manifest.update({"created": iso(now), "host": os.uname().nodename,
+                         "volumes": [record for record, _ in volumes]})
+        if volumes:
+            manifest["consistency"] = "live" if any(record["runningDuringCopy"] for record, _ in volumes) else "stopped"
+        job.total = sum(len(data) for data in members.values()) + sum(volumedata.scan(root)[0] for _, root in volumes)
         backup = stack_backup_name(name, stamp(now), job.extra["schedule"][:8] if job.extra.get("schedule") else "manual")
+        done = []
 
         def write(archive):
             with tarfile.open(fileobj=archive, mode="w|", format=tarfile.PAX_FORMAT) as tar:
                 for member, data in [("manifest.json", json.dumps(manifest, indent=2).encode()), *sorted(members.items())]:
-                    info = tarfile.TarInfo(member)
-                    info.size, info.mode, info.mtime = len(data), 0o600, int(now)
-                    tar.addfile(info, _bytes_io(data))
+                    self.add_member(tar, member, data, now)
+                done.extend(self.add_volumes(job, tar, volumes))
 
-        self.send(job, backup, write, passphrase, {
+        self.send(job, backup, write, passphrase, lambda: {
             **{key: manifest[key] for key in ("format", "type", "version", "stack", "created", "consistency", "files",
                                               "profiles", "revision", "source", "images", "host")},
-            "name": backup, "schedule": job.extra.get("schedule")})
+            "volumes": done, "name": backup, "schedule": job.extra.get("schedule")})
         self.log(f"Backed up stack {name} to {job.destination['name']} as {backup} ({job.done} bytes)")
         if job.extra.get("schedule"):
             self.prune(job)
+
+    def stack_volumes(self, job, name):
+        """[(record, directory)] for a stack's named volumes that can be backed up here; notes for the others."""
+        docker = self.docker()
+        if docker is None:
+            return []
+        try:
+            found = docker.request("GET", "/volumes", {"filters": json.dumps({"label": [f"com.docker.compose.project={name}"]})})
+        except DockerError as error:
+            job.notes.append(f"Docker didn't answer ({error}), so the stack's volumes aren't in the backup.")
+            return []
+        volumes = []
+        for item in sorted((found or {}).get("Volumes") or [], key=lambda item: item["Name"]):
+            try:
+                root, details = self.volume_root(item["Name"])
+            except VmError as error:
+                job.notes.append(f"{error} It isn't in the backup.")
+                continue
+            record = self.volume_record(item["Name"], details, self.volume_users(item["Name"]))
+            if record["runningDuringCopy"]:
+                job.notes.append(f"{', '.join(record['runningDuringCopy'])} kept running while volume {item['Name']} was "
+                                 "copied, so its files may be from different moments: not a consistent copy of a database.")
+            volumes.append((record, root))
+        return volumes
 
     def chain_plan(self, job, vm, disks, running):
         """For a schedule that makes incremental backups: the checkpoint this backup sets, so the next can copy
@@ -1169,7 +1297,8 @@ class Backups:
 
     def send(self, job, name, write, passphrase, fields):
         """Stream an archive (write(file) makes it) through zstd and openssl to the destination as name, then its
-        index: the fields, with the size, how it's encrypted and the HMAC of what was sent. A failure deletes it."""
+        index: the fields (or what a function of none gives, once the archive is written), with the size, how it's
+        encrypted and the HMAC of what was sent. A failure deletes it."""
         job.phase = "Encrypting and uploading"
         job.name = name
         destination = job.destination
@@ -1185,7 +1314,7 @@ class Backups:
             else:
                 target.put(name, hashed)
             wait()
-            index = {**fields, "size": hashed.count, "compression": compression,
+            index = {**(fields() if callable(fields) else fields), "size": hashed.count, "compression": compression,
                      "cipher": "aes-256-cbc/pbkdf2-sha256", "iterations": KDF_ITERATIONS, "salt": salt.hex(),
                      "hmac": hashed.mac.hexdigest(), "keyCheck": key_check(key)}
             target.put_bytes(name + INDEX, json.dumps(index, indent=2).encode())
@@ -1326,6 +1455,11 @@ class Backups:
                               "schedule": None if parsed["tag"] == "manual" else parsed["schedule8"],
                               "incremental": parsed["incremental"],
                               "complete": name + INDEX in names})
+            elif parsed := parse_volume_backup_name(name):
+                when = datetime.strptime(parsed["stamp"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                found.append({"name": name, "workload": "volume", "volume": parsed["volume"], "vm": None,
+                              "created": when.isoformat().replace("+00:00", "Z"), "schedule": None,
+                              "incremental": False, "complete": name + INDEX in names})
             elif parsed := parse_stack_backup_name(name):
                 when = datetime.strptime(parsed["stamp"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
                 found.append({"name": name, "workload": "stack", "stack": parsed["stack"], "vm": None,
@@ -1336,8 +1470,8 @@ class Backups:
         return {"backups": found, "destination": destination_id, "notes": []}
 
     def index(self, target, name):
-        stack = parse_stack_backup_name(name)
-        if not parse_backup_name(name) and not stack:
+        stack, volume = parse_stack_backup_name(name), parse_volume_backup_name(name)
+        if not parse_backup_name(name) and not stack and not volume:
             raise VmError("That isn't a backup's name.")
         try:
             stream = target.get(name + INDEX)
@@ -1348,7 +1482,8 @@ class Backups:
             index = json.loads(text)
         except (DestinationError, ValueError) as error:
             raise VmError(f"Couldn't read {name}'s index: {error}. The backup may not have finished.") from error
-        if not isinstance(index, dict) or index.get("format") != (STACK_FORMAT if stack else FORMAT) or index.get("name") != name:
+        expected = STACK_FORMAT if stack else VOLUME_FORMAT if volume else FORMAT
+        if not isinstance(index, dict) or index.get("format") != expected or index.get("name") != name:
             raise VmError(f"{name} isn't a backup this version of KVM Edge can read.")
         return index
 
@@ -1387,14 +1522,15 @@ class Backups:
             key_check(derive(passphrase, bytes.fromhex(index["salt"]))), index["keyCheck"])
         shown = ("name", "vm", "created", "consistency", "size", "compression", "disks", "host", "schedule", "base") \
             if index["format"] == FORMAT else ("name", "stack", "created", "consistency", "size", "compression", "host",
-                                               "schedule", "files", "profiles", "revision", "source", "images")
-        return {"backup": {"workload": "vm" if index["format"] == FORMAT else "stack", **{key: index.get(key) for key in shown}},
+                                               "schedule", "files", "profiles", "revision", "source", "images", "volumes")
+        workload = {FORMAT: "vm", STACK_FORMAT: "stack", VOLUME_FORMAT: "volume"}[index["format"]]
+        return {"backup": {"workload": workload, **{key: index.get(key) for key in shown}},
                 "chain": [{"name": item["name"], "created": item["created"], "size": item.get("size")} for item in chain[:-1]],
                 "chainProblem": problem, "passphraseMatches": matches, "notes": []}
 
     def delete(self, destination_id, name):
         destination = self.destination(destination_id)
-        if not parse_backup_name(name) and not parse_stack_backup_name(name):
+        if not parse_backup_name(name) and not parse_stack_backup_name(name) and not parse_volume_backup_name(name):
             raise VmError("That isn't a backup's name.")
         target = self.open_destination(destination)
         try:
@@ -1423,9 +1559,9 @@ class Backups:
     def restore(self, destination_id, name, vm_name, pool, passphrase, replace=False):
         """Restore a backup as a new VM, or with replace, over the VM it was made from."""
         destination = self.destination(destination_id)
-        if parse_stack_backup_name(name):
-            raise VmError("This is a stack's backup. Restoring stacks comes in a later version of KVM Edge; until then "
-                          "its files are in the archive, which openssl decrypts with the backup passphrase.")
+        if parse_stack_backup_name(name) or parse_volume_backup_name(name):
+            raise VmError("This backup isn't a VM's. Restore a volume from it as a new volume; restoring whole stacks "
+                          "comes in a later version of KVM Edge.")
         if not self.tools.get("openssl"):
             raise VmError("This host has no openssl, which backups are decrypted with. Install it (apt install openssl).")
         if type(replace) is not bool:
@@ -1478,6 +1614,94 @@ class Backups:
         self.enqueue(job, lambda job: self.restore_job(job, chain, keys, passphrase, vm_name, pool, placements, replace),
                      busy=busy)
         return {"notes": [], "backups": self.state()}
+
+    def restore_volume(self, destination_id, name, volume, new_name, passphrase=""):
+        """Restore one volume from a volume's or a stack's backup as a new Docker volume. The new volume is made
+        first and deleted if anything fails, so nothing that exists is changed."""
+        destination = self.destination(destination_id)
+        if not self.tools.get("openssl"):
+            raise VmError("This host has no openssl, which backups are decrypted with. Install it (apt install openssl).")
+        if not parse_volume_backup_name(name) and not parse_stack_backup_name(name):
+            raise VmError("Only a volume's or a stack's backup holds volumes.")
+        if not isinstance(new_name, str) or not volumedata.VOLUME.fullmatch(new_name):
+            raise VmError("Name the new volume with letters, digits, _, . and -, starting with a letter or digit.")
+        if passphrase is not None and not isinstance(passphrase, str):
+            raise VmError("Send the passphrase as text.")
+        docker = self.docker()
+        if docker is None:
+            raise VmError("Docker isn't available on this host.")
+        try:
+            existing = {item["Name"] for item in (docker.request("GET", "/volumes") or {}).get("Volumes") or []}
+        except DockerError as error:
+            raise VmError(f"Couldn't read Docker's volumes: {error}") from error
+        if new_name in existing:
+            raise VmError(f"There's already a volume named {new_name}. Choose a new name: restoring never writes over one.")
+        target = self.open_destination(destination)
+        try:
+            index = self.index(target, name)
+        finally:
+            target.close()
+        records = {item.get("name"): item for item in index.get("volumes") or [] if isinstance(item, dict)}
+        if volume not in records:
+            raise VmError(f"{name} holds no volume named {volume}." if records else f"{name} holds no volumes' data.")
+        passphrase = passphrase or self.data["passphrase"]
+        if not passphrase:
+            raise VmError("Enter the passphrase the backup was made with.")
+        key = derive(passphrase, bytes.fromhex(index["salt"]))
+        if not hmac.compare_digest(key_check(key), index["keyCheck"]):
+            raise VmError("That isn't the passphrase this backup was made with.")
+        job = Job("restore", {"name": new_name}, destination, workload="volume", source=volume, restoreAs=new_name)
+        self.enqueue(job, lambda job: self.restore_volume_job(job, index, key, passphrase, records[volume]),
+                     busy=f"Volume {new_name} is in use by another job.")
+        return {"notes": [], "backups": self.state()}
+
+    def restore_volume_job(self, job, index, key, passphrase, record):
+        docker, new_name = self.docker(), job.vm["name"]
+        job.phase = "Making the volume"
+        job.total = record.get("bytes") or 0
+        try:
+            docker.request("POST", "/volumes/create", body={"Name": new_name, "Labels": {
+                "kvm-edge.restored-from": index["name"], "kvm-edge.restored-volume": record["name"]}})
+        except DockerError as error:
+            raise VmError(f"Couldn't make volume {new_name}: {error}") from error
+        self.tasks.remember(job, createdVolume=new_name)
+        try:
+            root, _ = self.volume_root(new_name)
+            free = shutil.disk_usage(root).free
+            if free < job.total * 1.05 + 64 * 1024 ** 2:
+                raise VmError(f"Docker's volumes have {free / 1024 ** 3:.1f} GiB free here, and {record['name']} needs "
+                              f"about {job.total / 1024 ** 3:.1f} GiB.")
+            job.phase = "Downloading, decrypting and writing the files"
+            extractor = volumedata.Extractor(record["name"], root)
+            target = self.open_destination(job.destination)
+            try:
+                stream = target.get(index["name"])
+                try:
+                    hashed = HmacReader(limited(stream, job.destination), key, job)
+                    output, wait = self.decrypting(job, passphrase, index.get("compression"), hashed)
+                    with tarfile.open(fileobj=output, mode="r|") as tar:
+                        for member in tar:
+                            if extractor.owns(member):
+                                extractor.add(tar, member)
+                    wait()
+                finally:
+                    stream.close()
+            finally:
+                target.close()
+                extractor.close()
+            if not hmac.compare_digest(hashed.mac.hexdigest(), index["hmac"]):
+                raise VmError(f"{index['name']}'s contents don't match its index: it was damaged or altered.")
+            count = extractor.check()
+        except BaseException:
+            try:
+                docker.request("DELETE", f"/volumes/{new_name}")
+                job.notes.append(f"The new volume {new_name} was deleted, so nothing changed.")
+            except DockerError:
+                job.notes.append(f"Couldn't delete the volume {new_name} it had begun restoring into: delete it.")
+            raise
+        job.notes.append(f"Restored {count} files, directories and links into the new volume {new_name}. Mount it in a "
+                         "container to use it.")
+        self.log(f"Restored volume {record['name']} from {index['name']} as {new_name}")
 
     def replacing(self, index, pool_path):
         """(name, placements, notes) for restoring over the VM a backup was made from. Each disk the VM has

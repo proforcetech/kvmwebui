@@ -437,12 +437,27 @@ The **Backups** page makes full copies of VMs: their disks and their definition,
 - **Restore** from a destination's list of backups. It creates a VM, shut off, with its disks in the storage pool you choose. If the original VM still exists, the copy gets a new UUID and new MAC addresses; otherwise it comes back as it was. Or **replace** the original with its backup, as after an upgrade gone wrong: shut it off first, and delete any snapshots. Each restored disk is written beside the one it replaces and takes its place, with the same path, owner, and mode, only after the whole backup has been downloaded and checked, so a damaged or interrupted restore leaves the VM as it was. A network it used that isn't on this host is left in its definition: use **Move** to connect it elsewhere.
 
 **Compose stacks** are backed up the same way, to the same destinations, with the same passphrase, and appear in the same lists. Use **Back up** on a stack's page, choose stacks in **Back up now**, or add them to a schedule (chosen stacks, or all of them including ones added later).
-- **What's in one:** the stack's files as KVM Edge keeps them (`compose.yaml`, the override file, the `.env` and its settings), and the images its containers run, by ID and registry digest.
-- **What isn't:** a Git token. It's sealed with a key only this host has, so the stack's settings are saved without it.
-- **Data isn't in it yet:** named volumes and bind mounts aren't. Images in a registry aren't a backup of anything.
-- **Restoring stacks** comes in a later version. Until then, **Details** shows what a backup holds, and the archive decrypts with the command below.
+- **What's in one:**
+  - the stack's files as KVM Edge keeps them (`compose.yaml`, the override file, the `.env` and its settings);
+  - the images its containers run, by ID and registry digest;
+  - **its named volumes' files**.
+- **What isn't:**
+  - a Git token: it's sealed with a key only this host has, so the stack's settings are saved without it;
+  - bind-mounted directories;
+  - images themselves: an image in a registry isn't a backup of anything.
+- **Restoring whole stacks** comes in a later version. Until then, **Details** shows what a backup holds, and **Restore a volume** brings back one of its volumes.
 
-Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` (a stack's: `NAME.stack.TIME.SCHEDULE.kvmbackup`) and its `.json` index. Deleting a destination or a schedule keeps its backups. Restoring by hand, without KVM Edge: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in FILE | zstd -d | tar x` (leave out `zstd -d` if the index says no compression).
+**Docker volumes** can be backed up on their own too, with **Back up** in the Containers page's volumes list.
+- **Plain local volumes only.** One that mounts NFS or a device, or uses another driver, is backed up where its data really is.
+- **What's kept:** files, directories and symbolic links, with their owners (by number, as the containers using them expect), modes and times, and a manifest with each file's SHA-256. Sockets, pipes and device files are left out, with a note.
+- **Live copies aren't consistent.** A volume whose containers keep running is copied as it changes, and the backup says so ("Live"). A database's files copied that way may not be usable: stop it first for a consistent copy.
+- **Restore** a volume's backup, or one volume of a stack's, **as a new volume**. Restoring never writes over one. The archive is checked as it's unpacked:
+  - nothing can land outside the new volume, even through a link;
+  - setuid and setgid bits are dropped;
+  - what was written must match the manifest, and the HMAC must match.
+  If anything fails, the new volume is deleted.
+
+Each backup is two files, `NAME.UUID.TIME.SCHEDULE.kvmbackup` (a stack's: `NAME.stack.TIME.SCHEDULE.kvmbackup`; a volume's: `NAME.volume.TIME.manual.kvmbackup`) and its `.json` index. Deleting a destination or a schedule keeps its backups. Restoring by hand, without KVM Edge: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in FILE | zstd -d | tar x` (leave out `zstd -d` if the index says no compression).
 
 ### Containers
 

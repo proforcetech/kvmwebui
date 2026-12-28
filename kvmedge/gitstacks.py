@@ -117,7 +117,8 @@ class GitStacks:
         before = None
         try:
             if live.is_dir() and self.git.has(live, "HEAD"):
-                before = self.git.call(live, "rev-parse", "HEAD", env=self.git.environment(directory), what="read the commit").strip()
+                before = self.git.call(live, "rev-parse", "HEAD", env=self.git.environment(directory),
+                                       what="read the commit").strip()
             if not self.git.has(live, commit):
                 fetched = self.git.fetch(live, url, ref, username, token)
                 need(fetched == commit or self.git.has(live, commit),
