@@ -766,3 +766,44 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
     - NVRAM outside libvirt's directory left alone.
   - **Browser:** a test of the editor, Start once, and the firmware dialog with its warning.
 - **Left for later:** adding or removing a TPM, and choosing a specific firmware file.
+
+## Phase 14a/14b: A container in detail, and new containers (done)
+
+- **The detail (`docker-inspect`):** `kvmedge/containers.py` turns Docker's inspect, and its image's, into what the page shows:
+  - image, digest and platform; created, started and stopped times, exit code, OOM and error;
+  - restart policy and count; health, failing streak and the last check's output; the health check;
+  - entry point, command, working directory and user;
+  - published ports (from the container's own settings, so a stopped one shows them, with 0.0.0.0 and :: merged), and its networks' addresses, MACs and aliases;
+  - mounts; memory, CPU, CPU set and process limits; privileged mode, extra capabilities, devices and a read-only root.
+- **Redaction:**
+  - environment values are left out by default;
+  - label values and command-line arguments with secret-looking names (pass, secret, token, key, auth, …) are masked, as are passwords in URLs, and so is the health check's output.
+  - **Showing values** is a separate command, `docker-inspect-reveal`, behind its own path, `/api/docker/inspect-reveal`, which the audit log records as `container.reveal`. A request can't ask the plain path for values.
+- **Creating (`docker-container-create`):** a typed spec with every field checked before Docker sees it:
+  - **Name and image:** the image has to be on the host already.
+  - **Command:** split as a shell would (`shlex`), but not run by one.
+  - **Environment:** `NAME=value` lines, without repeats.
+  - **Ports:** up to 32, on 127.0.0.1 unless an address is given; no duplicates.
+  - **Mounts:** up to 32 named volumes, host paths, or tmpfs with a size.
+    - A host path has to exist, and neither it nor where its links lead can be a system directory (`volumes.SYSTEM_TREES` and `TOO_BROAD`), Docker's, containerd's or libvirt's data, or `/var/run`.
+  - **Network:** one of Docker's networks, `host` or `none`. The host's network and none take no published ports.
+  - **Limits, health check and restart policy:** memory and CPU limits, a `CMD-SHELL` health check, and the restart policy.
+  - **Unknown fields** are refused, so there's no way to ask for privileged mode, capabilities or devices.
+- **Exposure:** as for stacks (14j), a port on every address or a public one, or the host's network, raises `Exposed`. `Exposed` now names what it's about. The container is created only with each accepted by key. LAN addresses are the user's choice. The dialog offers to rewrite ports to 127.0.0.1.
+- **After creating:** the container is created and started, or created only. A failed start keeps the container and says why. Docker's warnings are passed on, and volumes it'll make are noted.
+- **Labels and audit:** containers get the label `kvm-edge.managed=1`. The audit log keeps the image, ports, mounts, network, restart policy, limits and accepted exposures, never the environment or command.
+- **The UI:**
+  - **The detail page:** `#containers/<id>` shows the container's actions, and is read again when its state changes.
+  - **New container:** a wide dialog with Docker-style port and mount lines, parsed in the browser with errors by line.
+  - **Networks:** Docker's state now lists its networks, for the dialog's choice.
+- **Roles:** KVM Edge has no roles: every account is an administrator, so creating containers is gated by sign-in, as everything else is.
+- **Tests:**
+  - **Fake engine:** it now answers inspect, image inspect and create.
+  - **Unit tests:**
+    - the detail, with every redaction, and revealing;
+    - a full spec and Docker's create body;
+    - exposure accepted by key, the host network, and LAN addresses;
+    - 21 refused specs;
+    - the API path, the reveal split and the audit entries.
+  - **Browser:** detail, reveal and hide, and creating with the exposure question and the local rewrite, plus a parse error.
+- **Left for later:** more than one network at creation (14e connects them), a user and working directory, labels of your own, and an env file upload.

@@ -123,6 +123,9 @@ BACKUP_ACTIONS = {
 DOCKER_ACTIONS = {
     "/api/docker/container": ("docker-container", {"id": None, "action": None}),
     "/api/docker/logs": ("docker-logs", {"id": None, "tail": 200}),
+    "/api/docker/inspect": ("docker-inspect", {"id": None}),
+    "/api/docker/inspect-reveal": ("docker-inspect-reveal", {"id": None}),
+    "/api/docker/container-create": ("docker-container-create", {"spec": None, "public": []}),
     "/api/docker/pull": ("docker-pull", {"reference": None}),
     "/api/docker/image-remove": ("docker-image-remove", {"image": None}),
     "/api/docker/prune": ("docker-prune", {"what": None}),
@@ -216,6 +219,11 @@ AUDITED = {
     "/api/backups/restore": audited("backup.restore", "backup", "name", "name", ("destination", "vmName", "pool", "replace")),
     "/api/docker/container": audited("container.action", "container", "id", keep=("action",)),
     "/api/docker/logs": None,
+    "/api/docker/inspect": None,
+    "/api/docker/inspect-reveal": audited("container.reveal", "container", "id"),
+    "/api/docker/container-create": audited("container.create", "container", "spec.name", "spec.name",
+                                            ("spec.image", "spec.ports", "spec.mounts", "spec.network", "spec.restart",
+                                             "spec.memoryMiB", "spec.cpus", "public"), reply=("id",)),
     "/api/docker/pull": audited("image.pull", "image", "reference", "reference"),
     "/api/docker/image-remove": audited("image.remove", "image", "image", "image"),
     "/api/docker/prune": audited("docker.prune", keep=("what",)),
@@ -263,7 +271,7 @@ FIELD_TYPES = {
     "autostart": BOOL, "create": BOOL, "enabled": BOOL, "readonly": BOOL, "secureBoot": BOOL, "files": BOOL, "replace": BOOL,
     "start": BOOL, "volumes": BOOL,
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST,
-    "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT,
+    "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
 KINDS = {str: "text", int: "a whole number", bool: "true or false", list: "a list", dict: "an object"}
@@ -1443,8 +1451,9 @@ class Handler(BaseHTTPRequestHandler):
         if reply is None:
             return
         answer = {key: value for key, value in reply.items() if key not in agent_protocol.STATUS_KEYS}
-        if command in ("docker-container", "docker-pull", "docker-image-remove", "docker-prune", "docker-stack-save",
-                       "docker-stack-action", "docker-stack-remove", "docker-stack-restore", "docker-stack-delete-kept"):
+        if command in ("docker-container", "docker-container-create", "docker-pull", "docker-image-remove", "docker-prune",
+                       "docker-stack-save", "docker-stack-action", "docker-stack-remove", "docker-stack-restore",
+                       "docker-stack-delete-kept"):
             try:
                 answer["docker"] = self.server.agent.call("docker-state")["docker"]
             except (AgentUnavailable, AgentRefused):

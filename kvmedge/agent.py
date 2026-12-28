@@ -34,6 +34,7 @@ from .volumes import Storage
 from .backups import Backups
 from .destinations import DestinationError
 from .docker import Docker, DockerError
+from . import containers
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
@@ -131,6 +132,9 @@ COMMANDS = {
     "docker-stats": (),
     "docker-container": ("id", "action"),
     "docker-logs": ("id", "tail"),
+    "docker-inspect": ("id",),
+    "docker-inspect-reveal": ("id",),
+    "docker-container-create": ("spec", "public"),
     "docker-pull": ("reference",),
     "docker-image-remove": ("image",),
     "docker-prune": ("what",),
@@ -591,6 +595,15 @@ class Agent:
 
     def docker_container(self, id, action):
         return self.docker.act(id, action)
+
+    def docker_inspect(self, id):
+        return containers.inspect(self.docker, id)
+
+    def docker_inspect_reveal(self, id):
+        return containers.inspect(self.docker, id, reveal=True)
+
+    def docker_container_create(self, spec, public):
+        return containers.create(self.docker, spec, public)
 
     def docker_logs(self, id, tail):
         return self.docker.logs(id, tail)

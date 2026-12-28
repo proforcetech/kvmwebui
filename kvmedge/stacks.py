@@ -75,10 +75,10 @@ def check_name(name):
 class Exposed(DockerError):
     """A stack publishes something to more than this host, and it hasn't been accepted yet."""
 
-    def __init__(self, exposures):
+    def __init__(self, exposures, what="This stack"):
         self.exposures = exposures
         names = "; ".join(item["text"] for item in exposures[:5])
-        super().__init__(f"This stack would be reachable from other networks: {names}"
+        super().__init__(f"{what} would be reachable from other networks: {names}"
                          + (f"; and {len(exposures) - 5} more" if len(exposures) > 5 else "")
                          + ". Publish on 127.0.0.1 instead, or accept each to save it as it is.")
 
