@@ -187,6 +187,26 @@ class ReadingTests(unittest.TestCase):
                                                                        "<os firmware='efi'><boot dev='cdrom'/><boot dev='hd'/>"))),
                          ["dev:cdrom", "dev:hd"])
 
+    def test_disk_and_interface_settings_waiting_for_a_restart_read_in_words(self):
+        live = vms.parse_domain(Q35_DEVICES)
+        root = ET.fromstring(Q35_DEVICES)
+        disk = root.find("devices/disk")
+        disk.find("driver").set("cache", "none")
+        ET.SubElement(ET.SubElement(disk, "iotune"), "total_bytes_sec").text = str(50 * 1024 * 1024)
+        nic = root.find("devices/interface")
+        self.assertEqual(nic.find("link").get("state"), "down")  # The fixture's cable is unplugged: plug it in.
+        nic.remove(nic.find("link"))
+        ET.SubElement(nic, "mtu", size="9000")
+        ET.SubElement(ET.SubElement(nic, "bandwidth"), "inbound", average="12500")
+        texts = [item["text"] for item in vms.pending_changes(live, vms.parse_domain(ET.tostring(root, encoding="unicode")))]
+        target, mac = disk.find("target").get("dev"), nic.find("mac").get("address")
+        for expected in (f"Disk {target}: cache default now, none at next start",
+                         f"Disk {target}: throughput limit none now, 50 MiB/s at next start",
+                         f"Interface {mac}: cable unplugged now, plugged in at next start",
+                         f"Interface {mac}: MTU none now, 9000 at next start",
+                         f"Interface {mac}: download limit none now, 100 Mbit/s at next start"):
+            self.assertIn(expected, texts)
+
     def test_what_changes_at_the_next_start_is_listed(self):
         live = vms.parse_domain(Q35_DEVICES)
         changed = (Q35_DEVICES.replace("<vcpu placement='static'>2</vcpu>", "<vcpu placement='static'>4</vcpu>")

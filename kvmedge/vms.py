@@ -180,7 +180,9 @@ def disk_tuning(disk):
     driver = disk.find("driver")
     iotune = disk.find("iotune")
     limits = {child.tag: child.text for child in (iotune if iotune is not None else [])}
-    number = lambda tag: int(limits[tag]) if (limits.get(tag) or "").strip().isdigit() and int(limits[tag]) else None  # noqa: E731
+    def number(tag):
+        text = (limits.get(tag) or "").strip()
+        return int(text) if text.isdigit() and int(text) else None
     serial = disk.findtext("serial")
     return {
         "cache": driver.get("cache") if driver is not None else None,
@@ -192,6 +194,28 @@ def disk_tuning(disk):
         # Limits split by reads and writes, or by burst, are left to virsh: KVM Edge edits totals only.
         "otherLimits": sorted(tag for tag in limits if tag not in ("total_iops_sec", "total_bytes_sec")),
     }
+
+
+def nic_words(field, value):
+    """An interface setting in words: its cable, MTU, or a limit in Mbit/s (libvirt keeps kilobytes a second)."""
+    if field == "link":
+        return "unplugged" if value == "down" else "plugged in"
+    if not value:
+        return "none"
+    return f"{value * 8 / 1000:g} Mbit/s" if field.endswith("KBps") else str(value)
+
+
+def interface_tuning(interface):
+    """An interface's MTU and its average bandwidth limits, in kilobytes a second as libvirt keeps them."""
+    mtu = interface.find("mtu")
+    limits = {}
+    for direction in ("inbound", "outbound"):
+        element = interface.find(f"bandwidth/{direction}")
+        average = element.get("average") if element is not None else None
+        limits[direction] = int(average) if average and average.isdigit() and int(average) else None
+    size = mtu.get("size") if mtu is not None else None
+    return {"mtu": int(size) if size and size.isdigit() else None, "inboundKBps": limits["inbound"],
+            "outboundKBps": limits["outbound"]}
 
 
 def parse_domain(text):
@@ -241,6 +265,7 @@ def parse_domain(text):
             "model": model.get("type") if model is not None else None,
             "tap": target.get("dev") if target is not None else None,
             "link": link.get("state") if link is not None else None,
+            **interface_tuning(interface),
         })
     return {
         "uuid": uuid,
@@ -428,6 +453,14 @@ def pending_changes(live, saved):
             if now.get("model") != later.get("model"):
                 changes.append({"key": key, "text": f"Interface {mac}: model {now.get('model')} now, "
                                                     f"{later.get('model')} at next start"})
+            for field, label in (("link", "cable"), ("mtu", "MTU"), ("inboundKBps", "download limit"),
+                                 ("outboundKBps", "upload limit")):
+                before, after = now.get(field), later.get(field)
+                if field == "link":
+                    before, after = before or "up", after or "up"
+                if before != after:
+                    changes.append({"key": key, "text": f"Interface {mac}: {label} {nic_words(field, before)} now, "
+                                                        f"{nic_words(field, after)} at next start"})
     running = {item["key"]: item for item in live["devices"]}
     stored = {item["key"]: item for item in saved["devices"]}
     for key in [item["key"] for item in saved["devices"]] + [k for k in running if k not in stored]:

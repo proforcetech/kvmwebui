@@ -302,15 +302,55 @@ function nicDetail(nic) {
   const guest = store.saved.config.guests.find(item => item.mac === nic.mac);
   const where = nic.network ? `Network <code>${esc(nic.network)}</code>` : nic.bridge ? `Bridge <code>${esc(nic.bridge)}</code>` : esc(nic.type);
   const address = guest ? ` · KVM Edge address <a href="#guests"><strong>${esc(guest.name)}</strong></a> <code>${esc(guest.ip)}</code>` : "";
+  const tuned = [nic.mtu && `MTU ${nic.mtu}`, nic.inboundKBps && `down ${mbps(nic.inboundKBps)} Mbit/s`,
+    nic.outboundKBps && `up ${mbps(nic.outboundKBps)} Mbit/s`].filter(Boolean);
   return `${where}${address}
-    ${nic.link === "down" ? ' <span class="badge neutral" title="The virtual cable is unplugged">Unplugged</span>' : ""}`;
+    ${nic.link === "down" ? ' <span class="badge neutral" title="The virtual cable is unplugged">Unplugged</span>' : ""}
+    ${tuned.length ? `<br><small class="muted">${tuned.map(esc).join(" · ")}</small>` : ""}`;
+}
+
+// libvirt keeps bandwidth in kilobytes a second; KVM Edge shows and takes Mbit/s.
+const mbps = kilobytes => +(kilobytes * 8 / 1000).toFixed(2);
+
+export const NIC_MODELS = { virtio: "VirtIO, fastest; the guest needs its driver", e1000e: "Intel e1000e, which Windows installers know",
+  e1000: "Intel e1000, for older systems", rtl8139: "Realtek RTL8139, for very old systems" };
+
+export function nicSettingsBody(vm, nic, field, selectField, checkField) {
+  const running = vm.state !== "shut-off" && vm.state !== "crashed";
+  const config = store.saved.config;
+  const guest = config.guests.find(item => item.mac === nic.mac);
+  const reached = guest ? [
+    ...config.forwards.filter(rule => rule.guestId === guest.id).map(rule => `${rule.protocol.toUpperCase()} port ${rule.externalPort}`),
+    ...config.routes.filter(route => route.guestId === guest.id).map(route => route.domain)] : [];
+  return `${selectField({ scope: "nc", name: "model", label: "Model", wide: true, value: nic.model || "virtio",
+      options: (running ? [nic.model || "virtio"] : Object.keys(NIC_MODELS)).map(model => [model, NIC_MODELS[model] || model]),
+      hint: running ? `Shut ${esc(vm.name)} down to change the model.` : "The guest sees a new network card, and may name it differently (eth0, enp1s0)." })}
+    ${checkField({ scope: "nc", name: "link", label: "Cable plugged in", checked: nic.link !== "down",
+      hint: `Unplugged, the guest keeps its network card but sees no network${reached.length
+        ? `, so ${esc(reached.join(", "))} stop${reached.length === 1 ? "s" : ""} reaching it` : ""}.` })}
+    ${field({ scope: "nc", name: "newMac", label: "MAC address", value: nic.mac, wide: true, maxlength: 17, readonly: running,
+      after: running ? "" : '<button class="button small" type="button" data-action="nic-generate-mac">New</button>',
+      hint: running ? `Shut ${esc(vm.name)} down to change it.` : guest
+        ? `Its KVM Edge address (<code>${esc(guest.ip)}</code>) follows the new MAC address, saved as a revision for you to apply.`
+        : "52:54:00 addresses are QEMU's own, so they never clash with real hardware." })}
+    ${field({ scope: "nc", name: "inbound", label: "Download limit, Mbit/s", type: "number", optional: true, min: 1, max: 100000,
+      value: nic.inboundKBps ? mbps(nic.inboundKBps) : "", hint: "Traffic to the VM. Empty for none." })}
+    ${field({ scope: "nc", name: "outbound", label: "Upload limit, Mbit/s", type: "number", optional: true, min: 1, max: 100000,
+      value: nic.outboundKBps ? mbps(nic.outboundKBps) : "", hint: "Traffic from the VM. Empty for none." })}
+    ${["network", "bridge"].includes(nic.type) ? field({ scope: "nc", name: "mtu", label: "MTU", type: "number", optional: true,
+      min: 576, max: 9216, value: nic.mtu || "", hint: "Empty for the network's own (usually 1500). Larger needs the network to carry it." }) : ""}
+    <p class="wide dialog-note">VLAN tags aren't offered: libvirt applies them only on Open vSwitch bridges, and KVM Edge's networks are Linux bridges.</p>
+    ${running ? `<p class="wide dialog-note">${esc(vm.name)} is running: the cable and limits change at once, and the MTU when it's
+      shut down and started again.</p>` : ""}`;
 }
 
 function nicActions(vm, nic) {
   const guest = store.saved.config.guests.find(item => item.mac === nic.mac);
   const reserve = !guest && store.saved.config.networks.length
     ? `<button class="text-button" type="button" data-action="vm-reserve" data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Give it an address</button>` : "";
-  return `${reserve}${vm.persistent && nic.mac ? `<button class="text-button" type="button" data-action="vm-nic-move"
+  return `${reserve}${vm.persistent && nic.mac ? `<button class="text-button" type="button" data-action="vm-nic-settings"
+    data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Settings</button>
+    <button class="text-button" type="button" data-action="vm-nic-move"
     data-uuid="${esc(vm.uuid)}" data-mac="${esc(nic.mac)}">Move</button>
     <button class="text-button remove" type="button" data-action="vm-nic-remove" data-uuid="${esc(vm.uuid)}"
     data-mac="${esc(nic.mac)}">Remove</button>` : ""}`;

@@ -319,7 +319,15 @@ The page has:
   - **While the installer is first:** the page says the VM starts from the installer, and offers **Boot from the disk first** for when the system is installed.
   - **For a VM that only falls back to its disc** (the way new VMs are made): the Hardware tab says so.
   - **On a running VM:** the new order takes effect at its next start.
-- **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**.
+- **Network interfaces**, with each one's network and KVM Edge address: **Add interface** on any libvirt network, **Move** to another network (keeping the MAC address, so a KVM Edge address follows if you move it back), and **Remove**, which names the port forwards and websites that stop reaching the VM.
+  - **Settings** on an interface changes:
+    - **Model:** VirtIO, Intel e1000e or e1000, or Realtek RTL8139. This needs the VM shut down.
+    - **The virtual cable:** plugged in or not. The dialog says which port forwards and websites stop while it's unplugged.
+    - **MAC address**, with **New** for a random QEMU address. This needs the VM shut down, and another VM can't already be using it. A KVM Edge address follows the new MAC address, saved as a revision for you to apply.
+    - **Limits:** download and upload, in Mbit/s.
+    - **MTU**, for interfaces on a network or bridge.
+
+    A running VM gets the cable and limits at once, and the MTU at its next start. VLAN tags aren't offered: libvirt applies them only on Open vSwitch bridges, and KVM Edge's networks are Linux bridges.
 
 - **Delete**, for a shut-off VM. It removes the VM from libvirt with its firmware variables (UEFI), saved state, and snapshot list. You choose which disks go too, including the cloud-init seed of a VM made from a cloud image; installer ISOs in its CD-ROM drives always stay. A VM with external snapshots (see below) has to have them deleted first, so their files go too. Only volumes in a libvirt storage pool can be deleted, and only when no other VM uses them, directly or as the base image of its disk, so KVM Edge never removes a file it didn't get from libvirt. You can also remove the VM's KVM Edge address, port forwards, and websites in the same step; that's saved as a revision for you to apply.
 - **Console**: the VM's screen or its serial console in the browser. See [Console](#console).

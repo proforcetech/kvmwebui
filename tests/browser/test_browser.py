@@ -345,6 +345,31 @@ class BrowserTests(unittest.TestCase):
         self.errors = [error for error in self.errors if "409 (Conflict)" not in error]  # The refusal above.
         self.assertEqual(self.errors, [])
 
+    def test_an_interfaces_settings_and_its_address_following_a_new_mac(self):
+        nic = "<interface type='network'><mac address='52:54:00:00:00:01'/><source network='kvm-edge'/><model type='virtio'/></interface>"
+        for key in ("xml", "live"):
+            self.libvirt.domains[WEB][key] = self.libvirt.domains[WEB][key].replace("</devices>", f"{nic}</devices>")
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        self.page.click('[data-action="vm-nic-settings"]')
+        self.wait_for_text("#editor", "TCP port 2222, UDP port 2222, app.example.com stop reaching it")
+        self.page.uncheck("#f-nc-link")
+        self.page.fill("#f-nc-inbound", "100")
+        self.page.fill("#f-nc-mtu", "9000")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Saved interface 52:54:00:00:00:01.")
+        self.wait_for_text("#view", "MTU 9000 · down 100 Mbit/s")
+        self.assertIn("Unplugged", self.text("#view"))
+        # A new MAC address: the VM's KVM Edge address follows it, as a revision to apply.
+        self.page.click('[data-action="vm-nic-settings"]')
+        self.page.click('[data-action="nic-generate-mac"]')
+        new_mac = self.page.input_value("#f-nc-newMac")
+        self.assertRegex(new_mac, r"^52:54:00(:[0-9a-f]{2}){3}$")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Its KVM Edge address 192.168.120.10 follows it in revision")
+        self.wait_for_text("#view", new_mac)
+        self.assertIn("KVM Edge address web", self.text("#view"))
+        self.assertEqual(self.errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

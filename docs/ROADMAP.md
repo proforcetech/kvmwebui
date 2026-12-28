@@ -687,3 +687,28 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
 - **Left for later:**
   - setting the boot priority in this dialog: Phase 13f's **Boot from it**, and 13c's boot-order editor;
   - per-direction and burst limits.
+
+## Phase 13g: Network interface settings (done)
+
+- **`vm-nic-settings`** (`POST /api/vms/<uuid>/nic-settings`) edits an interface in the saved definition:
+  - **model:** virtio, e1000e, e1000 or rtl8139;
+  - **virtual cable:** `<link state>`;
+  - **MAC address;**
+  - **limits:** average download and upload bandwidth, taken in Mbit/s and kept in libvirt's kilobytes a second;
+  - **MTU:** 576–9216, for network and bridge interfaces only.
+- **Checks:**
+  - **MAC address:** six hexadecimal pairs, not multicast, and used by no other interface on any VM, saved or running.
+  - **Shut off only:** a new model or MAC address needs the VM shut off.
+- **A running VM:**
+  - **Cable and limits:** apply at once (`domif-setlink`, `domiftune --live`).
+  - **MTU:** waits for the next start. Phase 13a's pending list reports cable, MTU and limits in words.
+- **Reservations:** they follow the MAC address. A KVM Edge address on the old MAC moves to the new one, saved as a revision to apply.
+- **Warnings about what stops reaching the VM:** the settings dialog (for unplugging) and the Remove dialog name the port forwards and websites that reach it through the interface.
+- **The hardware table:** shows each interface's MTU and limits.
+- **VLAN tags:** not offered. libvirt applies them only on Open vSwitch bridges (and SR-IOV), and KVM Edge's networks are Linux bridges.
+- **Tests:**
+  - every setting saved, and cleared;
+  - MAC address checks, including another VM's;
+  - live cable and limits on a running VM, and what it refuses;
+  - the pending text for disk and interface settings;
+  - a browser test of the dialog, the hardware table, and the reservation following a new MAC address.
