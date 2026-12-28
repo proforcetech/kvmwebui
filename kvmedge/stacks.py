@@ -37,6 +37,7 @@ import time
 
 from . import compose as reading
 from .docker import DockerError, reach, split_reference
+from .volumes import SYSTEM_TREES, TOO_BROAD, under
 from .stackhistory import History, stamp
 from .tasks import EXCLUSIVE, Task, Tasks
 
@@ -373,7 +374,9 @@ class Stacks:
         directory = self.directory / name
         config, notes = self.read_config(name, str(directory), None, directory)
         source = self.settings(name).get("source")
-        return {"stack": stack, **self.described(name, config, notes, str(directory), None),
+        described = self.described(name, config, notes, str(directory), None)
+        return {"stack": stack, **described, "binds": self.bind_candidates(name, described["services"]),
+                "backup": self.backup_settings(name),
                 "source": {key: value for key, value in source.items() if key != "token"} | {"token": bool(source.get("token"))}
                 if isinstance(source, dict) else None,
                 "projectDirectory": self.project_directory(name)}
@@ -468,7 +471,8 @@ class Stacks:
         opened = sorted(item["key"] for item in found if item["kind"] in OPEN)
         settings = directory / SETTINGS_FILE
         if opened or profiles or project or settings.exists():
-            kept = {key: value for key, value in self.settings(name).items() if key in ("projectDirectory", "adopted", "source")}
+            kept = {key: value for key, value in self.settings(name).items()
+                    if key in ("projectDirectory", "adopted", "source", "backup")}
             self.write_settings(name, {"public": opened, **({"profiles": profiles} if profiles else {}), **kept,
                                        **({"projectDirectory": project} if project else {})})
         revision = self.history.record(name, {"compose": compose, "override": override, "env": env, "profiles": profiles},
@@ -619,6 +623,65 @@ class Stacks:
         self.need_compose()
         job = self.enqueue(name, action)
         return {"notes": [], "job": job.describe(), "message": f"{ACTIONS[action][0]} {name}."}
+
+    # ---------- what a stack's backups hold besides its files and volumes
+
+    def backup_settings(self, name):
+        found = self.settings(name).get("backup")
+        found = found if isinstance(found, dict) else {}
+        return {"binds": [item for item in found.get("binds") or [] if isinstance(item, str)],
+                "images": found.get("images") is True}
+
+    def bind_problem(self, name, source):
+        """Why a bind mount's source can't go in a backup, or None. Only real data: not system directories,
+        Docker's socket, or a directory as broad as /srv; the stack's own and project directories are fine."""
+        own = [str(self.directory / name)] + ([self.project_directory(name)] if self.project_directory(name) else [])
+        if not isinstance(source, str) or not source.startswith("/") or "\0" in source:
+            return "it isn't a path on this host"
+        real = os.path.realpath(source)
+        if any(under(real, item) for item in own):
+            return None if os.path.lexists(real) else "it doesn't exist"
+        if real in ("/var/run/docker.sock", "/run/docker.sock") or real.endswith(".sock"):
+            return "a socket isn't data"
+        if any(under(real, tree) for tree in SYSTEM_TREES) or real.startswith("/var/lib/docker"):
+            return "it's in a system directory"
+        if real in TOO_BROAD:
+            return "it's too broad: mount and back up the directory under it"
+        if not os.path.isdir(real) and not os.path.isfile(real):
+            return "it doesn't exist, or isn't a file or directory"
+        return None
+
+    def bind_candidates(self, name, services):
+        """The stack's bind mounts: which can go in its backups, and which are chosen to."""
+        chosen = set(self.backup_settings(name)["binds"])
+        found = {}
+        for service in services:
+            for mount in service["mounts"]:
+                if mount["type"] == "bind" and mount.get("source"):
+                    found.setdefault(mount["source"], []).append(service["name"])
+        return [{"source": source, "services": sorted(set(users)), "problem": self.bind_problem(name, source),
+                 "chosen": source in chosen} for source, users in sorted(found.items())]
+
+    def set_backup_settings(self, name, binds, images):
+        check_name(name)
+        if not (self.directory / name / COMPOSE_FILE).is_file():
+            raise DockerError(f"KVM Edge has no stack named {name}.")
+        if not isinstance(binds, list) or len(binds) > 50 or not all(isinstance(item, str) for item in binds) \
+                or type(images) is not bool:
+            raise DockerError("Send the bind mounts to back up, as a list of their paths, and whether to save the images.")
+        candidates = {item["source"]: item for item in self.bind_candidates(name, self.inspect(name)["services"])}
+        for source in binds:
+            if source not in candidates:
+                raise DockerError(f"{source} isn't a bind mount of {name}.")
+            if candidates[source]["problem"]:
+                raise DockerError(f"{source} can't be backed up: {candidates[source]['problem']}.")
+        settings = self.settings(name)
+        settings["backup"] = {"binds": sorted(set(binds)), "images": images}
+        self.write_settings(name, settings)
+        chosen = len(set(binds))
+        extra = f", {chosen} bind mount{'' if chosen == 1 else 's'}" if chosen else ""
+        return {"notes": [], "message": f"{name}'s backups will hold its files, named volumes{extra}"
+                + (" and its images." if images else ".")}
 
     def service_action(self, name, service, action, count=None):
         """Start, restart, stop, pull, rebuild, recreate or scale one service of a stack, in the background."""

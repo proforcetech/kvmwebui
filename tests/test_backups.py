@@ -854,6 +854,11 @@ class FakeDockerForStacks:
         self.volumes[name] = labels or {}
         return self.root / "volumes" / name / "_data"
 
+    def download(self, path, query, target):
+        assert (path, query) == ("/images/get", {"names": ["nginx:1.27"]}), (path, query)
+        target.write(b"docker save of nginx:1.27")
+        return 25
+
     def request(self, method, path, query=None, body=None, **_):
         from kvmedge.docker import DockerError
         if self.fail:
@@ -863,10 +868,11 @@ class FakeDockerForStacks:
             return [{"Names": [f"/{name}"], "State": "running" if running else "exited"}
                     for name, running in self.users.get(filters["volume"][0], [])]
         if path == "/containers/json":
-            assert filters == {"label": ["com.docker.compose.project=shop"]}
-            return [{"Image": "nginx:1.27", "ImageID": "sha256:abc", "Labels": {"com.docker.compose.service": "web"}}]
+            assert filters.get("label") == ["com.docker.compose.project=shop"], filters
+            return [{"Names": ["/shop-web-1"], "State": "exited", "Image": "nginx:1.27", "ImageID": "sha256:abc",
+                     "Labels": {"com.docker.compose.service": "web"}}] if "status" not in filters else []
         if path == "/images/sha256:abc/json":
-            return {"RepoDigests": ["nginx@sha256:0123"]}
+            return {"RepoDigests": ["nginx@sha256:0123"], "Size": 1000}
         if path == "/volumes" and method == "GET":
             wanted = dict(item.split("=", 1) for item in filters.get("label", []))
             return {"Volumes": [{"Name": name, "Driver": "local", "Labels": labels} for name, labels in self.volumes.items()
@@ -915,7 +921,7 @@ class StackBackupTests(unittest.TestCase):
                                "-pass", f"pass:{PASSPHRASE}", "-in", str(self.root / "dest" / name)], capture_output=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         with tarfile.open(fileobj=io.BytesIO(done.stdout)) as tar:
-            return {member.name: tar.extractfile(member).read().decode() for member in tar.getmembers()}
+            return {member.name: tar.extractfile(member).read().decode() for member in tar.getmembers() if member.isreg()}
 
     def test_a_stack_is_backed_up_with_its_files_and_the_images_it_runs(self):
         destination = self.ready()
@@ -929,7 +935,11 @@ class StackBackupTests(unittest.TestCase):
         self.assertTrue(data.startswith(b"Salted__"))
         self.assertNotIn(b"sekrit-value", data)
         members = self.opened(job.name)
-        self.assertEqual(sorted(members), ["files/.env", "files/compose.yaml", "files/settings.json", "manifest.json"])
+        self.assertEqual(sorted(members), ["files/.env", "files/compose.yaml", "files/settings.json", "history/revisions.json",
+                                           "manifest.json"])
+        [revision] = json.loads(members["history/revisions.json"])
+        self.assertEqual((revision["id"], revision["envKeys"]), (1, ["TOKEN"]))
+        self.assertNotIn("sekrit-value", members["history/revisions.json"])  # Old .env values stay sealed here.
         self.assertEqual(members["files/.env"], "TOKEN=sekrit-value\n")
         self.assertNotIn("sealed-token-text", members["files/settings.json"])  # Only this host could unseal it.
         manifest = json.loads(members["manifest.json"])
@@ -1172,3 +1182,56 @@ class StackBackupTests(unittest.TestCase):
         self.assertIn("The volume half it had begun restoring into was deleted.", note)
         self.assertNotIn("half", self.engine.volumes)
         self.assertEqual(self.backups.state()["history"][0]["workload"], "volume")
+
+    # ---------- bind mounts and images (18c)
+
+    def test_chosen_bind_mounts_and_the_images_go_in_a_stacks_backup(self):
+        from kvmedge import stacks as stacks_module
+        from kvmedge.docker import DockerError
+        patch = mock.patch.object(stacks_module, "SYSTEM_TREES", backups.SYSTEM_TREES)  # Without /tmp, as above.
+        patch.start()
+        self.addCleanup(patch.stop)
+        destination = self.ready()
+        stacks = self.stack()
+        site = self.root / "site"
+        (site / "html").mkdir(parents=True)
+        (site / "html" / "index.html").write_text("<h1>shop</h1>")
+        own = self.root / "stacks" / "shop" / "nginx.conf"
+        own.write_text("worker_processes 1;\n")
+        config = {"services": {"web": {"image": "nginx:1.27", "volumes": [
+            {"type": "bind", "source": str(site), "target": "/usr/share/nginx/html"},
+            {"type": "bind", "source": str(own), "target": "/etc/nginx/nginx.conf"},
+            {"type": "bind", "source": "/etc/ssl", "target": "/ssl"},
+            {"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock"}]}}}
+        from tests.test_stacks import compose_with
+        stacks.save("shop", compose_with(config["services"]), "TOKEN=sekrit-value", False)
+        binds = {item["source"]: item["problem"] for item in stacks.inspect("shop")["binds"]}
+        self.assertEqual(binds, {str(site): None, str(own): None, "/etc/ssl": "it's in a system directory",
+                                 "/var/run/docker.sock": "a socket isn't data"})
+        for chosen, message in [(["/etc/ssl"], "it's in a system directory"), (["/srv/other"], "isn't a bind mount of shop")]:
+            with self.subTest(message), self.assertRaisesRegex(DockerError, message):
+                stacks.set_backup_settings("shop", chosen, False)
+        answer = stacks.set_backup_settings("shop", [str(site), str(own)], True)
+        self.assertEqual(answer["message"], "shop's backups will hold its files, named volumes, 2 bind mounts and its images.")
+        # Saving the stack again keeps what its backups hold.
+        stacks.save("shop", compose_with(config["services"]) + "# again\n", "TOKEN=sekrit-value", False)
+        self.assertEqual(stacks.backup_settings("shop"), {"binds": sorted([str(site), str(own)]), "images": True})
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error), ("done", None))
+        members = self.opened(job.name)
+        self.assertEqual(members["images/images.tar"], "docker save of nginx:1.27")
+        self.assertEqual(members[f"binds/{sorted([str(site), str(own)]).index(str(site))}/data/html/index.html"], "<h1>shop</h1>")
+        self.assertEqual(members[f"binds/{sorted([str(site), str(own)]).index(str(own))}/data"], "worker_processes 1;\n")
+        info = self.backups.info(destination, job.name)["backup"]
+        self.assertEqual([(item["source"], item["files"]) for item in info["binds"]], [(str(site), 1), (str(own), 1)]
+                         if str(site) < str(own) else [(str(own), 1), (str(site), 1)])
+        self.assertEqual(info["imageArchive"], {"images": ["nginx:1.27"], "bytes": 25})
+        self.assertEqual(info["revisions"], 3)  # The first save, this test's, and the one again.
+        self.assertFalse(any((self.root / "agent" / "backup-work").iterdir()))  # The saved images are gone.
+        # A chosen bind mount that's no longer one is left out, with a note.
+        stacks.save("shop", compose_with({"web": {"image": "nginx:1.27"}}), "TOKEN=sekrit-value", False)
+        self.backups.run_stacks(["shop"], destination)
+        [job] = self.drain()
+        self.assertEqual(job.state, "done", job.error)
+        self.assertIn(f"{site} isn't in the backup: it isn't one of its bind mounts any more.", job.notes)

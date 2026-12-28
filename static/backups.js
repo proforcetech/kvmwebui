@@ -468,6 +468,11 @@ export function stackBackupBody(info) {
     ${images ? `<div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">Image</th><th scope="col">Digests</th></tr></thead><tbody>${images}</tbody></table></div>`
       : '<p class="muted">No containers were running from it, so no images are recorded.</p>'}
     ${volumeRecords(backup.volumes || [])}
+    ${(backup.binds || []).length ? `<p><strong>Bind mounts:</strong> ${backup.binds.map(item => `<code>${esc(item.source)}</code>
+      <small class="muted">(${esc(item.files)} file${item.files === 1 ? "" : "s"}, ${esc(formatBytes(item.bytes || 0))})</small>`).join(", ")}</p>` : ""}
+    ${backup.imageArchive ? `<p><strong>Images saved:</strong> ${backup.imageArchive.images.map(image => `<code>${esc(image)}</code>`).join(", ")}
+      <small class="muted">(${esc(formatBytes(backup.imageArchive.bytes))})</small></p>` : ""}
+    ${backup.revisions ? `<p class="muted">With its history's ${esc(backup.revisions)} revision${backup.revisions === 1 ? "" : "s"}, without their .env values.</p>` : ""}
     <p class="dialog-note">Restore one of its volumes as a new volume with <strong>Restore a volume</strong>. Restoring whole
       stacks comes in a later version.</p></div>`;
 }

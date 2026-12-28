@@ -1070,29 +1070,106 @@ class Backups:
         except Exception as error:  # A DockerError or OSError reading its files.
             raise VmError(f"Couldn't read stack {name}: {error}") from error
         job.notes += notes
+        chosen = stacks.backup_settings(name)
         volumes = self.stack_volumes(job, name)
+        binds = self.stack_binds(job, stacks, name, chosen["binds"])
         now = self.clock()
         manifest.update({"created": iso(now), "host": os.uname().nodename,
-                         "volumes": [record for record, _ in volumes]})
-        if volumes:
-            manifest["consistency"] = "live" if any(record["runningDuringCopy"] for record, _ in volumes) else "stopped"
-        job.total = sum(len(data) for data in members.values()) + sum(volumedata.scan(root)[0] for _, root in volumes)
+                         "volumes": [record for record, _ in volumes], "binds": [record for record, _ in binds]})
+        if volumes or binds:
+            live = any(record["runningDuringCopy"] for record, _ in volumes + binds)
+            manifest["consistency"] = "live" if live else "stopped"
+        job.total = sum(len(data) for data in members.values()) + sum(volumedata.scan(root)[0] for _, root in volumes + binds)
         backup = stack_backup_name(name, stamp(now), job.extra["schedule"][:8] if job.extra.get("schedule") else "manual")
-        done = []
+        done, kept = [], []
+        work = self.work_dir(job) if chosen["images"] else None
+        try:
+            saved = self.save_images(job, manifest["images"], work) if work else None
+            if saved:
+                job.total += saved["bytes"]
 
-        def write(archive):
-            with tarfile.open(fileobj=archive, mode="w|", format=tarfile.PAX_FORMAT) as tar:
-                for member, data in [("manifest.json", json.dumps(manifest, indent=2).encode()), *sorted(members.items())]:
-                    self.add_member(tar, member, data, now)
-                done.extend(self.add_volumes(job, tar, volumes))
+            def write(archive):
+                with tarfile.open(fileobj=archive, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+                    for member, data in [("manifest.json", json.dumps(manifest, indent=2).encode()), *sorted(members.items())]:
+                        self.add_member(tar, member, data, now)
+                    done.extend(self.add_volumes(job, tar, volumes))
+                    for number, (record, root) in enumerate(binds):
+                        job.phase = f"Copying {record['source']}"
+                        summary, found = volumedata.add_tree(tar, f"binds/{number}", root, record["source"],
+                                                             cancelled=job.cancelled.is_set)
+                        job.notes += found
+                        kept.append({**record, **summary, "member": f"binds/{number}"})
+                    if saved:
+                        job.phase = "Adding the images"
+                        tar.add(work / "images.tar", arcname="images/images.tar", recursive=False)
 
-        self.send(job, backup, write, passphrase, lambda: {
-            **{key: manifest[key] for key in ("format", "type", "version", "stack", "created", "consistency", "files",
-                                              "profiles", "revision", "source", "images", "host")},
-            "volumes": done, "name": backup, "schedule": job.extra.get("schedule")})
+            self.send(job, backup, write, passphrase, lambda: {
+                **{key: manifest[key] for key in ("format", "type", "version", "stack", "created", "consistency", "files",
+                                                  "profiles", "revision", "source", "images", "host", "revisions")},
+                "volumes": done, "binds": kept, "imageArchive": saved and {key: saved[key] for key in ("images", "bytes")},
+                "name": backup, "schedule": job.extra.get("schedule")})
+        finally:
+            if work:
+                shutil.rmtree(work, ignore_errors=True)
         self.log(f"Backed up stack {name} to {job.destination['name']} as {backup} ({job.done} bytes)")
         if job.extra.get("schedule"):
             self.prune(job)
+
+    def stack_binds(self, job, stacks, name, chosen):
+        """[(record, path)] for the bind mounts chosen to go in a stack's backups, checked again now."""
+        if not chosen:
+            return []
+        try:
+            candidates = {item["source"]: item for item in stacks.bind_candidates(name, stacks.inspect(name)["services"])}
+        except DockerError as error:
+            job.notes.append(f"Compose couldn't read the stack ({error}), so its bind mounts aren't in the backup.")
+            return []
+        running = []
+        try:
+            running = [(item.get("Names") or ["?"])[0].lstrip("/") for item in self.docker().request(
+                "GET", "/containers/json", {"filters": json.dumps({"label": [f"com.docker.compose.project={name}"],
+                                                                   "status": ["running"]})}) or []]
+        except (DockerError, AttributeError):
+            pass
+        found = []
+        for source in chosen:
+            item = candidates.get(source)
+            problem = "it isn't one of its bind mounts any more" if item is None else item["problem"]
+            if problem:
+                job.notes.append(f"{source} isn't in the backup: {problem}.")
+                continue
+            found.append(({"source": source, "services": item["services"], "consistency": "live" if running else "stopped",
+                           "runningDuringCopy": running}, os.path.realpath(source)))
+        if found and running:
+            job.notes.append(f"{', '.join(running)} kept running while its bind mounts were copied, so their files may be "
+                             "from different moments.")
+        return found
+
+    def save_images(self, job, images, work):
+        """`docker save` of the images a stack's containers run, into the work directory; None if there are none."""
+        names = sorted({item["image"] for item in images if item.get("image")})
+        if not names:
+            job.notes.append("No containers were running from it, so there were no images to save.")
+            return None
+        docker = self.docker()
+        need = 0
+        for image in {item["imageId"] for item in images if item.get("imageId")}:
+            try:
+                need += (docker.request("GET", f"/images/{image}/json") or {}).get("Size") or 0
+            except DockerError:
+                pass
+        free = shutil.disk_usage(work).free
+        if free < need * 1.05 + 256 * 1024 ** 2:
+            raise VmError(f"The work directory {self.data['workDir']} has {free / 1024 ** 3:.1f} GiB free, and the stack's "
+                          f"images need about {need / 1024 ** 3:.1f} GiB. Choose a work directory on a larger disk, or don't "
+                          "save the images.")
+        job.phase = "Saving the images"
+        try:
+            with open(work / "images.tar", "wb") as target:
+                size = docker.download("/images/get", {"names": names}, target)
+        except DockerError as error:
+            raise VmError(f"Couldn't save the images: {error}") from error
+        return {"images": names, "bytes": size}
 
     def stack_volumes(self, job, name):
         """[(record, directory)] for a stack's named volumes that can be backed up here; notes for the others."""
@@ -1522,7 +1599,8 @@ class Backups:
             key_check(derive(passphrase, bytes.fromhex(index["salt"]))), index["keyCheck"])
         shown = ("name", "vm", "created", "consistency", "size", "compression", "disks", "host", "schedule", "base") \
             if index["format"] == FORMAT else ("name", "stack", "created", "consistency", "size", "compression", "host",
-                                               "schedule", "files", "profiles", "revision", "source", "images", "volumes")
+                                               "schedule", "files", "profiles", "revision", "source", "images", "volumes",
+                                               "binds", "imageArchive", "revisions")
         workload = {FORMAT: "vm", STACK_FORMAT: "stack", VOLUME_FORMAT: "volume"}[index["format"]]
         return {"backup": {"workload": workload, **{key: index.get(key) for key in shown}},
                 "chain": [{"name": item["name"], "created": item["created"], "size": item.get("size")} for item in chain[:-1]],

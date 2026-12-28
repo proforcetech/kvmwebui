@@ -439,12 +439,13 @@ The **Backups** page makes full copies of VMs: their disks and their definition,
 **Compose stacks** are backed up the same way, to the same destinations, with the same passphrase, and appear in the same lists. Use **Back up** on a stack's page, choose stacks in **Back up now**, or add them to a schedule (chosen stacks, or all of them including ones added later).
 - **What's in one:**
   - the stack's files as KVM Edge keeps them (`compose.yaml`, the override file, the `.env` and its settings);
+  - its history's revisions, without their `.env` values;
   - the images its containers run, by ID and registry digest;
-  - **its named volumes' files**.
-- **What isn't:**
-  - a Git token: it's sealed with a key only this host has, so the stack's settings are saved without it;
-  - bind-mounted directories;
-  - images themselves: an image in a registry isn't a backup of anything.
+  - its named volumes' files.
+- **What you can add**, in the **Backups** panel on the stack's page:
+  - **Bind-mounted files and directories**, chosen one by one. Only the stack's real bind mounts can be chosen, and not every one: system directories, Docker's directory, sockets, and directories as broad as `/srv` are refused. A choice that's no longer a bind mount is left out, with a note.
+  - **Its images** (`docker save`), for a host that can't pull them. This makes the backup much larger, and needs room in the work directory.
+- **What isn't in it:** a Git token. It's sealed with a key only this host has, so the stack's settings are saved without it.
 - **Restoring whole stacks** comes in a later version. Until then, **Details** shows what a backup holds, and **Restore a volume** brings back one of its volumes.
 
 **Docker volumes** can be backed up on their own too, with **Back up** in the Containers page's volumes list.

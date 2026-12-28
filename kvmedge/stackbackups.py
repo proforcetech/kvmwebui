@@ -80,15 +80,23 @@ def collect(stacks, docker, name):
             running = images(docker, name)
         except DockerError as error:
             notes.append(f"Docker didn't answer ({error}), so the images it runs aren't recorded.")
+    # Its history's revisions, for what it was before; their .env values stay on this host, sealed.
+    revisions = []
+    for number in stacks.history.ids(name):
+        item = stacks.history.load(name, number)
+        revisions.append({**{key: item.get(key) for key in ("id", "time", "reason", "actor", "compose", "override", "profiles")},
+                          "envKeys": sorted(item.get("envKeys") or [])})  # Names only: the values' HMACs stay here.
+    if revisions:
+        members["history/revisions.json"] = json.dumps(revisions, indent=2).encode()
     latest = stacks.history.latest(name)
     source = settings.get("source") if isinstance(settings.get("source"), dict) else None
     manifest = {
         "format": STACK_FORMAT, "type": "stack", "version": 1, "stack": {"name": name},
         "consistency": "configuration",
-        "files": sorted(member.removeprefix("files/") for member in members),
+        "files": sorted(member.removeprefix("files/") for member in members if member.startswith("files/")),
         "profiles": stack["profiles"], "projectDirectory": stacks.project_directory(name),
         "revision": latest.get("id") if latest else None,
         "source": {key: source.get(key) for key in ("url", "ref", "path", "commit")} if source else None,
-        "images": running,
+        "images": running, "revisions": len(revisions),
     }
     return manifest, members, notes

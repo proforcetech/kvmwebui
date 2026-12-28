@@ -1212,3 +1212,37 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - recovery after a restart;
   - a browser test: back up from the volumes list, then restore as a new volume.
 - **Next:** bind mounts on allowlisted paths, and an image archive (18c); stopping or dumping for consistency (18d); whole-stack restore (18e).
+
+## Phase 18c: What else a stack's backup holds (done)
+
+- **Revisions:**
+  - `history/revisions.json` is in every stack backup: each revision's compose, override, profiles, time, reason, actor and `.env` key names.
+  - It leaves out the sealed values and their HMACs, which stay on this host.
+  - The index counts them.
+- **Bind mounts, chosen per stack:**
+  - **The settings:** `Stacks.backup_settings` and `set_backup_settings` keep `backup: {binds, images}` in the stack's settings. They survive saving the stack, as the Git source does.
+  - **What can be chosen:** `bind_candidates` lists the stack's bind sources from Compose's reading, with `bind_problem`.
+    - **Allowed:** the stack's own and project directories.
+    - **Refused:**
+      - system trees, KVM Edge's directories, `/var/lib/docker` and sockets;
+      - directories as broad as `/srv`;
+      - anything missing, or not a file or directory.
+  - **At backup time:** binds are checked again, and one that's gone or no longer allowed is left out with a note.
+  - **In the archive:** each is `binds/N/data` (a directory, or a single file) with its manifest, through `volumedata.add_tree`, the same walker volumes use. It's labelled "live" when the stack's containers ran.
+- **Images:**
+  - With `images`, the images its containers run go in as `images/images.tar`. `Docker.download` streams `docker save` (`/images/get`) into the work directory, after checking for room.
+  - The work directory is cleaned up afterwards.
+  - The index records the images and size.
+- **The command:** `docker-stack-backup-settings`, audited.
+- **The UI:**
+  - **The stack page's Backups panel:** the bind mounts with why some can't be chosen, and the images choice. Changed choices hold off redraws until saved.
+  - **Details** lists the binds, saved images and revisions.
+- **Tests:**
+  - chosen binds (a directory, and a single file in the stack's directory) and the image archive in a backup;
+  - refused choices (a system directory, Docker's socket, a path that isn't a bind mount);
+  - the settings surviving a save;
+  - a dropped bind noted;
+  - revisions without `.env` values;
+  - `Docker.download` against the fake engine;
+  - a browser test.
+- **Next:** stopping or dumping for consistency (18d); restoring a whole stack, including its binds and images (18e).

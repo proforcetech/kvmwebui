@@ -1546,6 +1546,19 @@ async function runBackupDialog(uuid = null, stack = null) {
   });
 }
 
+async function saveStackBackupSettings(name) {
+  const panel = document.querySelector("[data-stack-backup]");
+  try {
+    const answer = await sendDocker("stack-backup-settings", { name,
+      binds: [...panel.querySelectorAll('[name="backupBind"]:checked')].map(input => input.value),
+      images: panel.querySelector('[name="backupImages"]').checked });
+    setNotice(answer.message);
+    loadStackDetail(name);
+  } catch (error) {
+    showError(error);
+  }
+}
+
 async function backupVolumeDialog(name) {
   if (!store.backups) await refreshBackups();
   if (!store.backups?.passphraseSet || !store.backups.destinations.length) {
@@ -2587,8 +2600,15 @@ async function refreshStatus(force = false) {
 // only redraw pages without one.
 function safeToRender() {
   // A stack's files being edited keep their draft in store.stackDraft, but a redraw would still move the cursor.
-  return !view.querySelector("form[data-form]") && !view.querySelector("[data-stack-editor]");
+  // Choices changed in a stack's Backups panel wait for Save, whose answer redraws it.
+  return !view.querySelector("form[data-form]") && !view.querySelector("[data-stack-editor]")
+    && !view.querySelector("[data-stack-backup][data-changed]");
 }
+
+view.addEventListener("change", event => {
+  const panel = event.target.closest("[data-stack-backup]");
+  if (panel) panel.dataset.changed = "1";
+});
 
 // Behind a router, KVM Edge looks up the public address and saves it itself, so
 // the server can be a revision ahead of this page. Catch up unless that would
@@ -4555,6 +4575,7 @@ const actions = {
   "backup-run": ({ uuid, stack }) => runBackupDialog(uuid || null, stack || null),
   "backup-stack-info": ({ destination, name }) => backupStackInfoDialog(destination, name),
   "backup-volume": ({ name }) => backupVolumeDialog(name),
+  "docker-stack-backup-settings": ({ name }) => saveStackBackupSettings(name),
   "backup-restore-volume": ({ destination, name }) => backupRestoreVolumeDialog(destination, name),
   "audit-refresh": () => refreshAudit(),
   "audit-more": () => refreshAudit(true),
