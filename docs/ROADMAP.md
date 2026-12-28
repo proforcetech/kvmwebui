@@ -1282,3 +1282,16 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - `run_to_file` against the fake engine;
   - a browser test.
 - **Next:** restoring a whole stack: its files, volumes, binds, images and dumps (18e).
+
+## Phase 18e: Verifying backups, and restoring a stack as a new one (done)
+
+- **Verify**, for any backup: a job that downloads it, checks its HMAC, decrypts it, and checks each volume and bind tree against its manifest, writing nothing (`backup-verify`). An interrupted one isn't counted as a failed backup.
+- **`volumedata.Extractor`** is now general: any tree (`volumes/NAME` or `binds/N`), a dry mode that only hashes, and trees whose root is a single file.
+- **New `kvmedge/stackrestore.py`**:
+  - **`preview`** reads only the start of the backup (its manifest, files and revisions), and plans the restore: the new project's volumes (`NEW_KEY` for the original's own), each bind's target (relative to the new stack's directory when it was in the original's, otherwise `restored-binds/N`), dumps and images. Compose then reads the stack under its new name, listing its published ports and which are in use.
+  - **Remapped ports** are written to the override file with Compose's `!override` (or `!reset []` when none stay published). A backup with its own override file can't be remapped here.
+  - **`restore`** refuses an existing stack, Compose project or volume name, and unaccepted exposures, then queues a job that verifies the whole backup, saves the stack (a revision "Restored from …"), makes its volumes with the new project's labels, writes every tree and dump in a second read (the HMAC checked again), loads images (`Docker.upload` to `/images/load`), and optionally starts it.
+  - **On any failure, or after an agent restart,** the new stack's directory and volumes are deleted.
+- **The UI:** Verify on each backup, and **Restore as a new stack** on stack backups: a dialog that previews first (and again after any change), with host ports to change, exposures to accept, and Start.
+- **Tests:** verifying (whole, a VM backup, a damaged one); a full restore beside the original (volume, a bind inside and one outside the stack's directory, a dump, images, a remapped port, start); a damaged backup restoring nothing; refusals; recovery after a restart; a verify interrupted by one; a browser test.
+- **Next:** restoring over the existing stack, in place, and rehearsals (restore, start, check, delete), per `docs/FEATURE_EXPANSION.md`.

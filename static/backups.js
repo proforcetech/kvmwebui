@@ -57,6 +57,7 @@ function vmNames(uuids) {
 function what(item) {
   const name = item.workload === "stack" ? `Stack ${item.stack || item.vm}`
     : item.workload === "volume" ? `Volume ${item.volume || item.vm}` : item.vm;
+  if (item.kind === "verify") return `Verify ${item.vm}`;
   return item.kind === "restore" ? `Restore ${name}` : name;
 }
 
@@ -271,12 +272,16 @@ function destinationPage(state, id) {
       <td>${item.complete ? "" : '<span class="badge warning">Unfinished</span>'}</td>
       <td class="row-actions">${!item.complete ? "" : item.workload === "stack" ? `<button class="text-button" type="button"
         data-action="backup-stack-info" data-destination="${esc(id)}" data-name="${esc(item.name)}">Details</button>
+        <button class="text-button" type="button" data-action="backup-restore-stack" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Restore as a new stack</button>
         <button class="text-button" type="button" data-action="backup-restore-volume" data-destination="${esc(id)}"
         data-name="${esc(item.name)}">Restore a volume</button>`
         : item.workload === "volume" ? `<button class="text-button" type="button" data-action="backup-restore-volume"
         data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>`
         : `<button class="text-button" type="button" data-action="backup-restore"
         data-destination="${esc(id)}" data-name="${esc(item.name)}">Restore</button>`}
+        ${item.complete ? `<button class="text-button" type="button" data-action="backup-verify" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Verify</button>` : ""}
         <button class="text-button remove" type="button" data-action="backup-delete" data-destination="${esc(id)}"
         data-name="${esc(item.name)}">Delete</button></td>
     </tr>`).join("");
@@ -490,6 +495,53 @@ function volumeRecords(volumes) {
       <td>${esc(item.files)} file${item.files === 1 ? "" : "s"} · ${esc(formatBytes(item.bytes || 0))}${item.changed ? `<br><small class="error-text">${esc(item.changed)} changed during the copy</small>` : ""}</td>
       <td><span class="badge ${item.consistency === "live" ? "warning" : "good"}">${item.consistency === "live" ? "Live" : "Not in use"}</span>
         <br><small class="muted">${esc(COPIES[item.consistency] || "")}</small></td></tr>`).join("")}</tbody></table></div>`;
+}
+
+// Restoring a stack's backup as a new stack beside the original: the name first, then what a preview shows.
+export function stackRestoreBody(field, info) {
+  const stack = info.backup.stack?.name || "stack";
+  return `${field({ scope: "sr", name: "newName", label: "As the new stack", value: `${stack}-restored`, maxlength: 63,
+      hint: "A new Compose project, with its own network and volumes. The original isn't touched." })}
+    ${info.passphraseMatches ? "" : field({ scope: "sr", name: "passphrase", label: "Passphrase it was made with",
+      type: "password", wide: true, hint: "It was made with another passphrase than this host's." })}
+    <div class="wide" data-restore-preview><p class="dialog-note">Preview first: it reads the start of the backup and
+      shows what the new stack would have, changing nothing.</p></div>`;
+}
+
+// rows: the ports of the first preview, before any change; asked: the host ports changed since, by key.
+export function stackRestorePreview(seen, rows, asked) {
+  const plan = seen.plan;
+  const now = Object.fromEntries(seen.ports.map(item => [item.key, item]));
+  const list = (items, show) => items.length ? `<ul>${items.map(item => `<li>${show(item)}</li>`).join("")}</ul>` : "";
+  const ports = rows.length ? `<p><strong>Published ports</strong></p>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">Container port</th>
+      <th scope="col">Host port</th><th scope="col"><span class="sr-only">State</span></th></tr></thead><tbody>
+      ${rows.map(item => `<tr><td>${esc(item.service)}</td><td>${esc(item.target)}/${esc(item.protocol)}</td>
+        <td><input name="restorePort" data-key="${esc(item.key)}" data-original="${esc(item.published)}"
+          value="${esc(asked[item.key] ?? item.published)}" inputmode="numeric" size="6"
+          aria-label="${esc(item.service)}'s host port for ${esc(item.target)}" ${seen.override ? "readonly" : ""}></td>
+        <td>${now[item.key]?.inUse ? '<span class="badge warning">In use</span>' : ""}</td></tr>`).join("")}
+    </tbody></table></div>
+    <p><small class="muted">${seen.override ? "It has an override file, so restore it unstarted and change its ports there."
+      : "Change a host port so the copy can run beside the original, or empty it not to publish it."}</small></p>` : "";
+  const accept = seen.unaccepted.length ? `<p><strong>Reachable from other networks</strong></p>
+    ${seen.unaccepted.map(item => `<label class="check-inline"><input type="checkbox" name="restoreAccept" value="${esc(item.key)}">
+      ${esc(item.text)}</label>`).join("")}` : "";
+  return `<p><strong>What it makes</strong></p>
+    ${list([`Stack <strong>${esc(plan.name)}</strong> from ${esc(plan.stack)}'s files${plan.profiles.length
+      ? `, with profiles ${esc(plan.profiles.join(", "))}` : ""}`,
+      ...plan.volumes.map(item => item.target ? `Volume <code>${esc(item.target)}</code> from ${esc(item.name)}
+        <small class="muted">(${esc(item.files)} file${item.files === 1 ? "" : "s"} · ${esc(formatBytes(item.bytes || 0))})</small>`
+        : `${esc(item.name)} isn't the stack's own volume, so it isn't restored here`),
+      ...plan.binds.map(item => `<code>${esc(item.source)}</code>'s data in <code>${esc(item.target)}</code>${item.followsTheStack
+        ? "" : ' <small class="muted">(its compose file still mounts the original: edit it)</small>'}`),
+      ...plan.dumps.map(item => `${esc(item.service)}'s dump in <code>${esc(item.target)}</code>`),
+      ...(plan.images ? [`Its images, loaded: ${esc(plan.images.images.join(", "))}`] : [])], item => item)}
+    ${ports}${accept}
+    ${seen.warnings.length ? `<p class="error-text">${seen.warnings.map(esc).join("<br>")}</p>` : ""}
+    <p><label class="check-inline"><input type="checkbox" name="restoreStart"> Start it once it's restored</label></p>
+    <p class="dialog-note">The whole backup is checked before anything is written. If it's damaged, or anything fails,
+      the new stack and its volumes are deleted.</p>`;
 }
 
 // Restoring one volume from a volume's or a stack's backup, as a new volume.

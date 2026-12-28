@@ -46,7 +46,7 @@ import urllib.parse
 import uuid as uuids
 from xml.etree import ElementTree as ET
 
-from . import alerts, destinations, dumps, stackbackups, volumedata
+from . import alerts, destinations, dumps, stackbackups, stackrestore, volumedata
 from .alerts import Alerts
 from .destinations import DestinationError
 from .docker import DockerError
@@ -224,7 +224,13 @@ class Job(Task):
 
     def __init__(self, kind, vm, destination, **extra):
         workload = extra.get("workload") or "vm"
-        if workload == "stack":
+        if kind == "verify":
+            title = f"Verify {extra.get('backup')} on {destination['name']}"
+            locks = {f"destination:{destination['id']}": SHARED}
+        elif workload == "stack" and kind == "restore":
+            title = f"Restore stack {extra.get('source')} as {vm['name']} from {destination['name']}"
+            locks = {f"stack-name:{vm['name']}": EXCLUSIVE, f"destination:{destination['id']}": SHARED}
+        elif workload == "stack":
             title = f"Back up stack {vm['name']} to {destination['name']}"
             locks = {f"stack:{vm['name']}": SHARED, f"destination:{destination['id']}": SHARED}
         elif workload == "volume" and kind == "restore":
@@ -242,7 +248,8 @@ class Job(Task):
         else:
             title = f"Back up {vm['name']} to {destination['name']}"
             locks = {f"vm:{vm.get('uuid')}": SHARED, f"destination:{destination['id']}": SHARED}
-        resource = {"type": workload, "id": vm["name"], "name": vm["name"]} if workload in ("stack", "volume") \
+        resource = {"type": "backup", "id": extra.get("backup"), "name": extra.get("backup")} if kind == "verify" \
+            else {"type": workload, "id": vm["name"], "name": vm["name"]} if workload in ("stack", "volume") \
             else {"type": "vm", "id": vm.get("uuid"), "name": vm["name"]}
         super().__init__(title, locks, resource, state="queued")
         self.workload = workload
@@ -753,6 +760,16 @@ class Backups:
             notes.append("The stack's containers it had stopped were started again." if not failed else
                          f"It had stopped the stack's containers; {', '.join(failed)} couldn't be started again: "
                          "start the stack.")
+        for made in info.get("createdVolumes") or []:
+            if isinstance(made, str) and volumedata.VOLUME.fullmatch(made) and self.docker():
+                try:
+                    self.docker().request("DELETE", f"/volumes/{made}")
+                except DockerError:
+                    notes.append(f"Volume {made} couldn't be deleted: delete it.")
+        stack = info.get("createdStack")
+        if isinstance(stack, str) and stackbackups.NAME.fullmatch(stack) and self.stacks():
+            shutil.rmtree(self.stacks().directory / stack, ignore_errors=True)
+            notes.append(f"The stack {stack} it had begun restoring, and its volumes, were deleted.")
         made = info.get("createdVolume")
         if isinstance(made, str) and volumedata.VOLUME.fullmatch(made) and self.docker():
             try:
@@ -765,10 +782,11 @@ class Backups:
         else:
             notes.append("Start the restore again.")
         error = f"KVM Edge's agent stopped while it was {'waiting' if record.get('state') == 'queued' else 'running'}."
-        job = Job(record.get("kind") if record.get("kind") in ("backup", "restore") else "backup",
+        job = Job(record.get("kind") if record.get("kind") in ("backup", "restore", "verify") else "backup",
                   {"name": vm.get("name") or info.get("vm") or "?", "uuid": uuid},
                   {"name": info.get("destination") or "?", "id": info.get("destinationId")}, schedule=info.get("schedule"),
-                  workload=info.get("workload") if info.get("workload") in ("stack", "volume") else None)
+                  workload=info.get("workload") if info.get("workload") in ("stack", "volume") else None,
+                  backup=vm.get("name") if record.get("kind") == "verify" else None)
         job.id, job.state, job.phase, job.error, job.notes = record.get("id") or job.id, "interrupted", "Interrupted", error, notes
         job.finished = self.clock()
         self.add_history(job.describe(), 0)
@@ -1850,7 +1868,7 @@ class Backups:
                 raise VmError(f"Docker's volumes have {free / 1024 ** 3:.1f} GiB free here, and {record['name']} needs "
                               f"about {job.total / 1024 ** 3:.1f} GiB.")
             job.phase = "Downloading, decrypting and writing the files"
-            extractor = volumedata.Extractor(record["name"], root)
+            extractor = volumedata.Extractor(f"volumes/{record['name']}", root, label=f"Volume {record['name']}")
             target = self.open_destination(job.destination)
             try:
                 stream = target.get(index["name"])
@@ -1880,6 +1898,34 @@ class Backups:
         job.notes.append(f"Restored {count} files, directories and links into the new volume {new_name}. Mount it in a "
                          "container to use it.")
         self.log(f"Restored volume {record['name']} from {index['name']} as {new_name}")
+
+    def verify(self, destination_id, name, passphrase=""):
+        """Download and check a backup whole, writing nothing (see stackrestore)."""
+        destination = self.destination(destination_id)
+        if not self.tools.get("openssl"):
+            raise VmError("This host has no openssl, which backups are decrypted with. Install it (apt install openssl).")
+        target = self.open_destination(destination)
+        try:
+            index = self.index(target, name)
+        finally:
+            target.close()
+        passphrase = passphrase or self.data["passphrase"]
+        if not isinstance(passphrase, str) or not passphrase:
+            raise VmError("Enter the passphrase the backup was made with.")
+        key = derive(passphrase, bytes.fromhex(index["salt"]))
+        if not hmac.compare_digest(key_check(key), index["keyCheck"]):
+            raise VmError("That isn't the passphrase this backup was made with.")
+        workload = {FORMAT: "vm", STACK_FORMAT: "stack", VOLUME_FORMAT: "volume"}[index["format"]]
+        self.enqueue(Job("verify", {"name": name}, destination, workload=workload, backup=name),
+                     lambda job: stackrestore.verify_job(self, job, index, key, passphrase))
+        return {"notes": [], "backups": self.state()}
+
+    def restore_stack_preview(self, destination_id, name, new_name, passphrase="", ports=None):
+        return stackrestore.preview(self, destination_id, name, new_name, passphrase, ports or {})
+
+    def restore_stack(self, destination_id, name, new_name, passphrase="", ports=None, public=None, start=False):
+        return stackrestore.restore(self, destination_id, name, new_name, passphrase, ports or {},
+                                    [] if public is None else public, start)
 
     def replacing(self, index, pool_path):
         """(name, placements, notes) for restoring over the VM a backup was made from. Each disk the VM has

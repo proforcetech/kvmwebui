@@ -28,7 +28,7 @@ import {
   specChanges, stackBody,
 } from "./containers.js";
 import {
-  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody, volumeRestoreBody,
+  alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody, stackRestoreBody, stackRestorePreview, volumeRestoreBody,
   scheduleBody, showDestinationKind, S3_PROVIDERS,
 } from "./backups.js";
 import {
@@ -1595,6 +1595,63 @@ async function backupRestoreVolumeDialog(destination, name) {
       volume: dialogFields.querySelector('[name="volume"]').value, newName: value(dialogFields, "newName").trim(),
       passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }) : Promise.resolve({ notes: [] })),
     done: () => (volumes.length ? "Restoring. Progress shows on the Backups page." : ""),
+  });
+  wideDialog();
+}
+
+async function backupVerifyDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  backupDialog({
+    title: "Verify a backup", submitLabel: "Verify",
+    body: `<p class="wide">Downloads <code>${esc(name)}</code>, checks its HMAC, decrypts it and checks every entry against
+      its index and manifests. Nothing is written or restored.</p>
+      ${info.passphraseMatches ? "" : field({ scope: "vf", name: "passphrase", label: "Passphrase it was made with",
+        type: "password", wide: true, hint: "It was made with another passphrase than this host's." })}`,
+    send: () => sendBackups("verify", { destination, name,
+      passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "" }),
+    done: () => "Verifying. The result shows on the Backups page.",
+  });
+}
+
+async function backupRestoreStackDialog(destination, name) {
+  let info;
+  try {
+    info = await sendBackups("info", { destination, name });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  let previewed = null;
+  let rows = null;
+  const ports = () => Object.fromEntries([...dialogFields.querySelectorAll('[name="restorePort"]')]
+    .filter(input => input.value.trim() !== input.dataset.original).map(input => [input.dataset.key, input.value.trim()]));
+  const request = () => ({ destination, name, newName: value(dialogFields, "newName").trim(),
+    passphrase: dialogFields.querySelector('[name="passphrase"]')?.value || "", ports: ports() });
+  backupDialog({
+    title: `Restore ${info.backup.stack?.name || "a stack"} as a new stack`, submitLabel: "Preview",
+    body: stackRestoreBody(field, info),
+    send: async () => {
+      const asked = request();
+      const key = JSON.stringify([asked.newName, asked.ports]);
+      if (previewed !== key) {
+        const seen = await sendBackups("restore-stack-preview", asked);
+        rows ||= seen.ports;
+        dialogFields.querySelector("[data-restore-preview]").innerHTML = stackRestorePreview(seen, rows, asked.ports);
+        previewed = key;
+        dialogSubmit.textContent = "Restore";
+        return null;
+      }
+      return sendBackups("restore-stack", { ...asked,
+        public: [...dialogFields.querySelectorAll('[name="restoreAccept"]:checked')].map(input => input.value),
+        start: dialogFields.querySelector('[name="restoreStart"]').checked });
+    },
+    done: () => "Restoring as a new stack. Progress shows on the Backups page.",
   });
   wideDialog();
 }
@@ -4579,6 +4636,8 @@ const actions = {
   "backup-volume": ({ name }) => backupVolumeDialog(name),
   "docker-stack-backup-settings": ({ name }) => saveStackBackupSettings(name),
   "backup-restore-volume": ({ destination, name }) => backupRestoreVolumeDialog(destination, name),
+  "backup-restore-stack": ({ destination, name }) => backupRestoreStackDialog(destination, name),
+  "backup-verify": ({ destination, name }) => backupVerifyDialog(destination, name),
   "audit-refresh": () => refreshAudit(),
   "audit-more": () => refreshAudit(true),
   "audit-clear": () => filterAudit({}),

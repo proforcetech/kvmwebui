@@ -453,7 +453,12 @@ The **Backups** page makes full copies of VMs: their disks and their definition,
     - **Redis** gets `SAVE`, so the snapshot in its volume is whole.
     - A failed dump fails the backup, rather than leaving a copy that looks fine but isn't.
 - **What isn't in it:** a Git token. It's sealed with a key only this host has, so the stack's settings are saved without it.
-- **Restoring whole stacks** comes in a later version. Until then, **Details** shows what a backup holds, and **Restore a volume** brings back one of its volumes.
+- **Restore as a new stack**, from a destination's list, brings a stack back beside the original, under a new name: a separate Compose project with its own network and volumes. The original is never touched.
+  - **Preview first.** It reads the start of the backup and shows what the new stack would have: its volumes (as the new project's), where each bind mount's data goes, its dumps and images, and its published ports, with any already in use. Change a host port so the copy can run beside the original, or empty it not to publish it. The change is written to the new stack's override file.
+  - **The whole backup is checked before anything is written**, then read again to write: the files, through the usual checks; its volumes, made new; bind-mounted data under the new stack's directory (in the same place for ones in the original's directory, in `restored-binds/` for the others, whose compose entries you then point there); dumps in its `dumps/` directory, to import by hand; and images, loaded with `docker load`. If anything fails, or the agent restarts, the new stack and its volumes are deleted.
+  - Start it at the end, or leave it to check first.
+- **Restore a volume** brings back one of its volumes as a new volume, and **Details** shows what a backup holds.
+- **Verify**, for any backup (VM, stack or volume), downloads it, checks its HMAC, decrypts it and checks every entry against its index and manifests, writing nothing. Try it now and then, so a damaged backup is found before it's needed.
 
 **Docker volumes** can be backed up on their own too, with **Back up** in the Containers page's volumes list.
 - **Plain local volumes only.** One that mounts NFS or a device, or uses another driver, is backed up where its data really is.

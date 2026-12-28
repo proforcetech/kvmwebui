@@ -381,6 +381,33 @@ class Docker:
         code = (self.request("GET", f"/exec/{exec_id}/json") or {}).get("ExitCode")
         return code, errors.decode(errors="replace").strip(), size
 
+    def upload(self, path, source, size, timeout=3600):
+        """POST a file (such as an image archive to /images/load) as it's read; returns Docker's last message."""
+        if not os.path.exists(self.socket_path):
+            raise DockerError("Docker isn't running on this host.")
+        connection = UnixConnection(self.socket_path, timeout)
+        try:
+            connection.request("POST", f"/v{self.api()}{path}", body=source,
+                               headers={"Content-Type": "application/x-tar", "Content-Length": str(size)})
+            response = connection.getresponse()
+            if response.status >= 400:
+                raise DockerError(self.message(response.status, response.read()))
+            last = ""
+            for line in response:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                failed = (event.get("errorDetail") or {}).get("message") or event.get("error")
+                if failed:
+                    raise DockerError(failed)
+                last = (event.get("stream") or event.get("status") or last).strip()
+            return last
+        except (OSError, http.client.HTTPException) as error:
+            raise DockerError(f"Couldn't send it to Docker: {error}.") from error
+        finally:
+            connection.close()
+
     def download(self, path, query, target, timeout=600):
         """Stream a GET's reply (such as `docker save`'s tar) into a file; returns its size."""
         if not os.path.exists(self.socket_path):

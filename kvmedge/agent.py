@@ -127,6 +127,9 @@ COMMANDS = {
     "backup-run-stacks": ("stacks", "destination"),
     "backup-run-volumes": ("volumeNames", "destination"),
     "backup-restore-volume": ("destination", "name", "volume", "newName", "passphrase"),
+    "backup-verify": ("destination", "name", "passphrase"),
+    "backup-restore-stack-preview": ("destination", "name", "newName", "passphrase", "ports"),
+    "backup-restore-stack": ("destination", "name", "newName", "passphrase", "ports", "public", "start"),
     "backup-cancel": ("job",),
     "backup-list": ("destination",),
     "backup-info": ("destination", "name"),
@@ -864,6 +867,15 @@ class Agent:
 
     def backup_restore_volume(self, destination, name, volume, newName, passphrase):
         return self.backups.restore_volume(destination, name, volume, newName, passphrase)
+
+    def backup_verify(self, destination, name, passphrase):
+        return self.backups.verify(destination, name, passphrase)
+
+    def backup_restore_stack_preview(self, destination, name, newName, passphrase, ports):
+        return self.backups.restore_stack_preview(destination, name, newName, passphrase, ports)
+
+    def backup_restore_stack(self, destination, name, newName, passphrase, ports, public, start):
+        return self.backups.restore_stack(destination, name, newName, passphrase, ports, public, start)
 
     def backup_cancel(self, job):
         return self.backups.cancel(job)

@@ -101,6 +101,11 @@ Controls:
   - **Allowed entries:** only files, directories and links, so device files are refused. Setuid and setgid bits are dropped.
   - **Owners** are restored by number, since the containers using the volume expect them. A volume's files are as trusted as the containers that wrote them.
   - **Backing up** reads only plain local volumes in Docker's own directory, without following links.
+- **Restoring a stack as a new one** (18e) writes only what's new: a stack name, a Compose project and volumes that don't exist yet, and files under the new stack's directory. It never writes over the original's files, volumes or bind mounts, even for a bind mount outside the stack's directory, whose data goes in `restored-binds/`.
+  - **The whole backup is verified first** (its HMAC, and every tree against its manifest), then read again to write, and the HMAC checked again. Volumes and bind mounts are written with the same extractor as a volume restore (below). Dump names are plain names, created `O_EXCL`.
+  - **A preview reads the start of the backup** before its HMAC can be checked. It only reads: its files go through `docker compose config`, as a new stack's would, and nothing is written.
+  - **The restored stack's files go through the same checks as a new stack's**, so ports that would be reachable from other networks must be accepted again.
+  - **Verifying** writes nothing; it reads the backup as a restore would.
 - **Database dumps** (18d) run fixed commands in the database's own container. Credentials come from that container's environment variables, never from a request, so a stack's settings can only choose which service and which profile. A dump runs with whatever the container's credentials allow. Stopping a stack for its backup always starts it again, including after an agent restart.
 - **Bind-mounted data in a stack's backup** (18c) is only what was chosen, from the stack's own bind mounts, and checked again at each backup. A Compose file can mount anything, so the choice is limited:
   - **Refused:**

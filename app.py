@@ -115,6 +115,11 @@ BACKUP_ACTIONS = {
     "/api/backups/run": ("backup-run", {"uuids": None, "destination": None}),
     "/api/backups/run-stacks": ("backup-run-stacks", {"stacks": None, "destination": None}),
     "/api/backups/run-volumes": ("backup-run-volumes", {"volumeNames": None, "destination": None}),
+    "/api/backups/verify": ("backup-verify", {"destination": None, "name": None, "passphrase": ""}),
+    "/api/backups/restore-stack-preview": ("backup-restore-stack-preview", {"destination": None, "name": None,
+                                                                            "newName": None, "passphrase": "", "ports": {}}),
+    "/api/backups/restore-stack": ("backup-restore-stack", {"destination": None, "name": None, "newName": None,
+                                                            "passphrase": "", "ports": {}, "public": [], "start": False}),
     "/api/backups/restore-volume": ("backup-restore-volume", {"destination": None, "name": None, "volume": None,
                                                               "newName": None, "passphrase": ""}),
     "/api/backups/cancel": ("backup-cancel", {"job": None}),
@@ -260,6 +265,11 @@ AUDITED = {
     "/api/backups/run": audited("backup.run", "destination", "destination", keep=("uuids",)),
     "/api/backups/run-stacks": audited("backup.run-stacks", "destination", "destination", keep=("stacks",)),
     "/api/backups/run-volumes": audited("backup.run-volumes", "destination", "destination", keep=("volumeNames",)),
+    "/api/backups/verify": audited("backup.verify", "backup", "name", "name", ("destination",)),
+    # A preview reads the start of the backup and changes nothing.
+    "/api/backups/restore-stack-preview": None,
+    "/api/backups/restore-stack": audited("backup.restore-stack", "stack", "newName", "newName",
+                                          ("name", "destination", "ports", "public", "start")),
     "/api/backups/restore-volume": audited("backup.restore-volume", "volume", "newName", "newName", ("name", "volume")),
     "/api/backups/cancel": audited("backup.cancel", "task", "job"),
     "/api/backups/list": None,
@@ -369,7 +379,7 @@ FIELD_TYPES = {
     "subnet": TEXT, "gateway": TEXT, "container": TEXT, "address": TEXT, "aliases": LIST,
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST, "stacks": LIST, "volumeNames": LIST, "binds": LIST,
     "dumps": LIST,
-    "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT,
+    "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT, "ports": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
 KINDS = {str: "text", int: "a whole number", bool: "true or false", list: "a list", dict: "an object"}
