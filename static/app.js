@@ -23,7 +23,7 @@ import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
-  containerBody, containerById, containerSpec, containersPage, exposedBody, portsLocally, logsBody, pullsRunning, publishLocally, shellHeading, shellKey, shellTarget,
+  containerBody, containerById, containerSpec, containersPage, exposedBody, portsLocally, specChanges, logsBody, pullsRunning, publishLocally, shellHeading, shellKey, shellTarget,
   stackBody, openOutputs,
 } from "./containers.js";
 import {
@@ -564,34 +564,161 @@ function pullDialog() {
   active.context.freeText = true;
 }
 
-function containerCreateDialog() {
+// Send a container's spec; ports open to other networks, or the host's network, go only once accepted, each by name.
+// Null after showing what needs accepting.
+async function sendSpec(path, fields) {
+  const accepted = checked(dialogFields, "acceptExposed") ? (active.context.exposed || []).map(item => item.key) : [];
+  try {
+    return await sendDocker(path, { ...fields, public: accepted });
+  } catch (error) {
+    if (!error.answer?.exposed) throw error;
+    active.context.exposed = error.answer.exposed;
+    const box = dialogFields.querySelector("[data-exposed]");
+    box.innerHTML = exposedBody(error.answer.exposed, "This container", "container-publish-locally");
+    box.scrollIntoView({ block: "nearest" });
+    return null;
+  }
+}
+
+function wideDialog() {
+  active.context.freeText = true;
+  dialog.classList.add("wide-dialog");
+  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
+}
+
+// A container's settings, with its environment's values: reading them is noted in the audit log.
+async function containerSettings(id) {
+  try {
+    return await sendDocker("container-spec", { id });
+  } catch (error) {
+    showError(error);
+    return null;
+  }
+}
+
+function containerCreateDialog(spec = null, lost = []) {
   if (!store.docker?.available) return;
   dockerDialog({
-    title: "New container", submitLabel: "Create",
-    body: containerBody(store.docker),
+    title: spec ? `Clone ${spec.name}` : "New container", submitLabel: "Create",
+    body: `${spec ? `<p class="wide dialog-note">A new container with the same settings. Its published ports are left out, as they'd
+        clash; named volumes and host paths are shared with ${esc(spec.name)}, so both see the same data.
+        ${lost.length ? `It won't have: ${esc(lost.join(", "))}.` : ""}</p>` : ""}
+      ${containerBody(store.docker, spec ? { ...spec, name: `${spec.name}-copy`, ports: [] } : null)}`,
     send: async () => {
-      const spec = containerSpec(dialogFields);
-      // Ports open to other networks, or the host's network, are created only once accepted, each by name.
-      const accepted = checked(dialogFields, "acceptExposed") ? (active.context.exposed || []).map(item => item.key) : [];
-      let created;
-      try {
-        created = await sendDocker("container-create", { spec, public: accepted });
-      } catch (error) {
-        if (!error.answer?.exposed) throw error;
-        active.context.exposed = error.answer.exposed;
-        const box = dialogFields.querySelector("[data-exposed]");
-        box.innerHTML = exposedBody(error.answer.exposed, "This container", "container-publish-locally");
-        box.scrollIntoView({ block: "nearest" });
-        return null;
-      }
+      const created = await sendSpec("container-create", { spec: containerSpec(dialogFields) });
+      if (!created) return null;
       keepNotice = true;  // The notice says what was created, on its page.
       location.hash = `#containers/${created.id}`;
       return created;
     },
   });
-  active.context.freeText = true;
-  dialog.classList.add("wide-dialog");
-  dialog.addEventListener("close", () => dialog.classList.remove("wide-dialog"), { once: true });
+  wideDialog();
+}
+
+async function containerCloneDialog(id) {
+  const settings = await containerSettings(id);
+  if (settings) containerCreateDialog(settings.spec, settings.lost);
+}
+
+async function containerEditDialog(id) {
+  const settings = await containerSettings(id);
+  if (!settings) return;
+  if (settings.lost.length) {
+    showError({ message: `KVM Edge can't recreate ${settings.spec.name} without losing: ${settings.lost.join(", ")}. `
+      + "Change it the way it was made, or clone it to start a copy without them." });
+    return;
+  }
+  const before = settings.spec;
+  dockerDialog({
+    title: `Edit ${before.name}`, submitLabel: "Recreate",
+    body: containerBody(store.docker, before, "edit"),
+    send: async () => {
+      const spec = containerSpec(dialogFields);
+      const pull = checked(dialogFields, "pull");
+      const changes = specChanges(before, spec);
+      // What changes is shown first, and sent once it's been seen as it is.
+      const seen = JSON.stringify([spec, pull]);
+      if (active.context.reviewed !== seen) {
+        active.context.reviewed = seen;
+        const box = dialogFields.querySelector("[data-diff]");
+        box.innerHTML = changes.length || pull ? `<div class="callout"><p><strong>Recreating changes:</strong></p><ul>
+            ${changes.map(change => `<li>${esc(change)}</li>`).join("")}${pull ? "<li>The image, if there's a newer one</li>" : ""}</ul>
+            <p>Select Recreate again to go ahead.</p></div>`
+          : '<div class="callout warn">Nothing changed. Tick Pull the image again to update it.</div>';
+        box.scrollIntoView({ block: "nearest" });
+        return null;
+      }
+      const stopTimeout = Number(value(dialogFields, "stopTimeout") || 10);
+      const started = await sendSpec("container-recreate", { id, spec, pull, stopTimeout });
+      if (!started) return null;
+      keepNotice = true;
+      location.hash = "#containers";
+      return started;
+    },
+  });
+  wideDialog();
+}
+
+function numberField(name, label, initial, hint) {
+  return `<div class="field" data-field="${name}"><label for="f-n-${name}">${label}</label>
+    <input id="f-n-${name}" name="${name}" type="number" min="1" max="300" step="1" value="${initial}" aria-describedby="f-n-${name}-hint">
+    <small class="hint" id="f-n-${name}-hint">${hint}</small></div>`;
+}
+
+function containerUpdateDialog(id) {
+  const container = containerById(id);
+  if (!container) return;
+  dockerDialog({
+    title: `Update ${container.name}?`, submitLabel: "Update",
+    body: `<p class="wide">KVM Edge pulls <code>${esc(container.image)}</code> again. If there's a newer image, it stops
+        ${esc(container.name)}, makes it again from the newer image with the same settings, and checks it comes up. The old one is
+        kept, stopped, as <code>${esc(container.name)}.previous</code>, still with the old image, to roll back to.</p>
+      ${numberField("stopTimeout", "Time to stop", 10, "Seconds before Docker ends it.")}`,
+    send: async () => {
+      const settings = await sendDocker("container-spec", { id });
+      const started = await sendSpec("container-recreate", { id, spec: settings.spec, pull: true,
+        stopTimeout: Number(value(dialogFields, "stopTimeout") || 10) });
+      if (!started) return null;
+      keepNotice = true;
+      location.hash = "#containers";
+      return started;
+    },
+  });
+}
+
+function containerRenameDialog(id) {
+  const container = containerById(id);
+  if (!container) return;
+  dockerDialog({
+    title: `Rename ${container.name}`, submitLabel: "Rename",
+    body: `<div class="field wide"><label for="f-cr-name">New name</label>
+      <input id="f-cr-name" name="name" maxlength="63" value="${esc(container.name)}" data-required autocomplete="off" spellcheck="false"></div>
+      <p class="wide dialog-note">Other containers that reach it by name on a Docker network need the new one.</p>`,
+    send: async () => {
+      const answer = await sendDocker("container-rename", { id, name: value(dialogFields, "name").trim() });
+      store.containerDetail = null;  // Read again, with its new name.
+      return answer;
+    },
+  });
+}
+
+function containerRollbackDialog(id) {
+  const container = containerById(id);
+  if (!container) return;
+  const previous = store.docker.containers.find(other => other.name === `${container.name}.previous`);
+  dockerDialog({
+    title: `Roll ${container.name} back?`, submitLabel: "Roll back", danger: true,
+    body: `<p class="wide">${esc(container.name)} stops, and the container it replaced starts again in its place
+        (<code>${esc(previous?.image || "")}</code>), with the settings it had. The newer one is kept, stopped, as
+        <code>${esc(container.name)}.previous</code>.</p>
+      ${numberField("stopTimeout", "Time to stop", 10, "Seconds before Docker ends it.")}`,
+    send: async () => {
+      const answer = await sendDocker("container-rollback", { id, stopTimeout: Number(value(dialogFields, "stopTimeout") || 10) });
+      keepNotice = true;
+      location.hash = `#containers/${answer.id}`;
+      return answer;
+    },
+  });
 }
 
 function containerPublishLocally() {
@@ -3803,6 +3930,11 @@ const actions = {
   "docker-container": ({ id, do: action }) => containerAction(id, action),
   "docker-logs": ({ id }) => logsDialog(id),
   "docker-container-new": () => containerCreateDialog(),
+  "docker-container-clone": ({ id }) => containerCloneDialog(id),
+  "docker-container-edit": ({ id }) => containerEditDialog(id),
+  "docker-container-update": ({ id }) => containerUpdateDialog(id),
+  "docker-container-rename": ({ id }) => containerRenameDialog(id),
+  "docker-container-rollback": ({ id }) => containerRollbackDialog(id),
   "container-publish-locally": () => containerPublishLocally(),
   "docker-detail-refresh": ({ id }) => loadContainerDetail(id, store.containerDetail?.container?.revealed),
   "docker-detail-reveal": ({ id }) => loadContainerDetail(id, true),

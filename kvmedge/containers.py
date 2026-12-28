@@ -15,12 +15,16 @@ network, is refused until accepted by name, as for a stack.
 """
 
 import ipaddress
+import json
 import os
 import re
 import shlex
+import threading
+import time
 
-from .docker import IMAGE_ID, DockerError, check_container, check_image, reach
+from .docker import IMAGE_ID, MAX_JOBS, DockerError, check_container, check_image, reach, split_reference
 from .stacks import Exposed, where
+from .tasks import EXCLUSIVE, Task
 from .volumes import SYSTEM_TREES, TOO_BROAD, under
 
 HIDDEN = "•••"
@@ -408,3 +412,315 @@ def create(docker, spec, accepted):
     except DockerError as error:
         return {"id": container_id, "message": f"Created {name}, but it didn't start: {error}", "notes": notes}
     return {"id": container_id, "message": f"Created and started {name}.", "notes": notes}
+
+
+# ---------- changing a container: its spec, rename, recreate and roll back
+
+PREVIOUS = ".previous"  # The container a recreate replaced, kept stopped to roll back to.
+MAX_STOP = 300
+MAX_HEALTH_WAIT = 300
+SETTLE = 5  # Seconds a container without a health check has to keep running to count as started.
+
+
+def by_name(docker, name):
+    """The container with exactly this name, from Docker's list, or None."""
+    found = docker.request("GET", "/containers/json", {"all": "1", "filters": json.dumps({"name": [f"^/{re.escape(name)}$"]})})
+    return next((item for item in found or [] if f"/{name}" in (item.get("Names") or [])), None)
+
+
+def standalone(found, doing):
+    labels = (found.get("Config") or {}).get("Labels") or {}
+    project = labels.get("com.docker.compose.project")
+    need(not project, f"It belongs to the Compose project {project}: change it in its compose file, which would {doing} "
+                      "it back otherwise.")
+
+
+def lost_settings(found, image):
+    """Settings the spec has no place for, which recreating would drop."""
+    config, host = found.get("Config") or {}, found.get("HostConfig") or {}
+    image_config = (image or {}).get("Config") or {}
+    image_labels = image_config.get("Labels") or {}
+    lost = []
+    checks = [
+        (host.get("Privileged"), "privileged mode"), (host.get("CapAdd"), "added capabilities"),
+        (host.get("Devices"), "host devices"), (host.get("DeviceRequests"), "GPUs"),
+        (host.get("ExtraHosts"), "extra hosts"), (host.get("Dns"), "DNS servers"), (host.get("Sysctls"), "sysctls"),
+        (host.get("SecurityOpt"), "security options"), (host.get("PidMode"), "the host's process namespace"),
+        (host.get("IpcMode") not in (None, "", "private", "shareable"), "a shared IPC namespace"),
+        (config.get("Entrypoint") not in (None, image_config.get("Entrypoint")), "its entry point"),
+        (config.get("User") not in ("", None, image_config.get("User") or ""), "its user"),
+        (config.get("WorkingDir") not in ("", None, image_config.get("WorkingDir") or ""), "its working directory"),
+        (len((found.get("NetworkSettings") or {}).get("Networks") or {}) > 1, "networks beyond the first"),
+        (any(name not in image_labels and name != "kvm-edge.managed" for name in config.get("Labels") or {}), "its labels"),
+    ]
+    return [what for present, what in checks if present]
+
+
+def spec_of(found, image):
+    """The spec that makes this container again, as the create dialog takes it; and what it can't carry."""
+    config, host = found.get("Config") or {}, found.get("HostConfig") or {}
+    image_config = (image or {}).get("Config") or {}
+    image_env = set(image_config.get("Env") or [])
+    command = config.get("Cmd")
+    ports = []
+    for key, bindings in sorted((host.get("PortBindings") or {}).items()):
+        private, _, protocol = key.partition("/")
+        for binding in bindings or []:
+            ports.append({"address": binding.get("HostIp") or "0.0.0.0", "host": int(binding.get("HostPort") or 0),
+                          "container": int(private), "protocol": protocol or "tcp"})
+    mounts = []
+    for mount in found.get("Mounts") or []:
+        if mount.get("Type") == "volume" and mount.get("Name"):
+            mounts.append({"type": "volume", "source": mount["Name"], "target": mount["Destination"],
+                           "readonly": not mount.get("RW", True)})
+        elif mount.get("Type") == "bind":
+            mounts.append({"type": "bind", "source": mount["Source"], "target": mount["Destination"],
+                           "readonly": not mount.get("RW", True)})
+    for mount in host.get("Mounts") or []:
+        if mount.get("Type") == "tmpfs":
+            size = (mount.get("TmpfsOptions") or {}).get("SizeBytes")
+            mounts.append({"type": "tmpfs", "target": mount["Target"], **({"sizeMiB": size // 1024 ** 2} if size else {})})
+    check = config.get("Healthcheck")
+    health = None
+    if check and check.get("Test") and check != image_config.get("Healthcheck") and check["Test"][0] in ("CMD", "CMD-SHELL"):
+        health = {"command": check["Test"][1] if check["Test"][0] == "CMD-SHELL" else shlex.join(check["Test"][1:]),
+                  "interval": nanoseconds(check.get("Interval")) or 30, "timeout": nanoseconds(check.get("Timeout")) or 10,
+                  "retries": check.get("Retries") or 3, "startPeriod": nanoseconds(check.get("StartPeriod")) or 0}
+    network = host.get("NetworkMode") or "bridge"
+    spec = {
+        "name": (found.get("Name") or "").lstrip("/"), "image": config.get("Image"),
+        "command": shlex.join(command) if command and command != image_config.get("Cmd") else "",
+        "env": "".join(f"{item}\n" for item in config.get("Env") or [] if item not in image_env),
+        "ports": ports, "mounts": mounts, "network": "bridge" if network == "default" else network,
+        "memoryMiB": host["Memory"] // 1024 ** 2 if host.get("Memory") else None,
+        "cpus": host["NanoCpus"] / NS if host.get("NanoCpus") else None,
+        "restart": (host.get("RestartPolicy") or {}).get("Name") or "no", "health": health,
+    }
+    return spec, lost_settings(found, image)
+
+
+def read_spec(docker, container_id):
+    """A container's spec, with its environment's values, to edit or clone it."""
+    check_container(container_id)
+    found = docker.request("GET", f"/containers/{container_id}/json")
+    try:
+        image = docker.request("GET", f"/images/{found.get('Image')}/json")
+    except DockerError:
+        image = None
+    spec, lost = spec_of(found, image)
+    labels = (found.get("Config") or {}).get("Labels") or {}
+    docker.log(f"Docker container {spec['name']} ({container_id[:12]}): settings read to edit")
+    return {"spec": spec, "lost": lost, "project": labels.get("com.docker.compose.project"),
+            "previous": bool(by_name(docker, spec["name"] + PREVIOUS))}
+
+
+def rename(docker, container_id, name):
+    check_container(container_id)
+    need(isinstance(name, str) and NAME.fullmatch(name) and not name.endswith(PREVIOUS),
+         "Name the container with letters, digits, _, . and -, starting with a letter or digit.")
+    found = docker.request("GET", f"/containers/{container_id}/json")
+    standalone(found, "name")
+    old = (found.get("Name") or "").lstrip("/")
+    if old == name:
+        return {"message": f"It's already called {name}.", "notes": []}
+    docker.request("POST", f"/containers/{container_id}/rename", {"name": name})
+    previous = by_name(docker, old + PREVIOUS)
+    if previous:  # Its rollback goes with it.
+        docker.request("POST", f"/containers/{previous['Id']}/rename", {"name": name + PREVIOUS})
+    docker.log(f"Docker container {old} ({container_id[:12]}) renamed {name}")
+    return {"message": f"Renamed {old} to {name}.", "notes": []}
+
+
+class Recreate(Task):
+    kind = "recreate"
+
+    def __init__(self, name):
+        super().__init__(f"Recreate {name}", {f"container:{name}": EXCLUSIVE},
+                         {"type": "container", "id": name, "name": name})
+        self.reference = name
+        self.status = "Starting"
+
+    def describe(self):
+        return {"id": self.id, "kind": "recreate", "reference": self.reference, "state": self.state, "error": self.error,
+                "status": self.status, "done": None, "total": None, "notes": list(self.notes),
+                "started": round(self.started), "finished": round(self.finished) if self.finished else None}
+
+
+def recreate(docker, container_id, spec, accepted, pull, stopTimeout):
+    """Make a container again from a changed spec, or a newer image, in the background: the old one is stopped and kept
+    as NAME.previous, the new one started and its health awaited, and the old one put back if it doesn't come up."""
+    check_container(container_id)
+    need(type(pull) is bool, "Say whether to pull the image again, as true or false.")
+    stop = whole(stopTimeout, 1, MAX_STOP, "the seconds it has to stop")
+    need(isinstance(accepted, list) and all(isinstance(item, str) for item in accepted),
+         "Say which public ports to accept, as a list of their keys.")
+    found = docker.request("GET", f"/containers/{container_id}/json")
+    standalone(found, "change")
+    old = (found.get("Name") or "").lstrip("/")
+    networks = {item.get("Name") for item in docker.request("GET", "/networks") or []}
+    name, body, ports, network = build(spec, networks)
+    need(not name.endswith(PREVIOUS), f"Names ending {PREVIOUS} are kept for the container a recreate replaces.")
+    need(name == old or not by_name(docker, name), f"There's a container called {name} already.")
+    missing = [item for item in exposures(ports, network) if item["key"] not in set(accepted)]
+    if missing:
+        raise Exposed(missing, "This container")
+    try:
+        image = docker.request("GET", f"/images/{found.get('Image')}/json")
+    except DockerError:
+        image = None
+    lost = lost_settings(found, image)
+    need(not lost, f"Recreating {old} would lose settings KVM Edge doesn't edit: {', '.join(lost)}. Change it as it was made.")
+    def effective(created):  # A command that's the image's own is the same as none.
+        return {key: value for key, value in created.items()
+                if key != "Cmd" or value != ((image or {}).get("Config") or {}).get("Cmd")}
+    try:  # Unchanged, it's recreated only if pulling brings a newer image.
+        unchanged = effective(build(spec_of(found, image)[0], networks)[1]) == effective(body)
+    except DockerError:
+        unchanged = False
+    need(pull or not unchanged, "Nothing changed. Tick Pull the image again to update it.")
+    if not pull:
+        try:
+            docker.request("GET", f"/images/{body['Image']}/json")
+        except DockerError:
+            raise DockerError(f"{body['Image']} isn't on this host yet. Pull it, or tick Pull the image again.") from None
+    job = Recreate(old)
+    with docker.lock:
+        docker.tasks.add(job, error=DockerError, busy=f"{old} is being changed already.")
+        docker.jobs = (docker.jobs + [job])[-MAX_JOBS:]
+    docker.tasks.remember(job, name=old, renamed=name, running=bool((found.get("State") or {}).get("Running")))
+    threading.Thread(target=recreating, args=(docker, job, found, name, body, pull, stop, unchanged), daemon=True).start()
+    return {"notes": [], "job": job.describe(), "message": f"Recreating {old}. Its progress shows under the containers."}
+
+
+def pull_image(docker, reference):
+    image, tag = split_reference(reference)
+    data = docker.request("POST", "/images/create", {"fromImage": image, **({"tag": tag} if tag else {})}, timeout=900, raw=True)
+    for line in data.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        failed = (event.get("errorDetail") or {}).get("message") or event.get("error")
+        if failed:
+            raise DockerError(failed)
+
+
+def settled(docker, container_id):
+    """Why a started container didn't come up, or None: it has to turn healthy if it has a health check, its own or
+    its image's, and otherwise keep running for a few seconds."""
+    checks = ((docker.request("GET", f"/containers/{container_id}/json").get("Config") or {}).get("Healthcheck") or {})
+    has_check = bool(checks.get("Test")) and checks["Test"] != ["NONE"]
+    deadline = time.monotonic() + (MAX_HEALTH_WAIT if has_check else SETTLE)
+    while True:
+        state = docker.request("GET", f"/containers/{container_id}/json").get("State") or {}
+        if not state.get("Running") or state.get("Restarting"):
+            return f"it stopped (exit code {state.get('ExitCode')}){': ' + state['Error'] if state.get('Error') else ''}"
+        health = (state.get("Health") or {}).get("Status")
+        if has_check and health == "healthy":
+            return None
+        if has_check and health == "unhealthy":
+            return "its health check failed"
+        if time.monotonic() >= deadline:
+            return f"it wasn't healthy after {MAX_HEALTH_WAIT} seconds" if has_check else None
+        time.sleep(0.5)
+
+
+def recreating(docker, job, found, name, body, pull, stop, unchanged):
+    old = job.reference
+    old_id = found["Id"]
+    was_running = bool((found.get("State") or {}).get("Running"))
+    state, error, new_id, moved = "failed", "It stopped unexpectedly.", None, False
+    try:
+        if pull:
+            job.status = f"Pulling {body['Image']}"
+            pull_image(docker, body["Image"])
+            if unchanged and docker.request("GET", f"/images/{body['Image']}/json").get("Id") == found.get("Image"):
+                state, error, job.status = "done", None, "Already up to date"
+                job.notes.append(f"{body['Image']} has nothing newer, so {old} was left as it is.")
+                return
+        before = by_name(docker, old + PREVIOUS)
+        if before:
+            job.status = f"Removing the older {old}{PREVIOUS}"
+            docker.request("DELETE", f"/containers/{before['Id']}", {"force": "1"})
+        if was_running:
+            job.status = f"Stopping {old}"
+            docker.request("POST", f"/containers/{old_id}/stop", {"t": str(stop)}, timeout=stop + 30)
+        docker.request("POST", f"/containers/{old_id}/rename", {"name": old + PREVIOUS})
+        moved = True
+        job.status = f"Creating {name}"
+        new_id = docker.request("POST", "/containers/create", {"name": name}, body)["Id"]
+        job.status = f"Starting {name}"
+        docker.request("POST", f"/containers/{new_id}/start")
+        job.status = "Checking it comes up"
+        problem = settled(docker, new_id)
+        if problem:
+            raise DockerError(f"{name} didn't come up: {problem}")
+        state, error, job.status = "done", None, "Recreated"
+        job.notes.append(f"The old container is kept, stopped, as {old}{PREVIOUS}: roll back to it, or remove it once "
+                         "you're happy.")
+        docker.log(f"Docker container {old} recreated as {name} ({new_id[:12]})")
+    except (DockerError, OSError) as failure:
+        error = str(failure)
+        if moved:
+            error += put_back(docker, old, old_id, new_id, was_running)
+        job.status = "Failed"
+    finally:
+        job.finished = time.time()
+        docker.tasks.finish(job, state, error)
+
+
+def put_back(docker, old, old_id, new_id, was_running):
+    """After a failed recreate: the new container goes, and the old one is back as it was. Words for the error."""
+    try:
+        if new_id:
+            docker.request("DELETE", f"/containers/{new_id}", {"force": "1"})
+        docker.request("POST", f"/containers/{old_id}/rename", {"name": old})
+        if was_running:
+            docker.request("POST", f"/containers/{old_id}/start")
+    except DockerError as error:
+        return f" Putting the old one back failed too: {error}. It's {old}{PREVIOUS}; start it by hand."
+    return f" The old {old} is back{' and running' if was_running else ''}."
+
+
+def recover(docker, record):
+    """After the agent stopped mid-recreate: if the old container was set aside and no new one took its name, put it back."""
+    recovery = record.get("recovery") or {}
+    old, renamed = recovery.get("name"), recovery.get("renamed")
+    if not old:
+        return "The agent stopped while recreating a container. Check it on the Containers page."
+    try:
+        previous = by_name(docker, old + PREVIOUS)
+        if previous and not by_name(docker, renamed or old):
+            docker.request("POST", f"/containers/{previous['Id']}/rename", {"name": old})
+            if recovery.get("running"):
+                docker.request("POST", f"/containers/{previous['Id']}/start")
+            return f"The agent stopped while recreating {old}, so the old container was put back."
+    except DockerError as error:
+        return f"The agent stopped while recreating {old}, and putting the old one back failed: {error}."
+    return f"The agent stopped while recreating {old}. Check it on the Containers page."
+
+
+def roll_back(docker, container_id, stopTimeout):
+    """Swap a recreated container with the one it replaced: the previous runs again, the newer one is kept as previous."""
+    check_container(container_id)
+    stop = whole(stopTimeout, 1, MAX_STOP, "the seconds it has to stop")
+    found = docker.request("GET", f"/containers/{container_id}/json")
+    standalone(found, "change")
+    name = (found.get("Name") or "").lstrip("/")
+    previous = by_name(docker, name + PREVIOUS)
+    need(previous, f"There's no earlier {name} to roll back to.")
+    running = bool((found.get("State") or {}).get("Running"))
+    if running:
+        docker.request("POST", f"/containers/{container_id}/stop", {"t": str(stop)}, timeout=stop + 30)
+    swap = f"{name}.rolling-back"
+    docker.request("POST", f"/containers/{container_id}/rename", {"name": swap})
+    docker.request("POST", f"/containers/{previous['Id']}/rename", {"name": name})
+    docker.request("POST", f"/containers/{container_id}/rename", {"name": name + PREVIOUS})
+    notes = []
+    try:
+        docker.request("POST", f"/containers/{previous['Id']}/start")
+    except DockerError as error:
+        notes.append(f"It didn't start: {error}")
+    docker.log(f"Docker container {name} rolled back to {previous['Id'][:12]}")
+    return {"id": previous["Id"], "message": f"Rolled {name} back to the container it replaced.",
+            "notes": notes + [f"The newer one is kept, stopped, as {name}{PREVIOUS}."]}

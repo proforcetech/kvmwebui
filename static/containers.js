@@ -305,9 +305,10 @@ function exposedNotice(docker) {
 function jobsPanel(docker) {
   const jobs = docker.jobs.filter(job => job.state === "running" || Date.now() / 1000 - (job.finished || 0) < 600);
   if (!jobs.length) return "";
-  return `<ul class="docker-jobs">${jobs.map(job => `<li><strong>${esc(job.reference)}</strong>
+  return `<ul class="docker-jobs">${jobs.map(job => `<li><strong>${job.kind === "recreate" ? `Recreate ${esc(job.reference)}` : esc(job.reference)}</strong>
       ${job.state === "running" ? `${esc(job.status)}${job.total ? ` · ${esc(formatBytes(job.done))} of ${esc(formatBytes(job.total))}` : ""}`
-        : job.state === "done" ? '<span class="badge good">Pulled</span>'
+        : job.state === "done" ? `<span class="badge good">${job.kind === "recreate" ? esc(job.status) : "Pulled"}</span>
+          ${(job.notes || []).map(note => `<small class="muted">${esc(note)}</small>`).join(" ")}`
           : job.state === "cancelled" ? '<span class="badge warning">Cancelled</span>'
             : `<span class="badge bad">Failed</span> ${esc(job.error)}`}</li>`).join("")}</ul>`;
 }
@@ -455,15 +456,12 @@ function overviewPanel(item) {
 }
 
 function commandPanel(item) {
+  const rows = [row("Entry point", argv(item.entrypoint)), row("Command", argv(item.command)),
+    row("Working directory", item.workdir && `<code>${esc(item.workdir)}</code>`), row("User", item.user && `<code>${esc(item.user)}</code>`),
+    row("Terminal", item.tty ? "Yes" : null)].join("");
   return `<section class="panel"><div class="panel-head"><div><h2>Command</h2>
       <p>What runs in it.${item.redacted && !item.revealed ? " Arguments that look like secrets show as •••." : ""}</p></div></div>
-    <dl class="details">
-    ${row("Entry point", argv(item.entrypoint))}
-    ${row("Command", argv(item.command))}
-    ${row("Working directory", item.workdir && `<code>${esc(item.workdir)}</code>`)}
-    ${row("User", item.user && `<code>${esc(item.user)}</code>`)}
-    ${row("Terminal", item.tty ? "Yes" : null)}
-  </dl></section>`;
+    ${rows.trim() ? `<dl class="details">${rows}</dl>` : '<p class="muted">The image\'s own command, as its maker set it.</p>'}</section>`;
 }
 
 function portsPanel(item) {
@@ -528,6 +526,28 @@ function environmentPanel(item) {
   </section>`;
 }
 
+// Changing a container: standalone ones are edited, updated, renamed and rolled back here; Compose's in their stack.
+function changePanel(item) {
+  const jobs = (store.docker.jobs || []).filter(job => job.kind === "recreate" && job.reference === item.name
+    && (job.state === "running" || Date.now() / 1000 - (job.finished || 0) < 600));
+  const previous = store.docker.containers.find(other => other.name === `${item.name}.previous`);
+  const id = { id: item.id };
+  if (item.project) {
+    return `<div class="callout">It belongs to the Compose project <strong>${esc(item.project)}</strong>: change it in its stack,
+      as Compose would make it again otherwise. ${button("Clone", "docker-container-clone", id, "small")}</div>`;
+  }
+  return `<div class="power-actions container-changes">
+      ${button("Edit", "docker-container-edit", id, "small")}${button("Update image", "docker-container-update", id, "small")}
+      ${button("Clone", "docker-container-clone", id, "small")}${button("Rename", "docker-container-rename", id, "small")}
+      ${previous ? button("Roll back", "docker-container-rollback", id, "small") : ""}
+    </div>
+    ${previous ? `<p class="dialog-note">The container it replaced is kept, stopped, as <strong>${esc(previous.name)}</strong>
+      (<code>${esc(previous.image)}</code>). Roll back to it, or remove it from the containers list once you're happy.</p>` : ""}
+    ${jobs.length ? `<ul class="docker-jobs">${jobs.map(job => `<li>${job.state === "running" ? `<strong>Recreating</strong> ${esc(job.status)}`
+      : job.state === "done" ? `<span class="badge good">${esc(job.status)}</span> ${(job.notes || []).map(esc).join(" ")}`
+        : `<span class="badge bad">Failed</span> ${esc(job.error)}`}</li>`).join("")}</ul>` : ""}`;
+}
+
 function detailPage(id) {
   const back = '<a class="back-link" href="#containers"><span aria-hidden="true">←</span> Containers</a>';
   const summary = containerById(id);
@@ -540,6 +560,7 @@ function detailPage(id) {
     <div class="page-heading"><div><h1>${esc(item.name)} <span class="badge ${tone}">${esc(label)}</span></h1>
       <p><code>${esc(item.image)}</code> · ${esc(shortId(item.id))}${item.managed ? " · Created in KVM Edge" : ""}</p></div>
       <div class="heading-actions power-actions">${summary ? actions(summary) : ""}${button("Refresh", "docker-detail-refresh", { id }, "small")}</div></div>
+    ${changePanel(item)}
     <div class="vm-detail">${overviewPanel(item)}${commandPanel(item)}${portsPanel(item)}${storagePanel(item)}${limitsPanel(item)}${environmentPanel(item)}</div>`;
 }
 
@@ -588,23 +609,43 @@ export function parseMounts(text) {
     });
 }
 
-export function containerBody(docker) {
+// A spec's ports and mounts as the dialog's lines, the way parsePorts and parseMounts read them.
+export function formatPorts(ports = []) {
+  return ports.map(port => {
+    const address = port.address.includes(":") ? `[${port.address}]` : port.address;
+    const protocol = port.protocol === "tcp" ? "" : `/${port.protocol}`;
+    if (port.address === "127.0.0.1") return `${port.host ? `${port.host}:` : ""}${port.container}${protocol}`;
+    return `${address}:${port.host || ""}:${port.container}${protocol}`;
+  }).join("\n");
+}
+
+export function formatMounts(mounts = []) {
+  return mounts.map(mount => (mount.type === "tmpfs" ? `tmpfs:${mount.target}${mount.sizeMiB ? `:${mount.sizeMiB}` : ""}`
+    : `${mount.source}:${mount.target}${mount.readonly ? ":ro" : ""}`)).join("\n");
+}
+
+export function containerBody(docker, spec = null, mode = "create") {
   const images = docker.images.flatMap(image => image.tags);
   const networks = (docker.networks || []).filter(net => !["host", "none"].includes(net.name));
+  const filled = { ports: formatPorts(spec?.ports), mounts: formatMounts(spec?.mounts), env: spec?.env || "" };
   const area = (name, label, rows, placeholder, hint, optional = true) => `<div class="field wide" data-field="${name}">
       <label for="f-ct-${name}">${label}${optional ? ' <span class="optional">optional</span>' : ""}</label>
       <textarea id="f-ct-${name}" name="${name}" class="code-editor" rows="${rows}" spellcheck="false" autocomplete="off"
-        placeholder="${placeholder}" aria-describedby="f-ct-${name}-hint"></textarea>
+        placeholder="${placeholder}" aria-describedby="f-ct-${name}-hint">${esc(filled[name])}</textarea>
       <small class="hint" id="f-ct-${name}-hint">${hint}</small></div>`;
+  const network = spec?.network || "bridge";
+  const restart = spec?.restart || "unless-stopped";
+  const chosen = (value, wanted) => (value === wanted ? " selected" : "");
+  const attribute = value => (value === null || value === undefined ? "" : ` value="${esc(value)}"`);
   return `<div class="field" data-field="image"><label for="f-ct-image">Image</label>
-      <input id="f-ct-image" name="image" list="f-ct-images" placeholder="nginx:1.27" data-required autocomplete="off" spellcheck="false"
+      <input id="f-ct-image" name="image" list="f-ct-images" placeholder="nginx:1.27" data-required autocomplete="off" spellcheck="false"${attribute(spec?.image)}
         aria-describedby="f-ct-image-hint">
       <datalist id="f-ct-images">${images.map(tag => `<option value="${esc(tag)}">`).join("")}</datalist>
       <small class="hint" id="f-ct-image-hint">One on this host. Pull others under Images first.</small></div>
     <div class="field" data-field="name"><label for="f-ct-name">Name</label>
-      <input id="f-ct-name" name="name" maxlength="63" placeholder="web" data-required autocomplete="off" spellcheck="false"></div>
+      <input id="f-ct-name" name="name" maxlength="63" placeholder="web" data-required autocomplete="off" spellcheck="false"${attribute(spec?.name)}></div>
     <div class="field wide" data-field="command"><label for="f-ct-command">Command <span class="optional">optional</span></label>
-      <input id="f-ct-command" name="command" placeholder="The image's own" autocomplete="off" spellcheck="false" aria-describedby="f-ct-command-hint">
+      <input id="f-ct-command" name="command" placeholder="The image's own" autocomplete="off" spellcheck="false" aria-describedby="f-ct-command-hint"${attribute(spec?.command)}>
       <small class="hint" id="f-ct-command-hint">Instead of the image's command, quoted as a shell would. It isn't run by a shell.</small></div>
     ${area("ports", "Published ports", 3, "8080:80&#10;127.0.0.1:5353:53/udp",
       "One a line, <code>host:container</code>. Without an address they're on 127.0.0.1, this host only: add a website to reach them with HTTPS. <code>0.0.0.0:8080:80</code> opens one to every network.")}
@@ -612,21 +653,31 @@ export function containerBody(docker) {
       "One a line: a named volume, a host path (<code>:ro</code> for read-only), or <code>tmpfs</code> with a size in MiB. Host system directories aren't offered.")}
     ${area("env", "Environment", 3, "TZ=Europe/Berlin&#10;POSTGRES_PASSWORD=…", "One <code>NAME=value</code> a line. Anyone who can inspect the container can read them.")}
     <div class="field" data-field="network"><label for="f-ct-network">Network</label>
-      <select id="f-ct-network" name="network">${networks.map(net => `<option value="${esc(net.name)}"${net.name === "bridge" ? " selected" : ""}>${esc(net.name)}${net.driver && net.driver !== "bridge" ? ` (${esc(net.driver)})` : ""}</option>`).join("")}
-        <option value="host">The host's network</option><option value="none">None</option></select></div>
+      <select id="f-ct-network" name="network">${networks.map(net => `<option value="${esc(net.name)}"${chosen(net.name, network)}>${esc(net.name)}${net.driver && net.driver !== "bridge" ? ` (${esc(net.driver)})` : ""}</option>`).join("")}
+        <option value="host"${chosen("host", network)}>The host's network</option><option value="none"${chosen("none", network)}>None</option></select></div>
     <div class="field" data-field="restart"><label for="f-ct-restart">Restart</label>
-      <select id="f-ct-restart" name="restart"><option value="unless-stopped" selected>Unless stopped by hand</option>
-        <option value="always">Always</option><option value="on-failure">On failure</option><option value="no">Never</option></select></div>
+      <select id="f-ct-restart" name="restart"><option value="unless-stopped"${chosen("unless-stopped", restart)}>Unless stopped by hand</option>
+        <option value="always"${chosen("always", restart)}>Always</option><option value="on-failure"${chosen("on-failure", restart)}>On failure</option>
+        <option value="no"${chosen("no", restart)}>Never</option></select></div>
     <div class="field" data-field="memoryMiB"><label for="f-ct-memory">Memory limit <span class="optional">MiB, optional</span></label>
-      <input id="f-ct-memory" name="memoryMiB" type="number" min="6" step="1" placeholder="No limit"></div>
+      <input id="f-ct-memory" name="memoryMiB" type="number" min="6" step="1" placeholder="No limit"${attribute(spec?.memoryMiB)}></div>
     <div class="field" data-field="cpus"><label for="f-ct-cpus">CPU limit <span class="optional">CPUs, optional</span></label>
-      <input id="f-ct-cpus" name="cpus" type="number" min="0.01" step="0.01" placeholder="No limit"></div>
+      <input id="f-ct-cpus" name="cpus" type="number" min="0.01" step="0.01" placeholder="No limit"${attribute(spec?.cpus)}></div>
     <div class="field" data-field="healthCommand"><label for="f-ct-health">Health check <span class="optional">optional</span></label>
-      <input id="f-ct-health" name="healthCommand" placeholder="curl -f http://localhost/ || exit 1" autocomplete="off" spellcheck="false"></div>
+      <input id="f-ct-health" name="healthCommand" placeholder="curl -f http://localhost/ || exit 1" autocomplete="off" spellcheck="false"${attribute(spec?.health?.command)}></div>
     <div class="field" data-field="healthInterval"><label for="f-ct-interval">Check every <span class="optional">seconds</span></label>
-      <input id="f-ct-interval" name="healthInterval" type="number" min="1" step="1" value="30"></div>
+      <input id="f-ct-interval" name="healthInterval" type="number" min="1" step="1" value="${esc(spec?.health?.interval ?? 30)}"></div>
+    ${mode === "edit" ? `<div class="field" data-field="stopTimeout"><label for="f-ct-stop">Time to stop <span class="optional">seconds</span></label>
+        <input id="f-ct-stop" name="stopTimeout" type="number" min="1" max="300" step="1" value="10"
+          aria-describedby="f-ct-stop-hint"><small class="hint" id="f-ct-stop-hint">Before Docker ends it.</small></div>
+      <label class="check-inline wide"><input type="checkbox" name="pull"> Pull the image again first, for a newer one with the same tag</label>
+      <p class="wide dialog-note">Saving stops it, makes it again with these settings, and checks it comes up: healthy if it has a
+        health check, still running after a few seconds if not. If it doesn't, the old one is put back. The old one is kept,
+        stopped, as <code>${esc(spec.name)}.previous</code>, to roll back to. Volumes and host paths keep their data; anything else
+        written inside it is lost.</p>` : ""}
+    <div class="wide" data-diff></div>
     <div class="wide" data-exposed></div>
-    <label class="check-inline wide"><input type="checkbox" name="start" checked> Start it once it's created</label>`;
+    ${mode === "edit" ? "" : '<label class="check-inline wide"><input type="checkbox" name="start" checked> Start it once it\'s created</label>'}`;
 }
 
 // The spec the agent checks, from the dialog's fields. Throws, with words for the user, when a line doesn't parse.
@@ -639,6 +690,29 @@ export function containerSpec(fields) {
     env: fields.querySelector('[name="env"]').value, ports: parsePorts(text("ports")), mounts: parseMounts(text("mounts")),
     network: text("network"), restart: text("restart"), memoryMiB: number("memoryMiB"), cpus: number("cpus"),
     health: health ? { command: health, interval: number("healthInterval") ?? 30 } : null,
-    start: fields.querySelector('[name="start"]').checked,
+    ...(fields.querySelector('[name="start"]') ? { start: fields.querySelector('[name="start"]').checked } : {}),
   };
+}
+
+const SPEC_WORDS = { name: "Name", image: "Image", command: "Command", env: "Environment", ports: "Published ports",
+  mounts: "Storage", network: "Network", restart: "Restart", memoryMiB: "Memory limit", cpus: "CPU limit", health: "Health check" };
+
+// What an edit changes, field by field, in words; secrets in the environment aren't repeated.
+export function specChanges(before, after) {
+  const shown = (key, value) => {
+    if (value === null || value === undefined || value === "" || (Array.isArray(value) && !value.length)) return "none";
+    if (key === "ports") return formatPorts(value).split("\n").join(", ");
+    if (key === "mounts") return formatMounts(value).split("\n").join(", ");
+    if (key === "health") return value.command;
+    if (key === "memoryMiB") return `${value} MiB`;
+    return String(value);
+  };
+  const same = (key) => {
+    if (key === "env") return before.env.trim() === after.env.trim();
+    if (key === "health") return (before.health?.command || "") === (after.health?.command || "")
+      && (!before.health || before.health.interval === after.health?.interval);
+    return JSON.stringify(shown(key, before[key])) === JSON.stringify(shown(key, after[key]));
+  };
+  return Object.keys(SPEC_WORDS).filter(key => !same(key)).map(key => (key === "env"
+    ? "Environment: changed" : `${SPEC_WORDS[key]}: ${shown(key, before[key])} → ${shown(key, after[key])}`));
 }

@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from xml.etree import ElementTree as ET
 from unittest import mock
 
@@ -340,6 +341,41 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#editor", "Line 1 of the ports")
         self.assertEqual(len(Engine.state["created"]), 1)
         self.assertEqual([error for error in self.errors if "409" not in error], [])  # Refused until accepted.
+
+    def test_a_container_is_edited_rolled_back_and_renamed(self):
+        from kvmedge import containers
+        from tests.test_docker_engine import Engine
+        self.with_docker()
+        patch = unittest.mock.patch.object(containers, "SETTLE", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+        app = containers.create(self.agent.docker, {"name": "app", "image": "nginx:1.27", "env": "A=1\n",
+                                                    "ports": [{"container": 80, "host": 8081}]}, [])["id"]
+        self.page.goto(f"{self.base}/#containers/{app}")
+        self.page.click('[data-action="docker-container-edit"]')
+        self.assertEqual(self.page.input_value("#f-ct-ports"), "8081:80")
+        self.assertEqual(self.page.input_value("#f-ct-env"), "A=1\n")
+        self.page.fill("#f-ct-memory", "256")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-diff]", "Memory limit: none → 256 MiB")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Recreating app.")
+        self.wait_for_text("#view", "Recreated")
+        new = next(key for key, item in Engine.state["containers"].items() if item["summary"]["Names"] == ["/app"])
+        self.assertEqual(Engine.state["created"][-1][1]["HostConfig"]["Memory"], 256 * 2 ** 20)
+        # The new one's page offers to roll back to the old.
+        self.page.goto(f"{self.base}/#containers/{new}")
+        self.wait_for_text("#view", "kept, stopped, as app.previous")
+        self.page.click('[data-action="docker-container-rollback"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Rolled app back to the container it replaced.")
+        self.page.wait_for_url(f"**/#containers/{app}")
+        self.page.click('[data-action="docker-container-rename"]')
+        self.page.fill("#f-cr-name", "site")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Renamed app to site.")
+        self.wait_for_text("#view", "site.previous")
+        self.assertEqual(self.errors, [])
 
     def test_stacks_say_what_they_open_and_keep_data_when_removed(self):
         self.with_docker()

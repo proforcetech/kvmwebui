@@ -135,6 +135,10 @@ COMMANDS = {
     "docker-inspect": ("id",),
     "docker-inspect-reveal": ("id",),
     "docker-container-create": ("spec", "public"),
+    "docker-container-spec": ("id",),
+    "docker-container-rename": ("id", "name"),
+    "docker-container-recreate": ("id", "spec", "public", "pull", "stopTimeout"),
+    "docker-container-rollback": ("id", "stopTimeout"),
     "docker-pull": ("reference",),
     "docker-image-remove": ("image",),
     "docker-prune": ("what",),
@@ -242,7 +246,8 @@ class Agent:
             owner.tasks = self.tasks
         for kind, recover in (("download", self.storage.recover), ("upload", self.storage.recover),
                               ("backup", self.backups.recover), ("restore", self.backups.recover),
-                              ("pull", self.docker.recover), ("stack", self.stacks.recover)):
+                              ("pull", self.docker.recover), ("stack", self.stacks.recover),
+                              ("recreate", lambda record: containers.recover(self.docker, record))):
             self.tasks.recovering(kind, recover)
         self.capability_report = capabilities or Capabilities(lambda: gather_capabilities(
             docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
@@ -604,6 +609,18 @@ class Agent:
 
     def docker_container_create(self, spec, public):
         return containers.create(self.docker, spec, public)
+
+    def docker_container_spec(self, id):
+        return containers.read_spec(self.docker, id)
+
+    def docker_container_rename(self, id, name):
+        return containers.rename(self.docker, id, name)
+
+    def docker_container_recreate(self, id, spec, public, pull, stopTimeout):
+        return containers.recreate(self.docker, id, spec, public, pull, stopTimeout)
+
+    def docker_container_rollback(self, id, stopTimeout):
+        return containers.roll_back(self.docker, id, stopTimeout)
 
     def docker_logs(self, id, tail):
         return self.docker.logs(id, tail)
