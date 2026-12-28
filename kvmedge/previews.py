@@ -15,14 +15,18 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import dockerobjects
+import os
+import socket
+
+from . import dockerobjects, hostinfo
 from .docker import DockerError
 from .machines import VmError
 from .tasks import EXCLUSIVE, TaskError
 
 DELETE, CHANGE, KEEP = "delete", "change", "keep"
 PREVIEWED = ("vm-delete", "vm-snapshot-revert", "volume-delete", "docker-prune", "docker-stack-remove",
-             "docker-stack-delete-kept", "docker-volume-remove")
+             "docker-stack-delete-kept", "docker-volume-remove", "host-power")
+COMES_BACK = ("always", "unless-stopped")
 
 
 class Changed(Exception):
@@ -219,3 +223,62 @@ class Previews:
         return {"title": f"Delete what was kept of {name}",
                 "changes": [item(DELETE, f"{path}, with {', '.join(listed) or 'nothing in it'}")],
                 "warnings": ["Deleted data can't be got back. Back up anything you'll need first."], "state": {}}
+
+    # ---------- the host
+
+    def host_power(self, action, hostname):
+        """What restarting or shutting down the host stops, and what comes back by itself."""
+        agent = self.agent
+        if action not in ("reboot", "poweroff"):
+            raise VmError("The host can be restarted (reboot) or shut down (poweroff).")
+        name = socket.gethostname()
+        if not isinstance(hostname, str) or hostname.strip() != name:
+            raise VmError(f"Type this host's name, {name}, to confirm.")
+        busy = agent.tasks.busy()
+        if busy:
+            raise VmError(f"Wait for {', '.join(busy)} to finish, or cancel it, first.")
+        if agent.state.data["pending"]:
+            raise VmError("A network change is waiting to be confirmed. Confirm it or roll it back first.")
+        restart = action == "reboot"
+        changes = [item(CHANGE, f"{name} {'restarts' if restart else 'shuts down'}. KVM Edge, its web UI and SSH are "
+                                + ("unavailable until it's back, usually in a minute or two." if restart else
+                                   "unavailable until it's powered on again, at the machine or through its management "
+                                   "controller."))]
+        warnings = []
+        listed = agent.machines.virsh("list", "--name")
+        running = sorted(line.strip() for line in listed.stdout.splitlines() if line.strip()) if listed.returncode == 0 else []
+        autostart = agent.machines.virsh("list", "--all", "--name", "--autostart")
+        autostart = {line.strip() for line in autostart.stdout.splitlines()} if autostart.returncode == 0 else set()
+        guests = hostinfo.libvirt_guests(agent.host_tree, agent.unit_enabled("libvirt-guests")) if running else None
+        back = " when the host is back" if restart else " when the host is next started"
+        for vm in running:
+            if guests["enabled"]:
+                again = guests["onBoot"] == "start" or vm in autostart
+                if guests["onShutdown"] == "suspend":
+                    text = f"VM {vm} is saved to disk with its memory" + (f", and carries on where it was{back}" if again
+                                                                          else ", and stays saved until it's started")
+                else:
+                    text = f"VM {vm} is shut down from inside, as with its power button" + (
+                        f", and started again{back}" if again else ", and stays off")
+            else:
+                text = f"VM {vm} is stopped without shutting down, like pulling its plug" + (
+                    f", and started again{back}, as it starts with the host" if vm in autostart else ", and stays off")
+            changes.append(item(CHANGE, text))
+        if running and not guests["enabled"]:
+            warnings.append("libvirt-guests isn't enabled, so running VMs aren't shut down cleanly, and may lose what they "
+                            "hadn't written to disk. Shut them down first, or enable it: "
+                            "sudo systemctl enable --now libvirt-guests")
+        if os.path.exists(agent.docker.socket_path):
+            try:
+                for found in agent.docker.request("GET", "/containers/json") or []:
+                    detail = agent.docker.request("GET", f"/containers/{found['Id']}/json") or {}
+                    policy = ((detail.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name") or "no"
+                    container = (found.get("Names") or ["/" + found["Id"][:12]])[0].lstrip("/")
+                    changes.append(item(CHANGE, f"Container {container} stops, " + (
+                        f"and Docker starts it again{back}" if policy in COMES_BACK else
+                        f"and stays stopped: its restart policy is {policy}")))
+            except (DockerError, OSError):
+                warnings.append("Docker didn't answer, so its containers aren't listed. They stop with the host.")
+        return {"title": f"{'Restart' if restart else 'Shut down'} {name}", "changes": changes, "warnings": warnings,
+                "state": {}}
+

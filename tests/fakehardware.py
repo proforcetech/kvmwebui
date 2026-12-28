@@ -131,6 +131,9 @@ class Builder:
         self.file(f"{base}/iflink", "1\n")
         if speed:
             self.file(f"{base}/speed", f"{speed}\n")
+            for counter, value in (("rx_bytes", 5 * 1024 ** 3), ("tx_bytes", 700 * 1024 ** 2), ("rx_errors", 2),
+                                   ("tx_errors", 0), ("rx_dropped", 1), ("tx_dropped", 0)):
+                self.file(f"{base}/statistics/{counter}", f"{value}\n")
         if device:
             self.link(f"{base}/device", device)
         if kind == "bridge":

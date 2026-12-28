@@ -70,6 +70,8 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual((eno1["kind"], eno1["pci"], eno1["driver"], eno1["master"], eno1["speedMbps"]),
                          ("physical", "0000:00:1f.6", "e1000e", "br0", 1000))
         self.assertEqual(eno1["host"], ["a port of br0, which carries the default route"])
+        self.assertEqual(eno1["traffic"], {"rxBytes": 5 * 1024 ** 3, "txBytes": 700 * 1024 ** 2, "errors": 2, "dropped": 1})
+        self.assertIsNone(self.nics["virbr0"]["traffic"])
         self.assertEqual((self.nics["enp3s0"]["host"], self.nics["enp3s0"]["vms"], self.nics["enp3s0"]["state"]),
                          ([], [], "down"))
         # A VM on libvirt's network: on its tap, and so on the bridge.

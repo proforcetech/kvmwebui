@@ -15,6 +15,7 @@ const ACTIONS = {
   "dns.connect": "Connect the DNS provider", "dns.disconnect": "Disconnect the DNS provider",
   "dns.follow": "Change following the public address", "dns.update": "Update public DNS records",
   "certificate.renew": "Renew an origin certificate",
+  "host.power": "Restart or shut down the host",
   "router.detect": "Detect the router", "router.check": "Check the router's port forwards",
   "pool.create": "Create a storage pool", "pool.start": "Start a storage pool", "pool.remove": "Remove a storage pool",
   "volume.create": "Create a volume", "volume.delete": "Delete a volume", "volume.download": "Download into storage",

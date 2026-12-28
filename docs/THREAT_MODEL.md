@@ -41,6 +41,13 @@ The review changed:
 - **Since the review (12f):**
   - **`health` only reports.** It reads free space for KVM Edge's directories, running pools and local backup destinations, and the release's version. It takes no arguments.
   - **`maintenance` can hold new tasks and applies back for up to a day.** Anyone who can do that can do far more through the agent, so the risk is only to availability. It's in memory, so a restart ends it. Each change is in the audit log as `agent.maintenance`, with the actor, and the Overview shows it while it lasts. The UI doesn't offer it; only the `kvm-edge` command uses it.
+  - **`host-hardware` only reads (16a).** It reads sysfs, `/proc`, udev's records and `/dev/disk` as root, following links only inside the tree, and the VMs' definitions. It takes no arguments. What it returns, such as serial numbers and MAC addresses, goes only to signed-in users, who can already do far more.
+  - **`host-power` restarts or shuts down the host (17g).** It's a reviewed change, like deleting a VM, so it needs a confirmation bound to the session, the exact arguments and the preview's digest. The preview refuses unless:
+    - the request's `hostname` is the host's own name;
+    - no task is queued or running;
+    - no applied network change is waiting to be confirmed.
+
+    It lists what stops and what comes back, and it's checked again just before acting. `systemctl` runs a few seconds after the answer, so the request is in the audit log as `host.power`. The risk is to availability, and a shutdown can only be undone at the machine.
   - **`kvm-edge check` runs as root and reads every file KVM Edge keeps.** It only reads them. It opens them with `O_NOFOLLOW` and reads regular files of up to 64 MiB. It prints what's wrong with each file, and a summary such as the account's user name, but never a password, token or passphrase.
 
 ## 2. Browser access, sessions and console tickets

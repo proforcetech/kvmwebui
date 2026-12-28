@@ -317,6 +317,38 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#view", "No subnets overlap")
         self.assertEqual(self.errors, [])
 
+    def test_the_system_and_restarting_the_host_as_reviewed(self):
+        import socket
+        from kvmedge import hardware, hostinfo
+        from tests.test_hostinfo import HostInfoTests
+        facts = HostInfoTests("test_the_system")
+        facts.setUp()
+        self.addCleanup(facts.doCleanups)
+        name = socket.gethostname()
+        found = hostinfo.gather(facts.tree, facts.run_command, hostname=name, machine="x86_64")
+        patch = mock.patch("kvmedge.hostinfo.gather", return_value=found)
+        patch.start()
+        self.addCleanup(patch.stop)
+        switched = []
+        self.agent.power_switch = switched.append
+        self.agent.unit_enabled = lambda unit: True
+        self.agent.host_tree = hardware.Tree(facts.root)
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.page.goto(f"{self.base}/#host")
+        self.wait_for_text("[data-system]", "Ubuntu 24.04.1 LTS")
+        self.assertIn("1 day, 2 h", self.text("[data-system]"))
+        self.assertIn("needs a restart", self.text("[data-reboot-required]"))
+        self.assertIn("Failed", self.text('[data-service="docker"]'))
+        self.assertIn("Hot", self.text('[data-sensor="nvme/temp1"]'))
+        self.page.click('[data-action="host-power"][data-power="reboot"]')
+        self.wait_for_text("[data-impact]", f"Type this host's name, {name}")
+        self.page.fill("#f-hp-hostname", name)
+        self.wait_for_text("[data-impact]", "VM web is saved to disk with its memory")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "restarts in a few seconds")
+        self.assertEqual(switched, ["reboot"])
+        self.assertEqual(self.errors, [])
+
     def test_maintenance_and_health_show_where_theyre_seen(self):
         self.page.goto(f"{self.base}/#host")
         self.wait_for_text("#view", "The agent")

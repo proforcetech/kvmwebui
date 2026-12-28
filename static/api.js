@@ -26,6 +26,7 @@ export const store = {
   dockerStats: null, // container ID -> { cpu, memory, memoryLimit } of running containers
   backupList: null, // one destination's backups: { destination, backups } or { destination, error }
   capabilities: null, // what this host can do, from the agent: { available, items, features }
+  system: null, // the host as a system: release, uptime, memory, temperatures, services; from /api/system
   topology: null, // every network on the host, what's published, and conflicts: from /api/topology
   hardware: null, // the host's disks, interfaces, PCI and USB devices, from the agent: { available, disks, nics, pci, usb, iommu }
   health: null,     // how KVM Edge is: { version, agentVersion, maintenance, busy, checks }

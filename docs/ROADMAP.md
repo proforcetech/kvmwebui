@@ -1376,3 +1376,31 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - a browser test with a conflict that clears on **Check again**.
 - **Left for later:** suggesting the free subnets in the network form itself, DHCP and DNS management (17b, 17f), and editing host interfaces (17c).
 
+## Phase 17g: The host as a system, and restarting it (done)
+
+- **The system (`kvmedge/hostinfo.py`, `GET /api/system`).** The UI reads it itself, unprivileged:
+  - release, kernel, architecture, uptime, load, CPU model and count, memory and swap, from `/etc/os-release` and `/proc`;
+  - a pending restart and the packages that asked for it (`/run/reboot-required*`), and Ubuntu's waiting updates (update-notifier);
+  - temperatures from hwmon, or thermal zones without it, marked hot within 5 °C of their high or critical limit;
+  - the services KVM Edge works with, from one `systemctl show`. Units that aren't installed are left out;
+  - package versions from `dpkg-query`.
+- **Interfaces:** the Hardware tab adds each interface's traffic, errors and drops since boot.
+- **Restarting or shutting down (`host-power`, `POST /api/host/power`).**
+  - **A reviewed change.** Its preview (`Previews.host_power`) is the only check:
+    - the typed `hostname` must be the host's name;
+    - no task may be queued or running;
+    - no applied change may be waiting to be confirmed.
+  - **What it lists:**
+    - **Running VMs:** what libvirt-guests does to each, from its `ON_SHUTDOWN` and `ON_BOOT`. The defaults are read from its script, then `/etc/default` and `/etc/sysconfig`. Without the service enabled, VMs lose power, and there's a warning with the command that enables it.
+    - **Running containers:** whether Docker brings each back, by its restart policy.
+  - **Acting:** `systemctl reboot` or `poweroff` runs 3 seconds after the answer. It's audited as `host.power`.
+- **UI:** the first tab of the Host page has a System panel with **Restart…** and **Shut down…**. Their dialog reviews the change again as the host's name is typed.
+- **Tests:**
+  - the system, temperatures, services and packages from a host in a directory, with none of them there;
+  - libvirt-guests' settings;
+  - the preview, with and without libvirt-guests, and each blocker;
+  - doing it as reviewed, and refusing it once a VM has started since;
+  - the endpoint, with its review and audit record;
+  - a browser test.
+- **Left for later:** a host maintenance mode that stops workloads first; temperature and service alerts (19b).
+
