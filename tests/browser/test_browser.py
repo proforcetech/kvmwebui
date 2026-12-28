@@ -292,6 +292,31 @@ class BrowserTests(unittest.TestCase):
         self.assertNotIn("Free", self.text('[data-disk="sdb"]'))
         self.assertEqual(self.errors, [])
 
+    def test_the_network_map_and_its_conflicts(self):
+        from tests.test_topology import host_facts
+        facts = host_facts()
+        facts["listening"].append({"protocol": "tcp", "port": 2222, "address": "0.0.0.0"})
+        patch = mock.patch("kvmedge.discovery.host_facts", return_value=facts)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.page.goto(f"{self.base}/#host")
+        self.page.click('.vm-tabs a[href="#host/network"]')
+        self.wait_for_text("#view", "Published ports")
+        self.assertEqual(self.text("#breadcrumb"), "Host / Network map")
+        self.assertIn("Couldn't read Docker's networks and ports", self.text("#view"))
+        self.assertIn("192.168.120.0/24", self.text('[data-segment^="kvm-edge:"]'))
+        self.assertIn("libvirt", self.text('[data-segment="libvirt:default"]'))
+        self.assertIn("Default route", self.text('[data-segment="host:eth0"]'))
+        self.assertIn("192.168.120.10:22", self.text('[data-port="tcp/2222"]'))
+        self.assertIn("TCP port 2222 is claimed by Port forward to web and by a service on this host",
+                      self.text('[data-conflict="port"]'))
+        # Checked again once the service is gone.
+        facts["listening"].pop()
+        with self.page.expect_response(lambda response: "/api/topology?refresh=1" in response.url):
+            self.page.click('[data-action="topology-refresh"]')
+        self.wait_for_text("#view", "No subnets overlap")
+        self.assertEqual(self.errors, [])
+
     def test_maintenance_and_health_show_where_theyre_seen(self):
         self.page.goto(f"{self.base}/#host")
         self.wait_for_text("#view", "The agent")

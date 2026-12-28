@@ -65,7 +65,7 @@ function itemRow(item) {
 }
 
 // The Host page's tabs: #host, and #host/hardware.
-export const HOST_TABS = { "": "Software and health", hardware: "Hardware" };
+export const HOST_TABS = { "": "Software and health", hardware: "Hardware", network: "Network map" };
 
 function hostTabs(tab) {
   const link = ([key, label]) => `<a role="tab" href="#host${key ? `/${key}` : ""}" aria-selected="${key === tab}"${
@@ -162,8 +162,73 @@ function hardwareTab() {
     ${hardwareTable("USB devices", "", ["Device", "ID", "Kind", "In use"], found.usb.map(usbRow).join(""), "No USB devices found.")}`;
 }
 
+// ---------- the Network map tab: every network, who's on it, what's published, and what collides
+
+const SEGMENT_KINDS = { "kvm-edge": "KVM Edge", libvirt: "libvirt", docker: "Docker", host: "Host interface" };
+const PORT_OWNERS = { forward: "Port forward", caddy: "Caddy", docker: "Docker", host: "Host" };
+
+function memberText(member) {
+  const href = member.kind === "vm" && member.uuid ? `#guests/${esc(member.uuid)}`
+    : member.kind === "container" && member.id ? `#containers/${esc(member.id)}` : null;
+  const kind = { vm: "VM", container: "Container", reservation: "Reserved" }[member.kind];
+  const name = href ? `<a href="${href}">${esc(member.name)}</a>` : esc(member.name);
+  const where = member.hostNetwork ? "the host's network" : member.address;
+  const state = member.state && member.state !== "running" ? ` <span class="muted">(${esc(member.state)})</span>` : "";
+  return `<span class="muted">${kind}</span> ${name}${where ? ` · <code>${esc(where)}</code>` : ""}${state}`;
+}
+
+function segmentRow(segment) {
+  const badges = [`<span class="badge ${segment.managed ? "good" : "neutral"}">${SEGMENT_KINDS[segment.kind]}</span>`,
+    segment.uplink ? '<span class="badge neutral">Default route</span>' : ""].join(" ");
+  const type = [segment.type, segment.project && `stack ${segment.project}`].filter(Boolean).map(esc).join(", ");
+  return `<tr data-segment="${esc(segment.id)}">
+    <td><strong>${esc(segment.name)}</strong><br>${badges}</td>
+    <td>${segment.subnets.map(subnet => `<code>${esc(subnet)}</code>`).join("<br>") || '<span class="muted">—</span>'}</td>
+    <td>${segment.bridge ? `<code>${esc(segment.bridge)}</code>` : ""}${type ? `<br><span class="muted">${type}</span>` : ""}</td>
+    <td>${segment.members.map(memberText).join("<br>") || '<span class="muted">Nothing on it</span>'}</td></tr>`;
+}
+
+function portRow(entry) {
+  const address = ["0.0.0.0", "::", "*", null, ""].includes(entry.address) ? "Every address" : entry.address;
+  return `<tr data-port="${esc(`${entry.protocol}/${entry.port}`)}">
+    <td><strong>${entry.port}</strong> <span class="muted">${esc(entry.protocol.toUpperCase())}</span></td>
+    <td>${esc(address)}</td>
+    <td><span class="badge neutral">${PORT_OWNERS[entry.owner]}</span> ${esc(entry.name)}</td>
+    <td>${entry.target ? esc(entry.target) : '<span class="muted">—</span>'}</td></tr>`;
+}
+
+function networkTab() {
+  const map = store.topology;
+  if (!map) return '<p class="state-line muted">Reading the host\'s networks…</p>';
+  if (map.error) return `<div class="callout warn">The networks can't be read: ${esc(map.error)}</div>`;
+  const missing = [
+    !map.sources.host && "the host's own interfaces and routes",
+    !map.sources.libvirt && "libvirt's networks",
+    !map.sources.vms && "the VMs",
+    !map.sources.docker && "Docker's networks and ports",
+  ].filter(Boolean);
+  const unread = missing.length ? `<div class="callout warn">Couldn't read ${missing.join(", ")}, so they aren't included.</div>` : "";
+  const conflicts = map.conflicts.length
+    ? `<div class="callout bad" role="status"><p><strong>${map.conflicts.length} conflict${map.conflicts.length === 1 ? "" : "s"}.</strong></p>
+        <ul>${map.conflicts.map(item => `<li data-conflict="${esc(item.kind)}">${esc(item.message)}</li>`).join("")}</ul></div>`
+    : '<p class="state-line">No subnets overlap, no port is claimed twice, and no MAC or IP address is used twice.</p>';
+  const free = `Free for something new: subnets ${map.free.subnets.map(item => `<code>${esc(item)}</code>`).join(", ") || "none"};
+    TCP ports ${map.free.tcpPorts.map(item => `<code>${item}</code>`).join(", ")}.`;
+  return `${unread}${conflicts}
+    <p class="state-line muted">Read only. Networks KVM Edge doesn't manage are shown as found, and never changed.</p>
+    ${hardwareTable("Networks", "KVM Edge's networks, libvirt's and Docker's, and the host's own interfaces with addresses, with what's on each.",
+    ["Network", "Subnets", "Bridge", "On it"], map.segments.map(segmentRow).join(""), "No networks found.")}
+    ${hardwareTable("Published ports", "Ports reachable from outside the host: port forwards, Caddy, containers' published ports, and other services listening.",
+    ["Port", "On", "By", "Leads to"], map.ports.map(portRow).join(""), "Nothing is published.")}
+    <p class="state-line muted">${free}</p>`;
+}
+
 export function hostPage(tab = "") {
   const chosen = Object.hasOwn(HOST_TABS, tab) ? tab : "";
+  if (chosen === "network") {
+    return `${heading("Host", "Every network on this host, who is on it, the ports published, and where they collide.",
+      store.topology ? button("Check again", "topology-refresh") : "")}${hostTabs(chosen)}${networkTab()}`;
+  }
   if (chosen === "hardware") {
     return `${heading("Host", "The disks, network interfaces, PCI and USB devices in this host, and what uses each.",
       store.hardware?.available ? button("Check again", "hardware-refresh") : "")}${hostTabs(chosen)}${hardwareTab()}`;

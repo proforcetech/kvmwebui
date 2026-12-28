@@ -245,6 +245,7 @@ def list_networks(found, containers):
         labels = item.get("Labels") or {}
         listed.append({
             "name": name, "id": item.get("Id"), "driver": item.get("Driver"), "scope": item.get("Scope"),
+            "bridge": (item.get("Options") or {}).get("com.docker.network.bridge.name"),
             "internal": bool(item.get("Internal")), "builtin": name in BUILTIN_NETWORKS,
             "subnets": [{"subnet": config.get("Subnet"), "gateway": config.get("Gateway") or None}
                         for config in (item.get("IPAM") or {}).get("Config") or [] if config.get("Subnet")],

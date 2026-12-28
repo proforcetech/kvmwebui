@@ -258,6 +258,16 @@ class AppTests(unittest.TestCase):
         self.assertFalse(body["available"])
         self.assertTrue(body["reason"])
 
+    def test_the_network_map(self):
+        from tests.test_topology import host_facts
+        with mock.patch("kvmedge.discovery.host_facts", return_value=host_facts()) as facts:
+            status, body = self.call("GET", "/api/topology?refresh=1")
+        facts.assert_called_once_with(refresh=True)
+        self.assertEqual(status, 200)
+        self.assertIn("host:eth0", [segment["id"] for segment in body["segments"]])
+        self.assertTrue(body["sources"]["host"])
+        self.assertIn(22, [entry["port"] for entry in body["ports"]])
+
     def test_how_kvm_edge_is(self):
         from kvmedge import agent as agent_module
         from kvmedge.volumes import Storage
