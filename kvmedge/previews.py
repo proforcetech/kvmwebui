@@ -13,13 +13,15 @@ such as a container's uptime, so a digest only changes when the outcome would.
 
 import hashlib
 import json
+from pathlib import Path
 
 from .docker import DockerError
 from .machines import VmError
 from .tasks import EXCLUSIVE, TaskError
 
 DELETE, CHANGE, KEEP = "delete", "change", "keep"
-PREVIEWED = ("vm-delete", "vm-snapshot-revert", "volume-delete", "docker-prune", "docker-stack-remove")
+PREVIEWED = ("vm-delete", "vm-snapshot-revert", "volume-delete", "docker-prune", "docker-stack-remove",
+             "docker-stack-delete-kept")
 
 
 class Changed(Exception):
@@ -137,17 +139,49 @@ class Previews:
             warnings.append("There's nothing to remove.")
         return {"title": title, "changes": changes, "warnings": warnings, "state": {}}
 
-    def docker_stack_remove(self, name, volumes):
+    def docker_stack_remove(self, name, volumes, files):
+        """Containers and networks go. Named volumes, the stack's directory and data bind-mounted from it
+        go only if asked; data bind-mounted from elsewhere is never deleted."""
         agent = self.agent
-        directory, files = agent.stacks.remove_plan(name, volumes)
+        directory, listed = agent.stacks.remove_plan(name, volumes, files)
         agent.tasks.check({f"stack:{name}": EXCLUSIVE}, error=DockerError, doing=f"remove {name}")
         label = json.dumps({"label": [f"com.docker.compose.project={name}"]})
-        containers = sorted(agent.docker.name(container)
-                            for container in agent.docker.request("GET", "/containers/json", {"all": "1", "filters": label}))
-        found = agent.docker.request("GET", "/volumes", {"filters": label}).get("Volumes") or []
-        named = sorted(volume["Name"] for volume in found)
+        found = agent.docker.request("GET", "/containers/json", {"all": "1", "filters": label})
+        containers = sorted(agent.docker.name(container) for container in found)
+        inside, outside = set(), set()
+        root = directory.resolve()
+        for container in found:
+            for mount in container.get("Mounts") or []:
+                if mount.get("Type") != "bind" or not mount.get("Source"):
+                    continue
+                source = Path(mount["Source"])
+                try:
+                    inside.add(str(source.resolve().relative_to(root)))
+                except ValueError:
+                    outside.add(str(source))
+        named = sorted(volume["Name"] for volume in agent.docker.request("GET", "/volumes", {"filters": label})
+                       .get("Volumes") or [])
         changes = [item(DELETE, f"Container {container}") for container in containers]
         changes.append(item(DELETE, "Its networks"))
-        changes.append(item(DELETE, f"Its directory {directory}, with {', '.join(files)}"))
+        if files:
+            changes.append(item(DELETE, f"Its directory {directory}, with {', '.join(listed)}"))
+        else:
+            changes.append(item(KEEP, f"Its compose file, .env and directory ({', '.join(listed)}), set aside "
+                                      f"in {directory.parent / '.removed'}, to restore or delete later"))
+        changes += [item(DELETE if files else KEEP, f"Data bind-mounted from ./{path}, in its directory")
+                    for path in sorted(inside) if path != "."]
+        changes += [item(KEEP, f"Data bind-mounted from {path}: KVM Edge never deletes files outside the stack's directory")
+                    for path in sorted(outside)]
         changes += [item(DELETE if volumes else KEEP, f"Volume {volume}") for volume in named]
-        return {"title": f"Remove {name}", "changes": changes, "warnings": [], "state": {}}
+        warnings = (["Deleted data can't be got back. Back up anything you'll need first."]
+                    if (volumes and named) or files else [])
+        return {"title": f"Remove {name}", "changes": changes, "warnings": warnings, "state": {}}
+
+    def docker_stack_delete_kept(self, id):
+        agent = self.agent
+        path, name = agent.stacks.kept_path(id)
+        agent.tasks.check({f"stack:{name}": EXCLUSIVE}, error=DockerError, doing=f"delete what was kept of {name}")
+        listed = sorted(entry.name for entry in path.iterdir())
+        return {"title": f"Delete what was kept of {name}",
+                "changes": [item(DELETE, f"{path}, with {', '.join(listed) or 'nothing in it'}")],
+                "warnings": ["Deleted data can't be got back. Back up anything you'll need first."], "state": {}}

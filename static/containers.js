@@ -19,13 +19,15 @@ export function pullsRunning() {
 }
 
 const STACK_ACTIONS = { up: "started", update: "updated", pull: "images pulled", restart: "restarted",
-  stop: "stopped", down: "taken down", remove: "removed", "remove-volumes": "removed" };
+  stop: "stopped", down: "taken down", remove: "removed, data kept", "remove-volumes": "removed with its volumes",
+  "remove-files": "removed with its files", "remove-all": "removed with all its data", "delete-kept": "kept data deleted" };
 
 export const openOutputs = new Set();  // Stack jobs whose output is shown.
 
 // What a stack job is doing, or failed doing.
 const STACK_RUNNING = { up: "starting", update: "updating", pull: "pulling images", restart: "restarting",
-  stop: "stopping", down: "taking down", remove: "removing", "remove-volumes": "removing" };
+  stop: "stopping", down: "taking down", remove: "removing", "remove-volumes": "removing", "remove-files": "removing",
+  "remove-all": "removing", "delete-kept": "deleting kept data" };
 function recent(job) {
   return job.state === "running" || Date.now() / 1000 - (job.finished || 0) < 600;
 }
@@ -79,6 +81,76 @@ function stacksPanel(docker) {
         || '<tr><td colspan="3">No stacks yet. Paste a compose file to start one.</td></tr>'}</tbody></table></div></section>`;
 }
 
+// Stacks removed with their data kept, to restore or delete.
+function keptPanel(docker) {
+  const kept = docker.keptStacks || [];
+  if (!kept.length) return "";
+  const rows = kept.map(item => `<tr><td><strong>${esc(item.name)}</strong><br><small class="muted"><code>${esc(item.directory)}</code></small></td>
+      <td>${esc(new Date(item.removed).toLocaleString())}</td>
+      <td>${item.files.map(name => `<code>${esc(name)}</code>`).join(", ") || '<span class="muted">Nothing</span>'}</td>
+      <td class="row-actions">${button("Restore", "docker-stack-restore", { id: item.id }, "small")}
+        <button class="text-button remove" type="button" data-action="docker-stack-delete-kept" data-id="${esc(item.id)}"
+          data-name="${esc(item.name)}">Delete</button></td></tr>`).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Kept from removed stacks</h2>
+      <p>A removed stack's compose file, .env and directory, with any data bind-mounted from it. Restore one to start it
+        again, or delete it once you're sure. Named volumes are kept by Docker.</p></div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Stack</th><th scope="col">Removed</th><th scope="col">Files</th>
+      <th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+}
+
+// What saving a stack would open to other networks, as the agent listed it, with what to do about it.
+export function exposedBody(exposed) {
+  return `<div class="callout warn"><p><strong>This stack would be reachable from other networks:</strong></p>
+    <ul>${exposed.map(item => `<li>${esc(item.text)}</li>`).join("")}</ul>
+    <p>Docker's rules for published ports come before KVM Edge's host firewall, so it doesn't stop them. To keep a port
+      on this host, publish it on 127.0.0.1 and add a website for it, or reach it through an SSH tunnel.</p>
+    <div class="power-actions">${button("Publish ports on 127.0.0.1 instead", "stack-publish-locally", {}, "small")}</div>
+    <label class="check-inline"><input type="checkbox" name="acceptExposed"> Save it with these open, as they are</label></div>`;
+}
+
+// Rewrite the short-form ports of a compose file to publish on 127.0.0.1: "8080:80" and "0.0.0.0:8080:80" become
+// "127.0.0.1:8080:80", and "80" (a random port) "127.0.0.1::80". Long-form ports and anything else are left alone.
+function localSpec(spec) {
+  const match = /^(?:(?:0\.0\.0\.0|\[::\]|::):)?(?:(\d+(?:-\d+)?):)?(\d+(?:-\d+)?)(\/(?:tcp|udp|sctp))?$/.exec(spec);
+  return match ? `127.0.0.1:${match[1] || ""}:${match[2]}${match[3] || ""}` : null;
+}
+
+export function publishLocally(text) {
+  let block = null;  // The indentation of the ports: key whose list this is in.
+  let changed = 0;
+  const rewrite = (quote, spec) => {
+    const fixed = localSpec(spec);
+    if (!fixed) return null;
+    changed += 1;
+    return `${quote || '"'}${fixed}${quote || '"'}`;
+  };
+  const lines = text.split("\n").map(line => {
+    const indent = line.match(/^ */)[0].length;
+    const body = line.trim();
+    if (block !== null && body && !body.startsWith("#")) {
+      if (indent < block || (indent === block && !body.startsWith("-"))) block = null;
+    }
+    const flow = /^(\s*ports:\s*\[)([^\]]*)(\].*)$/.exec(line);
+    if (flow) {
+      const items = flow[2].split(",").map(part => {
+        const item = /^(\s*)(["']?)([^"'\s]+)\2(\s*)$/.exec(part);
+        const fixed = item && rewrite(item[2], item[3]);
+        return fixed ? `${item[1]}${fixed}${item[4]}` : part;
+      });
+      return `${flow[1]}${items.join(",")}${flow[3]}`;
+    }
+    if (/^ports:\s*(#.*)?$/.test(body)) {
+      block = indent;
+      return line;
+    }
+    if (block === null) return line;
+    const item = /^(\s*-\s*)(["']?)([^"'#\s]+)\2(\s*(?:#.*)?)$/.exec(line);
+    const fixed = item && rewrite(item[2], item[3]);
+    return fixed ? `${item[1]}${fixed}${item[4]}` : line;
+  });
+  return { text: lines.join("\n"), changed };
+}
+
 export function stackBody(stack, creating) {
   return `${creating ? `<div class="field wide" data-field="name"><label for="f-st-name">Name</label>
       <div class="input-row"><input id="f-st-name" name="name" maxlength="63" placeholder="grafana" data-required
@@ -94,6 +166,7 @@ export function stackBody(stack, creating) {
       <textarea id="f-st-env" name="env" class="code-editor" rows="4" spellcheck="false" autocomplete="off"
         placeholder="POSTGRES_PASSWORD=…" aria-describedby="f-st-env-hint">${esc(stack?.env || "")}</textarea>
       <small class="hint" id="f-st-env-hint">Variables for the compose file, such as passwords, kept beside it readable by root only.</small></div>
+    <div class="wide" data-exposed></div>
     <label class="check-inline wide"><input type="checkbox" name="start" checked> ${creating ? "Start it after saving" : "Apply the changes: make containers again where they changed"}</label>`;
 }
 
@@ -112,14 +185,41 @@ function website(port) {
     title="Give this port a hostname with HTTPS, through Caddy">Add website</button>`;
 }
 
+const OPEN = ["everywhere", "public"];
+
 function portText(port) {
   if (!port.public) return `<span class="muted">${esc(port.private)}/${esc(port.protocol)} inside</span>`;
-  const where = port.exposure === "local" ? "this host only"
-    : port.exposure === "everywhere" ? "open to every network" : `on ${port.address}`;
-  return `<span class="port ${port.exposure === "everywhere" ? "exposed" : ""}" title="${esc(where)}">
-    <code>${esc(port.public)}</code> → ${esc(port.private)}/${esc(port.protocol)}
-    ${port.exposure === "everywhere" ? '<span class="badge warning">Public</span>' : port.exposure === "local" ? '<span class="badge neutral">Local</span>' : ""}
+  const families = port.families?.length ? ` (${port.families.join(" and ")})` : "";
+  const where = {
+    local: "This host only", everywhere: `Open to every network, on every address of this host${families}`,
+    public: `Open to every network, on ${port.address}, a public address`, lan: `Your LAN, on ${port.address}`,
+  }[port.exposure] || `On ${port.address}`;
+  const badge = {
+    everywhere: '<span class="badge warning">Public</span>', public: '<span class="badge warning">Public</span>',
+    lan: '<span class="badge neutral">LAN</span>', local: '<span class="badge neutral">Local</span>',
+  }[port.exposure] || "";
+  return `<span class="port ${OPEN.includes(port.exposure) ? "exposed" : ""}" title="${esc(where)}">
+    ${port.exposure === "lan" || port.exposure === "public" ? `<code>${esc(port.address)}:${esc(port.public)}</code>` : `<code>${esc(port.public)}</code>`}
+    → ${esc(port.private)}/${esc(port.protocol)} ${badge}
     ${website(port)}</span>`;
+}
+
+// How a container is reached other than through published ports.
+function networking(container) {
+  const notes = [];
+  if (container.hostNetwork) {
+    notes.push('<span class="badge warning" title="It listens on the host\'s own addresses">Host network</span>');
+  }
+  for (const own of container.ownAddresses || []) {
+    notes.push(`<span class="badge warning" title="It has an address of its own on the LAN, through ${esc(own.driver)}">
+      ${esc(own.address || own.network)}</span>`);
+  }
+  return notes.join(" ");
+}
+
+export function openToNetworks(container) {
+  return container.state === "running" && (container.hostNetwork || container.ownAddresses?.length
+    || container.ports.some(port => OPEN.includes(port.exposure)));
 }
 
 function usage(container) {
@@ -147,7 +247,8 @@ function containerRow(container) {
     <td><strong>${esc(container.name)}</strong>${container.service ? ` <small class="muted">${esc(container.service)}</small>` : ""}
       <br><small class="muted"><code>${esc(container.image)}</code></small></td>
     <td><span class="badge ${tone}">${esc(label)}</span><br><small class="muted">${esc(container.status)}</small></td>
-    <td class="ports">${container.ports.map(portText).join("<br>") || '<span class="muted">None</span>'}</td>
+    <td class="ports">${[networking(container), ...container.ports.map(portText)].filter(Boolean).join("<br>")
+      || '<span class="muted">None</span>'}</td>
     <td>${usage(container)}</td>
     <td class="row-actions">${actions(container)}</td>
   </tr>`;
@@ -172,14 +273,32 @@ function containersPanel(docker) {
 }
 
 function exposedNotice(docker) {
-  const exposed = docker.containers.filter(item => item.state === "running" && item.ports.some(port => port.exposure === "everywhere"));
-  if (!exposed.length) return "";
+  const running = docker.containers.filter(item => item.state === "running");
+  const published = running.filter(item => item.ports.some(port => OPEN.includes(port.exposure)));
+  const host = running.filter(item => item.hostNetwork);
+  const own = running.filter(item => item.ownAddresses?.length);
+  if (!published.length && !host.length && !own.length) return "";
+  const names = items => items.map(item => esc(item.name)).join(", ");
   const firewall = store.saved?.config?.firewall?.hostInput;
-  return `<div class="callout warning"><p><strong>${exposed.map(item => esc(item.name)).join(", ")}
-    ${exposed.length === 1 ? "publishes ports" : "publish ports"} to every network.</strong>
-    Docker forwards them with rules of its own${firewall ? ", ahead of KVM Edge's host firewall, which doesn't stop them" : ""},
-    so anyone who can reach this host can connect. To keep a port private, publish it on 127.0.0.1
-    (<code>-p 127.0.0.1:8080:80</code>, or <code>"127.0.0.1:8080:80"</code> in Compose) and reach it through an SSH tunnel.</p></div>`;
+  const parts = [];
+  if (published.length) {
+    parts.push(`<p><strong>${names(published)} ${published.length === 1 ? "publishes ports" : "publish ports"} to every network.</strong>
+      Docker forwards them with rules of its own${firewall ? ", ahead of KVM Edge's host firewall, which doesn't stop them" : ""},
+      so anyone who can reach this host can connect. To keep a port private, publish it on 127.0.0.1
+      (<code>-p 127.0.0.1:8080:80</code>, or <code>"127.0.0.1:8080:80"</code> in Compose) and reach it through an SSH tunnel
+      or a website.</p>`);
+  }
+  if (host.length) {
+    parts.push(`<p><strong>${names(host)} ${host.length === 1 ? "uses" : "use"} the host's network</strong>: every port
+      ${host.length === 1 ? "it listens" : "they listen"} on is open on the host's addresses.${firewall
+        ? " KVM Edge's host firewall does apply to these." : " Turn on KVM Edge's host firewall to limit who can connect."}</p>`);
+  }
+  if (own.length) {
+    parts.push(`<p><strong>${names(own)} ${own.length === 1 ? "has an address" : "have addresses"} of ${own.length === 1 ? "its" : "their"}
+      own on the LAN</strong> (macvlan or ipvlan). Every port ${own.length === 1 ? "it listens" : "they listen"} on is open
+      there, and neither Docker's port publishing nor KVM Edge's firewall controls it.</p>`);
+  }
+  return `<div class="callout warn">${parts.join("")}</div>`;
 }
 
 function jobsPanel(docker) {
@@ -274,7 +393,7 @@ export function containersPage(argument = "") {
   }
   return `${heading("Containers", `${intro} Docker ${esc(docker.version)}.`, button("Refresh", "docker-refresh", {}, "small"))}
     ${exposedNotice(docker)}
-    <div class="page-panels">${stacksPanel(docker)}${containersPanel(docker)}${imagesPanel(docker)}</div>`;
+    <div class="page-panels">${stacksPanel(docker)}${keptPanel(docker)}${containersPanel(docker)}${imagesPanel(docker)}</div>`;
 }
 
 export function logsBody(answer) {
