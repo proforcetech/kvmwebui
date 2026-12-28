@@ -33,6 +33,8 @@ DISK_IO = ("default", "native", "threads", "io_uring")
 DISK_DISCARD = ("default", "unmap", "ignore")
 DISK_SERIAL = re.compile(r"[A-Za-z0-9._-]{1,20}")
 NIC_MODELS = ("virtio", "e1000e", "e1000", "rtl8139")
+CLIPBOARD_CHANNEL = ("<channel type='qemu-vdagent'><source><clipboard copypaste='yes'/><mouse mode='client'/></source>"
+                     "<target type='virtio' name='com.redhat.spice.0'/></channel>")
 POWER = {
     "start": (("start",), INACTIVE, "start"),
     "shutdown": (("shutdown",), {"running", "idle", "blocked"}, "shut down"),
@@ -680,6 +682,28 @@ class Machines:
         self.define(vm, ET.tostring(root, encoding="unicode"))
         self.log(f"VM {vm['name']} ({uuid}): boot order {', '.join(order)}")
         notes = [f"{vm['name']} boots in this order from its next start."] if vm["state"] not in INACTIVE else []
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def clipboard(self, uuid, enabled):
+        """Add or remove QEMU's clipboard agent, which carries copy and paste between the
+        graphical console and a guest running spice-vdagent."""
+        vm = self.editable(uuid)
+        if type(enabled) is not bool:
+            raise VmError("Say whether to share the clipboard.")
+        root = ET.fromstring(self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", uuid))
+        found = [channel for channel in root.findall("devices/channel") if channel.get("type") == "qemu-vdagent"]
+        if enabled == bool(found):
+            return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": []}
+        if enabled:
+            xml, verb, failure = CLIPBOARD_CHANNEL, "attach-device", f"Couldn't add the clipboard agent to {vm['name']}"
+        else:
+            xml, verb, failure = ET.tostring(found[0], encoding="unicode"), "detach-device", \
+                f"Couldn't remove the clipboard agent from {vm['name']}"
+        notes = self.with_xml(xml, lambda path: self.change_device(vm, failure, verb, uuid, path))
+        if enabled:
+            notes.append("The guest needs spice-vdagent running to take part: sudo apt install spice-vdagent on Linux "
+                         "desktops, or the SPICE guest tools on Windows.")
+        self.log(f"VM {vm['name']} ({uuid}): clipboard agent {'added' if enabled else 'removed'}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
 
     def network(self, name):

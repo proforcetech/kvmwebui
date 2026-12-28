@@ -524,6 +524,21 @@ class FakeLibvirt:
                 ET.SubElement(disk, "source", file=source)
                 ET.SubElement(disk, "target", dev=target, bus=rest[rest.index("--targetbus") + 1])
             return self.change_xml(domain, flags, attach)
+        if name in ("attach-device", "detach-device"):
+            with open(plain[1]) as source:
+                element = ET.fromstring(source.read())
+
+            def device(root):
+                devices = root.find("devices")
+                if name == "attach-device":
+                    devices.append(element)
+                    return None
+                found = [item for item in devices.findall(element.tag) if item.get("type") == element.get("type")]
+                if not found:
+                    return "device not found"
+                devices.remove(found[0])
+                return None
+            return self.change_xml(domain, flags, device)
         if name == "detach-disk":
             def detach(root):
                 devices = root.find("devices")

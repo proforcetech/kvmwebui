@@ -5,7 +5,7 @@
 // single-use ticket (so problems come back as plain messages), then a WebSocket
 // presents the ticket and carries the bytes.
 
-import { esc, sendJSON } from "./api.js";
+import { esc, feature, sendJSON } from "./api.js";
 import { Terminal } from "./terminal.js";
 import { powerButtons, stateBadge } from "./vms.js";
 
@@ -16,6 +16,42 @@ const MAX_TYPED = 4000;
 // Characters a US keyboard needs Shift for, so typed text arrives as written.
 const SHIFTED = /[A-Z~!@#$%^&*()_+{}|:"<>?]/;
 const RETURN = 0xff0d, TAB = 0xff09, SHIFT = 0xffe1;
+const CTRL = [0xffe3, "ControlLeft"], ALT = [0xffe9, "AltLeft"];
+// Key combinations a browser keeps for itself, or that are awkward to press, sent as key presses.
+const fkey = n => [0xffbe + n - 1, `F${n}`];
+export const KEYS = {
+  "ctrl-alt-backspace": ["Ctrl+Alt+Backspace", [CTRL, ALT, [0xff08, "Backspace"]]],
+  ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map(n => [`ctrl-alt-f${n}`, [`Ctrl+Alt+F${n}`, [CTRL, ALT, fkey(n)]]])),
+  "alt-tab": ["Alt+Tab", [ALT, [TAB, "Tab"]]],
+  "alt-f4": ["Alt+F4", [ALT, fkey(4)]],
+  super: ["Windows (Super) key", [[0xffeb, "MetaLeft"]]],
+  print: ["Print Screen", [[0xff61, "PrintScreen"]]],
+  escape: ["Escape", [[0xff1b, "Escape"]]],
+};
+// How much the screen's updates are compressed: less for a fast link, more for a slow one.
+const QUALITY = { best: [9, 2], balanced: [6, 2], low: [2, 9] };
+const PREFERENCES = "kvm-edge-console";
+
+function preferences() {
+  try {
+    return { fit: true, resize: false, viewOnly: false, quality: "balanced", ...JSON.parse(localStorage.getItem(PREFERENCES) || "{}") };
+  } catch {
+    return { fit: true, resize: false, viewOnly: false, quality: "balanced" };
+  }
+}
+
+function remember(changes) {
+  try {
+    localStorage.setItem(PREFERENCES, JSON.stringify({ ...preferences(), ...changes }));
+  } catch {
+    // Private windows may refuse storage; the choice still holds for this page.
+  }
+}
+
+// A console window of its own: the same page, without the sidebar.
+export function popoutUrl(uuid, text) {
+  return `${location.pathname}?popout#guests/${uuid}/console${text ? "/text" : ""}`;
+}
 
 export function consoleLive(vm) {
   return Boolean(vm) && LIVE.includes(vm.state);
@@ -45,15 +81,32 @@ export function consolePage(vm, mode) {
         <p>Start it to use its console.</p><div class="power-actions">${powerButtons(vm)}</div></section>`;
   }
   const tool = (label, action, hidden = false) => `<button class="button small" type="button" data-console-do="${action}"${hidden ? " hidden" : ""}>${label}</button>`;
+  const chosen = preferences();
+  const check = (name, label, on, hint) => `<label class="check-inline" title="${esc(hint)}"><input type="checkbox" data-console-${name}${on ? " checked" : ""}> ${label}</label>`;
   return `${back}${consoleHeading(vm, mode)}
     <section class="console-panel" data-console="${esc(consoleKey(vm.uuid, mode))}">
       <div class="console-bar">
         <span class="console-status" data-console-status role="status">Connecting…</span>
         <span class="console-tools">
           ${text ? `<span class="console-size" data-console-size></span>${tool("Paste", "paste")}`
-            : `${tool("Send Ctrl+Alt+Del", "cad")}${tool("Type text…", "type")}
-              <label class="check-inline"><input type="checkbox" data-console-fit checked> Fit to window</label>`}
-          ${tool("Full screen", "fullscreen")}${tool("Reconnect", "reconnect", true)}
+            : `${tool("Send Ctrl+Alt+Del", "cad")}
+              <label class="sr-only" for="console-keys">Send other keys</label>
+              <select id="console-keys" class="console-keys" data-console-keys>
+                <option value="">Other keys…</option>
+                ${Object.entries(KEYS).map(([key, [label]]) => `<option value="${key}">${esc(label)}</option>`).join("")}
+              </select>
+              ${tool("Type text…", "type")}${tool("Clipboard", "clipboard")}
+              <details class="console-options"><summary class="button small">Display</summary>
+                <div class="console-options-body">
+                  ${check("fit", "Fit to window", chosen.fit, "Scale the screen to fit, instead of showing it at its own size.")}
+                  ${check("resize", "Resize the VM's display to match", chosen.resize, "Asks the guest to change its resolution to this window's size; it needs a guest that allows it.")}
+                  ${check("viewonly", "View only", chosen.viewOnly, "Watch without sending keys or mouse movements to the VM.")}
+                  <label class="check-inline">Quality <select data-console-quality>
+                    ${[["best", "Best (fast link)"], ["balanced", "Balanced"], ["low", "Low bandwidth"]].map(([value, label]) =>
+                      `<option value="${value}"${value === chosen.quality ? " selected" : ""}>${label}</option>`).join("")}
+                  </select></label>
+                </div></details>`}
+          ${tool("Pop out", "popout")}${tool("Full screen", "fullscreen")}${tool("Reconnect", "reconnect", true)}
         </span>
       </div>
       <form class="console-form" data-console-form="credentials" hidden>
@@ -67,7 +120,8 @@ export function consolePage(vm, mode) {
         <span><button class="button primary small" type="submit">Type it</button>
           <button class="button small" type="button" data-console-do="type-cancel">Cancel</button></span>
       </form>
-      <div class="console-screen${text ? " console-text" : ""}" data-console-screen></div>
+      ${text ? "" : clipboardForm(vm)}
+      <div class="console-screen${text ? " console-text" : ""}${!text && !chosen.fit ? " actual-size" : ""}" data-console-screen></div>
     </section>
     <p class="hint console-hint">${text
       ? `Click the console to type into it. Ctrl+Shift+C and Ctrl+Shift+V copy and paste. If nothing shows, press Enter.
@@ -75,6 +129,25 @@ export function consolePage(vm, mode) {
         images do, and you sign in there with the console password set when the VM was created.`
       : `Click the screen to type into it. Keys go to the VM until you click outside it.
         The text console works too when the VM has no graphical display or doesn't use it.`}</p>`;
+}
+
+// Copy and paste go through QEMU's clipboard agent, which the VM needs, with spice-vdagent in the guest.
+function clipboardForm(vm) {
+  const agent = (vm.devices || []).some(item => item.clipboard);
+  const offer = !agent && vm.persistent && feature("vm.clipboard").available !== false;
+  return `<form class="console-form console-clipboard" data-console-form="clipboard" hidden>
+      <label for="console-clipboard">The VM's clipboard</label>
+      <textarea id="console-clipboard" name="clipboard" rows="3" spellcheck="false"
+        placeholder="${agent ? "Text the VM copies shows here. Paste text here to send it to the VM's clipboard." : "Copy and paste needs the clipboard agent."}"></textarea>
+      <span><button class="button primary small" type="submit">Send to the VM</button>
+        <button class="button small" type="button" data-console-do="clipboard-copy">Copy</button>
+        <button class="button small" type="button" data-console-do="clipboard-cancel">Close</button></span>
+      <small class="console-form-note">${agent
+        ? "Copy and paste work while the guest runs spice-vdagent. Otherwise, <strong>Type text…</strong> types it as key presses."
+        : `${esc(vm.name)} has no clipboard agent, so copying works only with <strong>Type text…</strong>.${offer
+          ? ` <button class="text-button" type="button" data-action="vm-clipboard" data-uuid="${esc(vm.uuid)}">Add the clipboard agent</button>`
+          : feature("vm.clipboard").reason ? ` ${esc(feature("vm.clipboard").reason)}` : ""}`}</small>
+    </form>`;
 }
 
 const reasons = {
@@ -98,12 +171,11 @@ export class ConsoleSession {
     this.clicked = event => this.click(event);
     this.submitted = event => this.submit(event);
     this.resized = () => this.fit();
+    this.clipboardText = "";
+    this.changed = event => this.option(event);
     panel.addEventListener("click", this.clicked);
     panel.addEventListener("submit", this.submitted);
-    panel.querySelector("[data-console-fit]")?.addEventListener("change", event => {
-      if (this.rfb) this.rfb.scaleViewport = event.target.checked;
-      this.screen.classList.toggle("actual-size", !event.target.checked);
-    });
+    panel.addEventListener("change", this.changed);
     window.addEventListener("resize", this.resized);
     document.addEventListener("fullscreenchange", this.resized);
     this.connect();
@@ -146,6 +218,7 @@ export class ConsoleSession {
     }
     if (this.stopped) return;
     this.exec = answer.shell?.exec;
+    this.others = answer.others || 0;
     this.sentSize = this.terminal ? `${this.terminal.cols}x${this.terminal.rows}` : "80x24";
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const url = `${scheme}://${location.host}${this.endpoint}?ticket=${encodeURIComponent(answer.ticket)}`;
@@ -165,11 +238,20 @@ export class ConsoleSession {
     this.screen.replaceChildren();
     const rfb = new RFB(this.screen, url, { wsProtocols: ["binary"], shared: true });
     this.rfb = rfb;
-    rfb.scaleViewport = this.panel.querySelector("[data-console-fit]")?.checked ?? true;
+    const chosen = preferences();
+    rfb.scaleViewport = chosen.fit;
+    rfb.resizeSession = chosen.resize;
+    rfb.viewOnly = chosen.viewOnly;
+    [rfb.qualityLevel, rfb.compressionLevel] = QUALITY[chosen.quality] || QUALITY.balanced;
     rfb.background = "#111";
     rfb.addEventListener("connect", () => {
-      this.status("Connected", "good");
+      this.connectedStatus();
       rfb.focus();
+    });
+    rfb.addEventListener("clipboard", event => {
+      this.clipboardText = event.detail.text;
+      const box = this.panel.querySelector('[name="clipboard"]');
+      if (box) box.value = this.clipboardText;
     });
     rfb.addEventListener("disconnect", event => {
       if (this.rfb !== rfb) return;
@@ -187,6 +269,48 @@ export class ConsoleSession {
     });
   }
 
+  connectedStatus() {
+    const viewOnly = this.rfb?.viewOnly ? " · view only" : "";
+    const others = this.others ? ` · also open in ${this.others} other window${this.others === 1 ? "" : "s"}, which see what you type` : "";
+    this.status(`Connected${viewOnly}${others}`, "good");
+  }
+
+  // The Display options: each applies at once, and is remembered for the next console.
+  option(event) {
+    const input = event.target;
+    if (input.matches("[data-console-keys]")) {
+      this.sendKeys(input.value);
+      input.value = "";
+      return;
+    }
+    if (input.matches("[data-console-fit]")) {
+      remember({ fit: input.checked });
+      if (this.rfb) this.rfb.scaleViewport = input.checked;
+      this.screen.classList.toggle("actual-size", !input.checked);
+    } else if (input.matches("[data-console-resize]")) {
+      remember({ resize: input.checked });
+      if (this.rfb) this.rfb.resizeSession = input.checked;
+    } else if (input.matches("[data-console-viewonly]")) {
+      remember({ viewOnly: input.checked });
+      if (this.rfb) {
+        this.rfb.viewOnly = input.checked;
+        this.connectedStatus();
+      }
+    } else if (input.matches("[data-console-quality]")) {
+      remember({ quality: input.value });
+      if (this.rfb) [this.rfb.qualityLevel, this.rfb.compressionLevel] = QUALITY[input.value] || QUALITY.balanced;
+    }
+  }
+
+  // A key combination: each key pressed in order, then let go in reverse.
+  sendKeys(name) {
+    const keys = KEYS[name]?.[1];
+    if (!this.rfb || !keys) return;
+    for (const [keysym, code] of keys) this.rfb.sendKey(keysym, code, true);
+    for (const [keysym, code] of [...keys].reverse()) this.rfb.sendKey(keysym, code, false);
+    this.rfb.focus();
+  }
+
   text(url) {
     const socket = new WebSocket(url, ["binary"]);
     socket.binaryType = "arraybuffer";
@@ -202,7 +326,7 @@ export class ConsoleSession {
     });
     this.fit();
     socket.addEventListener("open", () => {
-      this.status("Connected", "good");
+      this.connectedStatus();
       this.terminal.element.focus();
     });
     socket.addEventListener("message", event => {
@@ -263,6 +387,25 @@ export class ConsoleSession {
       this.form("type", true);
     } else if (action === "type-cancel") {
       this.form("type", false);
+    } else if (action === "clipboard") {
+      const form = this.form("clipboard", true);
+      form.elements.clipboard.value = this.clipboardText;
+    } else if (action === "clipboard-cancel") {
+      this.form("clipboard", false);
+      this.rfb?.focus();
+    } else if (action === "clipboard-copy") {
+      navigator.clipboard?.writeText(this.panel.querySelector('[name="clipboard"]').value)
+        .then(() => this.status("Copied to this computer's clipboard.", "good"))
+        .catch(() => this.status("The browser didn't allow writing the clipboard. Select the text and copy it.", ""));
+    } else if (action === "popout") {
+      const opened = window.open(popoutUrl(this.uuid, this.kind === "serial"), `kvm-edge-console-${this.uuid}`,
+        "popup,width=1100,height=800");
+      if (!opened) {
+        this.status("The browser blocked the new window. Allow pop-ups for this page, then try again.", "bad");
+        return;
+      }
+      // One console per VM at a time: this page goes back to the VM, and the new window takes over.
+      location.hash = `#guests/${this.uuid}`;
     } else if (action === "paste") {
       this.pasteClipboard();
     } else if (action === "fullscreen") {
@@ -285,6 +428,12 @@ export class ConsoleSession {
     if (!form) return;
     event.preventDefault();
     event.stopPropagation();
+    if (form.dataset.consoleForm === "clipboard") {
+      this.clipboardText = form.elements.clipboard.value;
+      this.rfb?.clipboardPasteFrom(this.clipboardText);
+      this.status("Sent to the VM's clipboard. Paste it there as usual.", "good");
+      return;
+    }
     if (form.dataset.consoleForm === "credentials") {
       const password = form.elements.password.value;
       form.elements.password.value = "";
@@ -329,6 +478,7 @@ export class ConsoleSession {
     this.terminal?.destroy();
     this.panel.removeEventListener("click", this.clicked);
     this.panel.removeEventListener("submit", this.submitted);
+    this.panel.removeEventListener("change", this.changed);
     window.removeEventListener("resize", this.resized);
     document.removeEventListener("fullscreenchange", this.resized);
     if (document.fullscreenElement === this.panel) document.exitFullscreen().catch(() => {});

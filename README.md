@@ -378,10 +378,22 @@ KVM Edge never gives a VM a volume whose qcow2 base image lies outside libvirt's
 
 **Console** on a running VM's page shows the VM in the browser, in two views:
 
-- **Graphical**: the VM's screen, through noVNC. Click the screen to type into it. **Send Ctrl+Alt+Del** sends the keys the browser would otherwise keep, and **Type text…** types text as key presses, for installers and sign-in screens that don't take a paste (it assumes a US keyboard layout in the guest). **Fit to window** scales the screen to the page, and **Full screen** fills the monitor. If the display has a password, the page asks for it. A VM whose display uses SPICE needs virt-manager, or its display changed to VNC.
+- **Graphical**: the VM's screen, through noVNC. Click the screen to type into it. If the display has a password, the page asks for it. A VM whose display uses SPICE needs virt-manager, or its display changed to VNC.
+  - **Keys:** **Send Ctrl+Alt+Del**, and **Other keys…** for combinations the browser or your own computer would keep: Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F7 for Linux's text consoles, Alt+Tab, Alt+F4, the Windows key, Print Screen and Escape. Keys go to QEMU as they're pressed, so the guest's own keyboard layout applies, as with a real keyboard.
+  - **Type text…** types text as key presses, for installers and sign-in screens that don't take a paste (it assumes a US keyboard layout in the guest).
+  - **Clipboard** shows what the VM copies, and **Send to the VM** puts text on the VM's clipboard to paste there. It needs QEMU's clipboard agent in the VM, which **Add the clipboard agent** adds (libvirt 8.4 and QEMU 6.1 or later: Debian 12, Ubuntu 24.04), and `spice-vdagent` running in the guest (Linux desktops) or the SPICE guest tools (Windows). A VM that's running gets it at its next start. Without it, **Type text…** still works.
+  - **Display**, remembered for the next console:
+    - **Fit to window** scales the screen to the page;
+    - **Resize the VM's display to match** asks the guest to change its resolution to the window's size, which needs a guest that allows it;
+    - **View only** watches without sending keys or the mouse;
+    - **Quality** trades sharpness for bandwidth on a slow link.
+  - **Full screen** fills the monitor.
+- **Pop out** moves either console into a window of its own, without KVM Edge's sidebar, and the page goes back to the VM. Allow pop-ups for KVM Edge if the browser blocks it.
 - **Text**: the VM's serial port, for systems that send their console there, as Linux does with `console=ttyS0` (KVM Edge's cloud images do). Sign in with the console password set when the VM was created. It understands what shells and full-screen programs like editors and `top` send. The size in the bar is the console's in characters; hover over it for the `stty rows … cols …` command that makes programs use all of it. A serial port has one reader, so opening the text console in a second tab closes it in the first.
 
-The agent opens the VM's console as root and passes the open connection to the UI, which carries it to the browser over a WebSocket. The UI never gets access to qemu's or libvirt's sockets itself, and the agent opens only what libvirt reports for that VM: the socket libvirt made for its display (`/var/lib/libvirt/qemu/domain-*/vnc.sock`), a VNC port qemu listens on, or a `/dev/pts` pty. Opening a console needs a signed-in session. The WebSocket accepts only the UI's own pages and a single-use ticket that expires after 30 seconds, and the console closes when you sign out. Up to 8 consoles can be open at once.
+The agent opens the VM's console as root and passes the open connection to the UI, which carries it to the browser over a WebSocket. The UI never gets access to qemu's or libvirt's sockets itself, and the agent opens only what libvirt reports for that VM: the socket libvirt made for its display (`/var/lib/libvirt/qemu/domain-*/vnc.sock`), a VNC port qemu listens on, or a `/dev/pts` pty. Opening a console needs a signed-in session. The WebSocket accepts only the UI's own pages and a single-use ticket that expires after 30 seconds, and the console closes when you sign out.
+- **Limits:** up to 8 consoles can be open at once, and up to 4 of them on one VM's screen.
+- **Sharing a screen:** everyone watching the same screen sees what the others type, and the bar says how many other windows have it open.
 
 noVNC (MPL 2.0) is the only third-party code in KVM Edge: release 1.7.0, unchanged, in `static/vendor/novnc` with its licences and a note on checking it against the release.
 

@@ -10,10 +10,14 @@ they're skipped, unless KVM_EDGE_BROWSER_TESTS=required, as in CI, which install
 import grp
 import hashlib
 import os
+import re
+import socket
+import struct
 import sys
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -21,6 +25,7 @@ import app
 from kvmedge import storage, vms
 from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
+from kvmedge.console import Consoles
 from kvmedge.docker import Docker
 from kvmedge.machines import Machines
 from kvmedge.snapshots import Snapshots
@@ -40,6 +45,86 @@ PAGES = ("overview", "guests", "storage", "backups", "containers", "tasks", "for
          "firewall", "access", "host", "audit", "deploy")
 REQUIRED = os.environ.get("KVM_EDGE_BROWSER_TESTS") == "required"
 NO_HOST = {"available": False, "interfaces": [], "listening": [], "libvirt": {"networks": [], "domains": []}}
+
+
+class FakeVnc:
+    """Just enough of an RFB 3.8 server for noVNC: a small black screen, with the key presses and
+    clipboard text it receives recorded, and clipboard text it can send."""
+
+    def __init__(self, path):
+        self.keys, self.cut, self.clients = [], [], []
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(str(path))
+        self.server.listen(4)
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            self.clients.append(client)
+            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
+
+    @staticmethod
+    def read(client, size):
+        data = b""
+        while len(data) < size:
+            chunk = client.recv(size - len(data))
+            if not chunk:
+                raise ConnectionError
+            data += chunk
+        return data
+
+    def serve(self, client):
+        width, height = 64, 48
+        try:
+            client.sendall(b"RFB 003.008\n")
+            self.read(client, 12)
+            client.sendall(b"\x01\x01")  # One security type: none.
+            self.read(client, 1)
+            client.sendall(struct.pack(">I", 0))
+            self.read(client, 1)  # ClientInit
+            pixel = struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+            client.sendall(struct.pack(">HH", width, height) + pixel + struct.pack(">I", 3) + b"web")
+            while True:
+                kind = self.read(client, 1)[0]
+                if kind == 0:
+                    self.read(client, 19)
+                elif kind == 2:
+                    count = struct.unpack(">xH", self.read(client, 3))[0]
+                    self.read(client, 4 * count)
+                elif kind == 3:
+                    incremental = self.read(client, 9)[0]
+                    if not incremental:
+                        client.sendall(struct.pack(">BxH", 0, 1) + struct.pack(">HHHHi", 0, 0, width, height, 0)
+                                       + bytes(width * height * 4))
+                elif kind == 4:
+                    down, key = struct.unpack(">B2xI", self.read(client, 7))
+                    self.keys.append((key, bool(down)))
+                elif kind == 5:
+                    self.read(client, 5)
+                elif kind == 6:
+                    length = struct.unpack(">3xI", self.read(client, 7))[0]
+                    self.cut.append(self.read(client, length).decode("latin-1"))
+                else:
+                    return
+        except (ConnectionError, OSError):
+            return
+
+    def send_cut_text(self, text):
+        data = text.encode("latin-1")
+        for client in self.clients:
+            try:
+                client.sendall(struct.pack(">B3xI", 3, len(data)) + data)
+            except OSError:
+                pass
+
+    def close(self):
+        self.server.close()
+        for client in self.clients:
+            client.close()
 
 
 @unittest.skipUnless(sync_playwright or REQUIRED, "needs Playwright: pip install playwright")
@@ -368,6 +453,60 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#notice", "Its KVM Edge address 192.168.120.10 follows it in revision")
         self.wait_for_text("#view", new_mac)
         self.assertIn("KVM Edge address web", self.text("#view"))
+        self.assertEqual(self.errors, [])
+
+    def test_the_graphical_console_keys_view_only_clipboard_and_pop_out(self):
+        path = self.root / "domain-1-web" / "vnc.sock"
+        path.parent.mkdir()
+        vnc = FakeVnc(path)
+        self.addCleanup(vnc.close)
+        self.agent.consoles = Consoles(self.agent.machines, vnc_socket=re.compile(re.escape(str(self.root)) + r"/domain-[^/]+/vnc\.sock"))
+        graphics = f"<graphics type='vnc'><listen type='socket' socket='{path}'/></graphics>"
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.libvirt.domains[WEB]["live"] = self.libvirt.domains[WEB]["live"].replace("</devices>", f"{graphics}</devices>")
+        self.page.goto(f"{self.base}/#guests/{WEB}/console")
+        self.wait_for_text("[data-console-status]", "Connected")
+        # A key combination the browser would keep for itself.
+        self.page.select_option("[data-console-keys]", "ctrl-alt-f2")
+        self.page.wait_for_function("() => true")
+        deadline = time.monotonic() + 5
+        while len(vnc.keys) < 6 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(vnc.keys, [(0xffe3, True), (0xffe9, True), (0xffbf, True),
+                                    (0xffbf, False), (0xffe9, False), (0xffe3, False)])
+        # View only: nothing reaches the VM, and the choice is remembered.
+        self.page.click(".console-options summary")
+        self.page.check("[data-console-viewonly]")
+        self.wait_for_text("[data-console-status]", "view only")
+        self.page.select_option("[data-console-keys]", "escape")
+        time.sleep(0.3)
+        self.assertEqual(len(vnc.keys), 6)
+        self.assertIn('"viewOnly":true', self.page.evaluate("localStorage.getItem('kvm-edge-console')"))
+        self.page.uncheck("[data-console-viewonly]")
+        self.page.click(".console-options summary")
+        # The clipboard, both ways.
+        vnc.send_cut_text("copied in the VM")
+        self.page.click('[data-console-do="clipboard"]')
+        self.page.wait_for_function("() => document.querySelector('[name=clipboard]').value === 'copied in the VM'")
+        self.assertIn("has no clipboard agent", self.text("[data-console-form=clipboard]"))
+        self.page.fill("[name=clipboard]", "pasted from here")
+        self.page.click("[data-console-form=clipboard] button[type=submit]")
+        deadline = time.monotonic() + 5
+        while not vnc.cut and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(vnc.cut, ["pasted from here"])
+        self.page.click('[data-action="vm-clipboard"]')
+        self.wait_for_text("#notice", "Added the clipboard agent.")
+        self.assertIn("qemu-vdagent", self.libvirt.domains[WEB]["xml"])
+        # Popped out: its own window without the sidebar, and this page goes back to the VM.
+        with self.page.expect_popup() as opened:
+            self.page.click('[data-console-do="popout"]')
+        popup = opened.value
+        popup.wait_for_function("() => document.querySelector('[data-console-status]')?.innerText.startsWith('Connected')")
+        self.assertTrue(popup.url.endswith(f"?popout#guests/{WEB}/console"))
+        self.assertFalse(popup.locator(".sidebar").is_visible())
+        self.page.wait_for_function(f"() => location.hash === '#guests/{WEB}'")
+        popup.close()
         self.assertEqual(self.errors, [])
 
 

@@ -14,6 +14,7 @@ import time
 
 TICKET_SECONDS = 30
 MAX_CONSOLES = 8  # Each one holds a thread of the UI server.
+MAX_VIEWERS = 4  # Of one VM's screen: each viewer gets every screen update, so more slow it down for all.
 
 
 class Busy(RuntimeError):
@@ -34,10 +35,11 @@ class Live:
 
 
 class Tickets:
-    def __init__(self, clock=time.monotonic, seconds=TICKET_SECONDS, limit=MAX_CONSOLES):
+    def __init__(self, clock=time.monotonic, seconds=TICKET_SECONDS, limit=MAX_CONSOLES, viewers=MAX_VIEWERS):
         self.clock = clock
         self.seconds = seconds
         self.limit = limit
+        self.viewers_limit = viewers
         self.lock = threading.Lock()
         self.waiting = {}  # ticket -> (fd, uuid, kind, session, deadline)
         self.live = {}  # Live -> (uuid, kind)
@@ -54,16 +56,25 @@ class Tickets:
         """A ticket for an open console file, which the Tickets now own."""
         self.sweep()
         with self.lock:
+            same = sum(1 for item in self.waiting.values() if item[1:3] == (uuid, kind)) + \
+                sum(1 for item in self.live.values() if item == (uuid, kind))
             if len(self.waiting) + len(self.live) >= self.limit:
-                busy = True
+                busy = f"{self.limit} consoles are open already. Close one first."
+            elif kind == "graphics" and same >= self.viewers_limit:
+                busy = f"This VM's screen is open in {same} windows already. Close one first."
             else:
-                busy = False
+                busy = None
                 ticket = secrets.token_urlsafe(24)
                 self.waiting[ticket] = (fd, uuid, kind, session, self.clock() + self.seconds)
         if busy:
             os.close(fd)
-            raise Busy(f"{self.limit} consoles are open already. Close one first.")
+            raise Busy(busy)
         return ticket
+
+    def viewers(self, uuid, kind):
+        """How many consoles of this kind are carried for this VM now."""
+        with self.lock:
+            return sum(1 for item in self.live.values() if item == (uuid, kind))
 
     def redeem(self, ticket, uuid, session):
         """(fd, kind, live) for a valid ticket, or None. The caller closes fd and calls finish(live)."""

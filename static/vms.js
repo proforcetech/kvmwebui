@@ -418,7 +418,8 @@ function hardwarePanel(vm) {
     <td>${nicDetail(nic)}</td><td>${esc(nic.model || "")}</td><td class="row-actions">${nicActions(vm, nic)}</td></tr>`);
   const others = (vm.devices || []).map(item => `<tr>
     <td><strong>${esc(item.label)}</strong>${pendingMark(vm, item.key)}</td><td>${esc(item.detail) || '<span class="muted">—</span>'}</td>
-    <td></td><td class="row-actions"></td></tr>`);
+    <td></td><td class="row-actions">${item.clipboard !== undefined && vm.persistent ? `<button class="text-button remove" type="button"
+      data-action="vm-clipboard" data-uuid="${esc(vm.uuid)}" data-enabled="false">Remove</button>` : ""}</td></tr>`);
   const upcoming = (vm.pending || []).filter(item => / added at next start$/.test(item.text) && !item.key.startsWith("disk:")
     && !item.key.startsWith("nic:"));
   return `<section class="panel"><div class="panel-head"><div><h2>Hardware</h2>
