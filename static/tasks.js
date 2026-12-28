@@ -9,6 +9,7 @@ import { maintenanceNote } from "./host.js";
 const KINDS = {
   pull: ["Image pull", "#containers"], stack: ["Stack", "#containers"], download: ["Download", "#storage"],
   upload: ["Upload", "#storage"], backup: ["Backup", "#backups"], restore: ["Restore", "#backups"],
+  "snapshot-delete": ["Snapshot", "#guests"],
 };
 const RESULTS = {
   done: ["good", "Done"], failed: ["bad", "Failed"], cancelled: ["warning", "Cancelled"], interrupted: ["warning", "Interrupted"],
@@ -33,7 +34,7 @@ function took(task) {
 
 function what(task) {
   const [label, page] = KINDS[task.kind] || ["Task", null];
-  const link = task.kind === "backup" || task.kind === "restore"
+  const link = ["backup", "restore", "snapshot-delete"].includes(task.kind)
     ? (task.resource?.id && task.state !== "queued" ? `#guests/${task.resource.id}` : page) : page;
   const by = task.actor ? ` · ${esc(actorLabel(task.actor))}` : "";
   return `<strong>${esc(task.title)}</strong><br><small class="muted">${link ? `<a href="${esc(link)}">${label}</a>` : label}${by}</small>`;

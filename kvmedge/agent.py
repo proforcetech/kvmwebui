@@ -101,7 +101,7 @@ COMMANDS = {
     "vm-nic-move": ("uuid", "mac", "network"),
     # Opens a running VM's console and passes the open file back with the reply.
     "vm-console": ("uuid", "kind"),
-    "vm-snapshot-create": ("uuid", "name", "description"),
+    "vm-snapshot-create": ("uuid", "name", "description", "memory", "quiesce"),
     "vm-snapshot-revert": ("uuid", "name"),
     "vm-snapshot-delete": ("uuid", "name"),
     "vm-create": ("name", "vcpus", "memoryMiB", "firmware", "disk", "install", "network", "mac", "autostart", "start"),
@@ -306,7 +306,8 @@ class Agent:
         for kind, recover in (("download", self.storage.recover), ("upload", self.storage.recover),
                               ("backup", self.backups.recover), ("restore", self.backups.recover),
                               ("pull", self.docker.recover), ("stack", self.stacks.recover),
-                              ("recreate", lambda record: containers.recover(self.docker, record))):
+                              ("recreate", lambda record: containers.recover(self.docker, record)),
+                              ("snapshot-delete", Snapshots.recover)):
             self.tasks.recovering(kind, recover)
         self.capability_report = capabilities or Capabilities(lambda: gather_capabilities(
             docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
@@ -571,9 +572,9 @@ class Agent:
         self.snapshots.forget_vm(uuid)
         return result
 
-    def vm_snapshot_create(self, uuid, name, description):
+    def vm_snapshot_create(self, uuid, name, description, memory, quiesce):
         self.need_vm(uuid, "take a snapshot")
-        return self.snapshots.create(uuid, name, description)
+        return self.snapshots.create(uuid, name, description, memory, quiesce)
 
     def vm_snapshot_revert(self, uuid, name):
         self.need_vm(uuid, "revert to a snapshot")
@@ -581,7 +582,7 @@ class Agent:
 
     def vm_snapshot_delete(self, uuid, name):
         self.need_vm(uuid, "delete a snapshot")
-        return self.snapshots.delete(uuid, name)
+        return self.snapshots.delete(uuid, name, self.tasks)
 
     def vm_disk_add(self, uuid, pool, name, sizeGiB):
         self.need_vm(uuid, "add a disk")

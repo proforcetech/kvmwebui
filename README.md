@@ -488,6 +488,11 @@ KVM Edge picks how snapshots are kept, and the panel says which:
 
 CD-ROMs, read-only disks, and shared disks aren't part of a snapshot.
 
+- **A tree:** snapshots are listed under the one they were taken from, so after reverting to an older one and taking another, both branches show. Each says how many follow from it, and deleting one keeps those, attached to the one before it.
+- **What the disks are built on:** for external snapshots, the panel lists each disk's files, newest first (`vda: web.next → web.base → web.qcow2`). Each holds what changed since the one after it.
+- **Disks only, and freezing the guest:** an external snapshot of a running VM can leave its memory out. It's smaller and quicker, and reverting to it starts the VM from its disks, shut off. With the QEMU guest agent running in the VM, **Freeze the guest's filesystems** flushes and freezes them while it's taken, so they're consistent; without it, they're as after a power cut. Internal snapshots of a running VM always keep its memory.
+- **Deleting an external snapshot** merges its files into the disks. That runs as a task on the Tasks page, with libvirt's progress, and the snapshot is marked **Merging** until it's done. If it fails, the task says which files each disk is on now.
+
 ### Backups
 
 The **Backups** page makes full copies of VMs: their disks and their definition, plus UEFI variables and TPM state when they have them, so a VM can be restored on this host or a new one. Back up any VMs by hand with **Back up now** (also on each VM's page), or add **schedules**: daily or weekly at a time of day in the host's time zone, for chosen VMs or all of them, keeping the last few backups of each. A backup the host was off for runs once when it's back. Backups run one at a time; the page shows progress, and each can be cancelled.

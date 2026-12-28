@@ -120,12 +120,12 @@ class Host:
 
     # ---------- plumbing
 
-    def run(self, *command, check=True, env=None):
+    def run(self, *command, check=True, env=None, timeout=TIMEOUT):
         if not shutil.which(command[0]):
             package = PACKAGES.get(command[0], command[0])
             raise HostError(f"{command[0]} isn't installed. Install it with: sudo apt install {package}")
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT,
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout,
                                     stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C", **(env or {})})
         except subprocess.TimeoutExpired as error:
             raise HostError(f"{command[0]} {command[1] if len(command) > 1 else ''} timed out.") from error

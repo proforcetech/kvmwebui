@@ -87,7 +87,7 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "firmware": ("vm-firmware", {"firmware": None, "secureBoot": False, "machine": "keep"}),
     "nic-settings": ("vm-nic-settings", {"mac": None, "model": None, "link": "up", "newMac": None, "inboundMbps": None,
                                          "outboundMbps": None, "mtu": None}),
-    "snapshot-create": ("vm-snapshot-create", {"name": None, "description": ""}),
+    "snapshot-create": ("vm-snapshot-create", {"name": None, "description": "", "memory": None, "quiesce": None}),
     "snapshot-revert": ("vm-snapshot-revert", {"name": None}),
     "snapshot-delete": ("vm-snapshot-delete", {"name": None}),
 }
@@ -365,7 +365,8 @@ VM_AUDITED = {
     "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
     "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"), "clipboard": ("enabled",),
     "boot-once": ("key",), "firmware": ("firmware", "secureBoot", "machine"), "device": ("kind", "action", "settings"),
-    "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
+    "snapshot-create": ("name", "memory", "quiesce"), "snapshot-revert": ("name",), "snapshot-delete": ("name",),
+    "console": ("kind",),
 }
 AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
 
@@ -388,7 +389,7 @@ FIELD_TYPES = {
     "cols": NUMBER, "rows": NUMBER, "memoryMiB": NUMBER, "sizeGiB": NUMBER, "vcpus": NUMBER, "port": NUMBER, "tail": NUMBER,
     "iops": NUMBER, "bytesPerSec": NUMBER, "inboundMbps": NUMBER, "outboundMbps": NUMBER, "mtu": NUMBER, "stopTimeout": NUMBER,
     "autostart": BOOL, "create": BOOL, "enabled": BOOL, "readonly": BOOL, "secureBoot": BOOL, "files": BOOL, "replace": BOOL,
-    "start": BOOL, "volumes": BOOL, "pull": BOOL, "internal": BOOL, "images": BOOL, "stop": BOOL,
+    "start": BOOL, "volumes": BOOL, "pull": BOOL, "internal": BOOL, "images": BOOL, "stop": BOOL, "memory": BOOL, "quiesce": BOOL,
     "subnet": TEXT, "gateway": TEXT, "container": TEXT, "address": TEXT, "aliases": LIST,
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST, "stacks": LIST, "volumeNames": LIST, "binds": LIST,
     "dumps": LIST,

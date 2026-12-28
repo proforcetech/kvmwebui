@@ -30,6 +30,7 @@ MIN_MEMORY_MIB = 128
 MAX_DISKS = 32
 # virsh domstate's words, and the action each state allows.
 INACTIVE = {"shut off", "crashed"}
+LONG_TIMEOUT = 6 * 3600  # Seconds virsh may take for long work (Machines.virsh(long=True)).
 DISK_CACHES = ("default", "none", "writeback", "writethrough", "directsync")
 DISK_IO = ("default", "native", "threads", "io_uring")
 DISK_DISCARD = ("default", "unmap", "ignore")
@@ -107,8 +108,10 @@ class Machines:
 
     # ---------- plumbing
 
-    def virsh(self, *arguments):
-        return self.run("virsh", "-q", "-c", LIBVIRT_URI, *arguments, check=False)
+    def virsh(self, *arguments, long=False):
+        """long: for work that can outlast the usual timeout, such as merging a snapshot's files."""
+        return self.run("virsh", "-q", "-c", LIBVIRT_URI, *arguments, check=False,
+                        **({"timeout": LONG_TIMEOUT} if long else {}))
 
     def must(self, failure, *arguments):
         result = self.virsh(*arguments)
