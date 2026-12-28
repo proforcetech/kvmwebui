@@ -269,6 +269,31 @@ Each one says who has it:
 
 The agent reads this as root from sysfs, `/proc`, udev's records and `/dev/disk`, names PCI devices from `pci.ids` when it's installed, and adds addresses from `ip -j address`. **Check again** reads it afresh.
 
+### Network map
+
+The Host page's **Network map** tab shows every network on the host in one place, and where they collide. It only reads: networks KVM Edge doesn't manage are shown as found, and never changed.
+
+- **Networks:** KVM Edge's own, libvirt's, Docker's, and the host's interfaces that have addresses, with their subnets and bridges. Each lists what's on it:
+  - VMs, with the address reserved for them;
+  - reservations for VMs that don't exist yet;
+  - containers, with their addresses;
+  - containers that share the host's network.
+
+  The interface with the default route is marked.
+- **Published ports:** everything reachable from outside the host, and where it leads:
+  - port forwards;
+  - Caddy, for websites and remote access;
+  - containers' published ports;
+  - other services listening on the host. The ports Docker and Caddy listen on themselves count as theirs.
+- **Conflicts:**
+  - subnets that overlap across networks, including routes the host has elsewhere, such as through a VPN;
+  - a port two owners claim on the same address;
+  - a MAC address on two VMs;
+  - an IP address used twice, for example by a container and the host.
+- **Free:** subnets nothing uses (Docker's networks included), and free TCP ports, for something new.
+
+If Docker or libvirt doesn't answer, the page says what's missing.
+
 ## Security
 
 The UI runs as its own unprivileged user, and only on `127.0.0.1`. Everything that needs root goes through the agent's fixed list of commands, which checks every value itself. Through Compose, container shells and storage pools, those commands can still do what root can, so whoever can use KVM Edge can. Without an account, that is anyone who reaches `127.0.0.1` on the host. [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) describes:

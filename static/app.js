@@ -18,7 +18,7 @@ import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.j
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
-import { hostPage } from "./host.js";
+import { HOST_TABS, hostPage } from "./host.js";
 import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
@@ -400,6 +400,22 @@ async function refreshHealth() {
 const GATED_PAGES = ["host", "guests", "storage", "backups"];
 let loadingCapabilities = false;
 let loadingHardware = false;
+
+let loadingTopology = false;
+
+// The host's networks, read when their tab is opened, and again on request.
+async function refreshTopology(force = false) {
+  if (loadingTopology) return;
+  loadingTopology = true;
+  try {
+    store.topology = await getJSON(`/api/topology${force ? "?refresh=1" : ""}`);
+  } catch (error) {
+    store.topology = { error: error.message };
+  } finally {
+    loadingTopology = false;
+  }
+  if (currentPage() === "host" && pageArgument() === "network") render();
+}
 
 // The host's hardware, read when its tab is opened, and again on request.
 async function refreshHardware() {
@@ -3076,7 +3092,7 @@ function render() {
             : containerId === "stack" && containerSub ? `${pages[page]} / Stacks / ${containerSub}`
             : containerId ? `${pages[page]} / ${containerById(containerId)?.name || store.containerDetail?.container?.name || "Container"}`
             : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic`
-              : page === "host" && pageArgument() === "hardware" ? `${pages[page]} / Hardware` : pages[page];
+              : page === "host" && HOST_TABS[pageArgument()] ? `${pages[page]} / ${HOST_TABS[pageArgument()]}` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -3122,6 +3138,7 @@ function render() {
   // Bar widths come from script: the page's security policy refuses inline styles.
   for (const element of view.querySelectorAll("[data-width]")) element.style.width = `${element.dataset.width}%`;
   if (page === "host" && pageArgument() === "hardware" && !store.hardware) refreshHardware();
+  if (page === "host" && pageArgument() === "network" && !store.topology) refreshTopology();
   const storageShown = page === "storage" || machine === NEW_VM;
   if (storageShown && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
   else if (storageShown && !storageTimer) scheduleStorage();
@@ -4887,6 +4904,12 @@ const actions = {
   "status-refresh": async () => {
     await Promise.allSettled([refreshDns(true), refreshStatus(true)]);
     if (safeToRender()) render();
+  },
+  "topology-refresh": async () => {
+    store.topology = null;
+    const reading = refreshTopology(true);  // Started first, so the redraw doesn't start one without refresh.
+    render();
+    await reading;
   },
   "hardware-refresh": async () => {
     store.hardware = null;

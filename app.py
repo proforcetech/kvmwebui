@@ -31,6 +31,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from kvmedge import agent as agent_protocol, audit as auditing, checks, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
+from kvmedge import topology
 from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
 from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
@@ -757,6 +758,16 @@ def capabilities_state(agent, refresh=False):
         return {"available": False, "reason": str(error), "items": [], "features": {}}
 
 
+def topology_state(server, refresh=False):
+    """Every network on the host, who is on it, the ports published, and where they collide."""
+    try:
+        docker = server.agent.call("docker-state")["docker"]
+    except (AgentUnavailable, AgentRefused) as error:
+        docker = {"available": False, "reason": str(error)}
+    return topology.build(server.store.get()["config"], discovery.host_facts(refresh=refresh),
+                          server.vms.get(refresh=refresh), docker)
+
+
 def hardware_state(agent):
     """The host's hardware, as the agent reads it as root, or why it can't be read."""
     try:
@@ -1186,6 +1197,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, health_state(self.server))
             if path == "/api/capabilities":
                 return self.send_json(HTTPStatus.OK, capabilities_state(self.server.agent, "refresh" in query))
+            if path == "/api/topology":
+                return self.send_json(HTTPStatus.OK, topology_state(self.server, refresh="refresh" in query))
             if path == "/api/hardware":
                 return self.send_json(HTTPStatus.OK, hardware_state(self.server.agent))
             if path == "/api/tasks":

@@ -1338,3 +1338,41 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - a browser test of the tab.
 - **Left for later:** giving VMs physical disks (16c), USB devices (16d) and PCI devices (16e), which will check against this inventory; SMART health (16i).
 
+## Phase 17a/17b: The network map, and conflicts across networks (done)
+
+- **One picture (`kvmedge/topology.py`, `GET /api/topology`).**
+  - **Where it's from:** `build()` is pure. It takes the saved configuration, the host's interfaces, routes and listening sockets (discovery), libvirt's networks, the VMs, and Docker's state from the agent.
+  - **Segments:**
+    - KVM Edge's networks (a bridged one takes its host bridge's subnet);
+    - libvirt's other networks;
+    - Docker's networks, with the bridge each uses (Docker's `bridge.name` option, `docker0`, or `br-<id>`);
+    - the host's interfaces with addresses that no network above is on. `docker0`, `br-…` and `virbrN` are named as Docker's or libvirt's even when those don't answer.
+  - **Members:**
+    - VMs, by network or bridge, with their reserved address;
+    - reservations without a VM;
+    - containers with their addresses;
+    - host-network containers, on the uplink.
+  - **Ports:** forwards (on the ingress address), Caddy's 80 and 443 when there are websites, the remote access port, containers' published ports, and other listening sockets. A socket on a port Docker or Caddy publishes is theirs.
+- **Conflicts:**
+  - **Subnets:** subnets of different owners that overlap, IPv4 and IPv6 separately, with each host route counted as its interface's.
+  - **Ports:** the same port and protocol claimed by two owners on overlapping addresses.
+  - **MACs:** a MAC address on two VMs.
+  - **Addresses:** an address used by two owners. A VM and its own reservation share a MAC, so they're one owner.
+- **Free:** subnets from the usual candidates that overlap nothing (Docker's networks included), and five free TCP ports from 8080.
+- **UI:** the Host page's **Network map** tab (`#host/network`) shows:
+  - the conflicts, and which sources couldn't be read;
+  - a table of networks and what's on them;
+  - a table of published ports;
+  - the free subnets and ports.
+- **Docker:** `list_networks` now reports a network's bridge name when Docker's options give one.
+- **Tests:**
+  - every kind of segment and its members;
+  - ports and the ones Docker and Caddy own;
+  - overlaps with KVM Edge's network and with a VPN route;
+  - port clashes with a forward, the host and Caddy, and none on different addresses;
+  - a shared MAC, a shared address, and a reservation without its VM;
+  - Docker, libvirt and the host not answering;
+  - the API;
+  - a browser test with a conflict that clears on **Check again**.
+- **Left for later:** suggesting the free subnets in the network form itself, DHCP and DNS management (17b, 17f), and editing host interfaces (17c).
+
