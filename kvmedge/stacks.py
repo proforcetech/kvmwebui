@@ -1,7 +1,9 @@
 """Compose stacks that KVM Edge keeps: a compose file and its .env in the agent's state.
 
 Each stack is a directory, stacks/NAME/ with compose.yaml and .env, and the
-project name NAME. The agent runs `docker compose` (or Compose v2's standalone
+project name NAME. An optional compose.override.yaml is read after compose.yaml,
+as Compose reads one, and the profiles chosen for the stack are kept beside it
+(.kvm-edge.json); both are passed to every Compose command. The agent runs `docker compose` (or Compose v2's standalone
 `docker-compose`) with a fixed set of subcommands, always naming the project,
 its directory, and its file, so nothing else on the host is touched. A file is
 checked with `compose config` before it's saved. Starting, updating, stopping,
@@ -33,14 +35,18 @@ import tempfile
 import threading
 import time
 
+from . import compose as reading
 from .docker import DockerError, reach
 from .tasks import EXCLUSIVE, Task, Tasks
 
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 COMPOSE_FILE = "compose.yaml"
+OVERRIDE_FILE = "compose.override.yaml"
 ENV_FILE = ".env"
-SETTINGS_FILE = ".kvm-edge.json"  # What KVM Edge was told about the stack: the public exposures accepted.
+SETTINGS_FILE = ".kvm-edge.json"  # What KVM Edge was told about the stack: the public exposures accepted, its profiles.
+PROFILE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
+MAX_PROFILES = 20
 KEPT = ".removed"  # Stacks removed with their data kept, as NAME.YYYYMMDDTHHMMSSZ.
 KEPT_ID = re.compile(r"([a-z0-9][a-z0-9_-]{0,62})\.([0-9]{8}T[0-9]{6}Z)(?:-[0-9]{1,3})?")
 REMOVALS = {
@@ -63,7 +69,6 @@ ACTIONS = {
     "down": ("Taking down", ["down", "--remove-orphans"]),
 }
 TIMEOUT = 3600
-FIXED = 8  # The arguments argv() puts before a subcommand: --ansi never --project-name N ...
 
 
 def check_name(name):
@@ -137,6 +142,24 @@ def check_accepted(accepted):
             or not all(isinstance(item, str) and 0 < len(item) <= 300 for item in accepted)):
         raise DockerError("Say which public ports to accept, as a list of their keys.")
     return set(accepted)
+
+
+def check_profiles(profiles):
+    if (not isinstance(profiles, list) or len(profiles) > MAX_PROFILES
+            or not all(isinstance(item, str) and PROFILE.fullmatch(item) for item in profiles)):
+        raise DockerError(f"Name up to {MAX_PROFILES} profiles, each with letters, digits, _, . and -.")
+    return list(dict.fromkeys(profiles))
+
+
+def drafts(scratch, compose, override, env):
+    """Write a stack's files into a scratch directory; the compose files, in the order Compose reads them."""
+    files = [Path(scratch) / COMPOSE_FILE]
+    files[0].write_text(compose)
+    if override.strip():
+        files.append(Path(scratch) / OVERRIDE_FILE)
+        files[1].write_text(override)
+    (Path(scratch) / ENV_FILE).write_text(env)
+    return files
 
 
 def check_text(text, limit, what):
@@ -222,10 +245,16 @@ class Stacks:
                               "(or docker-compose-plugin from Docker's own packages).")
         return found[0]
 
-    def argv(self, name, *arguments, directory=None, file=None):
+    def argv(self, name, *arguments, directory=None, files=None, profiles=None):
+        """A Compose command for a stack: its project, directory, compose files and profiles, then the arguments."""
         directory = directory or self.directory / name
+        if files is None:
+            files = [directory / COMPOSE_FILE] + ([directory / OVERRIDE_FILE] if (directory / OVERRIDE_FILE).is_file() else [])
+        if profiles is None:
+            profiles = self.profiles(name)
         return [*self.need_compose(), "--ansi", "never", "--project-name", name, "--project-directory", str(directory),
-                "--file", str(file or directory / COMPOSE_FILE), *arguments]
+                *[part for file in files for part in ("--file", str(file))],
+                *[part for profile in profiles for part in ("--profile", profile)], *arguments]
 
     # ---------- reading
 
@@ -278,33 +307,91 @@ class Stacks:
             raise DockerError("There's no kept stack by that name. It may have been restored or deleted.")
         return path, KEPT_ID.fullmatch(kept_id).group(1)
 
-    def accepted(self, name):
+    def settings(self, name):
         try:
             data = json.loads((self.directory / name / SETTINGS_FILE).read_text())
-            return {item for item in data.get("public") or [] if isinstance(item, str)}
-        except (OSError, ValueError, AttributeError):
-            return set()
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def accepted(self, name):
+        return {item for item in self.settings(name).get("public") or [] if isinstance(item, str)}
+
+    def profiles(self, name):
+        found = self.settings(name).get("profiles")
+        return [item for item in found if isinstance(item, str) and PROFILE.fullmatch(item)] if isinstance(found, list) else []
 
     def get(self, name):
         check_name(name)
         directory = self.directory / name
         if not (directory / COMPOSE_FILE).is_file():
             raise DockerError(f"KVM Edge has no stack named {name}.")
-        env = directory / ENV_FILE
+        env, override = directory / ENV_FILE, directory / OVERRIDE_FILE
         return {"name": name, "directory": str(directory), "compose": (directory / COMPOSE_FILE).read_text(errors="replace"),
-                "env": env.read_text(errors="replace") if env.is_file() else ""}
+                "override": override.read_text(errors="replace") if override.is_file() else "",
+                "env": env.read_text(errors="replace") if env.is_file() else "", "profiles": self.profiles(name)}
+
+    def inspect(self, name):
+        """A stack as Compose reads it now, with its files: services, dependencies, warnings and the reading, masked."""
+        stack = self.get(name)
+        directory = self.directory / name
+        config, notes = self.read_config(name, str(directory), None, directory)
+        return {"stack": stack, **self.described(name, config, notes, str(directory), None)}
+
+    def check(self, name, compose, env, override, profiles, create, projects=()):
+        """What saving these files would make of a stack, without saving them."""
+        check_name(name)
+        compose, env, override = self.checked_texts(compose, env, override)
+        profiles = check_profiles(profiles)
+        exists = (self.directory / name / COMPOSE_FILE).is_file()
+        if create and (exists or name in projects):
+            raise DockerError(f"There's already a stack or Compose project named {name}.")
+        if not create and not exists:
+            raise DockerError(f"KVM Edge has no stack named {name}.")
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.directory, prefix=".check-") as scratch:
+            files = drafts(scratch, compose, override, env)
+            config, notes = self.read_config(name, scratch, files, self.directory / name, profiles)
+            found = self.described(name, config, notes, scratch, files)
+        accepted = self.accepted(name) if exists and not create else set()
+        found["unaccepted"] = [item for item in found["exposures"] if item["kind"] in OPEN and item["key"] not in accepted]
+        usable = "it, once what it opens is accepted" if found["unaccepted"] else "it"
+        return {**found, "message": f"Compose can use {usable}."}
+
+    def described(self, name, config, notes, directory, files):
+        found = reading.describe(config) if config is not None else {"services": [], "levels": [], "warnings": [], "config": None}
+        return {**found, "exposures": exposures(config) if config is not None else [], "notes": notes,
+                "available": self.available_profiles(name, directory, files)}
+
+    def available_profiles(self, name, directory, files):
+        """Every profile the compose files name, active or not; [] from a Compose that can't list them."""
+        try:
+            done = self.run(self.argv(name, "config", "--profiles", directory=Path(directory), files=files, profiles=[]),
+                            capture_output=True, text=True, timeout=60, env=self.environment(), cwd=directory)
+        except subprocess.TimeoutExpired:
+            return []
+        if done.returncode != 0:
+            return []
+        return sorted({line.strip() for line in done.stdout.splitlines() if PROFILE.fullmatch(line.strip())})
+
+    @staticmethod
+    def checked_texts(compose, env, override):
+        compose = check_text(compose, MAX_COMPOSE, "compose file")
+        env = check_text(env, MAX_ENV, ".env file")
+        override = check_text(override, MAX_COMPOSE, "override file")
+        if not compose.strip():
+            raise DockerError("The compose file is empty.")
+        return compose, env, override
 
     # ---------- changing
 
-    def save(self, name, compose, env, create, projects=(), public=None):
+    def save(self, name, compose, env, create, projects=(), public=None, override="", profiles=None):
         """Write a stack's files after Compose has read them without complaint, and anything it opens to
-        other networks has been accepted: `public` names what's accepted now, as exposures() keys them."""
+        other networks has been accepted: `public` names what's accepted now, as exposures() keys them.
+        The override file is deleted when it's saved empty; profiles None keeps the stack's."""
         check_name(name)
-        compose = check_text(compose, MAX_COMPOSE, "compose file")
-        env = check_text(env, MAX_ENV, ".env file")
+        compose, env, override = self.checked_texts(compose, env, override)
         public = check_accepted([] if public is None else public)
-        if not compose.strip():
-            raise DockerError("The compose file is empty.")
         if type(create) is not bool:
             raise DockerError("Say whether this is a new stack.")
         directory = self.directory / name
@@ -316,27 +403,27 @@ class Stacks:
         if not create and not exists:
             raise DockerError(f"KVM Edge has no stack named {name}.")
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        profiles = (self.profiles(name) if exists else []) if profiles is None else check_profiles(profiles)
         directory.mkdir(mode=0o700, exist_ok=True)
         # Checked as a project of its own beside the stack, so .env and env_file: .env are the new ones.
         with tempfile.TemporaryDirectory(dir=self.directory, prefix=".check-") as scratch:
-            draft = Path(scratch) / COMPOSE_FILE
-            draft.write_text(compose)
-            env_draft = Path(scratch) / ENV_FILE
-            env_draft.write_text(env)
-            config, notes = self.read_config(name, scratch, draft, directory)
+            files = drafts(scratch, compose, override, env)
+            config, notes = self.read_config(name, scratch, files, directory, profiles)
             found = exposures(config) if config is not None else []
             accepted = (self.accepted(name) if exists else set()) | public
             missing = [item for item in found if item["kind"] in OPEN and item["key"] not in accepted]
             if missing:
                 raise Exposed(missing)
-            for source, target in ((draft, COMPOSE_FILE), (env_draft, ENV_FILE)):
+            for source in (*files, Path(scratch) / ENV_FILE):
                 os.chmod(source, 0o600)
-                os.replace(source, directory / target)
+                os.replace(source, directory / source.name)
+            if len(files) == 1:
+                (directory / OVERRIDE_FILE).unlink(missing_ok=True)
         opened = sorted(item["key"] for item in found if item["kind"] in OPEN)
         settings = directory / SETTINGS_FILE
-        if opened or settings.exists():
+        if opened or profiles or settings.exists():
             draft = directory / f".{SETTINGS_FILE}.new"
-            draft.write_text(json.dumps({"public": opened}, indent=2) + "\n")
+            draft.write_text(json.dumps({"public": opened, **({"profiles": profiles} if profiles else {})}, indent=2) + "\n")
             os.chmod(draft, 0o600)
             os.replace(draft, settings)
         self.log(f"Docker stack {name}: {'created' if create else 'saved'}")
@@ -345,12 +432,12 @@ class Stacks:
             notes.append("Reachable from your LAN: " + "; ".join(lan) + ".")
         return {"notes": notes, "exposures": found, "message": f"{'Created' if create else 'Saved'} stack {name}."}
 
-    def read_config(self, name, scratch, draft, directory):
-        """Compose's own reading of the draft, as JSON, or (None, notes) from a Compose too old to give it.
-        DockerError if Compose can't use the file."""
+    def read_config(self, name, scratch, files, directory, profiles=None):
+        """Compose's own reading of the files in scratch (a stack's drafts, or its directory with files None),
+        as JSON, or (None, notes) from a Compose too old to give it. DockerError if Compose can't use them."""
         def ask(*arguments):
             try:
-                return self.run(self.argv(name, "config", *arguments, directory=Path(scratch), file=draft),
+                return self.run(self.argv(name, "config", *arguments, directory=Path(scratch), files=files, profiles=profiles),
                                 capture_output=True, text=True, timeout=60, env=self.environment(), cwd=scratch)
             except subprocess.TimeoutExpired as error:
                 raise DockerError("Compose took too long to read the file.") from error
@@ -359,7 +446,7 @@ class Stacks:
         if old:
             done = ask("--quiet")
         if done.returncode != 0:
-            problem = (done.stderr or done.stdout).strip().replace(str(draft), COMPOSE_FILE).replace(scratch, str(directory))
+            problem = (done.stderr or done.stdout).strip().replace(str(scratch), str(directory))
             raise DockerError(f"Compose can't use this file: {problem[-1500:] or 'it gave no reason'}")
         if old:
             return None, ["This Compose can't say which ports the stack publishes, so they weren't checked."]
@@ -466,7 +553,7 @@ class Stacks:
             for arguments in steps:
                 if job.cancelled.is_set():
                     raise DockerError("Cancelled.")
-                self.execute(job, self.argv(name, *arguments))
+                self.execute(job, arguments)
             if job.cancelled.is_set():
                 raise DockerError("Cancelled.")
             if job.action == "delete-kept":
@@ -493,8 +580,8 @@ class Stacks:
             job.finished = time.time()
             self.tasks.finish(job, state, error)
 
-    def execute(self, job, argv):
-        subcommand = argv[len(self.need_compose()) + FIXED:]
+    def execute(self, job, subcommand):
+        argv = self.argv(job.stack, *subcommand)
         job.add("$ docker compose " + " ".join(subcommand))
         process = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, errors="replace", env=self.environment(), cwd=str(self.directory / job.stack))

@@ -729,3 +729,21 @@ table.layers td code { white-space: pre-wrap; word-break: break-word; font-size:
 .registry-tags { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; columns: 2; }
 .registry-tags li { display: flex; gap: 8px; align-items: center; padding: 3px 0; break-inside: avoid; }
 @media (max-width: 700px) { .registry-tags { columns: 1; } }
+.console-tabs button { padding: 7px 14px; font-size: 13px; font-weight: 600; color: #34445f; background: none; border: 0; cursor: pointer; }
+.console-tabs button + button { border-left: 1px solid #ced9e9; }
+.console-tabs button[aria-selected="true"] { background: var(--navy); color: white; }
+.stack-editor { padding: 0 18px 18px; }
+.stack-editor .panel-head { margin: 0 -18px 14px; }
+.stack-editor textarea { width: 100%; margin-top: 10px; }
+.stack-profiles { border: 0; padding: 0; margin: 12px 0; display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.stack-profiles legend { font-weight: 700; font-size: 13px; margin-bottom: 4px; }
+.stack-editor-actions { justify-content: flex-end; margin-top: 12px; }
+.dependency-map { display: flex; gap: 14px; padding: 16px 18px; overflow-x: auto; }
+.map-column { flex: 0 0 auto; min-width: 160px; display: flex; flex-direction: column; gap: 8px; }
+.map-column h3 { margin: 0 0 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.map-column + .map-column { border-left: 2px dashed #d6e1fb; padding-left: 14px; }
+.map-node { border: 1px solid #ced9e9; border-radius: 8px; padding: 8px 10px; background: #f8faff; }
+.map-node small { display: block; color: var(--muted); }
+.compose-reading { padding: 14px 18px; }
+.compose-reading summary { cursor: pointer; }
+.compose-reading pre { max-height: 420px; overflow: auto; margin-top: 10px; }

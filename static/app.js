@@ -445,6 +445,82 @@ async function refreshStats() {
   statsTimer = currentPage() === "containers" && !pageArgument() && !document.hidden ? setTimeout(refreshStats, 5000) : null;
 }
 
+// A stack's files and Compose's reading of them, for its page.
+const STACK_DRAFT_FIELDS = { compose: true, override: true, env: true };
+
+async function loadStackDetail(name) {
+  if (store.stackDetail?.name === name && store.stackDetail.loading) return;
+  store.stackDetail = { name, loading: true, detail: store.stackDetail?.name === name ? store.stackDetail.detail : null };
+  try {
+    store.stackDetail = { name, detail: await sendJSON("/api/docker/stack-inspect", "POST", { name }) };
+  } catch (error) {
+    store.stackDetail = { name, error: error.message };
+  }
+  if (currentPage() === "containers" && pageArgument() === `stack/${name}` && !dialog.open) render();
+}
+
+function editStack(name) {
+  const stack = store.stackDetail?.name === name && store.stackDetail.detail?.stack;
+  if (!stack) return;
+  store.stackDraft = { name, tab: "compose", compose: stack.compose, override: stack.override, env: stack.env,
+    profiles: [...stack.profiles], available: null, result: null };
+  render();
+  view.querySelector("[data-stack-editor] textarea:not([hidden])")?.focus();
+}
+
+function stackDraftBody(draft) {
+  return { name: draft.name, compose: draft.compose, override: draft.override, env: draft.env, profiles: draft.profiles };
+}
+
+async function checkStack() {
+  const draft = store.stackDraft;
+  try {
+    const result = await sendDocker("stack-check", { ...stackDraftBody(draft), create: false });
+    draft.result = result;
+    draft.available = result.available;
+  } catch (error) {
+    draft.result = { error: error.message };
+  }
+  render();
+}
+
+async function saveStack(then) {
+  const draft = store.stackDraft;
+  const accept = view.querySelector('[data-stack-editor] [name="acceptExposed"]')?.checked;
+  const accepted = accept ? (draft.result?.unaccepted || []).map(item => item.key) : [];
+  let saved;
+  try {
+    saved = await sendDocker("stack-save", { ...stackDraftBody(draft), create: false, public: accepted });
+  } catch (error) {
+    draft.result = error.answer?.exposed ? { unaccepted: error.answer.exposed, message: error.message } : { error: error.message };
+    render();
+    return;
+  }
+  store.stackDraft = null;
+  let message = [saved.message, ...(saved.notes || [])].join(" ");
+  if (then === "update") {
+    try {
+      await sendDocker("stack-action", { name: draft.name, action: "update" });
+      message += " Updating it: its progress shows above.";
+    } catch (error) {
+      message += ` It didn't update: ${error.message}`;
+    }
+  }
+  setNotice(message);
+  await loadStackDetail(draft.name);
+  refreshDocker();
+}
+
+function stackPagePublishLocally() {
+  const draft = store.stackDraft;
+  const { text, changed } = publishLocally(draft.compose);
+  draft.compose = text;
+  draft.tab = "compose";
+  draft.result = { message: changed ? `${changed} port${changed === 1 ? " is" : "s are"} now published on 127.0.0.1. Check or save again.`
+    : "No short-form ports to change. Add host_ip: 127.0.0.1 to long-form ports yourself." };
+  render();
+}
+
 // A container's detail: Docker's inspect, with the environment's values left out unless reveal.
 async function loadContainerDetail(id, reveal = false) {
   if (loadingDetail === id) return;
@@ -2264,7 +2340,8 @@ async function refreshStatus(force = false) {
 // Re-rendering a form would discard typing and focus, so background updates
 // only redraw pages without one.
 function safeToRender() {
-  return !view.querySelector("form[data-form]");
+  // A stack's files being edited keep their draft in store.stackDraft, but a redraw would still move the cursor.
+  return !view.querySelector("form[data-form]") && !view.querySelector("[data-stack-editor]");
 }
 
 // Behind a router, KVM Edge looks up the public address and saves it itself, so
@@ -2598,6 +2675,7 @@ function render() {
       : machine === NEW_VM ? `${pages[page]} / New VM`
         : machine ? `${pages[page]} / ${vmByUuid(machine)?.name || "VM"}${onConsole ? " / Console" : VM_TABS[sub] ? ` / ${VM_TABS[sub]}` : ""}`
           : onShell ? `${pages[page]} / ${containerById(containerId)?.name || "Container"} / Shell`
+            : containerId === "stack" && containerSub ? `${pages[page]} / Stacks / ${containerSub}`
             : containerId ? `${pages[page]} / ${containerById(containerId)?.name || store.containerDetail?.container?.name || "Container"}`
             : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic` : pages[page];
   renderRevisionChip();
@@ -2649,8 +2727,11 @@ function render() {
   else if (storageShown && !storageTimer) scheduleStorage();
   renderedVms = vmShape();
   if (page === "guests" && machine && machine !== NEW_VM && !onConsole && !store.snapshots[machine]) loadSnapshots(machine);
-  if (containerId && !containerSub && store.docker?.available && store.containerDetail?.id !== containerId) {
+  if (containerId && containerId !== "stack" && !containerSub && store.docker?.available && store.containerDetail?.id !== containerId) {
     loadContainerDetail(containerId);
+  }
+  if (containerId === "stack" && containerSub && store.docker?.available && store.stackDetail?.name !== containerSub) {
+    loadStackDetail(containerSub);
   }
   if (page === "backups" || (page === "guests" && machine && machine !== NEW_VM)) {
     if (!store.backups && !loadingBackups) refreshBackups();
@@ -4297,7 +4378,12 @@ const actions = {
   "storage-cancel": ({ job }) => sendStorage("/api/storage/jobs/cancel", { job })
     .then(() => render()).catch(error => showError(error)),
   "docker-stack-new": () => stackDialog(),
-  "docker-stack-edit": ({ name }) => stackDialog(name),
+  "docker-stack-edit": ({ name }) => editStack(name),
+  "docker-stack-edit-cancel": () => { store.stackDraft = null; render(); },
+  "docker-stack-check": () => checkStack(),
+  "docker-stack-page-save": ({ then }) => saveStack(then),
+  "stack-page-publish-locally": () => stackPagePublishLocally(),
+  "stack-tab": ({ tab }) => { store.stackDraft.tab = tab; render(); view.querySelector("[data-stack-editor] textarea:not([hidden])")?.focus(); },
   "docker-stack-remove": ({ name }) => stackRemoveDialog(name),
   "docker-stack-delete-kept": ({ id, name }) => stackDeleteKeptDialog(id, name),
   "docker-stack-restore": ({ id }) => {
@@ -4470,6 +4556,18 @@ view.addEventListener("submit", event => {
   store.shellOptions = { ...store.shellOptions,
     [id]: { shell: field("shell"), user: field("user"), workDir: field("workDir"), session: shellOptions(id).session + 1 } };
   render();
+});
+
+// A stack's files being edited on its page are kept as they're typed, so a redraw doesn't lose them.
+view.addEventListener("input", event => {
+  const editor = event.target.closest?.("[data-stack-editor]");
+  if (!editor || !store.stackDraft || !(event.target.name in STACK_DRAFT_FIELDS)) return;
+  store.stackDraft[event.target.name] = event.target.value;
+});
+view.addEventListener("change", event => {
+  const editor = event.target.closest?.("[data-stack-editor]");
+  if (!editor || !store.stackDraft || event.target.name !== "profile") return;
+  store.stackDraft.profiles = [...editor.querySelectorAll('[name="profile"]:checked')].map(box => box.value);
 });
 
 dialogFields.addEventListener("change", event => {

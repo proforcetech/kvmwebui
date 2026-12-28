@@ -955,3 +955,39 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - credential helpers (`credHelpers`, `credsStore`), which KVM Edge leaves alone;
   - registry certificates of a private CA, which Docker reads from `/etc/docker/certs.d`;
   - deleting tags in a registry.
+
+## Phase 15a: A stack's page and editor (done)
+
+- **Files and profiles:**
+  - **Override file:** a stack can have `compose.override.yaml`, which is checked and saved with the rest (`0600`) and deleted when saved empty.
+  - **Profiles:** the chosen profiles are kept in `.kvm-edge.json`. Saving without naming them keeps them.
+  - **Every Compose command** names the project, directory, each compose file and each profile (`Stacks.argv`). `execute` takes the subcommand, so the arguments in front can vary.
+- **`kvmedge/compose.py`** reads Compose's JSON:
+  - **Services:** image or build, ports, mounts, networks, network mode, restart, health check, replicas, profiles and `depends_on` with conditions.
+  - **Levels:** the start order as levels.
+  - **Warnings:**
+    - privileged;
+    - host PID or IPC;
+    - wide capabilities;
+    - Docker's socket, or a system tree, bind-mounted;
+    - an image without a version.
+  - **Redaction:** environment values, build arguments, secret-looking labels and inline secret or config contents are masked.
+- **Commands:**
+  - **`docker-stack-inspect`:** the files, with Compose's reading of them, described, plus the profiles the files name (`config --profiles`, or none from an older Compose).
+  - **`docker-stack-check`:** the same for drafts, in a scratch project beside the stack, without saving. It lists what would be opened to other networks and isn't accepted yet.
+  - **`docker-stack-get`** also returns the override file and profiles. **`docker-stack-save`** takes them, with `profiles` kept in the audit log.
+- **The UI:**
+  - **The page:** `#containers/stack/NAME` has services with their containers' live states, the start order in columns, warnings, and Compose's reading.
+  - **The editor:**
+    - three tabs, with profile checkboxes;
+    - Check, Save, and Save and update;
+    - exposures accepted, or published on 127.0.0.1, as in the dialog.
+  - **Drafts:** they live in `store.stackDraft`, so a redraw keeps them, and background refreshes pause while the editor is open.
+- **Tests:**
+  - **Stand-in Compose:** it reads any number of `--file` and `--profile` flags and lists profiles.
+  - **Unit tests:** override and profiles through every command; a draft checked without saving; open ports flagged; detail; an older Compose; and the description, warnings and redaction.
+  - **Browser:** the page and the editor end to end.
+- **Left for later:**
+  - more than one override file;
+  - `include:`;
+  - a stack's page for projects started elsewhere (15c).

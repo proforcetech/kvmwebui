@@ -516,6 +516,22 @@ Each shows what goes before anything does.
 
 **Stacks** are Compose projects KVM Edge keeps: paste a `compose.yaml` and an optional `.env`, and Compose checks them before they're saved. Start, update (pull newer images and make changed containers again), restart, stop, or remove a stack, with Compose's output shown as it runs. Each stack's files are in `/var/lib/kvm-edge-agent/stacks/NAME/`, readable by root only; relative paths such as `./data` are there too. Projects started elsewhere with `docker compose` are listed but left alone. Stacks need Compose v2, which the installer adds: `docker-compose-v2` with Ubuntu's or Debian's Docker, or `docker-compose-plugin` with Docker's packages.
 
+**A stack's page** (**Open** beside it) shows it as Compose reads it:
+- **Services:** each service's image or build, its containers' states, ports, what it waits for, and its mounts.
+- **Start order:** a map of what starts first, from `depends_on`, and which services wait for another to be healthy.
+- **Worth a second look:** a privileged service, the host's processes, powerful capabilities, Docker's socket or a system directory mounted, or an image without a fixed version.
+- **Compose's reading:** the files merged with `.env` filled in. Environment values, build arguments and secret-looking labels are hidden.
+- **Edit:** the editor has three files:
+  - `compose.yaml`;
+  - an optional `compose.override.yaml`, read after it as Compose reads one;
+  - the `.env`.
+
+  It also lists the profiles the files name, to choose which run.
+  - **Check** asks Compose what it makes of the files without saving them.
+  - **Save**, or **Save and update**, checks them again and keeps them.
+
+  What's typed survives the page's refreshes. The chosen profiles are kept with the stack and passed to every Compose command.
+
 **Websites for containers.** A website can send visitors to a port on this host's 127.0.0.1 instead of a VM. Publish the container's port there (`127.0.0.1:3000:3000`), then use **Add website** beside the port on the Containers page, or choose **This host** in **Domain routes**: Caddy serves it with HTTPS, and the port stays closed to the outside.
 
 KVM Edge's agent talks to Docker through its socket, which only root can use; the UI asks the agent for one of a fixed set of things, the same way it changes VMs. Anything that can run containers, including a compose file, can do what root can, such as mount the host's files: KVM Edge's sign-in guards this as it guards the VMs. The agent can't read `/root`, so Docker's client settings, such as registry logins for private images, are in `/var/lib/kvm-edge-agent/docker-config` (`sudo DOCKER_CONFIG=/var/lib/kvm-edge-agent/docker-config docker login REGISTRY`).
