@@ -1225,6 +1225,37 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#view", "UEFI, Secure Boot on")
         self.assertEqual(self.errors, [])
 
+    def test_adding_changing_and_removing_other_devices(self):
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        defined = lambda: ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        # Added from the chooser: a watchdog, with what it does.
+        self.page.click('[data-action="vm-device-add"]')
+        self.page.click('.device-choices [data-kind="watchdog"]')
+        self.assertTrue(self.page.locator("#dialog-back").is_visible())
+        self.page.select_option("#f-dev-watchdogAction", "poweroff")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Added the watchdog.")
+        self.assertIn("powered off once it stops answering", self.text("#notice"))
+        self.assertEqual(defined().find("devices/watchdog").attrib, {"model": "i6300esb", "action": "poweroff"})
+        # Its row can change or remove it.
+        self.page.wait_for_selector('tr[data-device^="watchdog"] [data-do="remove"]')
+        self.page.click('tr[data-device^="watchdog"] [data-do="remove"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Removed the watchdog.")
+        self.assertIsNone(defined().find("devices/watchdog"))
+        # A refusal shows in the dialog: a shared folder needs virtiofsd, and a tag the guest can mount.
+        self.page.click('[data-action="vm-device-add"]')
+        self.page.click('.device-choices [data-kind="filesystem"]')
+        self.page.fill("#f-dev-folder", "/srv/shared")
+        self.page.fill("#f-dev-tag", "bad tag")
+        self.page.click("#editor button[type=submit]")
+        self.page.wait_for_selector("#dialog-error:not([hidden])")
+        self.assertRegex(self.text("#dialog-error"), "virtiofsd|Give the folder a tag")
+        self.page.click("#dialog-back")
+        self.page.wait_for_selector(".device-choices")
+        self.assertIsNone(defined().find("devices/filesystem"))
+        self.assertEqual([error for error in self.errors if "409" not in error], [])  # The refusal above.
+
 
 if __name__ == "__main__":
     unittest.main()

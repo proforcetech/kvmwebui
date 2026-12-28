@@ -763,3 +763,6 @@ pre.diff .file { color: #94a3b8; }
 .stack-backup-choices { display: grid; gap: 8px; justify-items: start; }
 .stack-backup-choices h3 { font-size: 13px; font-weight: 700; margin: 4px 0 0; }
 .stack-backup-choices small { margin-inline-start: 4px; }
+.device-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.device-choices .tile { display: flex; flex-direction: column; gap: 3px; }
+.device-choices .tile span { color: var(--muted); font-size: 12px; }

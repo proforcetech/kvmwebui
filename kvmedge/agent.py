@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import shutil
 import socketserver
 import stat
 import tempfile
@@ -93,6 +94,7 @@ COMMANDS = {
     "vm-cdrom": ("uuid", "target", "pool", "name"),
     "vm-cdrom-remove": ("uuid", "target"),
     "vm-boot": ("uuid", "order"),
+    "vm-device": ("uuid", "kind", "action", "settings"),
     "vm-nic-add": ("uuid", "network"),
     "vm-nic-remove": ("uuid", "mac"),
     "vm-nic-move": ("uuid", "mac", "network"),
@@ -199,6 +201,8 @@ COMMANDS = {
 MAX_NAMES = 40
 # What every reply carries about applying, which VM and storage answers leave out.
 # Keys of every reply that the UI keeps to itself: the agent's status, and the tasks a request started.
+# Where distributions put virtiofsd, which shares host folders with VMs.
+VIRTIOFSD = ("/usr/libexec/virtiofsd", "/usr/lib/qemu/virtiofsd", "/usr/lib/virtiofsd")
 # Restarting or shutting down the host: systemctl's verb, and how it's said.
 POWER = {"reboot": "restarts", "poweroff": "shuts down"}
 POWER_DELAY = 3  # Seconds, so the answer, and its audit record, get out first.
@@ -602,6 +606,14 @@ class Agent:
     def vm_cdrom_remove(self, uuid, target):
         self.need_vm(uuid, "remove a CD-ROM drive")
         return self.machines.cdrom_remove(uuid, target)
+
+    def vm_device(self, uuid, kind, action, settings):
+        self.need_vm(uuid, "change the VM's devices", SHARED)
+        features = self.capability_report.get()["features"]
+        virtiofsd = any(os.path.exists(path) for path in VIRTIOFSD) or bool(shutil.which("virtiofsd"))
+        facts = {"tpm": features.get("vm.tpm", {}).get("available") is not False, "virtiofsd": virtiofsd,
+                 "pools": list(self.storage.pool_paths().values())}
+        return self.machines.device(uuid, kind, action, settings, facts)
 
     def vm_boot(self, uuid, order):
         self.need_vm(uuid, "change the boot order", SHARED)

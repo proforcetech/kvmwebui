@@ -379,6 +379,15 @@ The page has:
   A running VM gets new limits at once, and the rest at its next start. KVM Edge edits total limits only; a disk with read, write or burst limits set elsewhere keeps them, and its limits are changed with `virsh`.
 - **Boot order:** **Boot order** on the Hardware tab lists every disk, drive and network interface. Tick the ones to boot from and move them up or down; an interface boots over PXE when its network offers it. A running VM gets the new order at its next start.
 - **Start once from…** starts a shut-off VM from one device this time only, as a boot menu would, to run an installer or a rescue disc. Its boot order stays as it was.
+- **Other devices:** **Add device** on the Hardware tab adds, and each device's row changes or removes:
+  - **the video card** (virtio, VGA, QXL, Bochs, ramfb or none), **the USB controller** (USB 3 or 2, or none once nothing uses USB), and **a sound card**;
+  - **a random number generator**, fed from the host's `/dev/urandom`, and **a watchdog**, which resets, shuts down, turns off or pauses the VM when its guest stops answering;
+  - **a tablet**, so the console's pointer follows yours, and **a serial console**, which the text console uses;
+  - **a virtio SCSI controller**, for disks on the SCSI bus;
+  - **a TPM**, emulated with `swtpm` (`sudo apt install swtpm swtpm-tools`), on a shut-off VM;
+  - **a shared folder**: a directory on this host that a Linux guest mounts with `sudo mount -t virtiofs <tag> /mnt/<tag>`. It needs `virtiofsd` (`sudo apt install virtiofsd`) and a shut-off VM, and the VM gets shared memory for it. The folder can't be a system directory or a storage pool, or hold one, and the VM can change anything in it.
+
+  A running VM gets the change at its next start.
 - **Firmware and machine**, on the Hardware tab, shows the firmware (BIOS or UEFI, and Secure Boot), the machine type, the firmware variables file, and whether the VM has a TPM. **Change**, on a shut-off VM, changes:
   - **The firmware:** a system installed with BIOS won't start with UEFI, or the reverse, and the dialog warns before you switch.
   - **Secure Boot:** this needs UEFI and a q35 machine type.

@@ -2078,9 +2078,9 @@ async function withStorage() {
   return store.storage;
 }
 
-function hardwareDialog({ uuid, title, body, submitLabel = "Save", danger = false, request, done }) {
+function hardwareDialog({ uuid, title, body, submitLabel = "Save", danger = false, request, done, back = null }) {
   openDialog({
-    title, body, submitLabel, danger,
+    title, body, submitLabel, danger, back,
     submit: async () => {
       try {
         const [action, payload] = request();
@@ -2102,6 +2102,78 @@ function hardwareDialog({ uuid, title, body, submitLabel = "Save", danger = fals
         return false;
       }
     },
+  });
+}
+
+// ---------- a VM's other devices (vm-device)
+
+const DEVICE_WORDS = {
+  video: "the video card", sound: "the sound card", rng: "the random number generator", watchdog: "the watchdog",
+  tablet: "the tablet", serial: "the serial console", usb: "the USB controller", scsi: "the SCSI controller",
+  tpm: "the TPM", filesystem: "the shared folder",
+};
+const DEVICE_CHOICES = {
+  video: [["virtio", "virtio: fast, resizes with the window (best for Linux)"], ["vga", "VGA: works everywhere"],
+    ["qxl", "QXL: for SPICE"], ["bochs", "Bochs: simple, for UEFI guests"], ["ramfb", "ramfb: boot screens only"], ["none", "None"]],
+  sound: [["ich9", "Intel HDA (ICH9)"], ["ich6", "Intel HDA (ICH6)"], ["ac97", "AC97: for old guests"], ["usb", "USB audio"]],
+  usb: [["qemu-xhci", "USB 3 (qemu-xhci)"], ["nec-xhci", "USB 3 (NEC)"], ["ich9-ehci1", "USB 2 (EHCI)"], ["none", "None"]],
+};
+const DEVICE_ADDS = [
+  ["sound", "Sound card", "For guests that play or pass on audio."],
+  ["rng", "Random number generator", "Feeds the guest randomness from the host, so it never waits for it."],
+  ["watchdog", "Watchdog", "Resets or stops the VM when its guest stops answering."],
+  ["tablet", "Tablet", "Makes the console's pointer follow yours exactly."],
+  ["serial", "Serial console", "For the text console, and the guest's boot messages."],
+  ["scsi", "SCSI controller (virtio)", "For disks on the SCSI bus: discard, and many disks."],
+  ["tpm", "TPM", "A trusted platform module, emulated: Windows 11 and disk encryption want one. The VM must be shut off."],
+  ["filesystem", "Shared folder", "A directory on this host the guest mounts with virtiofs. The VM must be shut off."],
+];
+
+function deviceAddDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  openDialog({
+    title: `Add a device to ${vm.name}`,
+    body: `<div class="wide device-choices">${DEVICE_ADDS.map(([kind, label, text]) => `<button class="tile" type="button"
+      data-action="vm-device" data-uuid="${esc(uuid)}" data-kind="${kind}" data-do="add"><strong>${label}</strong><span>${text}</span></button>`).join("")}</div>`,
+  });
+}
+
+function deviceDialog(uuid, kind, action, current = {}) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  const words = DEVICE_WORDS[kind];
+  const verb = { add: "Add", change: "Change", remove: "Remove" }[action];
+  let body = "";
+  if (action === "remove") {
+    body = `<p class="wide">${esc(vm.name)} loses ${words}${vm.state === "running" ? " when it next starts" : ""}.</p>`;
+  } else if (DEVICE_CHOICES[kind]) {
+    body = selectField({ scope: "dev", name: "model", label: "Model", options: DEVICE_CHOICES[kind], value: current.model || DEVICE_CHOICES[kind][0][0], wide: true });
+  } else if (kind === "watchdog") {
+    body = `${selectField({ scope: "dev", name: "model", label: "Model", value: current.model || "i6300esb",
+      options: [["i6300esb", "i6300esb: any machine type"], ["itco", "iTCO: q35 machines"]] })}
+      ${selectField({ scope: "dev", name: "watchdogAction", label: "When the guest stops answering", value: "reset",
+        options: [["reset", "Reset the VM"], ["shutdown", "Shut it down"], ["poweroff", "Turn it off"], ["pause", "Pause it"], ["none", "Only record it"]] })}`;
+  } else if (kind === "filesystem") {
+    body = `${field({ scope: "dev", name: "folder", label: "Folder on this host", placeholder: "/srv/shared", wide: true,
+      hint: "A directory of its own, outside storage pools and system directories. The VM can change anything in it." })}
+      ${field({ scope: "dev", name: "tag", label: "Tag", placeholder: "shared", maxlength: 36, hint: "The name the guest mounts it by." })}`;
+  } else {
+    body = `<p class="wide">${esc(DEVICE_ADDS.find(([item]) => item === kind)?.[2] || "")}</p>`;
+  }
+  const value = name => dialogFields.querySelector(`[name="${name}"]`)?.value;
+  hardwareDialog({
+    uuid, title: `${verb} ${words}`, submitLabel: verb, danger: action === "remove",
+    back: action === "add" ? () => deviceAddDialog(uuid) : null,
+    body: `${body}${vm.state === "running" && !["tpm", "filesystem"].includes(kind) ? '<p class="wide dialog-note">It takes effect when the VM next starts.</p>' : ""}`,
+    request: () => {
+      const settings = action === "remove" ? (kind === "filesystem" ? { tag: current.tag } : {})
+        : DEVICE_CHOICES[kind] ? { model: value("model") }
+          : kind === "watchdog" ? { model: value("model"), action: value("watchdogAction") }
+            : kind === "filesystem" ? { source: value("folder"), tag: value("tag") } : {};
+      return ["device", { kind, action, settings }];
+    },
+    done: () => `${{ add: "Added", change: "Changed", remove: "Removed" }[action]} ${words}.`,
   });
 }
 
@@ -4668,6 +4740,8 @@ const actions = {
     else other.after(item);
     item.querySelector(`[data-by="${by}"]`).focus();
   },
+  "vm-device-add": ({ uuid }) => deviceAddDialog(uuid),
+  "vm-device": ({ uuid, kind, do: action, model, tag }) => deviceDialog(uuid, kind, action, { model, tag }),
   "vm-clipboard": ({ uuid, enabled }) => sendVm(uuid, "clipboard", { enabled: enabled !== "false" })
     .then(answer => {
       setNotice([enabled === "false" ? "Removed the clipboard agent." : "Added the clipboard agent.", ...answer.notes].join(" "));

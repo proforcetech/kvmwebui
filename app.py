@@ -78,6 +78,7 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "cdrom": ("vm-cdrom", {"target": None, "pool": None, "name": None}),
     "cdrom-remove": ("vm-cdrom-remove", {"target": None}),
     "boot": ("vm-boot", {"order": None}),
+    "device": ("vm-device", {"kind": None, "action": None, "settings": {}}),
     "nic-add": ("vm-nic-add", {"network": None}),
     "nic-remove": ("vm-nic-remove", {"mac": None}),
     "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
@@ -363,7 +364,7 @@ VM_AUDITED = {
     "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",),
     "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
     "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"), "clipboard": ("enabled",),
-    "boot-once": ("key",), "firmware": ("firmware", "secureBoot", "machine"),
+    "boot-once": ("key",), "firmware": ("firmware", "secureBoot", "machine"), "device": ("kind", "action", "settings"),
     "snapshot-create": ("name",), "snapshot-revert": ("name",), "snapshot-delete": ("name",), "console": ("kind",),
 }
 AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
@@ -372,7 +373,7 @@ AUDIT_PAGE = 1000  # The most events one page of /api/audit holds.
 # the values. One table, since a field means the same everywhere, and every field must be in it.
 TEXT, NUMBER, BOOL, LIST, OBJECT = (str,), (int,), (bool,), (list,), (dict,)
 FIELD_TYPES = {
-    "action": TEXT, "hostname": TEXT,
+    "action": TEXT, "hostname": TEXT, "settings": OBJECT,
     "bus": TEXT, "cache": TEXT, "discard": TEXT, "io": TEXT, "serial": TEXT, "link": TEXT, "model": TEXT,
     "key": TEXT, "machine": TEXT,
     "newMac": TEXT, "compose": TEXT, "current": TEXT, "description": TEXT, "env": TEXT, "exec": TEXT, "export": TEXT,
