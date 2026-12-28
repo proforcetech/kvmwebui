@@ -467,6 +467,9 @@ export function stackBackupBody(info) {
     ${backup.source ? `<p><strong>From Git:</strong> <code>${esc(backup.source.url)}</code>, ${esc(backup.source.ref)} at <code>${esc((backup.source.commit || "").slice(0, 12))}</code></p>` : ""}
     ${images ? `<div class="table-wrap"><table><thead><tr><th scope="col">Service</th><th scope="col">Image</th><th scope="col">Digests</th></tr></thead><tbody>${images}</tbody></table></div>`
       : '<p class="muted">No containers were running from it, so no images are recorded.</p>'}
+    ${backup.stoppedDuringCopy ? '<p><span class="badge good">Stopped while copied</span> Its containers were stopped while its data was copied.</p>' : ""}
+    ${(backup.dumps || []).length ? `<p><strong>Database dumps:</strong> ${backup.dumps.map(item => `${esc(item.service)}
+      <small class="muted">(${esc(item.label)}${item.member ? `, <code>${esc(item.member)}</code>, ${esc(formatBytes(item.bytes))}` : ""})</small>`).join(", ")}</p>` : ""}
     ${volumeRecords(backup.volumes || [])}
     ${(backup.binds || []).length ? `<p><strong>Bind mounts:</strong> ${backup.binds.map(item => `<code>${esc(item.source)}</code>
       <small class="muted">(${esc(item.files)} file${item.files === 1 ? "" : "s"}, ${esc(formatBytes(item.bytes || 0))})</small>`).join(", ")}</p>` : ""}
