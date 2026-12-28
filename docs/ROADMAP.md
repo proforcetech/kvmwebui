@@ -1294,4 +1294,20 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - **On any failure, or after an agent restart,** the new stack's directory and volumes are deleted.
 - **The UI:** Verify on each backup, and **Restore as a new stack** on stack backups: a dialog that previews first (and again after any change), with host ports to change, exposures to accept, and Start.
 - **Tests:** verifying (whole, a VM backup, a damaged one); a full restore beside the original (volume, a bind inside and one outside the stack's directory, a dump, images, a remapped port, start); a damaged backup restoring nothing; refusals; recovery after a restart; a verify interrupted by one; a browser test.
-- **Next:** restoring over the existing stack, in place, and rehearsals (restore, start, check, delete), per `docs/FEATURE_EXPANSION.md`.
+- **Next:** restoring over the existing stack, in place, and rehearsals (18f).
+
+## Phase 18f: Replacing a stack with its backup, and rehearsals (done)
+
+- **`stackrestore.replace`**: a stack's backup over the stack itself, with a preview (`backup-replace-stack-preview`) and its name typed to confirm (`backup-replace-stack`). Its job:
+  1. verifies the whole backup;
+  2. takes the stack down (`Stacks.compose_now`, Compose run and waited for by a job already holding the stack);
+  3. saves the backup's files as a new revision;
+  4. writes each volume's data beside its `_data` and each bind mount's beside it (`.kvm-edge-new`), new volumes made as needed, dumps into `dumps/`;
+  5. swaps each in by rename, the live one set aside (`.kvm-edge-old`), every step recorded with the task;
+  6. loads images, deletes what was set aside, and starts the stack if it was running or asked to.
+  - **On a failure or an agent restart**, `undo_replace` puts back what was set aside, deletes what was new, rolls the files back to the revision before, and starts it again if it was running.
+  - **Bind mounts** are replaced only if they're still among the stack's own that could be backed up; otherwise their data goes in `restored-binds/`.
+- **`stackrestore.rehearse`** (`backup-rehearse-stack`): restores as `NAME-rehearsal` with every published port reset, refused if anything would still be reachable, starts it, waits (up to `REHEARSAL_WAIT`) for every container to run and none to be starting or unhealthy, and always deletes it (`compose down --volumes`, its volumes, its directory), also after a restart.
+- **The UI:** Replace and Rehearse on stack backups; the Replace dialog previews, then asks for the name.
+- **Tests:** a replace restoring a changed volume, both binds and the `.env`, leaving nothing beside them; a replace failing at the last step putting everything back; recovery of a swap cut short; a rehearsal that passes and one whose containers exit, both deleted; a browser test.
+- With this, the ordered backlog in `docs/FEATURE_EXPANSION.md` §5 is done.

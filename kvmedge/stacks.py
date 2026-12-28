@@ -892,5 +892,21 @@ class Stacks:
         if code != 0:
             raise DockerError(f"docker compose {subcommand[0]} failed (exit {code}). See its output.")
 
+    def compose_now(self, name, *subcommand, timeout=TIMEOUT):
+        """Run Compose for a stack and wait, for a job that already holds the stack (a restore). Returns its output;
+        DockerError says why it failed."""
+        self.need_compose()
+        try:
+            done = self.run(self.argv(name, *subcommand), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            errors="replace", env=self.environment(), cwd=str(self.directory / name), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise DockerError(f"docker compose {subcommand[0]} took too long.") from None
+        except OSError as error:
+            raise DockerError(f"Couldn't run docker compose: {error}.") from error
+        output = (done.stdout or "") + (done.stderr or "")
+        if done.returncode != 0:
+            raise DockerError(f"docker compose {subcommand[0]} failed (exit {done.returncode}): {output.strip()[-500:]}")
+        return output
+
     def describe_jobs(self):
         return [job.describe() for job in self.jobs][::-1]

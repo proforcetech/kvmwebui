@@ -58,6 +58,7 @@ function what(item) {
   const name = item.workload === "stack" ? `Stack ${item.stack || item.vm}`
     : item.workload === "volume" ? `Volume ${item.volume || item.vm}` : item.vm;
   if (item.kind === "verify") return `Verify ${item.vm}`;
+  if (item.kind === "rehearse") return `Rehearse ${name}`;
   return item.kind === "restore" ? `Restore ${name}` : name;
 }
 
@@ -274,6 +275,10 @@ function destinationPage(state, id) {
         data-action="backup-stack-info" data-destination="${esc(id)}" data-name="${esc(item.name)}">Details</button>
         <button class="text-button" type="button" data-action="backup-restore-stack" data-destination="${esc(id)}"
         data-name="${esc(item.name)}">Restore as a new stack</button>
+        <button class="text-button" type="button" data-action="backup-replace-stack" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Replace ${esc(item.stack || "")}</button>
+        <button class="text-button" type="button" data-action="backup-rehearse-stack" data-destination="${esc(id)}"
+        data-name="${esc(item.name)}">Rehearse</button>
         <button class="text-button" type="button" data-action="backup-restore-volume" data-destination="${esc(id)}"
         data-name="${esc(item.name)}">Restore a volume</button>`
         : item.workload === "volume" ? `<button class="text-button" type="button" data-action="backup-restore-volume"
@@ -542,6 +547,33 @@ export function stackRestorePreview(seen, rows, asked) {
     <p><label class="check-inline"><input type="checkbox" name="restoreStart"> Start it once it's restored</label></p>
     <p class="dialog-note">The whole backup is checked before anything is written. If it's damaged, or anything fails,
       the new stack and its volumes are deleted.</p>`;
+}
+
+// Replacing a stack with its backup, in place: what changes, then the stack's name typed to confirm.
+export function stackReplacePreview(seen) {
+  const plan = seen.plan;
+  const list = items => items.length ? `<ul>${items.map(item => `<li>${item}</li>`).join("")}</ul>` : "";
+  return `<p><strong>What's replaced</strong></p>
+    ${list([`Its files, saved as a new revision: revision ${esc(seen.revision)}, what it has now, stays in its history`,
+      ...plan.volumes.map(item => item.target ? `Volume <code>${esc(item.target)}</code>: ${item.replaces
+        ? "<strong>its files are replaced</strong>" : "made new"} <small class="muted">(${esc(item.files)} file${item.files === 1
+        ? "" : "s"} · ${esc(formatBytes(item.bytes || 0))})</small>` : `${esc(item.name)} isn't the stack's own volume, so it's left`),
+      ...plan.binds.map(item => item.inPlace ? `<code>${esc(item.target)}</code>: <strong>replaced</strong>`
+        : `<code>${esc(item.source)}</code> is no longer one of its bind mounts: its data goes in <code>${esc(item.target)}</code>`),
+      ...plan.dumps.map(item => `${esc(item.service)}'s dump, in its <code>dumps</code> directory`),
+      ...(plan.images ? [`Its images, loaded: ${esc(plan.images.images.join(", "))}`] : [])])}
+    <p>${seen.running.length ? `<span class="badge warning">Taken down</span> ${esc(seen.running.join(", "))} stop while it's
+      restored, and start again after.` : "It isn't running."}</p>
+    ${seen.unaccepted.length ? `<p><strong>Reachable from other networks</strong></p>
+      ${seen.unaccepted.map(item => `<label class="check-inline"><input type="checkbox" name="restoreAccept" value="${esc(item.key)}">
+        ${esc(item.text)}</label>`).join("")}` : ""}
+    ${seen.warnings.length ? `<p class="error-text">${seen.warnings.map(esc).join("<br>")}</p>` : ""}
+    ${seen.running.length ? "" : '<p><label class="check-inline"><input type="checkbox" name="restoreStart"> Start it once it\'s restored</label></p>'}
+    <p class="dialog-note">The whole backup is checked first. Each volume's and bind mount's data is written beside what's
+      there, and swapped in only when all of it is written. If anything fails, or the agent restarts, the stack is put back
+      as it was.</p>
+    <div class="field wide"><label for="f-rp-confirm">Type <strong>${esc(plan.stack)}</strong> to replace it</label>
+      <input id="f-rp-confirm" name="confirm" autocomplete="off" spellcheck="false"></div>`;
 }
 
 // Restoring one volume from a volume's or a stack's backup, as a new volume.

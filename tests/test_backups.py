@@ -886,8 +886,10 @@ class FakeDockerForStacks:
         if path == "/containers/json" and not filters:  # Everything, for the ports and projects in use.
             return [dict(item) for item in self.containers] + getattr(self, "others", [])
         if path == "/containers/json":
-            assert filters.get("label") == ["com.docker.compose.project=shop"], filters
-            return [dict(item) for item in self.containers if item["State"] in filters.get("status", [item["State"]])]
+            [label] = filters["label"]
+            project = label.removeprefix("com.docker.compose.project=")
+            return [dict(item) for item in self.containers if item["State"] in filters.get("status", [item["State"]])
+                    and item["Labels"].get("com.docker.compose.project") == project]
         if path.startswith("/containers/") and method == "POST":
             _, _, container, verb = path.split("/")
             self.actions.append((verb, container[:1]))
@@ -1480,3 +1482,129 @@ class StackBackupTests(unittest.TestCase):
                                   "recovery": {"destination": "NAS"}})
         notify.assert_not_called()
         self.assertEqual(self.backups.state()["history"][0]["kind"], "verify")
+
+    # ---------- replacing a stack with its backup, and rehearsals (18f)
+
+    def changed_since(self, stacks, conf, site):
+        """shop, changed since its backup: its .env, its volume's files, and both bind mounts' data."""
+        current = stacks.get("shop")
+        stacks.save("shop", current["compose"], "TOKEN=changed", False)
+        data = self.root / "volumes" / "shop_pgdata" / "_data"
+        (data / "PG_VERSION").write_text("17\n")
+        (data / "postmaster.pid").write_text("42\n")
+        conf.write_text("worker_processes 8;\n")
+        (site / "index.html").write_text("<h1>changed</h1>")
+        (site / "new.html").write_text("new")
+        return data
+
+    def test_a_stack_is_replaced_with_its_backup_in_place(self):
+        destination, stacks, name, conf, site = self.full_stack()
+        data = self.changed_since(stacks, conf, site)
+        seen = self.backups.replace_stack_preview(destination, name)
+        self.assertEqual([(item["target"], item["replaces"]) for item in seen["plan"]["volumes"]], [("shop_pgdata", True)])
+        self.assertEqual(sorted((item["target"], item["inPlace"]) for item in seen["plan"]["binds"]),
+                         sorted([(str(conf), True), (str(site), True)]))
+        self.assertEqual(sorted(seen["running"]), ["shop-db-1", "shop-web-1"])
+        with self.assertRaisesRegex(VmError, "Type the stack's name, shop, to confirm"):
+            self.backups.replace_stack(destination, name, "", "shop-typo")
+        self.backups.replace_stack(destination, name, "", "shop")
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error), ("done", None))
+        self.assertEqual((data / "PG_VERSION").read_text(), "16\n")
+        self.assertFalse((data / "postmaster.pid").exists())
+        self.assertEqual(conf.read_text(), "worker_processes 1;\n")
+        self.assertEqual((site / "index.html").read_text(), "<h1>shop</h1>")
+        self.assertFalse((site / "new.html").exists())
+        self.assertEqual((self.root / "stacks" / "shop" / ".env").read_text(), "TOKEN=sekrit-value\n")
+        dump = (self.root / "stacks" / "shop" / "dumps" / "db.sql").read_text()
+        self.assertEqual(dump, "-- PostgreSQL database cluster dump\n")
+        leftovers = [str(path) for path in self.root.rglob("*") if path.name.endswith((".kvm-edge-new", ".kvm-edge-old"))]
+        self.assertEqual(leftovers, [])
+        history = stacks.stack_history("shop")["revisions"]
+        self.assertEqual(history[0]["reason"], f"Restored from {name}")
+        notes = " ".join(job.notes)
+        self.assertIn("Replaced shop with its backup", notes)
+        self.assertIn("It was started again.", notes)
+
+    def test_a_replace_that_fails_puts_the_stack_back_as_it_was(self):
+        destination, stacks, name, conf, site = self.full_stack()
+        data = self.changed_since(stacks, conf, site)
+        from kvmedge.docker import DockerError
+
+        def refuse(*_):
+            raise DockerError("no space left on device")
+        self.engine.upload = refuse  # After every swap: the last step.
+        self.backups.replace_stack(destination, name, "", "shop")
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("Couldn't load its images: no space left on device", job.error)
+        self.assertEqual((data / "PG_VERSION").read_text(), "17\n")
+        self.assertTrue((data / "postmaster.pid").exists())
+        self.assertEqual(conf.read_text(), "worker_processes 8;\n")
+        self.assertEqual((site / "index.html").read_text(), "<h1>changed</h1>")
+        self.assertEqual((self.root / "stacks" / "shop" / ".env").read_text(), "TOKEN=changed\n")
+        self.assertEqual([str(path) for path in self.root.rglob("*")
+                          if path.name.endswith((".kvm-edge-new", ".kvm-edge-old"))], [])
+        notes = " ".join(job.notes)
+        self.assertIn("shop was put back as it was before.", notes)
+        self.assertIn("It was started again.", notes)
+
+    def test_a_replace_the_agent_stopped_during_is_put_back(self):
+        self.ready()
+        stacks = self.stack()
+        live = self.root / "volumes" / "shop_pgdata" / "_data"
+        old, new = Path(f"{live}.kvm-edge-old"), Path(f"{live}.kvm-edge-new")
+        old.mkdir(parents=True)
+        (old / "PG_VERSION").write_text("17\n")
+        new.mkdir()  # Cut short between setting the live one aside and moving the new one in.
+        note = self.backups.recover({"id": "j5", "kind": "restore", "state": "running",
+                                     "resource": {"type": "stack", "id": "shop", "name": "shop"},
+                                     "recovery": {"vm": "shop", "destination": "NAS", "workload": "stack", "replacing": {
+                                         "stack": "shop", "revisionBefore": stacks.stack_history("shop")["current"],
+                                         "accepted": [], "wasRunning": False, "filesSaved": False,
+                                         "swaps": [[str(live), str(old), str(new)]], "newPaths": [str(new)],
+                                         "createdVolumes": []}}})
+        self.assertIn("It had begun replacing stack shop with its backup. shop was put back as it was before.", note)
+        self.assertEqual((live / "PG_VERSION").read_text(), "17\n")
+        self.assertFalse(old.exists() or new.exists())
+
+    def rehearsal_containers(self, state="running", status="Up 3 seconds (healthy)"):
+        """Containers for the rehearsal, once Compose starts it."""
+        stacks = self.backups.stacks()
+        real = stacks.compose_now
+
+        def compose_now(name, *subcommand, **options):
+            if subcommand[0] == "up":
+                self.add_rehearsal_containers(state, status)
+            return real(name, *subcommand, **options)
+        stacks.compose_now = compose_now
+
+    def add_rehearsal_containers(self, state, status):
+        for service in ("web", "db"):
+            self.engine.containers.append({"Id": service[0] * 63 + "f", "Names": [f"/shop-rehearsal-{service}-1"],
+                                           "State": state, "Status": status, "Image": "nginx:1.27", "ImageID": "sha256:abc",
+                                           "Labels": {"com.docker.compose.project": "shop-rehearsal",
+                                                      "com.docker.compose.service": service}})
+
+    def test_a_rehearsal_restores_starts_checks_and_deletes(self):
+        destination, stacks, name, _, _ = self.full_stack()
+        self.backups.rehearse_stack(destination, name)
+        self.rehearsal_containers()
+        [job] = self.drain()
+        self.assertEqual((job.state, job.error, job.describe()["kind"]), ("done", None, "rehearse"))
+        notes = " ".join(job.notes)
+        self.assertIn("The rehearsal passed: the backup restored, and it ran (web healthy, db healthy).", notes)
+        self.assertIn("The rehearsal stack shop-rehearsal and its volumes were deleted.", notes)
+        self.assertFalse((self.root / "stacks" / "shop-rehearsal").exists())
+        self.assertNotIn("shop-rehearsal_pgdata", self.engine.volumes)
+        self.assertEqual(stacks.names(), ["shop"])
+
+    def test_a_rehearsal_that_doesnt_come_up_fails_and_is_still_deleted(self):
+        destination, stacks, name, _, _ = self.full_stack()
+        self.backups.rehearse_stack(destination, name)
+        self.rehearsal_containers("exited", "Exited (1) 2 seconds ago")
+        [job] = self.drain()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("It didn't come up cleanly: web exited, db exited.", job.error)
+        self.assertFalse((self.root / "stacks" / "shop-rehearsal").exists())
+        self.assertNotIn("shop-rehearsal_pgdata", self.engine.volumes)
