@@ -1309,6 +1309,7 @@ function history() {
     <div class="history-head">
       <strong>Revision ${entry.revision}</strong><span>${esc(formatTime(entry.savedAt))}</span>
       ${entry.by === "detected" ? '<span class="badge neutral">Found automatically</span>' : ""}
+      ${entry.by === "restored" ? '<span class="badge neutral">Restored from an export</span>' : ""}
       ${entry.revision === applied ? '<span class="badge good">On the host</span>' : ""}
       ${entry.revision === store.saved.revision ? '<span class="badge neutral push">Latest</span>'
         : button("Restore", "restore", { revision: entry.revision }, "push")}

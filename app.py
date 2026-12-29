@@ -782,6 +782,14 @@ def hardware_state(agent):
         return {"available": False, "reason": str(error)}
 
 
+def own_copies_state(agent):
+    """KVM Edge's own settings: the copies kept before updates and restores, and the last export, as the agent sees them."""
+    try:
+        return {"available": True, **agent.call("own-copies")}
+    except (AgentUnavailable, AgentRefused) as error:
+        return {"available": False, "reason": str(error)}
+
+
 def disk_health_state(agent, refresh=False):
     """The disks' SMART health as the agent last read it, or why it can't say."""
     try:
@@ -1217,6 +1225,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, topology_state(self.server, refresh="refresh" in query))
             if path == "/api/hardware":
                 return self.send_json(HTTPStatus.OK, hardware_state(self.server.agent))
+            if path == "/api/own-copies":
+                return self.send_json(HTTPStatus.OK, own_copies_state(self.server.agent))
             if path == "/api/hardware/health":
                 return self.send_json(HTTPStatus.OK, disk_health_state(self.server.agent, "refresh" in query))
             if path == "/api/tasks":

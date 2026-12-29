@@ -4,6 +4,7 @@
     kvm-edge update [--check] [--version vX.Y.Z] [--force | --wait [MINUTES]] [--skip-checks]
     kvm-edge check                                                   (see checks.py)
     kvm-edge status | start | stop [--force | --wait] | restart [--force | --wait]   (see service.py)
+    kvm-edge export | restore | rollback                                 (see selfbackup.py)
 
 An update downloads a tagged release from GitHub (the newest, unless --version
 names one), unpacks it into /var/lib/kvm-edge-update, and runs its install.sh. The
@@ -18,7 +19,8 @@ first, with new tasks held back meanwhile.
 
 Standalone, with no imports from the rest of KVM Edge but service.py (standalone
 too), so it keeps working whatever else an update changes. `check` is the exception:
-it imports the release's own code, which is the point of it.
+it imports the release's own code, which is the point of it; so do export, restore and
+rollback, which read settings as `check` does.
 """
 
 import argparse
@@ -250,8 +252,26 @@ def main(arguments=None, updater=None, service=None):
                                       "as the installer does before an update.")
     commands.add_parser("status", help="Show whether KVM Edge is running, what it's doing, and its health.")
     commands.add_parser("start", help="Start KVM Edge's agent and web UI.")
-    for name, verb in (("stop", "Stop"), ("restart", "Restart"), ("update", "Update")):
-        command = update if name == "update" else commands.add_parser(
+    export = commands.add_parser("export", help="Write KVM Edge's settings to one file, encrypted with a passphrase.")
+    export.add_argument("file", nargs="?", help="Where to write it (by default, in /var/backups/kvm-edge).")
+    export.add_argument("--secrets", action="store_true",
+                        help="Include the sign-in account, Cloudflare token, backup passphrase, passwords and keys.")
+    export.add_argument("--passphrase-file", metavar="FILE", help="Read the passphrase from FILE, which only you can read.")
+    restore = commands.add_parser("restore", help="Put back the settings in an export, keeping a copy of what's here.")
+    restore.add_argument("file", help="The export, as `kvm-edge export` wrote it.")
+    looks = restore.add_mutually_exclusive_group()
+    looks.add_argument("--list", action="store_true", help="Only say what's in it.")
+    looks.add_argument("--extract", metavar="DIRECTORY", help="Only decrypt its files into a new DIRECTORY.")
+    restore.add_argument("--passphrase-file", metavar="FILE", help="Read the passphrase from FILE.")
+    rollback = commands.add_parser("rollback", help="Go back to KVM Edge's state, and release, from before the last "
+                                                    "update, or to another copy in /var/backups/kvm-edge.")
+    rollback.add_argument("--list", action="store_true", help="Only list the copies there are.")
+    rollback.add_argument("--to", metavar="COPY", help="The copy to go back to, as --list names it.")
+    for command in (restore, rollback):
+        command.add_argument("--yes", action="store_true", help="Don't ask before going ahead.")
+    for name, verb in (("stop", "Stop"), ("restart", "Restart"), ("update", "Update"), ("restore", "Restore"),
+                       ("rollback", "Roll back")):
+        command = {"update": update, "restore": restore, "rollback": rollback}.get(name) or commands.add_parser(
             name, help=f"{verb} KVM Edge's agent and web UI. VMs, containers, websites and port forwards carry on.")
         how = command.add_mutually_exclusive_group()
         how.add_argument("--force", action="store_true",
@@ -266,6 +286,20 @@ def main(arguments=None, updater=None, service=None):
     if options.command == "check":
         from kvmedge import checks
         return checks.main()
+    if options.command in ("export", "restore", "rollback"):
+        from kvmedge.selfbackup import SelfBackup, SelfBackupError
+        try:
+            tool = SelfBackup(service=service or Service(), updater=updater or Updater())
+            if options.command == "export":
+                return tool.export(options.file, include_secrets=options.secrets, passphrase_file=options.passphrase_file)
+            if options.command == "restore":
+                return tool.restore(options.file, options.passphrase_file, listing=options.list, extract=options.extract,
+                                    yes=options.yes, force=options.force, wait=options.wait)
+            return tool.rollback(options.to, listing=options.list, yes=options.yes, force=options.force,
+                                 wait=options.wait)
+        except (SelfBackupError, ServiceError, KeyboardInterrupt, EOFError) as error:
+            print(f"Error: {error or 'stopped.'}", file=sys.stderr)
+            return 1
     if options.command in ("status", "start", "stop", "restart"):
         try:
             service = service or Service()
