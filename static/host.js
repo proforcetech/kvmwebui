@@ -110,6 +110,39 @@ function systemSection() {
     ${temperatures}${services}${versions}</section>`;
 }
 
+// KVM Edge's own settings: exported by hand to keep off the host, and copied by the installer before each update.
+const COPY_WHY = { "before-update": "Before an update", "before-restore": "Before a restore", "before-rollback": "Before a rollback" };
+
+function ownSettingsSection() {
+  const info = store.ownCopies;
+  const head = `<div class="panel-head"><div><h2>KVM Edge's own settings</h2>
+    <p>Its configuration, audit logs and backup settings: exported to keep off this host, and copied before each update.</p></div></div>`;
+  if (!info) return `<section class="panel" data-own-settings>${head}<p class="panel-note muted">Reading…</p></section>`;
+  if (!info.available) {
+    return `<section class="panel" data-own-settings>${head}<p class="panel-note muted">The agent can't say: ${esc(info.reason)}</p></section>`;
+  }
+  const last = info.lastExport;
+  const exported = last
+    ? `<p class="panel-note" data-last-export>Last exported ${esc(new Date(last.when).toLocaleString())} to <code>${esc(last.file)}</code>,
+        ${last.secrets ? "with" : "without"} secrets. Keep it, or a newer one, off this host.</p>`
+    : `<div class="panel-note"><div class="callout warn" data-last-export>KVM Edge's settings have never been exported:
+        if this host is lost, so are they. VMs and stacks are in their backups, but not the settings that reach them.</div></div>`;
+  const row = (label, command, note) => `<tr><td>${label}</td><td class="nowrap"><code>${command}</code></td><td>${note}</td></tr>`;
+  const commands = `<div class="table-wrap"><table class="hardware" data-own-commands>
+      <thead><tr><th scope="col">To</th><th scope="col">Run, as root on this host</th><th scope="col">What it does</th></tr></thead>
+      <tbody>${row("Export", "sudo kvm-edge export", "Writes one file, encrypted with a passphrase. Add <code>--secrets</code> for the sign-in account, passwords and keys.")}
+      ${row("Restore", "sudo kvm-edge restore FILE", "On this host or a new one. What it replaces is copied first, and nothing on the host changes until you apply.")}
+      ${row("Undo an update", "sudo kvm-edge rollback", "Puts back the release and settings from before the last update.")}</tbody></table></div>`;
+  const copies = info.copies.length ? `<div class="table-wrap"><table class="hardware">
+      <thead><tr><th scope="col">Copy</th><th scope="col">Made</th><th scope="col">Of</th><th scope="col">Why</th><th scope="col">Size</th></tr></thead>
+      <tbody>${info.copies.map(item => `<tr data-copy="${esc(item.name)}"><td><code>${esc(item.name)}</code></td><td class="nowrap">${esc(item.made)}</td>
+        <td>${esc(item.version)}</td><td>${COPY_WHY[item.why] || esc(item.why)}</td><td class="nowrap">${formatBytes(item.size)}</td></tr>`).join("")}</tbody></table></div>
+      <p class="panel-note muted">In <code>${esc(info.directory)}</code>, readable only by root, and not encrypted. Put one back with
+        <code>sudo kvm-edge rollback --to COPY</code>.</p>`
+    : `<p class="panel-note muted">No copies yet: the installer makes one in <code>${esc(info.directory)}</code> before each update.</p>`;
+  return `<section class="panel" data-own-settings>${head}${exported}${commands}${copies}</section>`;
+}
+
 function itemRow(item) {
   const [tone, label] = BADGES[item.status] || BADGES.unknown;
   return `<tr>
@@ -322,9 +355,9 @@ export function hostPage(tab = "") {
   const refresh = button("Check again", "capabilities-refresh");
   const title = `${heading("Host", "How KVM Edge is, and what this host can do: the software KVM Edge relies on, and what to install for what's missing.",
     report?.available ? refresh : "")}${hostTabs(chosen)}`;
-  if (!report) return `${title}${systemSection()}${healthSection()}<p class="state-line muted">Checking the host…</p>`;
+  if (!report) return `${title}${systemSection()}${healthSection()}${ownSettingsSection()}<p class="state-line muted">Checking the host…</p>`;
   if (!report.available) {
-    return `${title}${systemSection()}${healthSection()}<div class="callout warn">The host can't be checked without KVM Edge's agent: ${esc(report.reason)}</div>`;
+    return `${title}${systemSection()}${healthSection()}${ownSettingsSection()}<div class="callout warn">The host can't be checked without KVM Edge's agent: ${esc(report.reason)}</div>`;
   }
   const problems = report.items.filter(item => item.status === "missing" || item.status === "limited").length;
   const sections = AREAS.map(area => {
@@ -337,6 +370,7 @@ export function hostPage(tab = "") {
   return `${title}
     ${systemSection()}
     ${healthSection()}
+    ${ownSettingsSection()}
     <p class="state-line">${problems ? `${problems} thing${problems === 1 ? "" : "s"} to look at.` : "Everything KVM Edge uses is here."}
       <span class="muted">Checked ${esc(new Date(report.checkedAt).toLocaleString())}.</span></p>
     ${sections}`;

@@ -277,6 +277,27 @@ class AppTests(unittest.TestCase):
             self.server.agent = client
         self.assertEqual((body["available"], body["disks"]), (False, []))
 
+    def test_kvm_edges_own_copies(self):
+        directory = Path(self.handle.name) / "copies"
+        directory.mkdir()
+        (directory / "kvm-edge-1.3.0-20261201120000.tar.gz").write_bytes(b"x")
+        working = self.agent.own_paths["backups"]
+        self.agent.own_paths["backups"] = directory
+        try:
+            status, body = self.call("GET", "/api/own-copies")
+        finally:
+            self.agent.own_paths["backups"] = working
+        self.assertEqual(status, 200)
+        self.assertTrue(body["available"])
+        self.assertEqual([item["name"] for item in body["copies"]], ["kvm-edge-1.3.0-20261201120000.tar.gz"])
+        self.assertIsNone(body["lastExport"])
+        client = self.server.agent
+        self.server.agent = app.AgentClient(Path(self.handle.name) / "missing.sock")
+        try:
+            self.assertFalse(self.call("GET", "/api/own-copies")[1]["available"])
+        finally:
+            self.server.agent = client
+
     def test_the_network_map(self):
         from tests.test_topology import host_facts
         with mock.patch("kvmedge.discovery.host_facts", return_value=host_facts()) as facts:

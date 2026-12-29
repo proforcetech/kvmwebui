@@ -103,6 +103,12 @@ Controls:
 - **Registry logins** are kept where Docker's client keeps them, `docker-config/config.json` in the agent's state (`0600`, written through a temporary file), so Compose reads them too. Docker checks each one with the registry before it's kept. The browser sees registries and user names only, and the audit log keeps the user name, never the password (`kvmedge/registries.py`). They're base64 in that file, as `docker login` leaves them: anyone who can read root's files can read them. Access tokens with only the rights needed limit what one can do.
 - **Stack history** never keeps a `.env` as text. Its values are encrypted by openssl with a random key in `stacks/.history.key` (`0600`, root), authenticated with an HMAC, and compared by HMAC to show which changed (`kvmedge/stackhistory.py`). The key is beside the stacks, so this protects copies of the history, not a root who can read both.
 - **Backups** are encrypted before they leave the host (AES-256-CBC, PBKDF2) and authenticated with an HMAC over the encrypted stream.
+- **Exports of KVM Edge's settings** (18h, `kvmedge/selfbackup.py`) are made by root on the command line, never through the UI.
+  - **Encryption.** They're always encrypted with a passphrase of their own. An HMAC over the header and ciphertext is checked before decrypting.
+  - **Secrets** go in only with `--secrets`. Without it, the backup passphrase, destination passwords and keys, and alert credentials and webhooks are taken out.
+  - **What a restore writes.** It writes only paths in a fixed catalog, only plain files the manifest lists with matching SHA-256s, and only settings this release reads as valid. It writes through `O_NOFOLLOW` directory handles, so a link planted in `/var/lib/kvm-edge` (which the UI's own user owns) can't redirect a write made as root.
+  - **It never changes the host directly.** The restored configuration is applied through Deployments, with its review and confirmation.
+  - **The installer's copies** in `/var/backups/kvm-edge` are plain tar files with secrets in them. They're root's alone, and a health check says if they aren't. A rollback checks a copy's members as strictly as an export's.
 - **Restoring a volume** (18b) treats the archive as hostile, even with a good HMAC:
   - **Only into a new volume.** It never writes over an existing one, and the new volume is deleted on any failure.
   - **Names** must be plain paths under the volume's prefix.

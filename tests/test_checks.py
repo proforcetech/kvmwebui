@@ -266,11 +266,32 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(reply["ok"], reply)
         found = by_id(reply["checks"])
         self.assertEqual(set(found), {"space-agent", "space-ui", "space-pool-vms", "space-backup-work-directory",
-                                      "space-backup-destination-usb"})  # Not LVM, nor a pool that isn't running.
+                                      "space-backup-destination-usb", "private-files"})  # Not LVM, nor a pool not running.
         self.assertEqual(found["space-pool-vms"]["label"], "Storage pool vms")
         self.assertIn(str(self.pool), found["space-pool-vms"]["detail"])
         self.assertIsNone(reply["maintenance"])
         self.assertEqual(reply["version"], (Path(checks.__file__).resolve().parent.parent / "VERSION").read_text().strip())
+
+    def test_the_copies_of_kvm_edges_own_settings(self):
+        copies = self.root / "copies"
+        copies.mkdir()
+        (copies / "kvm-edge-1.3.0-20261201120000.tar.gz").write_bytes(b"x" * 10)
+        (copies / "kvm-edge-1.4.0-20261202120000-before-restore.tar.gz").write_bytes(b"x")
+        (copies / "something-else.tar.gz").write_bytes(b"x")
+        self.agent.own_paths["backups"] = copies
+        reply = self.agent.handle({"command": "own-copies"})
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual([(item["version"], item["why"], item["size"]) for item in reply["copies"]],
+                         [("1.4.0", "before-restore", 1), ("1.3.0", "before-update", 10)])
+        self.assertEqual(reply["copies"][1]["made"], "2026-12-01 12:00:00")
+        self.assertIsNone(reply["lastExport"])
+        self.agent.own_paths["agent"].mkdir(parents=True, exist_ok=True)
+        (self.agent.own_paths["agent"] / "exports.json").write_text(json.dumps(
+            {"last": {"when": "2026-12-28T10:00:00Z", "file": "/mnt/nas/x.kvmedge", "secrets": True, "size": 5,
+                      "version": "1.4.0"}}))
+        reply = self.agent.handle({"command": "own-copies"})
+        self.assertEqual(reply["lastExport"]["file"], "/mnt/nas/x.kvmedge")
+        self.assertTrue(reply["lastExport"]["secrets"])
 
     def test_health_without_libvirt_still_reports(self):
         with mock.patch.object(self.agent.storage, "virsh", side_effect=FileNotFoundError(2, "No such file", "virsh")):

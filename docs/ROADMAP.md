@@ -1468,3 +1468,55 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - pausing or cancelling a merge (libvirt has no clean way);
   - quiescing internal snapshots.
 
+
+## Phase 18h: KVM Edge's own settings: export, restore and rollback (done)
+
+- **`kvm-edge export [FILE] [--secrets] [--passphrase-file FILE]`** (`kvmedge/selfbackup.py`, root only) writes one file, encrypted with a passphrase of at least 12 characters. It holds:
+  - the configuration and its revisions, both audit logs, the backup settings, and `install.conf`;
+  - with `--secrets` only: `auth.json`, `dns-provider.json`, the backup secrets, `backup-keys/`, `docker-config/` and `certs/`. Without it, `backups.json`'s passphrase, destination passwords and secret keys, alert webhook and email password are taken out, and the manifest lists which.
+
+  What this host has applied (`state.json`), generated files (nft, Caddy), tasks, stacks and uploads are never in it.
+- **The format.** Each export has three parts:
+  - a header line: format version, salt, a key check, and an HMAC-SHA256 over the header and ciphertext, keyed by PBKDF2-SHA256 (600,000 rounds);
+  - openssl AES-256-CBC;
+  - inside, a gzipped tar of `manifest.json` (each file's set, size and SHA-256) and the files.
+
+  The HMAC is checked before anything is decrypted. Every member must be a plain file that the manifest lists, at a path in the fixed catalog. A secret is refused in an export that says it has none. Files this release can't read (read as `kvm-edge check` reads them) stop the restore before it changes anything.
+- **`kvm-edge restore FILE`** shows what it would write and asks. Then it stops the agent and UI (refusing to interrupt work, with `--wait`/`--force`), copies what it may replace to `/var/backups/kvm-edge/kvm-edge-VERSION-TIME-before-restore.tar.gz`, writes, and starts them again. If they don't come up, the copy goes back. What it writes:
+  - **On a host with a configuration,** the restored one is a new revision (`by: "restored"`, shown as "Restored from an export"). Its own history is kept.
+  - **On a new host,** the revisions come back as they were.
+  - **Audit logs** are written only where the host has none.
+  - **Missing backup secrets** are taken from the host's own `backups.json`, when it has the same destination.
+
+  Nothing on the host changes until the restored configuration is applied from Deployments. `--list` and `--extract DIRECTORY` only read.
+- **`kvm-edge rollback [--to COPY] [--list]`** puts back a copy from `/var/backups/kvm-edge`. By default that's the one the installer made before the last update. If the copy was made with another release, `Updater.release/download` fetch that release and its installer runs after the files are back. It too copies first, and puts that copy back if the installer or the services fail.
+- **Writes never follow links.** Files are written through directory handles opened with `O_NOFOLLOW`, then a temporary file is renamed into place. Owners and modes are set as KVM Edge makes them:
+  - UI state: the `kvm-edge` user, `0600`;
+  - agent state: root, `0600`;
+  - `install.conf`: root, `0644`;
+  - certificate keys and Caddy files: root, group `caddy`, `0640`.
+
+  A link or odd file where one would go is refused before anything stops. A copy's members are checked the same way: only plain files under the three folders, the agent's top level, `backup-keys/` and `docker-config/`, with plain names, and never `uploads/`.
+- **A health check, `private-files`:**
+  - the agent's state and the copies must be root's alone;
+  - the UI's state must be the `kvm-edge` user's alone;
+  - `/etc/kvm-edge` and `certs/` must be root's, and only root may change them;
+  - certificate keys mustn't be world-readable.
+
+  Each problem comes with the `chmod` or `chown` that fixes it.
+- **UI.** The Host page has **KVM Edge's own settings**: when they were last exported (from `exports.json`, written by `export`), the commands, and the copies kept (`own-copies`, `GET /api/own-copies`).
+- **Docs:** [RECOVERY.md](RECOVERY.md) covers what to keep off the host, rebuilding a lost host step by step, undoing a restore, and undoing an update.
+- **Tests:**
+  - round trips with and without secrets;
+  - wrong passphrase, and changed, cut-short or foreign files;
+  - traversal, links, paths outside the catalog, and secrets in an export that says it has none;
+  - unreadable settings, refused before anything stops;
+  - restoring onto a new host and a working one;
+  - asking first, refusing while busy, and putting back on failure;
+  - a link planted in the state;
+  - rollbacks of the same and an older release, a failing installer, and odd copies;
+  - the private-files check, the agent command, the route, and a browser test.
+- **Left for later:**
+  - exporting on a schedule from the UI (cron with `--passphrase-file` does it now);
+  - sending exports to a backup destination;
+  - encrypting the installer's copies.

@@ -42,7 +42,8 @@ HEALTHY_SECONDS = 30
 WAIT_MINUTES = 60
 POLL_SECONDS = 10
 DOING = {"stop": ("Stopping", "stopped", "stop"), "restart": ("Restarting", "restarted", "restart"),
-         "update": ("Updating", "updated", "update")}
+         "update": ("Updating", "updated", "update"), "restore": ("Restoring", "restored", "restore"),
+         "rollback": ("Rolling back", "rolled back", "roll back")}
 
 
 class ServiceError(Exception):

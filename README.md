@@ -114,6 +114,58 @@ Stopping or restarting interrupts the agent, as an update does. So `stop` and `r
 
 Add `--force` to go ahead anyway, or `--wait` to let the work finish first, holding new tasks back meanwhile, as [an update](#updating) does. Consoles and shells disconnect either way. `start` and `restart` wait up to 30 seconds for the UI to answer, and say where to look if it doesn't. `status` exits 0 when KVM Edge is running and answering, and 3 when it isn't. As root it also shows the [health checks](#what-this-host-can-do) that need a look, and whether new tasks are being held back. Without root it can't open the agent's socket, so it doesn't show what the agent is doing.
 
+### Exporting, restoring and rolling back
+
+```sh
+sudo kvm-edge export                       # KVM Edge's settings, to one encrypted file
+sudo kvm-edge export /mnt/nas/edge.kvmedge --secrets
+sudo kvm-edge restore edge.kvmedge         # put them back, here or on a new host
+sudo kvm-edge restore edge.kvmedge --list  # only say what's in it
+sudo kvm-edge rollback                     # undo the last update: its release and settings
+sudo kvm-edge rollback --list
+```
+
+**What an export holds.** It's KVM Edge's own settings, in one file encrypted with a passphrase you choose (at least 12 characters):
+
+- the configuration and its revisions;
+- both audit logs;
+- the backup destinations, schedules and alerts;
+- the installer's choices.
+
+**Secrets** are added only with `--secrets`:
+
+- the sign-in account and the Cloudflare token;
+- the backup passphrase, and destinations' passwords and keys;
+- alert passwords and webhooks;
+- registry logins;
+- origin certificates and their keys.
+
+Without `--secrets`, the export is still encrypted, because the configuration and audit log say a lot about the host. With no file named, it goes in `/var/backups/kvm-edge/`, which keeps the ten newest. Copy it off the host: an export kept only there is lost with the host. `--passphrase-file FILE` reads the passphrase from a file only you can read, for a cron job. The Host page shows when you last exported.
+
+**What's not in it.** VMs and stacks are in their [backups](#backups). Neither is what this host has applied: the firewall rules and website configuration are made again from the configuration when you apply it.
+
+**A restore** reads the whole export before it changes anything. It refuses the file if:
+
+- the passphrase is wrong;
+- the file has been changed or cut short, which an HMAC over it shows;
+- it holds anything KVM Edge doesn't keep;
+- it holds settings this release can't read.
+
+Then it lists what it would write, and asks. When you say yes, it stops the agent and web UI and copies what it replaces to `/var/backups/kvm-edge/`. It writes the files, then starts both again. If they don't come up, the copy goes back. What it keeps of this host:
+
+- **A host that already has a configuration** keeps its own revisions. The restored configuration becomes a new revision, marked "Restored from an export".
+- **A new host** gets the revisions back as they were.
+- **Audit logs and secrets:** this host keeps its own, unless it has none or the export has them.
+- **Backup secrets missing from the export:** a destination's password, for example, is taken from this host when it has the same destination.
+
+The restore says what's left to enter again.
+
+**Nothing on the host changes until you apply.** The networks, firewall rules and websites the restored configuration describes appear as changes waiting on the Deployments page. Apply them there, reviewed as any change is. `--extract DIRECTORY` only decrypts the files into a new directory, for a look.
+
+**A rollback** undoes the last update. It puts back the copy the installer made before that update, then reinstalls the release that was installed then, downloaded from GitHub as an update is. `--to COPY` picks another copy, such as the one a restore made; `--list` names them. A copy made with the release that's installed now puts back only the files. Settings saved since the copy are replaced, but a rollback first makes a copy of its own, so it can be undone too. Restores and rollbacks refuse to interrupt work under way, as [`restart`](#starting-and-stopping) does, and take the same `--wait` and `--force`.
+
+How to rebuild a lost host from an export and backups: [docs/RECOVERY.md](docs/RECOVERY.md).
+
 ## Open the UI
 
 The UI listens on `127.0.0.1` only, and never on a network interface. **Reach it from your workstation through an SSH tunnel.** The tunnel reuses your existing SSH login and keys, encrypts the session, and keeps the management UI off the network entirely:
@@ -243,9 +295,17 @@ It then shows how KVM Edge itself is:
 
 - whether the agent answers, and whether it runs the same release as the web UI (after an update that restarted only one of them, it doesn't);
 - room on the disks KVM Edge writes to: its own records, each running storage pool kept in a directory or on NFS, the backup work directory, and each backup destination on this host. KVM Edge's records need a few hundred MiB; for pools and backups it's judged by share and amount, so a large disk with plenty free isn't flagged;
-- while an update, stop or restart is waiting for work to finish, that new tasks and applies are held back, and what it's waiting for. This also shows on the Tasks page.
+- while an update, stop or restart is waiting for work to finish, that new tasks and applies are held back, and what it's waiting for. This also shows on the Tasks page;
+- whether KVM Edge's own files are private. It's a problem if any of these are true:
+  - others can open the agent's records, the web UI's, or the copies made before updates;
+  - others can change `/etc/kvm-edge`;
+  - anyone can read an origin certificate's key.
+
+  The fix is the `chmod` to run.
 
 Problems and warnings show on the Overview, under **Needs attention**, and in `sudo kvm-edge status`.
+
+Below that, **KVM Edge's own settings** shows when they were last [exported](#exporting-restoring-and-rolling-back), and lists the copies in `/var/backups/kvm-edge/`. The installer makes one before each update, and a restore or rollback makes one before it changes anything.
 
 It then lists what KVM Edge relies on, with each version and, for anything missing, the command that installs it:
 

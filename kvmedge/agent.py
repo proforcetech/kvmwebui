@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import grp
 import json
 import os
+import pwd
 from pathlib import Path
 import signal
 import socket
@@ -48,7 +49,7 @@ from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
 from . import audit as auditing
 from .audit import Audit, AuditError
 from .previews import PREVIEWED, Changed, Previews
-from . import checks
+from . import checks, selfbackup
 from .volumes import POOL_NAME
 
 
@@ -80,6 +81,8 @@ COMMANDS = {
     # Before an update or restart: refuse new tasks while what's under way finishes. And how the agent is.
     "maintenance": ("on", "reason", "minutes"),
     "health": (),
+    # KVM Edge's own settings: the copies kept before updates and restores, and the last export.
+    "own-copies": (),
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
@@ -322,6 +325,10 @@ class Agent:
         self.unit_enabled = lambda unit: (hostinfo.command("systemctl", "is-enabled", unit) or "").strip() == "enabled"
         self.ui_port = ui_port
         self.state_dir = state_dir
+        # KVM Edge's own folders: checked to be private, and where the installer keeps copies before updates.
+        self.own_paths = {"state": Path(state_dir), "agent": Path(agent_state).parent,
+                          "config": Path(getattr(applier, "nft_path", selfbackup.PATHS["config"] / "x")).parent,
+                          "backups": selfbackup.PATHS["backups"]}
         self.state = AgentState(agent_state)
         self.confirm_seconds = confirm_seconds
         self.clock = clock
@@ -424,6 +431,11 @@ class Agent:
             raise AgentError("refresh must be true or false.")
         return {"health": self.disk_health.get(refresh=bool(refresh))}
 
+    def own_copies(self):
+        """The copies of KVM Edge's state kept before updates, restores and rollbacks, and the last export."""
+        return {"copies": selfbackup.copies(self.own_paths["backups"])[:20], "directory": str(self.own_paths["backups"]),
+                "lastExport": selfbackup.last_export(self.own_paths["agent"])}
+
     def smartctl(self, *command, **options):
         if not shutil.which("smartctl"):
             raise HostError("smartctl isn't installed, so disks' health can't be read. Install it with: "
@@ -496,6 +508,11 @@ class Agent:
         for label, path in places.items():
             found.append(checks.data_space(f"space-{label.lower().replace(' ', '-')}", label, path))
         found += smart.checks(self.disk_health.cached(), checks.check)
+        try:
+            service_uid = pwd.getpwnam(selfbackup.SERVICE_USER).pw_uid
+        except KeyError:
+            service_uid = None
+        found.append(selfbackup.private_files(self.own_paths, service_uid))
         try:
             version = VERSION_FILE.read_text().strip() or None
         except OSError:

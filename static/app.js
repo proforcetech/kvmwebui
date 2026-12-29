@@ -404,6 +404,7 @@ let loadingDiskHealth = false;
 
 let loadingTopology = false;
 let loadingSystem = false;
+let loadingOwnCopies = false;
 
 // The host as a system, read by the UI itself: on the Host page's first tab, and again on request.
 async function refreshSystem() {
@@ -415,6 +416,20 @@ async function refreshSystem() {
     store.system = { error: error.message };
   } finally {
     loadingSystem = false;
+  }
+  if (currentPage() === "host" && !pageArgument() && safeToRender()) render();
+}
+
+// KVM Edge's own settings, as the agent sees them: the copies kept before updates, and the last export.
+async function refreshOwnCopies() {
+  if (loadingOwnCopies) return;
+  loadingOwnCopies = true;
+  try {
+    store.ownCopies = await getJSON("/api/own-copies");
+  } catch (error) {
+    store.ownCopies = { available: false, reason: error.message };
+  } finally {
+    loadingOwnCopies = false;
   }
   if (currentPage() === "host" && !pageArgument() && safeToRender()) render();
 }
@@ -3309,6 +3324,7 @@ function render() {
   if (page === "host" && pageArgument() === "hardware" && !store.diskHealth) refreshDiskHealth();
   if (page === "host" && pageArgument() === "network" && !store.topology) refreshTopology();
   if (page === "host" && !pageArgument() && !store.system) refreshSystem();
+  if (page === "host" && !pageArgument() && !store.ownCopies) refreshOwnCopies();
   const storageShown = page === "storage" || machine === NEW_VM;
   if (storageShown && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
   else if (storageShown && !storageTimer) scheduleStorage();
@@ -5097,6 +5113,7 @@ const actions = {
   },
   "capabilities-refresh": async () => {
     store.system = null;
+    store.ownCopies = null;
     store.capabilities = null;
     render();
     await Promise.allSettled([refreshCapabilities(true), refreshHealth()]);

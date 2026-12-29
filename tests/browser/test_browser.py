@@ -330,6 +330,30 @@ class BrowserTests(unittest.TestCase):
         self.assertNotIn("Free", self.text('[data-disk="sdb"]'))
         self.assertEqual(self.errors, [])
 
+    def test_kvm_edges_own_settings_on_the_host_page(self):
+        import json
+        copies = self.root / "copies"
+        copies.mkdir()
+        (copies / "kvm-edge-1.3.0-20261201120000.tar.gz").write_bytes(b"x" * 2048)
+        (copies / "kvm-edge-1.4.0-20261202120000-before-restore.tar.gz").write_bytes(b"x")
+        self.agent.own_paths["backups"] = copies
+        self.page.goto(f"{self.base}/#host")
+        self.page.wait_for_selector("[data-own-settings] [data-copy]")
+        self.assertIn("never been exported", self.text("[data-own-settings] [data-last-export]"))
+        rows = self.page.locator("[data-own-settings] [data-copy]")
+        self.assertEqual(rows.count(), 2)
+        self.assertIn("Before a restore", rows.nth(0).inner_text())
+        self.assertIn("Before an update", rows.nth(1).inner_text())
+        self.assertIn("sudo kvm-edge rollback", self.text("[data-own-settings]"))
+        self.agent.own_paths["agent"].mkdir(parents=True, exist_ok=True)
+        (self.agent.own_paths["agent"] / "exports.json").write_text(json.dumps(
+            {"last": {"when": "2026-12-28T10:00:00Z", "file": "/mnt/nas/edge.kvmedge", "secrets": False, "size": 5,
+                      "version": "1.4.0"}}))
+        self.page.click('[data-action="capabilities-refresh"]')
+        self.page.wait_for_function("() => document.querySelector('[data-last-export]')?.innerText.includes('/mnt/nas')")
+        self.assertIn("without secrets", self.text("[data-last-export]"))
+        self.assertEqual(self.errors, [])
+
     def test_the_disks_health(self):
         import json
         from kvmedge import hardware, smart
