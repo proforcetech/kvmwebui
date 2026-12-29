@@ -272,6 +272,13 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIsNone(reply["maintenance"])
         self.assertEqual(reply["version"], (Path(checks.__file__).resolve().parent.parent / "VERSION").read_text().strip())
 
+    def test_container_usage_without_docker(self):
+        self.agent.docker.socket_path = str(self.root / "missing.sock")
+        reply = self.agent.handle({"command": "container-usage"})
+        self.assertTrue(reply["ok"], reply)
+        self.assertFalse(reply["available"])
+        self.assertEqual(reply["containers"], [])
+
     def test_the_copies_of_kvm_edges_own_settings(self):
         copies = self.root / "copies"
         copies.mkdir()

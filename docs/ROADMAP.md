@@ -1520,3 +1520,38 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - exporting on a schedule from the UI (cron with `--passphrase-file` does it now);
   - sending exports to a backup destination;
   - encrypting the installer's copies.
+
+## Phase 19a: Usage over time (done)
+
+- **Sampling (`kvmedge/metrics.py`).** The web UI samples every 15 seconds in a thread started by `main()`:
+  - **The host,** from `/proc/stat`, `/proc/meminfo`, `/proc/diskstats` (disks with a `device` in `/sys/block`) and `/proc/net/dev` (interfaces with a `device`).
+  - **Running VMs,** from one `virsh -r domstats --list-running`, with names, vCPUs and memory from the VM list (`Reader.recent`, so it isn't read again more often than every five minutes).
+  - **Running containers,** from the agent's new `container-usage` command. It reads each container's cgroup v2 as root: `cpu.stat`, `memory.current` less `inactive_file`, `memory.max`, `io.stat`, and the network namespace of its first process (`/proc/PID/net/dev`). Docker only names them and says which are on the host's network.
+- **Rates** come from two readings in a row. The first reading, and a counter that went back (a restart), give none.
+- **Keeping it.** Each object (`host`, `vm:UUID`, `container:NAME`) has a `Timeline`: three tiers of fixed rings, each bucket a sum and count per metric in `array`s.
+  - The tiers are 15 seconds × 240, 5 minutes × 288, and 1 hour × 720: about 42 KiB an object, for at most 300.
+  - A bucket that's empty, or holds an older time, is `None`, never zero.
+  - The two coarse tiers go to `metrics.json` (0600, through a rename) every ten minutes, and on SIGTERM. Objects with nothing left in 30 days are dropped. A damaged file starts afresh.
+- **API:**
+  - `GET /api/metrics`: every object with its latest values and memory total, and why VMs or containers weren't sampled;
+  - `GET /api/metrics/series?key=&range=1h|6h|24h|7d|30d`: one object's metrics. The range picks the tier: 240, 72, 288, 168 or 720 points.
+- **UI.** The Host page has a **Usage** tab:
+  - a control row with what to show, by group, and the range;
+  - four SVG line charts: CPU, memory, disk (read and written), network (received and sent). Each has gaps for missing samples, a wash under single series, an end dot, and a legend with the latest values for pairs;
+  - a crosshair and a readout of every line, on hover or with the arrow keys;
+  - a table of each chart's numbers;
+  - a **Now** table of every object.
+
+  Colors are the validated categorical slots 1 and 2. Orange is below 3:1 contrast on white, so values are always given as text too. Charts keep their last drawing, faded, while another object or range loads. A VM's **Use** panel links to its charts with **Over time**.
+- **Tests:**
+  - reading the host and cgroups from fake trees;
+  - rates, counters going back, VMs off and on, and containers by name and on the host's network;
+  - averaging into bigger buckets, gaps, and memory that stays bounded while the rings wrap;
+  - the object cap, odd names, saving and loading, and damaged files;
+  - the routes, the agent command, and a browser test.
+- **Left for later:**
+  - per-disk and per-interface breakdowns;
+  - storage pool capacity over time;
+  - latency;
+  - thresholds and alerts on these figures (19b);
+  - a Prometheus exporter (19g).

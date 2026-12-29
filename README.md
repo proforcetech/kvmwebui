@@ -326,6 +326,24 @@ The agent gathers this as root, mostly from libvirt itself (`virsh domcapabiliti
 
 Anything that can't be told, for example without the agent, is offered as before: only something known to be missing is held back.
 
+### Usage
+
+The Host page's **Usage** tab charts CPU, memory, disk and network over the last hour, 6 hours, day, week or 30 days. It covers the host, each running VM and each running container. Below the charts, **Now** lists them all with their current figures; **Show** charts one. Each VM's page links to its own charts with **Over time**.
+
+- **What's measured:**
+  - **The host:** CPU busy time, from `/proc/stat`, and memory in use (total less what's available). Bytes read and written by its physical disks, not partitions or loop devices. Bytes through its physical network interfaces, not bridges or VMs' interfaces.
+  - **VMs:** what the VM list shows, from libvirt. CPU is the share of the VM's own vCPUs. Memory is the guest's own count when its balloon driver reports one, else what the VM holds on the host.
+  - **Containers:** read by the agent from each container's cgroup, which is cheaper than Docker's own statistics. CPU is a share of the host's CPUs. Memory leaves out what the kernel can drop at once, as `docker stats` does. Disk is block I/O. Network is traffic in the container's own network: a container on the host's network has none of its own.
+- **How it's kept.** The web UI takes a sample every 15 seconds, and averages them:
+  - into 15-second points for the last hour;
+  - into 5-minute points for the last day;
+  - into hourly points for 30 days.
+
+  Memory stays bounded however long KVM Edge runs: about 40 KiB for each host, VM or container, and at most 300 of them. The 5-minute and hourly points are saved to `metrics.json` in the UI's state directory every ten minutes, and when the UI stops. A VM or container gone for 30 days is forgotten. Containers are kept by name, so one that Compose recreates keeps its history.
+- **Missing is never zero.** A gap in a chart is a time nothing was sampled: KVM Edge wasn't running, or the VM or container was off. The first sample after a start has no rates yet, since rates need two readings. When VMs or containers can't be read, the tab says why: libvirt not answering, no agent, Docker not running, or a host on cgroup v1.
+
+Hover over a chart, or focus it and use the arrow keys, to read every line's value at that time. **The numbers** below each chart lists them as a table.
+
 ### Hardware
 
 The Host page's **Hardware** tab lists what's in the host, and what uses each part. It only reads: nothing on it changes the host.

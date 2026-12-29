@@ -277,6 +277,22 @@ class AppTests(unittest.TestCase):
             self.server.agent = client
         self.assertEqual((body["available"], body["disks"]), (False, []))
 
+    def test_usage_over_time(self):
+        recorder = self.server.metrics
+        recorder.sample()
+        recorder.sample()
+        status, body = self.call("GET", "/api/metrics")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["objects"][0]["key"], "host")
+        self.assertEqual(body["sampleSeconds"], 15)
+        self.assertIn("containers", body["sources"])  # The agent here has no Docker: said why.
+        status, body = self.call("GET", "/api/metrics/series?key=host&range=24h")
+        self.assertEqual((status, body["step"], len(body["metrics"]["memory"])), (200, 300, 288))
+        for query, expected in (("key=host&range=2h", 422), ("key=../x&range=1h", 422), ("range=1h", 422),
+                                ("key=vm:0b6f6a8e-6f0e-4a9e-9a43-6d1f7f0c1a11&range=1h", 404)):
+            with self.subTest(query):
+                self.assertEqual(self.call("GET", f"/api/metrics/series?{query}")[0], expected)
+
     def test_kvm_edges_own_copies(self):
         directory = Path(self.handle.name) / "copies"
         directory.mkdir()

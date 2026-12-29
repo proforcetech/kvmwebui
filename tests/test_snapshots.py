@@ -214,9 +214,11 @@ class SnapshotTests(unittest.TestCase):
 
     def merge(self, name="clean-install"):
         tasks = Tasks(log=lambda _: None)
+        added, add = [], tasks.add
+        tasks.add = lambda task, *arguments, **options: added.append(task) or add(task, *arguments, **options)
         self.snapshots.create(WIN, name, "")
         answer = self.snapshots.delete(WIN, name, tasks)
-        job = tasks.active[0] if tasks.active else None
+        job = added[0]  # Kept here: a merge that fails at once has left the active list before this line.
         self.assertEqual(answer["task"]["kind"], "snapshot-delete")
         self.assertIn("It's on the Tasks page", answer["notes"][0])
         return tasks, job, answer

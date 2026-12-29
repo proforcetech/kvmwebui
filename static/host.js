@@ -154,7 +154,7 @@ function itemRow(item) {
 }
 
 // The Host page's tabs: #host, and #host/hardware.
-export const HOST_TABS = { "": "Software and health", hardware: "Hardware", network: "Network map" };
+export const HOST_TABS = { "": "Software and health", usage: "Usage", hardware: "Hardware", network: "Network map" };
 
 function hostTabs(tab) {
   const link = ([key, label]) => `<a role="tab" href="#host${key ? `/${key}` : ""}" aria-selected="${key === tab}"${
@@ -341,8 +341,237 @@ function networkTab() {
     <p class="state-line muted">${free}</p>`;
 }
 
+// ---------- the Usage tab: the host's, VMs' and containers' CPU, memory, disk and network over time
+
+const RANGES = { "1h": "Hour", "6h": "6 hours", "24h": "Day", "7d": "Week", "30d": "30 days" };
+// Categorical slots 1 and 2, validated together on the white surface (orange is below 3:1, so values are also text).
+const SERIES_COLORS = ["#257de0", "#f47230"];
+const CHART = { width: 640, height: 210, left: 58, right: 14, top: 12, bottom: 26 };
+// The data each drawn chart was made from, for its hover readout: id -> { times, series, format }.
+export const CHARTS = new Map();
+
+const percent = value => `${value === 0 ? 0 : value.toFixed(value < 10 ? 1 : 0)}%`;
+const rate = value => `${formatBytes(value)}/s`;
+
+// A round number at or above value, for an axis's top, whose quarters are round too: 1, 2, 4, 8 or 10 times a
+// power of ten (of 1024, then ten, for bytes).
+function niceTop(value, bytes) {
+  if (!(value > 0)) return bytes ? 1024 : 1;
+  const base = bytes ? 1024 ** Math.floor(Math.log(value) / Math.log(1024)) : 1;
+  const scaled = value / base;
+  const power = 10 ** Math.floor(Math.log10(scaled));
+  const step = [1, 2, 4, 8, 10].find(item => item * power >= scaled) * power;
+  return step * base;
+}
+
+function timeLabel(seconds, span) {
+  const date = new Date(seconds * 1000);
+  return ["7d", "30d"].includes(span)
+    ? date.toLocaleDateString(undefined, { month: "short", day: "numeric" })
+    : date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+
+function pathOf(values, x, y) {
+  let path = "";
+  let open = false;
+  values.forEach((value, index) => {
+    if (value === null || value === undefined) {
+      open = false;
+      return;
+    }
+    path += `${open ? "L" : "M"}${x(index).toFixed(1)} ${y(value).toFixed(1)}`;
+    // A lone sample between gaps is drawn as a dot (a zero-length segment with round caps).
+    if (!open && (values[index + 1] === null || values[index + 1] === undefined)) path += "h0.01";
+    open = true;
+  });
+  return path;
+}
+
+function lastIndex(values) {
+  for (let index = values.length - 1; index >= 0; index -= 1) if (values[index] !== null && values[index] !== undefined) return index;
+  return -1;
+}
+
+// One line chart: a title, a legend for two series (a single series is named by its title), the plot, and the
+// numbers as a table. Gaps are left as gaps.
+function lineChart({ id, title, series, data, format, top, note = "" }) {
+  const count = data.metrics[series[0].metric].length;
+  const times = Array.from({ length: count }, (_, index) => data.start + index * data.step);
+  const lines = series.map((item, index) => ({ ...item, color: SERIES_COLORS[index], values: data.metrics[item.metric] }));
+  const highest = Math.max(0, ...lines.flatMap(item => item.values.filter(value => value !== null)));
+  const ceiling = top ?? niceTop(highest, format !== percent);
+  const { width, height, left, right, top: above, bottom } = CHART;
+  const plotWidth = width - left - right, plotHeight = height - above - bottom;
+  const x = index => left + (count > 1 ? index / (count - 1) : 0.5) * plotWidth;
+  const y = value => above + plotHeight - Math.min(value, ceiling) / ceiling * plotHeight;
+  CHARTS.set(id, { times, lines, format, span: data.range, x, count });
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map(share => share * ceiling);
+  const grid = ticks.map(value => `<line x1="${left}" x2="${width - right}" y1="${y(value).toFixed(1)}" y2="${y(value).toFixed(1)}" class="usage-gridline"/>
+    <text x="${left - 8}" y="${(y(value) + 4).toFixed(1)}" text-anchor="end" class="usage-axis">${esc(format(value))}</text>`).join("");
+  const labelled = [0, Math.round((count - 1) / 3), Math.round(2 * (count - 1) / 3), count - 1];
+  const xLabels = labelled.map((index, position) => `<text x="${x(index).toFixed(1)}" y="${height - 7}" class="usage-axis"
+    text-anchor="${position === 0 ? "start" : position === 3 ? "end" : "middle"}">${esc(timeLabel(times[index], data.range))}</text>`).join("");
+  const area = lines.length === 1 ? (() => {
+    // A wash under a single series, closed down to the baseline under each run of samples.
+    const runs = pathOf(lines[0].values, x, y).split("M").filter(Boolean).map(run => {
+      const points = run.split("L").map(point => point.replace("h0.01", "").trim().split(" ").map(Number));
+      return `M${points[0][0]} ${y(0)}L${points.map(point => point.join(" ")).join("L")}L${points.at(-1)[0]} ${y(0)}Z`;
+    }).join("");
+    return runs ? `<path d="${runs}" fill="${lines[0].color}" fill-opacity="0.1" stroke="none"/>` : "";
+  })() : "";
+  const marks = lines.map(item => {
+    const end = lastIndex(item.values);
+    return `<path d="${pathOf(item.values, x, y)}" fill="none" stroke="${item.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+      ${end >= 0 ? `<circle cx="${x(end).toFixed(1)}" cy="${y(item.values[end]).toFixed(1)}" r="4" fill="${item.color}" stroke="#fff" stroke-width="2"/>` : ""}`;
+  }).join("");
+  const latest = item => {
+    const end = lastIndex(item.values);
+    return end >= 0 ? format(item.values[end]) : "—";
+  };
+  const empty = lines.every(item => lastIndex(item.values) < 0);
+  const legend = lines.length > 1
+    ? `<ul class="usage-legend">${lines.map(item => `<li><svg width="16" height="8" aria-hidden="true"><line x1="1" x2="15" y1="4" y2="4" stroke="${item.color}" stroke-width="2" stroke-linecap="round"/></svg>
+        ${esc(item.label)} <strong>${latest(item)}</strong></li>`).join("")}</ul>`
+    : `<p class="usage-latest"><strong>${latest(lines[0])}</strong> now${note ? ` <span class="muted">${esc(note)}</span>` : ""}</p>`;
+  const rows = times.map((time, index) => ({ time, values: lines.map(item => item.values[index]) }))
+    .filter(row => row.values.some(value => value !== null)).reverse();
+  const table = `<details class="usage-numbers"><summary>The numbers</summary><div class="table-wrap"><table class="hardware">
+      <thead><tr><th scope="col">Time</th>${lines.map(item => `<th scope="col">${esc(item.label)}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map(row => `<tr><td>${esc(new Date(row.time * 1000).toLocaleString())}</td>${row.values.map(value => `<td>${value === null ? "—" : esc(format(value))}</td>`).join("")}</tr>`).join("")
+        || `<tr><td colspan="${lines.length + 1}" class="muted">No samples in this range.</td></tr>`}</tbody></table></div></details>`;
+  return `<figure class="usage-chart" data-chart="${esc(id)}">
+    <figcaption><h3>${esc(title)}</h3>${legend}</figcaption>
+    <div class="usage-plot" tabindex="0" aria-label="${esc(title)} over the last ${esc(RANGES[data.range].toLowerCase())}. Arrow keys read the values; the numbers are also in the table below.">
+      <svg viewBox="0 0 ${width} ${height}" role="img" aria-hidden="true">${grid}${xLabels}${area}${marks}
+        <line class="usage-crosshair" x1="0" x2="0" y1="${above}" y2="${above + plotHeight}" hidden/></svg>
+      ${empty ? '<p class="usage-empty">Nothing sampled in this range yet.</p>' : ""}
+      <div class="usage-tooltip" role="status" hidden></div>
+    </div>
+    ${table}</figure>`;
+}
+
+// The hover and keyboard readout: the crosshair snaps to the nearest sample, and every series' value is listed.
+export function chartReadout(plot, index) {
+  const figure = plot.closest("[data-chart]");
+  const chart = CHARTS.get(figure?.dataset.chart);
+  const tooltip = plot.querySelector(".usage-tooltip");
+  const crosshair = plot.querySelector(".usage-crosshair");
+  if (!chart || !tooltip || !crosshair) return;
+  if (index === null) {
+    tooltip.hidden = true;
+    crosshair.setAttribute("hidden", "");
+    delete plot.dataset.index;
+    return;
+  }
+  const at = Math.max(0, Math.min(chart.count - 1, index));
+  plot.dataset.index = String(at);
+  const position = chart.x(at);
+  crosshair.setAttribute("x1", position);
+  crosshair.setAttribute("x2", position);
+  crosshair.removeAttribute("hidden");
+  tooltip.replaceChildren();
+  const when = document.createElement("div");
+  when.className = "usage-tooltip-time";
+  when.textContent = new Date(chart.times[at] * 1000).toLocaleString();
+  tooltip.append(when);
+  for (const line of chart.lines) {
+    const row = document.createElement("div");
+    const key = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    key.setAttribute("width", "14");
+    key.setAttribute("height", "8");
+    key.innerHTML = `<line x1="1" x2="13" y1="4" y2="4" stroke="${line.color}" stroke-width="2" stroke-linecap="round"/>`;
+    const value = document.createElement("strong");
+    const sampled = line.values[at];
+    value.textContent = sampled === null || sampled === undefined ? "No sample" : chart.format(sampled);
+    const name = document.createElement("span");
+    name.textContent = ` ${line.label}`;
+    row.append(key, value, name);
+    tooltip.append(row);
+  }
+  tooltip.hidden = false;
+  const box = plot.getBoundingClientRect();
+  const share = position / CHART.width;
+  tooltip.style.left = `${Math.round(share * box.width)}px`;
+  tooltip.classList.toggle("flip", share > 0.6);
+}
+
+export function chartIndexAt(plot, clientX) {
+  const chart = CHARTS.get(plot.closest("[data-chart]")?.dataset.chart);
+  if (!chart) return null;
+  const box = plot.getBoundingClientRect();
+  const viewX = (clientX - box.left) / box.width * CHART.width;
+  const share = (viewX - CHART.left) / (CHART.width - CHART.left - CHART.right);
+  return Math.round(Math.max(0, Math.min(1, share)) * (chart.count - 1));
+}
+
+function usageRow(item, chosen) {
+  const latest = item.latest;
+  const cell = (value, format) => value === null || value === undefined ? '<span class="muted">—</span>' : esc(format(value));
+  const sum = (a, b) => (a === null || a === undefined) && (b === null || b === undefined) ? null : (a || 0) + (b || 0);
+  const kind = { host: "Host", vm: "VM", container: "Container" }[item.kind];
+  return `<tr data-usage="${esc(item.key)}"${item.key === chosen ? ' class="chosen"' : ""}>
+    <td><strong>${esc(item.name)}</strong> <span class="muted">${kind}</span></td>
+    <td class="nowrap">${latest ? cell(latest.cpu, percent) : '<span class="muted">Not running</span>'}</td>
+    <td class="nowrap">${latest ? cell(latest.memory, formatBytes) : ""}</td>
+    <td class="nowrap">${latest ? cell(sum(latest.read, latest.written), rate) : ""}</td>
+    <td class="nowrap">${latest ? cell(sum(latest.received, latest.sent), rate) : ""}</td>
+    <td>${item.key === chosen ? '<span class="muted">Shown</span>' : button("Show", "usage-show", { key: item.key }, "small")}</td></tr>`;
+}
+
+function usageTab() {
+  const overview = store.metrics;
+  if (!overview) return '<p class="state-line muted">Reading usage…</p>';
+  if (overview.error) return `<div class="callout warn">Usage can't be read: ${esc(overview.error)}</div>`;
+  const chosen = store.usageKey;
+  const span = store.usageRange;
+  const objects = overview.objects;
+  const group = (kind, label) => {
+    const items = objects.filter(item => item.kind === kind);
+    return items.length ? `<optgroup label="${label}">${items.map(item => `<option value="${esc(item.key)}"${item.key === chosen ? " selected" : ""}>${esc(item.name)}</option>`).join("")}</optgroup>` : "";
+  };
+  const controls = `<div class="usage-controls">
+      <label class="usage-select">Show <select name="usageOf" aria-label="Whose usage">
+        ${group("host", "Host")}${group("vm", "VMs")}${group("container", "Containers")}</select></label>
+      <div class="usage-ranges" role="group" aria-label="Range">${Object.entries(RANGES).map(([key, label]) =>
+        `<button type="button" class="button small" data-action="usage-range" data-range="${key}" aria-pressed="${key === span}">${label}</button>`).join("")}</div>
+    </div>`;
+  const sources = Object.entries({ vms: "VMs", containers: "Containers" })
+    .filter(([key]) => overview.sources[key])
+    .map(([key, label]) => `<li>${label}: ${esc(overview.sources[key])}</li>`).join("");
+  const data = store.usageSeries;
+  const stale = !data || data.key !== chosen || data.range !== span;
+  let charts;
+  if (data?.error && !stale) {
+    charts = `<div class="callout warn">${esc(data.error)}</div>`;
+  } else if (!data || data.error) {
+    charts = '<p class="state-line muted">Reading…</p>';
+  } else {  // While another object or range is read, the last charts stay, faded.
+    const shown = objects.find(item => item.key === chosen);
+    const cpuNote = data.kind === "vm" ? "of its vCPUs" : `of the host's ${data.cpus} CPUs`;
+    charts = `<div class="usage-charts${stale ? " loading" : ""}">
+      ${lineChart({ id: "cpu", title: "CPU", series: [{ metric: "cpu", label: "CPU" }], data, format: percent, top: 100, note: cpuNote })}
+      ${lineChart({ id: "memory", title: "Memory", series: [{ metric: "memory", label: "Memory" }], data, format: formatBytes,
+        top: data.total || undefined, note: data.total ? `of ${formatBytes(data.total)}` : "" })}
+      ${lineChart({ id: "disk", title: "Disk", series: [{ metric: "read", label: "Read" }, { metric: "written", label: "Written" }], data, format: rate })}
+      ${lineChart({ id: "network", title: "Network", series: [{ metric: "received", label: "Received" }, { metric: "sent", label: "Sent" }], data, format: rate })}
+    </div>
+    <p class="state-line muted">${shown?.kind === "container" && data.metrics.received.every(value => value === null) && data.metrics.cpu.some(value => value !== null)
+      ? "This container has no network of its own (it's on the host's network), so its traffic is the host's. " : ""}Averages of a sample every ${overview.sampleSeconds} seconds${
+      span === "1h" ? "" : `, over ${data.step === 300 ? "5 minutes" : "an hour"} each`}. Gaps are times nothing was sampled: KVM Edge wasn't running, or the ${
+      data.kind === "host" ? "host was down" : `${data.kind === "vm" ? "VM" : "container"} was off`}.</p>`;
+  }
+  const table = `<section class="panel"><div class="panel-head"><div><h2>Now</h2><p>Over the last ${overview.sampleSeconds} seconds. Disk and network add up both ways.</p></div></div>
+    <div class="table-wrap"><table class="hardware usage-now">
+      <thead><tr><th scope="col">What</th><th scope="col">CPU</th><th scope="col">Memory</th><th scope="col">Disk</th><th scope="col">Network</th><th scope="col"></th></tr></thead>
+      <tbody>${objects.map(item => usageRow(item, chosen)).join("")}</tbody></table></div></section>`;
+  return `${controls}${sources ? `<div class="callout warn"><p>Not sampled:</p><ul>${sources}</ul></div>` : ""}${charts}${table}`;
+}
+
 export function hostPage(tab = "") {
   const chosen = Object.hasOwn(HOST_TABS, tab) ? tab : "";
+  if (chosen === "usage") {
+    return `${heading("Host", "CPU, memory, disk and network over time: the host's, each VM's and each container's.")}${hostTabs(chosen)}${usageTab()}`;
+  }
   if (chosen === "network") {
     return `${heading("Host", "Every network on this host, who is on it, the ports published, and where they collide.",
       store.topology ? button("Check again", "topology-refresh") : "")}${hostTabs(chosen)}${networkTab()}`;

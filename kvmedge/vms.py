@@ -628,6 +628,13 @@ class Reader:
                 self.at = self.clock()
             return self.cached
 
+    def recent(self, seconds):
+        """The VM list as last read, if it's younger than seconds; else read now."""
+        with self.lock:
+            if self.cached is not None and self.clock() - self.at <= seconds:
+                return self.cached
+        return self.get()
+
     def disks(self, uuid):
         return removable_disks(uuid, self.get()["vms"], self.virsh)
 
