@@ -21,6 +21,7 @@ import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, conso
 import { HOST_TABS, chartIndexAt, chartReadout, hostPage } from "./host.js";
 import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
+import { UNITS, alertsPage, thresholdBody, watchBody } from "./alerting.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
   connectBody, containerBody, containerById, containerSpec, containersPage, adoptBody, diffBody, exposedBody, gitReviewBody, gitSourceFields, imageBody, serviceBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
@@ -355,6 +356,85 @@ function scheduleTasks() {
 
 // The audit log, read when its page opens and when asked; it isn't polled.
 let loadingAudit = false;
+
+// ---------- alerts
+
+let loadingAlerts = false;
+
+// Every minute with the status, for the count beside Alerts; and when its page opens.
+async function refreshAlerts() {
+  if (loadingAlerts) return;
+  loadingAlerts = true;
+  try {
+    store.alerts = await getJSON("/api/alerts");
+  } catch (error) {
+    if (!store.alerts || store.alerts.error) store.alerts = { error: error.message };
+  } finally {
+    loadingAlerts = false;
+  }
+  showAlertCount();
+  if (currentPage() === "alerts" && !dialog.open && safeToRender()) render();
+}
+
+function showAlertCount() {
+  const count = (store.alerts?.active || []).filter(alert => alert.firing).length;
+  const badge = document.querySelector("[data-alert-count]");
+  if (!badge) return;
+  badge.hidden = !count;
+  badge.textContent = String(count);
+  badge.setAttribute("aria-label", `${count} firing`);
+}
+
+async function sendAlerts(path, body, message) {
+  store.alerts = await sendJSON(`/api/alerts/${path}`, "POST", body);
+  showAlertCount();
+  if (message) setNotice(message);
+  render();
+}
+
+function alertSettings(changes) {
+  const { checks, reachability, rules } = store.alerts.settings;
+  return { checks, reachability, rules, ...changes };
+}
+
+function alertDialog({ title, body, submitLabel = "Save", context = {}, send, message }) {
+  openDialog({
+    title, body, submitLabel, context,
+    submit: async () => {
+      try {
+        await sendAlerts("settings", send(), message);
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
+function watchDialog() {
+  alertDialog({
+    title: "What's watched", body: watchBody(selectField, checkField, store.alerts.settings),
+    send: () => alertSettings({ checks: value(dialogFields, "checks"), reachability: checked(dialogFields, "reachability") }),
+    message: "Saved. It takes effect at the next minute's check.",
+  });
+}
+
+function ruleDialog(index) {
+  const rules = store.alerts.settings.rules;
+  const rule = index === undefined ? null : rules[Number(index)];
+  alertDialog({
+    title: rule ? "Edit the threshold" : "Add a threshold", submitLabel: rule ? "Save" : "Add",
+    body: thresholdBody(field, selectField, checkField, rule, store.alerts.targets), context: { alertRule: true },
+    send: () => {
+      const entry = { id: rule?.id, metric: value(dialogFields, "metric"), target: value(dialogFields, "target"),
+        above: Number(value(dialogFields, "above")), minutes: Number(value(dialogFields, "minutes")),
+        enabled: checked(dialogFields, "enabled") };
+      return alertSettings({ rules: rule ? rules.map(item => (item === rule ? entry : item)) : [...rules, entry] });
+    },
+    message: rule ? "Saved the threshold." : "Added the threshold. It's checked every minute.",
+  });
+}
 
 async function refreshAudit(more = false) {
   if (loadingAudit) return;
@@ -1474,15 +1554,18 @@ async function refreshBackups() {
   const before = runningBackups().length;
   try {
     store.backups = (await getJSON("/api/backups")).backups;
+    store.backupsError = null;
   } catch (error) {
+    store.backupsError = error.message;
     if (!store.backups && currentPage() === "backups") showError(error);
+    if (!store.backups && currentPage() === "alerts" && safeToRender()) render();
   } finally {
     loadingBackups = false;
   }
   // Something finished: what a destination holds may have changed.
   if (before > runningBackups().length) store.backupList = null;
   const shown = JSON.stringify(store.backups);
-  if (shown !== shownBackups && ["backups", "guests"].includes(currentPage()) && !dialog.open && safeToRender()) {
+  if (shown !== shownBackups && ["backups", "guests", "alerts"].includes(currentPage()) && !dialog.open && safeToRender()) {
     shownBackups = shown;
     render();
   }
@@ -1920,7 +2003,7 @@ function backupDeleteDialog(destination, name) {
 function alertsDialog() {
   const current = store.backups.alerts;
   backupDialog({
-    title: "Backup alerts", submitLabel: "Save",
+    title: "Where alerts go", submitLabel: "Save",
     body: alertsBody(field, selectField, checkField, current),
     context: { alerts: true, freeText: true },
     send: () => {
@@ -1936,7 +2019,7 @@ function alertsDialog() {
       } });
     },
     done: answer => (answer.backups.alerts.webhook || answer.backups.alerts.email
-      ? "Saved the alerts. Send a test to check them." : "Alerts are off."),
+      ? "Saved the alerts. Send a test to check them." : "No webhook or email: alerts aren't sent."),
   });
 }
 
@@ -2948,6 +3031,7 @@ async function refreshStatus(force = false) {
   checkingStatus = true;
   clearTimeout(statusTimer);
   refreshHealth();
+  refreshAlerts();
   try {
     store.status = await getJSON(`/api/status${force ? "?refresh=1" : ""}`);
   } catch {
@@ -3331,6 +3415,7 @@ function render() {
     host: () => hostPage(pageArgument()),
     tasks: tasksPage,
     audit: auditPage,
+    alerts: alertsPage,
     backups: () => backupsPage(pageArgument()),
     containers: () => containersPage(pageArgument()),
   };
@@ -3384,6 +3469,9 @@ function render() {
   if (page === "containers" && !dockerTimer && !loadingDocker) refreshDocker();
   if (page === "tasks" && !tasksTimer && !loadingTasks) refreshTasks();
   if (page === "audit" && !store.audit && !loadingAudit) refreshAudit();
+  if (page === "alerts" && !store.alerts && !loadingAlerts) refreshAlerts();
+  if (page === "alerts" && !store.backups && !loadingBackups) refreshBackups();
+  showAlertCount();
   if (page === "host" && !store.health && !loadingHealth) refreshHealth();
   if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
     listBackups(pageArgument());
@@ -4988,6 +5076,14 @@ const actions = {
   "backup-delete": ({ destination, name }) => backupDeleteDialog(destination, name),
   "backup-workdir": () => workDirDialog(),
   "backup-alerts": () => alertsDialog(),
+  "alerts-watch": () => watchDialog(),
+  "alerts-rule": ({ index }) => ruleDialog(index),
+  "alerts-rule-remove": ({ index }) => {
+    const rules = store.alerts.settings.rules.filter((_, at) => at !== Number(index));
+    return sendAlerts("settings", alertSettings({ rules }), "Removed the threshold.");
+  },
+  "alerts-silence": ({ key, hours }) => sendAlerts("silence", { key: key || null, hours: Number(hours) },
+    Number(hours) ? `Silenced for ${hours === "24" ? "a day" : `${hours} hour${hours === "1" ? "" : "s"}`}.` : "The silence ended."),
   "backup-alerts-test": () => sendBackups("alerts/test", {})
     .then(answer => { setNotice(answer.message); render(); })
     .catch(error => { showError(error); refreshBackups(); }),
@@ -5354,6 +5450,9 @@ dialogFields.addEventListener("change", event => {
   }
   if (active?.context?.schedule && ["all", "frequency"].includes(event.target.name)) showScheduleFields();
   if (active?.context?.alerts && ["webhookOn", "emailOn"].includes(event.target.name)) showAlertFields(dialogFields);
+  if (active?.context?.alertRule && event.target.name === "metric") {
+    dialogFields.querySelector("[data-unit]").textContent = UNITS[event.target.value];
+  }
   if (active?.context?.restore && event.target.name === "how") {
     for (const part of dialogFields.querySelectorAll("[data-restore]")) part.hidden = part.dataset.restore !== event.target.value;
     $("#dialog-submit").textContent = event.target.value === "replace" ? "Replace" : "Restore";

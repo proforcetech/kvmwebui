@@ -293,6 +293,28 @@ class AppTests(unittest.TestCase):
             with self.subTest(query):
                 self.assertEqual(self.call("GET", f"/api/metrics/series?{query}")[0], expected)
 
+    def test_alerts(self):
+        status, body = self.call("GET", "/api/alerts")
+        self.assertEqual((status, body["settings"]["checks"], body["active"]), (200, "problems", []))
+        rules = [{"metric": "cpu", "target": "host", "above": 90, "minutes": 5}]
+        status, body = self.call("POST", "/api/alerts/settings", {"checks": "warnings", "reachability": False,
+                                                                  "rules": rules})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["settings"]["rules"][0]["text"], "CPU of this host above 90% for 5 minutes")
+        self.assertEqual(self.call("POST", "/api/alerts/settings", {"checks": "loud"})[0], 422)
+        status, body = self.call("POST", "/api/alerts/silence", {"key": None, "hours": 2})
+        self.assertIsNotNone(body["silencedUntil"])
+        self.assertEqual(self.call("POST", "/api/alerts/silence", {"key": "check:x", "hours": 2})[0], 422)
+        self.assertEqual(self.call("POST", "/api/alerts/silence", [])[0], 422)
+        # Sent through the agent, which has no webhook or email here.
+        self.assertEqual(self.server.alerting.send([{"state": "firing", "title": "T", "detail": "", "since": None}],
+                                                   None), {})
+        # The health checks and reachability it watches.
+        self.assertIn("checks", self.server.alerting.health())
+        found = self.server.alerting.reachability()
+        self.assertIn(("reach:vm:00000000000000000000000000000000", "VM web: Not answering"), [item[:2] for item in found])
+        self.assertTrue(all(len(item) == 4 and isinstance(item[3], bool) for item in found))
+
     def test_kvm_edges_own_copies(self):
         directory = Path(self.handle.name) / "copies"
         directory.mkdir()

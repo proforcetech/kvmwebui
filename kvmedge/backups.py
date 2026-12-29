@@ -76,6 +76,7 @@ MAX_KEEP = 100
 MAX_FULL_EVERY = 60   # A schedule's incremental backups between full ones, at most.
 MAX_CHAIN = 200       # Backups read back to find the full one a restore starts from.
 MAX_HISTORY = 100
+MAX_ALERT_MESSAGES = 60  # In an hour, from the web UI's alerts, so a fault there can't flood anyone.
 MIN_PASSPHRASE = 12
 NVRAM_DIR = "/var/lib/libvirt/qemu/nvram"
 SWTPM_DIR = "/var/lib/libvirt/swtpm"
@@ -410,6 +411,31 @@ class Backups:
             raise VmError(" ".join(failed))
         sent = " and ".join("the webhook" if channel == "webhook" else "the email" for channel in results)
         return {"notes": [], "message": f"Sent a test alert to {sent}.", "backups": self.state()}
+
+    def send_alert(self, items, channels):
+        """Send the web UI's alerts (alerts.check_items) in one message, to the channels named, or every one set up.
+        Returns {"results": {channel: None or the error}}: the UI tries a failed channel again later."""
+        try:
+            items = alerts.check_items(items)
+        except alerts.AlertError as error:
+            raise VmError(str(error)) from error
+        if channels is not None and (not isinstance(channels, list) or not channels
+                                     or not set(channels) <= {"webhook", "email"}):
+            raise VmError("channels must be webhook, email, or both.")
+        now = self.clock()
+        with self.lock:
+            settings = deepcopy(self.data["alerts"])
+            self.sent = [moment for moment in getattr(self, "sent", []) if moment > now - 3600]
+            if len(self.sent) >= MAX_ALERT_MESSAGES:
+                raise VmError(f"More than {MAX_ALERT_MESSAGES} alert messages in an hour: the rest wait.")
+            self.sent.append(now)
+        chosen = {channel: settings[channel] for channel in ("webhook", "email")
+                  if settings.get(channel) and (channels is None or channel in channels)}
+        results = self.alerts.send(chosen, {"kind": "alerts", "host": os.uname().nodename, "items": items}, retries=())
+        for channel, error in results.items():
+            if error:
+                self.log(f"Alert by {channel} failed: {error}")
+        return {"results": results}
 
     def notify(self, job):
         """Send an alert about a finished backup, if the settings ask for one, without holding up the next job."""

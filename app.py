@@ -32,7 +32,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from kvmedge import agent as agent_protocol, audit as auditing, checks, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
-from kvmedge import hostinfo, metrics, topology
+from kvmedge import alerting, hostinfo, metrics, topology
 from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
 from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
@@ -248,6 +248,8 @@ AUDITED = {
     "/api/dns/origin/renew": audited("certificate.renew", "hostname", "name", "name"),
     "/api/router/detect": audited("router.detect"),
     "/api/router/check": audited("router.check"),
+    "/api/alerts/settings": audited("alerts.settings"),
+    "/api/alerts/silence": audited("alerts.silence", keep=("key", "hours")),
     "/api/storage/pools": audited("pool.create", "pool", "name", "name", ("kind", "path", "host", "export")),
     "/api/storage/pools/start": audited("pool.start", "pool", "name", "name"),
     "/api/storage/pools/remove": audited("pool.remove", "pool", "name", "name"),
@@ -791,6 +793,36 @@ def container_usage(agent):
         return {"available": False, "reason": str(error), "containers": []}
 
 
+def reachability(server):
+    """For alerts: (key, title, detail, bad) for each VM, port forward, site and service live status checks."""
+    saved = server.store.get()
+    status = server.status.get(saved["revision"], refresh=True)
+    config = saved["config"]
+    guests = {guest["id"]: guest for guest in config["guests"]}
+    found = []
+
+    def add(key, what, item):
+        if item:
+            found.append((key, f"{what}: {item.get('label') or 'not working'}", item.get("message") or "",
+                          item.get("status") == "bad"))
+    for guest_id, guest in guests.items():
+        add(f"reach:vm:{guest_id}", f"VM {guest['name']}", status["guests"].get(guest_id))
+    for rule in config["forwards"]:
+        to = guests.get(rule["guestId"], {}).get("name", "a VM")
+        add(f"reach:forward:{rule['id']}", f"Port forward {rule['externalPort']}/{rule['protocol']} to {to}",
+            status["forwards"].get(rule["id"]))
+    for route in config["routes"]:
+        add(f"reach:site:{route['id']}", f"Site {route['domain']}", status["routes"].get(route["id"]))
+    for name, item in status["services"].items():
+        add(f"reach:service:{name}", "Caddy" if name == "caddy" else "Caddy's admin API", item)
+    return found
+
+
+def send_alerts(agent, items, channels):
+    """Send alerts in one message through the agent, which holds the webhook and email settings."""
+    return agent.call("alert-send", items=items, channels=channels)["results"]
+
+
 def own_copies_state(agent):
     """KVM Edge's own settings: the copies kept before updates and restores, and the last export, as the agent sees them."""
     try:
@@ -887,6 +919,9 @@ def setup(server, state_dir, agent_socket):
                                          "domstats", "--list-running", "--cpu-total", "--balloon", "--interface",
                                          "--block")),
                                      containers=lambda: container_usage(server.agent))
+    server.alerting = alerting.Alerting(Path(state_dir) / "alerts.json", server.metrics.overview,
+                                        health=lambda: health_state(server), reachability=lambda: reachability(server),
+                                        send=lambda items, channels: send_alerts(server.agent, items, channels))
     server.watcher = Watcher(server.store, Path(state_dir) / "router.json",
                              applied=lambda: applied_config(server),
                              deploy=lambda before, revision: deploy_detected(server, before, revision),
@@ -1165,6 +1200,18 @@ class Handler(BaseHTTPRequestHandler):
             raise AuditError(f"limit must be a whole number from 1 to {AUDIT_PAGE}.")
         return filters, before, int(limit) if limit else auditing.SHOWN
 
+    def alert_action(self, method, fields, payload):
+        if not isinstance(payload, dict):
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object."})
+        try:
+            arguments = (payload,) if fields is None else tuple(payload.get(name) for name in fields)
+            getattr(self.server.alerting, method)(*arguments)
+        except alerting.AlertError as error:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error)})
+        except OSError as error:
+            return self.storage_error(error)
+        return self.send_json(HTTPStatus.OK, self.server.alerting.state(self.server.metrics.overview()))
+
     def metrics_series(self, query):
         """One object's usage over a range: ?key=host|vm:UUID|container:NAME&range=1h|6h|24h|7d|30d."""
         key, span = query.get("key", [""])[0], query.get("range", ["1h"])[0]
@@ -1254,6 +1301,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.server.metrics.overview())
             if path == "/api/metrics/series":
                 return self.metrics_series(query)
+            if path == "/api/alerts":
+                return self.send_json(HTTPStatus.OK, self.server.alerting.state(self.server.metrics.overview()))
             if path == "/api/own-copies":
                 return self.send_json(HTTPStatus.OK, own_copies_state(self.server.agent))
             if path == "/api/hardware/health":
@@ -1450,6 +1499,7 @@ class Handler(BaseHTTPRequestHandler):
         shell = SHELL_PATH.fullmatch(path)
         known = shell or (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
                  or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS or path in HOST_ACTIONS
+                 or path in ALERT_ACTIONS
                  or path in ("/api/validate", "/api/vms/create", "/api/tasks/cancel", "/api/storage/upload",
                              "/api/preview")
                  or restore or vm)
@@ -1504,6 +1554,8 @@ class Handler(BaseHTTPRequestHandler):
             if reply is not None:
                 self.send_json(HTTPStatus.OK, {"available": True, "task": reply["task"], "tasks": reply["tasks"]})
             return
+        if path in ALERT_ACTIONS:
+            return self.alert_action(*ALERT_ACTIONS[path], payload)
         if path in ROUTER_ACTIONS:
             try:
                 return self.send_json(HTTPStatus.OK, getattr(self.server.watcher, ROUTER_ACTIONS[path])())
@@ -2068,6 +2120,10 @@ DNS_ACTIONS = {  # path -> Handler method
     "/api/dns/public": "update_dns",
     "/api/dns/origin/renew": "renew_origin",
 }
+ALERT_ACTIONS = {  # path -> (Alerting method, the payload's fields it takes)
+    "/api/alerts/settings": ("save_settings", None),
+    "/api/alerts/silence": ("silence", ("key", "hours")),
+}
 ROUTER_ACTIONS = {  # path -> Watcher method, each run now rather than when it's due
     "/api/router/detect": "detect_now",
     "/api/router/check": "sync_router",
@@ -2101,6 +2157,7 @@ def main():
         setup(server, args.state_dir, args.agent_socket)
         server.watcher.start()
         server.metrics.start()
+        server.alerting.start()
         print(f"KVM Edge listening on http://127.0.0.1:{server.server_port}", flush=True)
 
         def stopping(_signal, _frame):
