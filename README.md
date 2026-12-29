@@ -253,6 +253,27 @@ A task also holds what it works on, so nothing can change it underneath:
 
 What's refused says which task is in the way. Each task also shows who started it: you, or a backup schedule.
 
+## Alerts
+
+The **Alerts** page sends a message when something on this host needs you, and another when it's fixed. The web UI checks once a minute, and the number of alerts firing shows beside **Alerts** in the menu. It watches:
+
+- **Health checks:** the checks on the Host page, such as the agent, disk space, disk health and KVM Edge's own files. By default only problems alert; warnings can too, or neither.
+- **Reachability:** VMs, port forwards and sites that stop answering, as the Overview checks them. They're checked every five minutes, and alert after two failed checks in a row, so one lost probe isn't an outage. Caddy not running counts too.
+- **Thresholds on [usage](#usage):** CPU, memory, disk or network of the host, a VM, a container, every VM or every container. Each has a level and a number of minutes, such as "CPU of every VM above 90% for 10 minutes". An alert waits until the level is passed at that many checks in a row. CPU and memory are percentages; disk (read and written together) and network (received and sent together) are in MiB/s.
+
+How alerts behave:
+
+- **One message for each change.** An alert sends one message when it fires, and one when it resolves; alerts that change in the same minute share a message. One that goes away before it fires sends nothing.
+- **Where they go:** the webhook and email set up under **Where alerts go**, which are the same as for [backup alerts](#backups) (Slack or Mattermost, Discord, ntfy, plain JSON, or SMTP email). The agent keeps them and does the sending, so the web UI never sees a webhook's URL or the mail password.
+  - A message that can't be sent is tried again after 1, 5, 15 and 60 minutes, then given up. The agent sends at most 60 messages an hour.
+  - With no webhook or email set up, alerts are still tracked on the page.
+- **Silences and maintenance:**
+  - **Silence all for** an hour, 4 hours or a day; or **Silence 1 day** on one alert.
+  - While a silence lasts, or maintenance is on (as while `kvm-edge update --wait` lets work finish), alerts are still tracked, but none is sent as firing. One still firing when it ends is sent then. One that went away in the meantime never is. An alert sent before the silence still sends its resolution.
+- **What happened** lists the last events: alerts firing and resolving, messages sent or not, silences and setting changes.
+
+The settings and the alerts' state are kept in `alerts.json` in the web UI's state directory, so a restart doesn't send them again. Without the agent, alerts can't be sent; they wait, and go out when it's back, up to the last retry.
+
 ## Audit log
 
 The **Audit log** page lists who changed what on this host, and how it went, newest first. You can filter it by words, by who, by result and by date, and export it as CSV or JSON lines. It records:
@@ -586,7 +607,7 @@ The **Backups** page makes full copies of VMs: their disks and their definition,
   Give a destination a **speed limit** in Mbit/s to leave room on the connection for everything else: backups to it and restores from it go no faster, on average. About half the connection's upload speed is a good start.
 
   **Test** writes, lists, reads, and deletes a small file. Passwords and secret keys stay on the host; the UI is only told they're set.
-- **Alerts.** Under **Alerts**, have a failed scheduled backup send a message to a webhook (Slack or Mattermost, Discord, ntfy, or plain JSON for your own tools), an email through your mail server (STARTTLS or TLS; with Gmail or Microsoft 365, an app password), or both. Failures of backups made by hand, and a message for every scheduled backup that finishes, are there to turn on too. Alerts are retried a few times; the panel shows how the last one went, and **Send a test** checks the settings. A webhook's URL often contains its secret, so, like passwords, it stays on the host.
+- **Alerts.** Under **Alerts**, have a failed scheduled backup send a message to a webhook (Slack or Mattermost, Discord, ntfy, or plain JSON for your own tools), an email through your mail server (STARTTLS or TLS; with Gmail or Microsoft 365, an app password), or both. Failures of backups made by hand, and a message for every scheduled backup that finishes, are there to turn on too. Alerts are retried a few times; the panel shows how the last one went, and **Send a test** checks the settings. The same webhook and email carry the host's other [alerts](#alerts). A webhook's URL often contains its secret, so, like passwords, it stays on the host.
 - **Room to work.** Disks are copied to a work directory (`/var/lib/kvm-edge-agent/backup-work` unless you choose another), then compressed, encrypted, and sent as they're read, so it needs room for the VM's disks once. KVM Edge checks before starting.
 - **Incremental backups**: a schedule can make a full backup only every so many runs, with the ones between holding just what changed since the one before, which is much faster and smaller for a large disk that changes little. libvirt tracks the changes with a checkpoint on the VM (it needs a running VM, qcow2 disks, and libvirt 7.2 or newer; others get full backups). Restoring one downloads it and each backup it builds on, back to the full one, and puts them together with qemu-img. Older backups that newer ones need are kept past the schedule's count until they aren't, and can't be deleted first.
 - **Restore** from a destination's list of backups. It creates a VM, shut off, with its disks in the storage pool you choose. If the original VM still exists, the copy gets a new UUID and new MAC addresses; otherwise it comes back as it was. Or **replace** the original with its backup, as after an upgrade gone wrong: shut it off first, and delete any snapshots. Each restored disk is written beside the one it replaces and takes its place, with the same path, owner, and mode, only after the whole backup has been downloaded and checked, so a damaged or interrupted restore leaves the VM as it was. A network it used that isn't on this host is left in its definition: use **Move** to connect it elsewhere.

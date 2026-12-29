@@ -354,6 +354,51 @@ class BrowserTests(unittest.TestCase):
                     "received": scale * 2e6 * (0.5 + wave), "sent": scale * 7e5 * (1.2 - wave)})
         return recorder
 
+    def test_alerts(self):
+        self.seed_usage()
+        alerting = self.ui.alerting
+        alerting.health = lambda: {"maintenance": None, "checks": [{
+            "id": "space-agent", "area": "Disk space", "label": "The agent's records", "status": "problem",
+            "detail": "Only 80 MiB free.", "fix": None}]}
+        alerting.reachability = lambda: []
+        alerting.evaluate()
+        self.page.goto(f"{self.base}/#alerts")
+        self.page.wait_for_selector('[data-alert="check:space-agent"]')
+        self.assertIn("Firing", self.text('[data-alert="check:space-agent"]'))
+        self.page.wait_for_selector("[data-alert-count]:not([hidden])")
+        self.assertEqual(self.text("[data-alert-count]"), "1")
+        self.page.wait_for_selector("text=no message is sent until a webhook or email is set up")
+        # A threshold, on a VM picked by name.
+        self.page.click('button[data-action="alerts-rule"]')
+        self.page.select_option("#f-ar-metric", "memory")
+        self.assertEqual(self.text("[data-unit]"), "%")
+        self.page.select_option("#f-ar-metric", "network")
+        self.assertEqual(self.text("[data-unit]"), "MiB/s")
+        self.page.select_option("#f-ar-target", f"vm:{WEB}")
+        self.page.fill("#f-ar-above", "12.5")
+        self.page.fill("#f-ar-minutes", "10")
+        self.page.click("#dialog-submit")
+        self.page.wait_for_selector(".alerts-rules >> text=Network of web above 12.5 MiB/s for 10 minutes")
+        # What's watched.
+        self.page.click('[data-action="alerts-watch"]')
+        self.page.select_option("#f-aw-checks", "warnings")
+        self.page.uncheck("#f-aw-reachability")
+        self.page.click("#dialog-submit")
+        self.page.wait_for_selector(".alerts-watched >> text=Problems and warnings")
+        self.assertEqual(alerting.data["settings"]["reachability"], False)
+        # Silencing one alert, then all of them.
+        self.page.click('[data-alert="check:space-agent"] [data-action="alerts-silence"]')
+        self.page.wait_for_selector('[data-alert="check:space-agent"] >> text=Silenced until')
+        self.page.click('.alerts-silence-all [data-hours="4"]')
+        self.page.wait_for_selector(".alerts-silenced")
+        self.page.click('.alerts-silenced [data-action="alerts-silence"]')
+        self.page.wait_for_selector(".alerts-silenced", state="detached")
+        self.assertIn("Silenced", self.text(".alerts-events"))
+        # Removing the threshold.
+        self.page.click('.alerts-rules [data-action="alerts-rule-remove"]')
+        self.page.wait_for_selector(".alerts-rules", state="detached")
+        self.assertEqual(self.errors, [])
+
     def test_usage_over_time(self):
         self.seed_usage()
         self.page.goto(f"{self.base}/#host/usage")

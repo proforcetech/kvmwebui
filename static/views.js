@@ -18,6 +18,7 @@ export const pages = {
   firewall: "Firewall",
   access: "Remote access",
   host: "Host",
+  alerts: "Alerts",
   audit: "Audit log",
   deploy: "Deployments",
 };

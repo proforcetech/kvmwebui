@@ -1,4 +1,4 @@
-"""Telling someone when a backup fails: a webhook, an email, or both.
+"""Telling someone when a backup fails, or the host needs them: a webhook, an email, or both.
 
 Webhooks speak plain JSON, or the formats Slack (and Mattermost), Discord, and
 ntfy expect. Email goes through an SMTP server with STARTTLS or TLS. A webhook's
@@ -26,6 +26,7 @@ FORMATS = {"json": "JSON", "slack": "Slack or Mattermost", "discord": "Discord",
 SECURITY = {"starttls": 587, "tls": 465, "none": 25}
 ADDRESS = re.compile(r"[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 MAX_RECIPIENTS = 5
+MAX_ITEMS = 20  # Alerts in one message.
 TIMEOUT = 20
 RETRIES = (5, 30)  # Seconds to wait before trying again.
 
@@ -93,12 +94,48 @@ def check_email(entry, existing=None):
             "sender": sender[0], "to": check_addresses(entry.get("to"), "the recipients")}
 
 
+def check_items(items):
+    """Alerts for one message, from the web UI: [{"state": "firing"|"resolved", "title", "detail", "since"}]."""
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
+        raise AlertError(f"Send from 1 to {MAX_ITEMS} alerts.")
+    clean = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("state") not in ("firing", "resolved"):
+            raise AlertError("Each alert is firing or resolved.")
+        title, detail, since = item.get("title"), item.get("detail") or "", item.get("since")
+        if not isinstance(title, str) or not title.strip() or len(title) > 300 or not isinstance(detail, str) \
+                or len(detail) > 2000 or not (since is None or (isinstance(since, str) and len(since) <= 40)):
+            raise AlertError("Each alert needs a title of up to 300 characters, and a detail of up to 2000.")
+        clean.append({"state": item["state"], "title": " ".join(title.split()), "detail": detail.strip(),
+                      "since": since})
+    return clean
+
+
+def urgent(event):
+    return event["kind"] == "failed" or (event["kind"] == "alerts" and
+                                         any(item["state"] == "firing" for item in event["items"]))
+
+
 def describe(event):
-    """(subject, text) for an event: {"kind": "failed"|"done"|"test", "vm", "destination", ...}."""
+    """(subject, text) for an event: {"kind": "failed"|"done"|"test", "vm", "destination", ...}, or
+    {"kind": "alerts", "items": [...]} (check_items)."""
     host = event.get("host") or "this host"
     if event["kind"] == "test":
         return (f"[KVM Edge] Test alert from {host}",
-                f"This is a test alert from KVM Edge on {host}. Alerts for backups will arrive like this.")
+                f"This is a test alert from KVM Edge on {host}. Alerts will arrive like this.")
+    if event["kind"] == "alerts":
+        items = event["items"]
+        firing = [item for item in items if item["state"] == "firing"]
+        if len(items) == 1:
+            subject = f"[KVM Edge] {'' if firing else 'Resolved: '}{items[0]['title']} on {host}"
+        else:
+            parts = [f"{len(firing)} alert{'' if len(firing) == 1 else 's'}" if firing else "",
+                     f"{len(items) - len(firing)} resolved" if len(firing) < len(items) else ""]
+            subject = f"[KVM Edge] {' and '.join(part for part in parts if part)} on {host}"
+        lines = [f"{'FIRING' if item['state'] == 'firing' else 'RESOLVED'}: {item['title']}"
+                 + (f"\n{item['detail']}" if item["detail"] and item["state"] == "firing" else "")
+                 + (f"\nSince {item['since']}." if item.get("since") else "") for item in items]
+        return subject, "\n\n".join(lines) + f"\n\nFrom KVM Edge on {host}. Alerts are on its Alerts page."
     what = f"The {'scheduled backup “' + event['schedule'] + '”' if event.get('schedule') else 'backup'} of {event['vm']}" \
            f" to {event['destination']}"
     if event["kind"] == "failed":
@@ -144,8 +181,12 @@ class Alerts:
         elif kind == "ntfy":
             body = text
             headers.update({"Content-Type": "text/plain; charset=utf-8", "Title": subject.encode("ascii", "replace").decode(),
-                            "Priority": "high" if event["kind"] == "failed" else "default",
-                            "Tags": "warning" if event["kind"] == "failed" else "floppy_disk"})
+                            "Priority": "high" if urgent(event) else "default",
+                            "Tags": "warning" if urgent(event) else
+                            "white_check_mark" if event["kind"] == "alerts" else "floppy_disk"})
+        elif event["kind"] == "alerts":
+            body = json.dumps({"event": "alerts", "subject": subject, "text": text, "host": event.get("host"),
+                               "alerts": event["items"]})
         else:
             body = json.dumps({"event": f"backup.{event['kind']}", "subject": subject, "text": text,
                                **{key: event.get(key) for key in ("host", "vm", "destination", "schedule", "error", "time",

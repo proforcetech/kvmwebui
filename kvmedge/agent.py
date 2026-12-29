@@ -126,6 +126,7 @@ COMMANDS = {
     "backup-settings": ("workDir",),
     "backup-alerts": ("alerts",),
     "backup-alerts-test": (),
+    "alert-send": ("items", "channels"),
     "backup-destination-save": ("destination",),
     "backup-destination-remove": ("id",),
     "backup-destination-test": ("id",),
@@ -913,6 +914,9 @@ class Agent:
 
     def backup_alerts_test(self):
         return self.backups.test_alerts()
+
+    def alert_send(self, items, channels):
+        return self.backups.send_alert(items, channels)
 
     def backup_destination_save(self, destination):
         return self.backups.save_destination(destination)

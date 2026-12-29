@@ -279,6 +279,18 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(reply["available"])
         self.assertEqual(reply["containers"], [])
 
+    def test_sending_alerts(self):
+        item = {"state": "firing", "title": "Disk space: The agent's records", "detail": "Low.", "since": None}
+        reply = self.agent.handle({"command": "alert-send", "items": [item], "channels": None})
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["results"], {})  # Nothing set up.
+        for items, channels in (([], None), ([{**item, "state": "odd"}], None), ([item], ["pager"]), ([item], [])):
+            with self.subTest(items=items, channels=channels):
+                self.assertFalse(self.agent.handle({"command": "alert-send", "items": items, "channels": channels})["ok"])
+        self.agent.backups.sent = [self.agent.backups.clock()] * 60
+        reply = self.agent.handle({"command": "alert-send", "items": [item], "channels": None})
+        self.assertIn("in an hour", reply["error"])
+
     def test_the_copies_of_kvm_edges_own_settings(self):
         copies = self.root / "copies"
         copies.mkdir()

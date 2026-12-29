@@ -34,6 +34,7 @@ Controls:
 - **Locks.** Tasks hold resource locks (`kvmedge/tasks.py`), so a delete can't race a backup, a resize or a restore of the same VM.
 - **Reviewed changes** (12d). Deleting a VM or a volume, reverting a snapshot, Docker prune and removing a stack need a confirmation. It is bound to the session, the exact arguments and the preview's digest, and the agent rechecks it just before acting.
 - **Audit** (12c). Every change is recorded with who asked and how it went.
+- **Alerts** (19b). The web UI decides what to alert on, but never holds the webhook's URL or the mail password: it asks the agent's `alert-send` to send titles and details, which the agent checks for type and length. A compromised UI could send misleading messages to the user's own channels. That's no more than it could do through the agent already, and the agent refuses more than 60 messages an hour. Alert texts are built from health checks, live status and usage, which the page already shows, never from secrets.
 - **Usage over time** (19a) only reads. The agent's `container-usage` takes no arguments. It reads fixed files in each running container's cgroup, under a path built from a 64-hex-digit container ID, plus `/proc/PID/net/dev` for a PID listed in that cgroup. The UI keeps at most 300 objects in fixed-size rings, so a host with many containers can't make it grow without bound. Container names become keys only if they match a fixed pattern.
 
 The review changed:

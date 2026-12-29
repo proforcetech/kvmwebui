@@ -35,6 +35,8 @@ export const store = {
   usageRange: "1h",
   usageSeries: null, // { key, range, step, start, total, metrics: { cpu: [...], ... } }, or { error, key, range }
   usageLoading: false,
+  alerts: null,
+  backupsError: null,
   ownCopies: null, // KVM Edge's own settings: { available, copies: [{ name, version, why, made, size }], lastExport }
   diskHealth: null, // the disks' SMART health, as the agent last read it: { available, checked, disks: [{ name, status, problems }] }
   health: null,     // how KVM Edge is: { version, agentVersion, maintenance, busy, checks }

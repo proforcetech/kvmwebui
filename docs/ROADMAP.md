@@ -1555,3 +1555,51 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - latency;
   - thresholds and alerts on these figures (19b);
   - a Prometheus exporter (19g).
+
+## Phase 19b: Alerts (done)
+
+- **Watching (`kvmedge/alerting.py`).** A thread in the web UI evaluates once a minute:
+  - **thresholds** on 19a's latest figures: CPU or memory percent, disk or network MiB/s; of the host, one VM or container, every VM, or every container. Up to 50, each with a level and minutes in a row (1–1440);
+  - **the Host page's health checks** (`health_state`), at problems, problems and warnings, or off;
+  - **reachability**, every five minutes: live status for VMs, port forwards, sites and Caddy (`reachability()` in app.py, through the shared `StatusCache`). Only "bad" counts, twice in a row.
+- **Alerts' lifecycle.** Each alert is kept by a key (`rule:ID:OBJECT`, `check:ID`, `reach:KIND:ID`):
+  - It's waiting until it's been seen enough times, then firing, then resolved when a check finds it gone.
+  - A source that can't be read changes nothing. A health check or reachability item that's no longer listed is gone. A threshold with no figures for ten minutes (a VM that stopped) is gone.
+  - Changing the settings drops alerts that are no longer watched, without a message.
+  - The state goes to `alerts.json` (0600, through a rename) after each evaluation, so a restart neither forgets nor repeats.
+- **Messages.** Firing and resolving go into an outbox. Due items are sent together, at most 20 a message, through the agent's new `alert-send` command:
+  - It checks the items (state, title up to 300, detail up to 2000), uses the backups' webhook and email settings, and sends once.
+  - It returns each channel's result. The UI tries a failed channel again, alone, after 1, 5, 15 and 60 minutes, then gives up. If the agent can't be reached, every channel is tried again.
+  - The agent refuses more than 60 messages an hour.
+  - `alerts.describe` has an `alerts` kind (one subject for one alert, counts for several). The JSON webhook gets `{"event": "alerts", "alerts": [...]}`; ntfy is high priority while anything fires.
+- **Silences.** All alerts for up to 168 hours, or one alert. During one, or while the agent is in maintenance:
+  - firing alerts are recorded as held, not sent;
+  - an alert still firing when it ends is sent then;
+  - one that resolved meanwhile is never sent, and neither is its resolution.
+  - an alert sent before the silence still sends its resolution.
+- **Events.** The last 200: fired, resolved, sent, failed (first failure), gave up, unsent (no channel), held, silenced, settings.
+- **API:**
+  - `GET /api/alerts`;
+  - `POST /api/alerts/settings` (audited as `alerts.settings`);
+  - `POST /api/alerts/silence` (`alerts.silence`, keeping the key and hours).
+- **UI.** An **Alerts** page, with a count of firing alerts beside it in the menu (refreshed with the status, every minute). It has:
+  - **Now:** alerts, their state ("Waiting 3 of 10 minutes"), since when, and whether a message went, with silence buttons;
+  - **What's watched**, with the threshold dialog (unit follows the metric);
+  - **Where alerts go:** the backups' channel dialog, renamed, with **Send a test**;
+  - **What happened.**
+
+  Callouts say when no channel is set up, maintenance is on, everything is silenced, or a source can't be read.
+- **Tests:**
+  - settings checks;
+  - waiting and firing, a dip restarting the wait, several in one message, unknown figures;
+  - removed rules, checks and forwards;
+  - health levels, health that can't be read, reachability's two checks;
+  - maintenance and silences, including an alert gone while held;
+  - retries per channel and giving up, no agent, no channels;
+  - restart, damaged files, and message formats;
+  - the agent command and its limit, the routes, and a browser test.
+- **Left for later:**
+  - repeating a message while an alert keeps firing;
+  - per-alert channels and severities;
+  - alerts on a storage pool's growth, temperatures, certificates nearing expiry (the health checks cover what they cover);
+  - a maintenance switch in the UI. Silences do that job for alerts.
