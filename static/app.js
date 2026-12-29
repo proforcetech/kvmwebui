@@ -18,7 +18,7 @@ import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.j
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
-import { HOST_TABS, hostPage } from "./host.js";
+import { HOST_TABS, chartIndexAt, chartReadout, hostPage } from "./host.js";
 import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { REVIEW_LOADING, impactHtml } from "./review.js";
@@ -405,6 +405,7 @@ let loadingDiskHealth = false;
 let loadingTopology = false;
 let loadingSystem = false;
 let loadingOwnCopies = false;
+let usageTimer = null;
 
 // The host as a system, read by the UI itself: on the Host page's first tab, and again on request.
 async function refreshSystem() {
@@ -432,6 +433,44 @@ async function refreshOwnCopies() {
     loadingOwnCopies = false;
   }
   if (currentPage() === "host" && !pageArgument() && safeToRender()) render();
+}
+
+// Usage over time, on the Host page's Usage tab: read again every 15 seconds for the last hour, every minute otherwise.
+const onUsage = () => currentPage() === "host" && pageArgument() === "usage";
+
+function scheduleUsage() {
+  clearTimeout(usageTimer);
+  usageTimer = onUsage() ? setTimeout(refreshUsage, store.usageRange === "1h" ? 15000 : 60000) : null;
+}
+
+async function refreshUsage() {
+  if (!onUsage()) {
+    usageTimer = null;
+    return;
+  }
+  if (store.usageLoading) return;
+  store.usageLoading = true;
+  const key = store.usageKey, span = store.usageRange;
+  try {
+    const [overview, series] = await Promise.all([getJSON("/api/metrics"),
+      getJSON(`/api/metrics/series?key=${encodeURIComponent(key)}&range=${encodeURIComponent(span)}`)
+        .catch(error => ({ error: error.message, key, range: span }))]);
+    store.metrics = overview;
+    if (store.usageKey === key && store.usageRange === span) store.usageSeries = series;
+  } catch (error) {
+    store.metrics = { error: error.message };
+  } finally {
+    store.usageLoading = false;
+  }
+  if (store.usageKey !== key || store.usageRange !== span) return refreshUsage();  // Changed while reading.
+  if (onUsage() && safeToRender()) render();
+  scheduleUsage();
+}
+
+function chooseUsage(changes) {
+  Object.assign(store, changes);
+  render();
+  refreshUsage();
 }
 
 // Restart or shut down the host: what stops is reviewed, and its name typed to confirm.
@@ -3325,6 +3364,7 @@ function render() {
   if (page === "host" && pageArgument() === "network" && !store.topology) refreshTopology();
   if (page === "host" && !pageArgument() && !store.system) refreshSystem();
   if (page === "host" && !pageArgument() && !store.ownCopies) refreshOwnCopies();
+  if (page === "host" && pageArgument() === "usage" && !usageTimer && !store.usageLoading) refreshUsage();
   const storageShown = page === "storage" || machine === NEW_VM;
   if (storageShown && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
   else if (storageShown && !storageTimer) scheduleStorage();
@@ -5094,6 +5134,15 @@ const actions = {
     if (safeToRender()) render();
   },
   "host-power": ({ power }) => hostPowerDialog(power),
+  "usage-range": ({ range }) => chooseUsage({ usageRange: range }),
+  "usage-of": ({ key }) => {  // From a VM's page: its usage over time, on the Host page.
+    store.usageKey = key;
+    location.hash = "#host/usage";
+  },
+  "usage-show": ({ key }) => {
+    chooseUsage({ usageKey: key });
+    view.querySelector(".usage-controls")?.scrollIntoView({ block: "start" });
+  },
   "topology-refresh": async () => {
     store.topology = null;
     const reading = refreshTopology(true);  // Started first, so the redraw doesn't start one without refresh.
@@ -5208,6 +5257,35 @@ view.addEventListener("change", event => {
   const editor = event.target.closest?.("[data-stack-editor]");
   if (!editor || !store.stackDraft || event.target.name !== "profile") return;
   store.stackDraft.profiles = [...editor.querySelectorAll('[name="profile"]:checked')].map(box => box.value);
+});
+
+view.addEventListener("change", event => {
+  if (event.target.name === "usageOf") chooseUsage({ usageKey: event.target.value });
+});
+
+// The usage charts' readout: the crosshair follows the pointer, or the arrow keys once a chart has focus.
+view.addEventListener("pointermove", event => {
+  const plot = event.target.closest?.(".usage-plot");
+  if (plot) chartReadout(plot, chartIndexAt(plot, event.clientX));
+});
+view.addEventListener("pointerout", event => {
+  const plot = event.target.closest?.(".usage-plot");
+  if (plot && !plot.contains(event.relatedTarget) && document.activeElement !== plot) chartReadout(plot, null);
+});
+view.addEventListener("focusin", event => {
+  if (event.target.classList?.contains("usage-plot")) chartReadout(event.target, chartIndexAt(event.target, Infinity));
+});
+view.addEventListener("focusout", event => {
+  if (event.target.classList?.contains("usage-plot")) chartReadout(event.target, null);
+});
+view.addEventListener("keydown", event => {
+  const plot = event.target.classList?.contains("usage-plot") ? event.target : null;
+  if (!plot) return;
+  const now = Number(plot.dataset.index ?? 0);
+  const step = { ArrowLeft: -1, ArrowRight: 1, PageUp: -10, PageDown: 10 }[event.key];
+  if (step === undefined && event.key !== "Home" && event.key !== "End") return;
+  event.preventDefault();
+  chartReadout(plot, event.key === "Home" ? 0 : event.key === "End" ? chartIndexAt(plot, Infinity) : now + step);
 });
 
 dialogFields.addEventListener("change", event => {

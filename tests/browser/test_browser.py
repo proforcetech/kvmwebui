@@ -187,6 +187,7 @@ class BrowserTests(unittest.TestCase):
         server.store.update({"revision": 0, "config": example_config()})
         server.vms = vms.Reader(self.libvirt.read)
         server.storage = storage.Reader(server.vms, self.libvirt.read)
+        self.ui = server
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -328,6 +329,73 @@ class BrowserTests(unittest.TestCase):
         self.page.click('[data-action="hardware-refresh"]')
         self.wait_for_text("#view", "nothing is called free")
         self.assertNotIn("Free", self.text('[data-disk="sdb"]'))
+        self.assertEqual(self.errors, [])
+
+    def seed_usage(self):
+        """An hour of usage for the host, a VM and a container, with a gap where nothing was sampled."""
+        import math
+        import time
+        from kvmedge import metrics
+        recorder = self.ui.metrics
+        now = time.time()
+        recorder.timelines.clear()
+        for key, kind, name, total, scale in (("host", "host", "This host", 16 * 1024 ** 3, 1.0),
+                                              ("vm:" + WEB, "vm", "web", 2 * 1024 ** 3, 0.6),
+                                              ("container:shop-db-1", "container", "shop-db-1", None, 0.3)):
+            timeline = recorder.timelines[key] = metrics.Timeline(kind, name)
+            timeline.total = total
+            for index in range(240):
+                if 150 <= index < 170:
+                    continue  # KVM Edge wasn't running.
+                wave = (math.sin(index / 18) + 1) / 2
+                timeline.add(now - (239 - index) * 15, {
+                    "cpu": scale * (20 + 45 * wave), "memory": scale * (5 + wave) * 1024 ** 3,
+                    "read": scale * 4e6 * wave, "written": scale * 9e6 * (1 - wave),
+                    "received": scale * 2e6 * (0.5 + wave), "sent": scale * 7e5 * (1.2 - wave)})
+        return recorder
+
+    def test_usage_over_time(self):
+        self.seed_usage()
+        self.page.goto(f"{self.base}/#host/usage")
+        self.page.wait_for_selector('[data-chart="cpu"] path')
+        self.assertIn("now", self.text('[data-chart="cpu"] figcaption'))
+        self.assertIn("of 16 GiB", self.text('[data-chart="memory"] figcaption'))
+        self.assertIn("Read", self.text('[data-chart="disk"] .usage-legend'))
+        self.assertIn("Gaps are times nothing was sampled", self.text("#view"))
+        # The readout: hover finds the nearest sample and lists every series.
+        box = self.page.locator('[data-chart="network"] .usage-plot').bounding_box()
+        self.page.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+        tooltip = self.page.locator('[data-chart="network"] .usage-tooltip')
+        tooltip.wait_for(state="visible")
+        self.assertIn("Received", tooltip.inner_text())
+        self.assertIn("Sent", tooltip.inner_text())
+        # In the gap, it says so.
+        plot = self.page.locator('[data-chart="cpu"] .usage-plot')
+        plot.focus()
+        for _ in range(80):
+            plot.press("ArrowLeft")
+        self.assertIn("No sample", self.text('[data-chart="cpu"] .usage-tooltip'))
+        # Another object and range.
+        self.page.click('[data-usage="container:shop-db-1"] [data-action="usage-show"]')
+        self.page.wait_for_selector('[data-usage="container:shop-db-1"].chosen')
+        self.page.wait_for_selector(".usage-charts:not(.loading)")
+        self.assertIn("of the host's", self.text('[data-chart="cpu"] figcaption'))
+        self.page.click('[data-action="usage-range"][data-range="24h"]')
+        self.page.wait_for_selector('[data-range="24h"][aria-pressed="true"]')
+        self.page.wait_for_selector(".usage-charts:not(.loading)")
+        self.assertIn("over 5 minutes each", self.text("#view"))
+        self.page.select_option('select[name="usageOf"]', "vm:" + WEB)
+        self.page.wait_for_function("() => document.querySelector('[data-chart=cpu] figcaption')?.innerText"
+                                    ".includes('of its vCPUs')")
+        self.page.click('[data-chart="disk"] summary')
+        self.assertGreater(self.page.locator('[data-chart="disk"] .usage-numbers tbody tr').count(), 0)
+        # From a running VM's page.
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.page.click('[data-action="usage-show"][data-key="host"]')
+        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.page.click('[data-action="usage-of"]')
+        self.page.wait_for_function("() => location.hash === '#host/usage'"
+                                    f" && document.querySelector('select[name=usageOf]')?.value === 'vm:{WEB}'")
         self.assertEqual(self.errors, [])
 
     def test_kvm_edges_own_settings_on_the_host_page(self):

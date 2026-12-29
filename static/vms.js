@@ -190,7 +190,8 @@ function usagePanel(vm) {
   }
   const memoryBy = vm.usage.memory?.by === "guest" ? "As the guest counts it"
     : "Held by the VM on this host. The guest's own count needs its balloon driver.";
-  return `<section class="panel"><div class="panel-head"><div><h2>Use</h2><p>Updated every few seconds</p></div></div>
+  return `<section class="panel"><div class="panel-head"><div><h2>Use</h2><p>Updated every few seconds</p></div>
+      ${button("Over time", "usage-of", { key: `vm:${vm.uuid}` }, "small")}</div>
     <div class="usage-grid">
       <div class="usage"><span>CPU</span><strong>${usageSpan(vm, "cpu")}</strong>${bar(vm, "cpu-bar", "CPU use")}
         <small>Of its ${esc(vm.vcpus)} vCPU${vm.vcpus === 1 ? "" : "s"}</small></div>

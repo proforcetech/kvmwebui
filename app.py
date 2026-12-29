@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -31,7 +32,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from kvmedge import agent as agent_protocol, audit as auditing, checks, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
-from kvmedge import hostinfo, topology
+from kvmedge import hostinfo, metrics, topology
 from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
 from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
@@ -782,6 +783,14 @@ def hardware_state(agent):
         return {"available": False, "reason": str(error)}
 
 
+def container_usage(agent):
+    """Running containers' counters, as the agent reads them from their cgroups, or why there are none."""
+    try:
+        return agent.call("container-usage")
+    except (AgentUnavailable, AgentRefused) as error:
+        return {"available": False, "reason": str(error), "containers": []}
+
+
 def own_copies_state(agent):
     """KVM Edge's own settings: the copies kept before updates and restores, and the last export, as the agent sees them."""
     try:
@@ -873,6 +882,11 @@ def setup(server, state_dir, agent_socket):
     server.hash_password = caddy_hash_password
     server.public_dns = PublicDns(Path(state_dir) / "dns-provider.json")
     server.origin = OriginIssuer(server.public_dns, agent_for_origin(server))
+    server.metrics = metrics.Metrics(Path(state_dir) / "metrics.json", vms=lambda: server.vms.recent(300)["vms"],
+                                     domstats=lambda: vms.parse_domstats(discovery.virsh(
+                                         "domstats", "--list-running", "--cpu-total", "--balloon", "--interface",
+                                         "--block")),
+                                     containers=lambda: container_usage(server.agent))
     server.watcher = Watcher(server.store, Path(state_dir) / "router.json",
                              applied=lambda: applied_config(server),
                              deploy=lambda before, revision: deploy_detected(server, before, revision),
@@ -1151,6 +1165,17 @@ class Handler(BaseHTTPRequestHandler):
             raise AuditError(f"limit must be a whole number from 1 to {AUDIT_PAGE}.")
         return filters, before, int(limit) if limit else auditing.SHOWN
 
+    def metrics_series(self, query):
+        """One object's usage over a range: ?key=host|vm:UUID|container:NAME&range=1h|6h|24h|7d|30d."""
+        key, span = query.get("key", [""])[0], query.get("range", ["1h"])[0]
+        if not metrics.KEY.fullmatch(key) or span not in metrics.RANGES:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY,
+                                  {"error": f"Ask for a key, and a range of {', '.join(metrics.RANGES)}."})
+        found = self.server.metrics.series(key, span)
+        if found is None:
+            return self.send_json(HTTPStatus.NOT_FOUND, {"error": "There's no usage recorded for that yet."})
+        return self.send_json(HTTPStatus.OK, found)
+
     def audit_page(self, query):
         try:
             filters, before, limit = self.audit_query(query)
@@ -1225,6 +1250,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, topology_state(self.server, refresh="refresh" in query))
             if path == "/api/hardware":
                 return self.send_json(HTTPStatus.OK, hardware_state(self.server.agent))
+            if path == "/api/metrics":
+                return self.send_json(HTTPStatus.OK, self.server.metrics.overview())
+            if path == "/api/metrics/series":
+                return self.metrics_series(query)
             if path == "/api/own-copies":
                 return self.send_json(HTTPStatus.OK, own_copies_state(self.server.agent))
             if path == "/api/hardware/health":
@@ -2071,11 +2100,21 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         setup(server, args.state_dir, args.agent_socket)
         server.watcher.start()
+        server.metrics.start()
         print(f"KVM Edge listening on http://127.0.0.1:{server.server_port}", flush=True)
+
+        def stopping(_signal, _frame):
+            raise KeyboardInterrupt  # systemd's stop: end serving, and keep the usage history.
+        signal.signal(signal.SIGTERM, stopping)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            try:
+                server.metrics.save()
+            except OSError as error:
+                print(f"Usage history couldn't be saved: {error}", flush=True)
 
 
 if __name__ == "__main__":

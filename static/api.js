@@ -30,6 +30,11 @@ export const store = {
   topology: null, // every network on the host, what's published, and conflicts: from /api/topology
   hardware: null, // the host's disks, interfaces, PCI and USB devices, from the agent: { available, disks, nics, pci, usb, iommu }
   snapshotMerges: {}, // VM UUID -> { snapshot name: task id } for snapshots whose files are being merged
+  metrics: null, // usage over time: { objects: [{ key, kind, name, latest, total }], sources, sampleSeconds }
+  usageKey: "host", // whose usage the Usage tab shows: host, vm:UUID or container:NAME
+  usageRange: "1h",
+  usageSeries: null, // { key, range, step, start, total, metrics: { cpu: [...], ... } }, or { error, key, range }
+  usageLoading: false,
   ownCopies: null, // KVM Edge's own settings: { available, copies: [{ name, version, why, made, size }], lastExport }
   diskHealth: null, // the disks' SMART health, as the agent last read it: { available, checked, disks: [{ name, status, problems }] }
   health: null,     // how KVM Edge is: { version, agentVersion, maintenance, busy, checks }

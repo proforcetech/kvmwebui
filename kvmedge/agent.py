@@ -42,7 +42,7 @@ from .registries import Registries
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
 from .capabilities import Capabilities, gather as gather_capabilities
-from . import hardware as host_hardware, hostinfo, smart
+from . import hardware as host_hardware, hostinfo, metrics, smart
 from .origincerts import OriginCertificates, OriginError, wanted
 from .renderers import DEFAULT_UI_PORT
 from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
@@ -150,6 +150,8 @@ COMMANDS = {
     # Docker, through its socket, which only the agent may open.
     "docker-state": (),
     "docker-stats": (),
+    # Running containers' counters from their cgroups, for usage over time: cheaper than Docker's own stats.
+    "container-usage": (),
     "docker-container": ("id", "action"),
     "docker-logs": ("id", "tail", "stream"),
     "docker-processes": ("id",),
@@ -717,6 +719,9 @@ class Agent:
 
     def docker_stats(self):
         return self.docker.stats()
+
+    def container_usage(self):
+        return metrics.container_counters(self.docker, self.host_tree)
 
     def docker_container(self, id, action):
         return self.docker.act(id, action)

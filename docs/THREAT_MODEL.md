@@ -34,6 +34,7 @@ Controls:
 - **Locks.** Tasks hold resource locks (`kvmedge/tasks.py`), so a delete can't race a backup, a resize or a restore of the same VM.
 - **Reviewed changes** (12d). Deleting a VM or a volume, reverting a snapshot, Docker prune and removing a stack need a confirmation. It is bound to the session, the exact arguments and the preview's digest, and the agent rechecks it just before acting.
 - **Audit** (12c). Every change is recorded with who asked and how it went.
+- **Usage over time** (19a) only reads. The agent's `container-usage` takes no arguments. It reads fixed files in each running container's cgroup, under a path built from a 64-hex-digit container ID, plus `/proc/PID/net/dev` for a PID listed in that cgroup. The UI keeps at most 300 objects in fixed-size rings, so a host with many containers can't make it grow without bound. Container names become keys only if they match a fixed pattern.
 
 The review changed:
 - **Malformed values no longer crash the agent.** A list or an object where text was expected raised a Python error inside the agent instead of an error reply. That happened for the command name, a VM's power action, backup destination and schedule IDs, a webhook's format, an email server's security setting, an SFTP or FTP directory, and an S3 region and prefix. The connection was dropped and nothing changed, but those checks relied on the UI. Each now refuses the value.
