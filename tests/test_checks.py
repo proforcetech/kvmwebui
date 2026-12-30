@@ -113,6 +113,16 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertIn("isn't valid JSON", found["data-config"]["detail"])
         self.assertIn("a destination is of a kind this release doesn't know", found["data-backups"]["detail"])
 
+    def test_the_account_file_reads_in_either_shape(self):
+        password = {"scheme": "scrypt", "hash": "x"}
+        one = {"username": "admin", "password": password, "totp": {"secret": "S", "lastStep": 1}}
+        self.assertEqual(checks.read_account(one), "The account admin reads, with two-factor sign-in.")
+        several = {"version": 2, "invites": [], "users": [{**one, "role": "owner"}, {**one, "username": "vera"}]}
+        self.assertEqual(checks.read_account(several), "The accounts admin, vera read, with two-factor sign-in.")
+        for broken in ({"users": []}, {"users": [{"username": "admin"}]}, {"users": "admin"}, []):
+            with self.subTest(broken=broken), self.assertRaises(checks.Unreadable):
+                checks.read_account(broken)
+
     def test_a_link_isnt_followed(self):
         secret = self.host.write("config", "elsewhere.json", {"revision": 1})
         os.symlink(secret, self.paths["state"] / "config.json")

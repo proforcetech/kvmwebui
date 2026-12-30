@@ -167,9 +167,15 @@ def read_config(data):
 
 
 def read_account(data):
-    if not isinstance(data, dict) or not isinstance(data.get("username"), str) or not isinstance(data.get("password"), str):
+    """auth.json: several accounts (19c), or the one account from before."""
+    users = data.get("users") if isinstance(data, dict) and "users" in data else [data]
+    if not isinstance(users, list) or not users or not all(
+            isinstance(user, dict) and isinstance(user.get("username"), str) and isinstance(user.get("password"), dict)
+            for user in users):
         raise Unreadable("it has no user name and password")
-    return f"The account {data['username']} reads" + (", with two-factor sign-in." if data.get("totp") else ".")
+    names = ", ".join(user["username"] for user in users)
+    factor = ", with two-factor sign-in." if all(user.get("totp") for user in users) else "."
+    return f"The account{'s' if len(users) > 1 else ''} {names} read{'s' if len(users) == 1 else ''}{factor}"
 
 
 def read_dns(data):

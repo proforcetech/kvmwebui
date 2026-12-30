@@ -2,6 +2,7 @@
 
 export const store = {
   saved: null,      // { revision, config }
+  users: null,      // /api/users, for owners: the accounts and invitations
   host: null,       // facts from /api/host
   warnings: [],     // non-blocking hints for the saved configuration
   dns: {},          // domain -> DNS check result

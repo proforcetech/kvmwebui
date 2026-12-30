@@ -206,20 +206,34 @@ Out of the box KVM Edge has no accounts: it only answers on `127.0.0.1`, so whoe
    - **Sign out when idle for** (5 to 720 minutes) and **Sign in again after** (1 to 168 hours). Neither can be longer than the tunnel's 12 hours and 7 days.
    - **View only**: remote access can look at everything, but every change is refused, and so are consoles and shells, which need a change to open. Signing in and out still work. Turn it off, like any other change, through the SSH tunnel.
 
-KVM Edge itself still listens only on `127.0.0.1`; Caddy proxies the hostname or address to it. Requests that arrive that way are refused until an account exists. Sign-in is rate-limited, and changing your password or moving to a new phone signs out every other browser. Sessions are kept only in the UI's memory, never on disk: they end after 12 hours without use (7 days at most), and restarting the UI signs everyone out. The account lives in `/var/lib/kvm-edge/auth.json`, readable only by the `kvm-edge` user; it's never part of a revision or a downloaded bundle.
+KVM Edge itself still listens only on `127.0.0.1`; Caddy proxies the hostname or address to it. Requests that arrive that way are refused until an account exists. Sign-in is rate-limited, and changing your password or moving to a new phone signs out your account's other browsers. Sessions are kept only in the UI's memory, never on disk: they end after 12 hours without use (7 days at most), and restarting the UI signs everyone out. The accounts live in `/var/lib/kvm-edge/auth.json`, readable only by the `kvm-edge` user; they're never part of a revision or a downloaded bundle.
 
 Applying a change that turns off or moves remote access cuts off a browser that's using it, before you can keep the change. The apply dialog warns you: keep it from the new address or through the SSH tunnel, or it rolls back by itself.
 
 **New phone?** Under Remote access, choose **Move to a new phone**; your old phone keeps working until the new one has produced a code. Two-factor sign-in can't be turned off.
 
-**Locked out?** If you lose your password, or your phone and your recovery codes, remove the account on the host and restart the UI:
+### Several accounts and roles
+
+The first account is the **owner**. Under Remote access, an owner can **Invite someone**: choose their username and role, and send them the link KVM Edge shows once. It works once, for three days. The person it's for chooses their own password and sets up their own authenticator app, so every account has two-factor sign-in, and the audit log says who did what.
+
+| Role | Can |
+|---|---|
+| Owner | Everything, and the accounts |
+| Admin | Everything but the accounts |
+| Operator | Start, stop and restart VMs, containers and stacks; open VMs' consoles; take snapshots |
+| Backup operator | Take, check and cancel backups (restores are for admins) |
+| Viewer | See what the pages show, without secrets such as environment values, websites' password hashes, exports or the audit log |
+
+KVM Edge checks the role for every request, not just which buttons it shows. Anything that can run code as root on the host is for admins: Compose files, VM definitions and devices, image builds, container shells and privileged containers. Changing someone's role or removing them signs them out everywhere. There's always an owner: make someone else an owner before stepping down.
+
+**Locked out?** If someone else is an owner, they can remove your account and invite you again. If you're the only owner and you lose your password, or your phone and your recovery codes, remove every account on the host and restart the UI:
 
 ```sh
 sudo -u kvm-edge python3 /opt/kvm-edge/app.py --state-dir /var/lib/kvm-edge --reset-sign-in
 sudo systemctl restart kvm-edge-ui
 ```
 
-KVM Edge then answers only through the tunnel again, without sign-in, until you create a new account. Remote access stays configured but refuses every request in the meantime.
+KVM Edge then answers only through the tunnel again, without sign-in, until you create a new owner account and invite the others again. Remote access stays configured but refuses every request in the meantime.
 
 ## Live status
 

@@ -76,7 +76,7 @@ class AccountTests(unittest.TestCase):
         self.assertTrue(self.accounts.check_password("admin", "correct horse battery"))
         self.assertFalse(self.accounts.check_password("admin", "wrong password!"))
         self.assertFalse(self.accounts.check_password("root", "correct horse battery"))
-        self.assertEqual(self.accounts.summary(), {"username": "admin", "totp": True, "recoveryLeft": 8})
+        self.assertEqual(self.accounts.summary("admin"), {"username": "admin", "role": "owner", "totp": True, "recoveryLeft": 8})
         with self.assertRaises(auth.AuthError):
             self.accounts.create("other", "another long password", self.secret, self.code(1))
 
@@ -90,38 +90,38 @@ class AccountTests(unittest.TestCase):
 
     def test_second_factor_and_recovery_codes(self):
         codes = self.create()
-        self.assertIsNone(self.accounts.check_second_factor(self.code()))  # The setup code can't be replayed.
+        self.assertIsNone(self.accounts.check_second_factor("admin", self.code()))  # The setup code can't be replayed.
         self.clock.now += 30
-        self.assertEqual(self.accounts.check_second_factor(self.code()), "totp")
-        self.assertEqual(self.accounts.check_second_factor(codes[0].upper().replace("-", " ")), "recovery")
-        self.assertIsNone(self.accounts.check_second_factor(codes[0]))  # One use each.
-        self.assertEqual(self.accounts.summary()["recoveryLeft"], 7)
-        fresh = self.accounts.replace_recovery_codes("correct horse battery")
-        self.assertIsNone(self.accounts.check_second_factor(codes[1]))
-        self.assertEqual(self.accounts.check_second_factor(fresh[1]), "recovery")
+        self.assertEqual(self.accounts.check_second_factor("admin", self.code()), "totp")
+        self.assertEqual(self.accounts.check_second_factor("admin", codes[0].upper().replace("-", " ")), "recovery")
+        self.assertIsNone(self.accounts.check_second_factor("admin", codes[0]))  # One use each.
+        self.assertEqual(self.accounts.summary("admin")["recoveryLeft"], 7)
+        fresh = self.accounts.replace_recovery_codes("admin", "correct horse battery")
+        self.assertIsNone(self.accounts.check_second_factor("admin", codes[1]))
+        self.assertEqual(self.accounts.check_second_factor("admin", fresh[1]), "recovery")
 
     def test_moving_to_a_new_phone(self):
         self.create()
         old = self.secret
         self.secret = auth.new_secret()
         with self.assertRaises(auth.AuthError):
-            self.accounts.replace_totp(self.secret, self.wrong())
-        self.accounts.replace_totp(self.secret, self.code())
+            self.accounts.replace_totp("admin", self.secret, self.wrong())
+        self.accounts.replace_totp("admin", self.secret, self.code())
         self.clock.now += 30
-        self.assertIsNone(self.accounts.check_second_factor(auth.totp_code(old, int(self.clock.now // 30))))
-        self.assertEqual(self.accounts.check_second_factor(self.code()), "totp")
+        self.assertIsNone(self.accounts.check_second_factor("admin", auth.totp_code(old, int(self.clock.now // 30))))
+        self.assertEqual(self.accounts.check_second_factor("admin", self.code()), "totp")
         self.assertTrue(self.accounts.ready())  # There's no way to turn it off.
 
     def test_change_password_and_delete(self):
         self.create()
         with self.assertRaises(auth.AuthError) as caught:
-            self.accounts.change_password("correct horse battery", "short")
+            self.accounts.change_password("admin", "correct horse battery", "short")
         self.assertEqual(caught.exception.field, "newPassword")
-        self.accounts.change_password("correct horse battery", "staple paper clip")
+        self.accounts.change_password("admin", "correct horse battery", "staple paper clip")
         self.assertTrue(self.accounts.check_password("admin", "staple paper clip"))
         with self.assertRaises(auth.AuthError):
-            self.accounts.delete("correct horse battery")
-        self.accounts.delete("staple paper clip")
+            self.accounts.delete("admin", "correct horse battery")
+        self.accounts.delete("admin", "staple paper clip")
         self.assertFalse(self.accounts.exists())
 
 
