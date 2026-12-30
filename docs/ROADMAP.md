@@ -1883,3 +1883,33 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - the app routes with the audit;
   - a browser test from the catalog to a saved stack and website.
 - **Left for later:** templates from a URL or Git repository with signatures, upgrading a stack to a newer template version (diffing its .env against the new parameters), and more built-in apps.
+
+## Phase 19e: Configuration as a file, scheduled actions, bulk stacks, signed webhooks (done)
+
+- **Configuration export and import (`kvmedge/configfile.py`):**
+  - **`GET /api/config/export[?hashes=1]`** downloads `kvm-edge-config/1` JSON of the saved configuration. Website `basicAuth` hashes are replaced with a marker unless asked for. The export is audited as `config.export`, recording whether hashes were included.
+  - **`POST /api/config/import/check`** upgrades, restores left-out hashes from this host (same route id and user, otherwise refused), validates, and returns the change lines. **`POST /api/config/import`** does the same and commits the next revision, with the same account, lockout and firewall refusals as `PUT /api/config` (now `save_refusal`). It's audited as `config.import`. Nothing is applied.
+  - Secrets outside the configuration stay with `kvm-edge export`.
+- **Typed templates:** the app catalog's typed parameters (15g).
+- **Scheduled actions (`kvmedge/schedules.py`, run by the web UI):**
+  - **What can be scheduled:** VM start, shutdown or reboot, and stack up, stop, restart or update, on chosen weekdays at HH:MM local time. Only those fixed actions: there are no hooks or commands.
+  - **Running:** checks every 30 s. A schedule runs once per due time, never before it was saved or changed (`since`). A due time missed by more than 15 minutes is marked missed, not run.
+  - **As the schedule:** runs go through the agent with a `schedule` actor (agent-side checks and audit), and are also audited in the UI log as `schedule.run`.
+  - **Routes:** `GET/POST /api/schedules` and `POST /api/schedules/run` (Run now).
+  - **Alerts:** failed and missed runs are alerts (`schedule:ID`) that resolve when it runs again.
+- **Bulk operations:** **Several stacks** (one action for the stacks ticked, each its own job), beside the existing Several VMs.
+- **Signed webhooks:**
+  - **Turning it on:** `signed` makes a 32-byte secret in the agent's backup settings, returned once as `signingSecret` and never in the state (`signed: true` only). `newSecret` replaces it.
+  - **Headers:** messages carry `X-KVM-Edge-Timestamp` and `X-KVM-Edge-Signature: sha256=HMAC(secret, "TS." + body)`.
+  - **Self-backups:** without `--secrets`, they leave it out with the webhook.
+- **Tests:**
+  - schedule checks, timing, missed runs, changes, failures and alerts;
+  - export redaction and hash keeping or refusal;
+  - signatures, and the secret's life cycle;
+  - the app routes with their audit;
+  - a browser test of adding a schedule, Run now starting a VM, and importing a configuration.
+- **Left for later:**
+  - snapshots on a schedule, with retention;
+  - following a scheduled stack job to its end;
+  - importing parts of a configuration;
+  - bulk actions over the API in one request.

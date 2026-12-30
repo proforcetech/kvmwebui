@@ -366,7 +366,8 @@ class Backups:
         settings = self.data["alerts"]
         webhook, email = settings["webhook"], settings["email"]
         return {
-            "webhook": webhook and {"format": webhook["format"], "host": urllib.parse.urlsplit(webhook["url"]).hostname},
+            "webhook": webhook and {"format": webhook["format"], "host": urllib.parse.urlsplit(webhook["url"]).hostname,
+                                    "signed": bool(webhook.get("secret"))},
             "email": email and {**{key: value for key, value in email.items() if key != "password"},
                                 "passwordSet": bool(email["password"])},
             "manual": settings["manual"], "successes": settings["successes"], "last": self.data["lastAlert"],
@@ -380,6 +381,7 @@ class Backups:
         with self.lock:
             existing = self.data["alerts"]
             clean = {"manual": entry.get("manual") is True, "successes": entry.get("successes") is True}
+            made = None
             try:
                 webhook = entry.get("webhook")
                 if webhook:
@@ -389,6 +391,12 @@ class Backups:
                     # An empty URL keeps the one saved, which the UI never sees.
                     url = webhook.get("url") or (existing["webhook"] or {}).get("url")
                     clean["webhook"] = {"format": webhook["format"], "url": alerts.check_webhook(url)}
+                    # Signing: a secret is made when it's turned on, or a new one asked for, and kept otherwise.
+                    secret = (existing["webhook"] or {}).get("secret")
+                    if webhook.get("signed") is True:
+                        if not secret or webhook.get("newSecret") is True:
+                            secret = made = secrets.token_hex(32)
+                        clean["webhook"]["secret"] = secret
                 else:
                     clean["webhook"] = None
                 email = entry.get("email")
@@ -398,7 +406,8 @@ class Backups:
             self.data["alerts"] = clean
             self.save()
         self.log("Backup alerts saved")
-        return {"notes": [], "backups": self.state()}
+        # A new signing secret is shown this once, to set up the receiver with.
+        return {"notes": [], "backups": self.state(), **({"signingSecret": made} if made else {})}
 
     def test_alerts(self):
         with self.lock:

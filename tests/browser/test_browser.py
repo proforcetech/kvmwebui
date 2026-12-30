@@ -1729,6 +1729,51 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("whoami", self.agent.stacks.names())
         self.assertEqual([error for error in self.errors if "status of 422" not in error], [])  # Port 80, refused.
 
+    def test_a_scheduled_action_and_a_configuration_import(self):
+        from kvmedge import configfile
+        self.page.goto(f"{self.base}/#schedules")
+        self.page.click('[data-action="schedule-edit"]')
+        self.page.wait_for_selector("#f-sch-target")
+        self.page.select_option("#f-sch-target", WEB)
+        self.page.select_option("#f-sch-action", "start")
+        self.page.fill("#f-sch-time", "06:15")
+        self.page.check('.schedule-days input[value="5"]')
+        self.page.fill("#f-sch-name", "Morning start")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "Added the schedule.")
+        self.wait_for_text("#view", "Start VM web at 06:15, Mon, Tue, Wed, Thu, Fri, Sat")
+        [item] = self.ui.schedules.state()["schedules"]
+        self.assertEqual((item["target"], item["targetName"], item["days"]), (WEB, "web", [0, 1, 2, 3, 4, 5]))
+        # The kind changes what can be chosen: stacks, and their actions.
+        self.page.click(f'[data-action="schedule-edit"][data-id="{item["id"]}"]')
+        self.page.select_option("#f-sch-kind", "stack")
+        self.wait_for_text("#editor", "No stacks to choose from")
+        self.page.click(".dialog-actions [data-action=\"close\"]")
+        # Run now: the agent starts the VM, and the audit log says the schedule did.
+        self.libvirt.domains[WEB]["state"] = "shut off"
+        self.page.click(f'[data-action="schedule-run"][data-id="{item["id"]}"]')
+        self.wait_for_text("#view", "Done")
+        self.assertEqual(self.libvirt.domains[WEB]["state"], "running")
+        audit = [json.loads(line) for line in (self.root / "ui" / "audit.jsonl").read_text().splitlines()]
+        self.assertIn(("schedule.run", "schedule", "Morning start"),
+                      [(event["action"], event["actor"]["kind"], event["actor"]["name"]) for event in audit])
+        # The configuration from a file: what it changes first, then a new revision.
+        exported = configfile.export(self.ui.store.get())
+        exported["config"]["access"]["idleMinutes"] = 45
+        path = self.root / "host.kvm-edge-config.json"
+        path.write_text(json.dumps(exported))
+        before = self.ui.store.get()["revision"]
+        self.page.goto(f"{self.base}/#deploy")
+        self.page.click('[data-action="config-import"]')
+        self.page.set_input_files("#f-imp-file", str(path))
+        self.page.click("#dialog-submit")
+        self.wait_for_text("[data-import-changes]", "45")
+        self.assertEqual(self.ui.store.get()["revision"], before)
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", f"Imported the configuration as revision {before + 1}.")
+        self.assertEqual(self.ui.store.get()["config"]["access"]["idleMinutes"], 45)
+        self.assertEqual(self.errors, [])
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"

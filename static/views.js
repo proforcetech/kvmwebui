@@ -19,6 +19,7 @@ export const pages = {
   access: "Remote access",
   host: "Host",
   alerts: "Alerts",
+  schedules: "Scheduled actions",
   audit: "Audit log",
   deploy: "Deployments",
 };
@@ -1426,7 +1427,8 @@ export function deployPage() {
       <div id="preview" class="preview" hidden></div>
     </section>
     <section class="panel deploy-panel">
-      <div class="panel-head"><div><h2>Revision history</h2><p>Every save is kept. Restoring saves an earlier configuration as a new revision.</p></div></div>
+      <div class="panel-head"><div><h2>Revision history</h2><p>Every save is kept. Restoring saves an earlier configuration as a new revision.</p></div>
+        <div class="heading-actions">${button("Export", "config-export", {}, "small")}${button("Import", "config-import", {}, "small")}</div></div>
       ${history()}
     </section>`;
 }

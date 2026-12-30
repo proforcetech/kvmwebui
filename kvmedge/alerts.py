@@ -8,6 +8,8 @@ stores it, and the UI only sees its host.
 
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
+import hashlib
+import hmac
 import ipaddress
 import json
 import re
@@ -56,6 +58,11 @@ def check_webhook(url):
     if parts.scheme == "http" and not private(parts.hostname):
         raise AlertError("Use https:// for a webhook on the internet. http:// is only for your own network.")
     return url
+
+
+def signature(secret, timestamp, body):
+    """What X-KVM-Edge-Signature carries: an HMAC-SHA256 of "TIMESTAMP." and the body, keyed with the secret."""
+    return "sha256=" + hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
 
 
 def check_addresses(value, what):
@@ -148,9 +155,9 @@ def describe(event):
 
 
 class Alerts:
-    def __init__(self, opener=None, smtp=smtplib.SMTP, smtp_ssl=smtplib.SMTP_SSL, sleep=time.sleep):
+    def __init__(self, opener=None, smtp=smtplib.SMTP, smtp_ssl=smtplib.SMTP_SSL, sleep=time.sleep, clock=time.time):
         self.opener = opener or no_downgrade_opener().open
-        self.smtp, self.smtp_ssl, self.sleep = smtp, smtp_ssl, sleep
+        self.smtp, self.smtp_ssl, self.sleep, self.clock = smtp, smtp_ssl, sleep, clock
 
     def send(self, settings, event, retries=RETRIES):
         """Send to every channel set up; returns {channel: None or the error}."""
@@ -191,7 +198,12 @@ class Alerts:
             body = json.dumps({"event": f"backup.{event['kind']}", "subject": subject, "text": text,
                                **{key: event.get(key) for key in ("host", "vm", "destination", "schedule", "error", "time",
                                                                   "name", "size")}})
-        request = urllib.request.Request(settings["url"], data=body.encode(), headers=headers, method="POST")
+        data = body.encode()
+        if settings.get("secret"):
+            # The receiver checks the signature with the same secret, and that the time is recent.
+            stamp = str(int(self.clock()))
+            headers.update({"X-KVM-Edge-Timestamp": stamp, "X-KVM-Edge-Signature": signature(settings["secret"], stamp, data)})
+        request = urllib.request.Request(settings["url"], data=data, headers=headers, method="POST")
         try:
             with self.opener(request, timeout=TIMEOUT) as response:
                 response.read(4096)

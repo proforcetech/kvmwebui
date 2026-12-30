@@ -127,12 +127,14 @@ def figure(value, metric):
 
 
 class Alerting:
-    def __init__(self, path, metrics_source, health, reachability, send, clock=time.time, log=print):
+    def __init__(self, path, metrics_source, health, reachability, send, clock=time.time, log=print, schedules=None):
         """metrics_source() is metrics.Metrics.overview(); health() is the Host page's health state, or
         raises; reachability() lists (key, title, detail, bad) for each VM, forward, site and service;
-        send(items, channels) sends one message through the agent and gives {channel: None or error}."""
+        send(items, channels) sends one message through the agent and gives {channel: None or error};
+        schedules() lists (key, title, detail) for scheduled actions that failed or were missed."""
         self.path = path
         self.metrics, self.health, self.reachability, self.send = metrics_source, health, reachability, send
+        self.schedules = schedules or (lambda: [])
         self.clock, self.log = clock, log
         self.lock = threading.RLock()
         self.data = self.load()
@@ -242,6 +244,8 @@ class Alerting:
                 return rest.partition(":")[0] in rules
             if kind == "check":
                 return settings["checks"] != "off"
+            if kind == "schedule":
+                return settings["checks"] != "off"
             return kind == "reach" and settings["reachability"]
         return watched
 
@@ -325,6 +329,17 @@ class Alerting:
                 if item["status"] in levels:
                     fix = f" Fix: {item['fix']}" if item.get("fix") else ""
                     found[key] = (f"{item['area']}: {item['label']}", f"{item['detail']}{fix}", "check", None)
+        if settings["checks"] != "off":
+            try:
+                failing = self.schedules()
+            except Exception as error:  # As above.
+                self.log(f"Alerts: couldn't read the schedules: {error}")
+            else:
+                with self.lock:  # A schedule that runs again, or is removed, is fine again.
+                    looked |= {key for key in self.data["active"] if key.startswith("schedule:")}
+                for key, title, detail in failing:
+                    looked.add(key)
+                    found[key] = (title, detail, "schedule", None)
         return found, looked
 
     def reach(self, settings, now):
@@ -366,7 +381,8 @@ class Alerting:
                 alert.update(title=title, detail=detail, seen=now)
                 alert["times"] = alert.get("times", 0) + 1
                 # Checked once a minute: a threshold is over at as many checks in a row as its minutes.
-                ready = alert["times"] >= {"rule": rule and rule["minutes"], "check": 1, "reach": REACH_TIMES}[source]
+                needed = {"rule": rule and rule["minutes"], "check": 1, "reach": REACH_TIMES, "schedule": 1}[source]
+                ready = alert["times"] >= needed
                 if source == "rule":
                     alert["minutes"] = rule["minutes"]
                 if not alert["firing"] and ready:

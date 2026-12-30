@@ -205,6 +205,10 @@ export function alertsBody(field, selectField, checkField, alerts) {
       ${field({ scope: "ba", name: "url", label: "Webhook URL", wide: true, maxlength: 1024, optional: Boolean(webhook),
         placeholder: webhook ? `Unchanged (${webhook.host})` : "https://hooks.slack.com/services/…",
         hint: "Slack, Mattermost and Discord give one when you add an incoming webhook to a channel; for ntfy, it's the topic's URL, such as https://ntfy.sh/your-topic. Kept on this host: the page only shows its server." })}
+      ${checkField({ scope: "ba", name: "signed", label: "Sign each message", checked: Boolean(webhook?.signed),
+        hint: "For a receiver of your own: each message carries <code>X-KVM-Edge-Timestamp</code> and <code>X-KVM-Edge-Signature</code>, an HMAC-SHA256 of the timestamp, a dot and the body, with a secret made here and shown once." })}
+      ${webhook?.signed ? checkField({ scope: "ba", name: "newSecret", label: "Make a new signing secret",
+        hint: "The old one stops working at once." }) : ""}
     </div>
     ${checkField({ scope: "ba", name: "emailOn", label: "Send an email", checked: Boolean(email) })}
     <div class="wide field-group" data-alert="email"${email ? "" : " hidden"}>
