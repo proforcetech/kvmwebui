@@ -18,8 +18,17 @@ The rules:
   2. `POST /api/session/verify` with the authenticator's code;
   3. send back the `kvmedge_session` cookie the server sets.
 
-  The code is needed every time, so this suits scripts run by a person. For unattended scraping there's the [metrics token](#metrics-for-prometheus).
-- **Writes** (POST and PUT) must carry an `Origin` header with the address used, such as `http://127.0.0.1:8080`, which is how the API refuses requests from other sites. They take a JSON body unless the description says otherwise.
+  The code is needed every time, so this suits scripts run by a person.
+- **With an API token**, for unattended scripts and services: send `Authorization: Bearer kvme_…` with each request, and no cookie. An owner makes tokens under **Remote access → API tokens**, and the token is shown only once.
+  - **Role:** each token has one, admin, operator, backup operator or viewer, and can do what an account with that role can.
+  - **Limits:** a token can be limited to some VMs and stacks. It can then only make requests about those. `GET /api/vms` and `GET /api/docker` list only those, and anything else is refused with 403.
+  - **Rotating:** gives a new secret, and the old one can keep working for up to a week while you switch.
+  - **Records:** the audit log names the token. Wrong tokens count against the same limit as wrong passwords.
+  - **What tokens can't do:** use the account pages, or manage accounts and tokens.
+
+  For scraping `/metrics` there's also the [metrics token](#metrics-for-prometheus), which opens nothing else.
+- **Writes** (POST and PUT) made with a cookie must carry an `Origin` header with the address used, such as `http://127.0.0.1:8080`, which is how the API refuses requests from other sites. With an API token they needn't, since a browser can't send another site's token. They take a JSON body unless the description says otherwise.
+- **Roles:** an account or token gets 403, with the reason, for a request its role doesn't allow. A route not in `kvmedge/roles.py` is for admins.
 - **Dangerous changes** need a review first: deleting a VM, reverting a snapshot, deleting a volume, and the others marked in the description. Send `POST /api/preview` with the path and body, then repeat the request with the `confirm` it gives.
 - **Errors** come back as `{"error": "…", "field": "…"}`, where `field` names the field when one is wrong. The agent checks every value again, and answers 409 when it refuses.
 - **The audit log** records each change with the actor that made it, as it does for the browser.
@@ -46,6 +55,9 @@ curl -s -b "$jar" -H "Origin: $base" -H 'Content-Type: application/json' \
 # Restart a stack.
 curl -s -b "$jar" -H "Origin: $base" -H 'Content-Type: application/json' \
   -d '{"name": "shop", "action": "restart"}' "$base/api/docker/stack-action"
+
+# Or, with an API token, no sign-in and no Origin header:
+curl -s -H "Authorization: Bearer $KVM_EDGE_TOKEN" "$base/api/vms"
 ```
 
 ## With Python's standard library
