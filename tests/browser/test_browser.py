@@ -1294,6 +1294,37 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('[data-action="vm-cdrom-remove"]').count(), 1)
         self.assertEqual(self.errors, [])
 
+    def test_a_host_disk_given_to_a_vm_and_detached(self):
+        from kvmedge import hardware
+        from tests import fakehardware
+        root = fakehardware.build(self.root / "hardware")
+        self.agent.hardware = lambda: hardware.gather(hardware.Tree(root), lambda: fakehardware.DEFINITIONS + [
+            (name, texts) for name, texts in self.agent.machines.definitions()])
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        self.page.click('[data-action="vm-host-disk"]')
+        self.wait_for_text("#editor", "The host uses sda: sda3: LVM volume vg0-root: the root filesystem")
+        self.assertIn("db already has nvme0n1", self.text("#editor"))
+        self.assertTrue(self.page.is_disabled('[name="hostDisk"][value="/dev/disk/by-id/ata-Samsung_SSD_870_S5Y1NX0R"]'))
+        self.page.check('[name="hostDisk"][value="/dev/disk/by-id/ata-WDC_WD40EFRX_WD-WCC7K0-part1"]')
+        self.page.check("#f-hd-readOnly")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "has ata-WDC_WD40EFRX_WD-WCC7K0-part1 as")
+        self.wait_for_text("#view", "Host disk")
+        row = self.page.locator('tr:has-text("ata-WDC_WD40EFRX_WD-WCC7K0-part1")')
+        self.assertIn("read-only", row.inner_text())
+        # Now it's taken: the whole disk under it can't go to this VM either.
+        self.page.click('[data-action="vm-host-disk"]')
+        self.wait_for_text("#editor", "already has sdb1")
+        self.assertTrue(self.page.is_disabled('[name="hostDisk"][value="/dev/disk/by-id/ata-WDC_WD40EFRX_WD-WCC7K0"]'))
+        self.page.keyboard.press("Escape")
+        target = row.locator('[data-action="vm-disk-detach"]').get_attribute("data-target")
+        row.locator('[data-action="vm-disk-detach"]').click()
+        self.wait_for_text("#editor", "It's one of the host's own disks")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", f"Detached {target}")
+        self.assertIn("is left as it is", self.text("#notice"))
+        self.assertEqual(self.errors, [])
+
     def test_a_disks_settings(self):
         self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
         self.page.click('[data-action="vm-disk-settings"][data-target="vdb"]')

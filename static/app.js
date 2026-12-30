@@ -12,7 +12,7 @@ import {
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import {
-  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, hostDiskBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
 } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
@@ -3033,13 +3033,44 @@ function snapshotDeleteDialog(uuid, name) {
   });
 }
 
+async function hostDiskDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  let found;
+  try {
+    found = await getJSON(`/api/vms/${encodeURIComponent(uuid)}/host-disks`);
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  if (!found.available) {
+    openDialog({ title: "Add a host disk", body: `<p class="wide callout warn">${esc(found.reason)}</p>` });
+    return;
+  }
+  hardwareDialog({
+    uuid, title: `Give ${vm.name} one of the host's disks`, submitLabel: "Give it", body: hostDiskBody(found.choices),
+    request: () => {
+      const chosen = dialogFields.querySelector('[name="hostDisk"]:checked');
+      if (!chosen) {
+        failure(dialogError, new Error("Choose a disk or partition."), false);
+        return [null];
+      }
+      return ["host-disk", { device: chosen.value, readOnly: checked(dialogFields, "readOnly") }];
+    },
+    done: answer => `${vm.name} has ${answer.device.split("/").at(-1)} as ${answer.target}.`,
+  });
+  wideDialog();
+}
+
 function diskDetachDialog(uuid, target) {
   const vm = vmByUuid(uuid);
   if (!vm) return;
+  const hostDisk = vm.disks.find(disk => disk.target === target)?.source.path?.startsWith("/dev/disk/");
   hardwareDialog({
     uuid, title: `Detach ${target} from ${vm.name}?`, submitLabel: "Detach", danger: true,
     body: `<p class="wide">${esc(vm.name)} loses this disk${vm.state === "running" ? " (unmount it inside the guest first)" : ""}.
-      The volume itself stays in its pool, so you can attach it again or delete it from Storage.</p>
+      ${hostDisk ? "It's one of the host's own disks: it's left as it is, free for the host or another VM."
+        : "The volume itself stays in its pool, so you can attach it again or delete it from Storage."}</p>
       ${bootKeys(vm)[0] === `disk:${target}` || (!bootKeys(vm).length && vm.disks.find(disk => disk.device === "disk")?.target === target)
         ? `<p class="wide callout warn">${esc(vm.name)} boots from ${esc(target)}. Without it, it won't start its system.</p>` : ""}`,
     request: () => ["disk-detach", { target }],
@@ -5717,6 +5748,7 @@ const actions = {
   "vm-delete": ({ uuid }) => vmDeleteDialog(uuid),
   "vm-reserve": ({ uuid, mac }) => reserveVm(uuid, mac),
   "vm-disk-add": ({ uuid }) => diskAddDialog(uuid),
+  "vm-host-disk": ({ uuid }) => hostDiskDialog(uuid),
   "fw-toggle": ({ on }) => firewallToggle(on),
   "fw-log": ({ on }) => firewallLogging(on),
   "fw-rule": ({ id, protocol, port }) => firewallRuleDialog({ id, protocol, port }),

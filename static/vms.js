@@ -2,7 +2,7 @@
 // live use. Every value from libvirt passes through esc().
 
 import { esc, feature, store } from "./api.js";
-import { button, heading } from "./views.js";
+import { button, checkField, heading } from "./views.js";
 
 const STATE_BADGES = {
   running: ["Running", "good"], paused: ["Paused", "warning"], "shutting-down": ["Shutting down", "neutral"],
@@ -276,7 +276,30 @@ function diskSource(disk) {
   if (source.kind === "volume") return `<code>${esc(source.pool)}/${esc(source.volume)}</code>`;
   if (source.kind === "network") return `${esc(source.protocol)} <code>${esc(source.name)}</code>`;
   if (!source.path) return disk.device === "cdrom" ? '<span class="muted">Empty</span>' : '<span class="muted">None</span>';
+  if (source.path.startsWith("/dev/disk/")) return `<span class="badge neutral">Host disk</span> <code>${esc(source.path.split("/").at(-1))}</code>`;
   return `<code>${esc(source.path)}</code>`;
+}
+
+// Choosing a host disk or partition: free ones can be chosen; the rest say why not.
+export function hostDiskBody(choices) {
+  const row = item => {
+    const name = `${item.partition ? "Partition" : "Disk"} ${item.name}`;
+    const about = [formatBytes(item.size), item.kind, item.model, item.fsType && `${item.fsType}${item.label ? ` "${item.label}"` : ""}`]
+      .filter(Boolean).map(esc).join(" · ");
+    return `<label class="choice-row${item.refused ? " disabled" : ""}${item.partition ? " nested-choice" : ""}">
+      <input type="radio" name="hostDisk" value="${esc(item.device)}"${item.refused ? " disabled" : ""}>
+      <span><strong>${esc(name)}</strong> <small class="muted">${about}</small>
+        ${item.refused ? `<small class="hint">${esc(item.refused)}</small>` : `<small class="hint"><code>${esc(item.device)}</code></small>`}
+        ${item.refused ? "" : item.warnings.map(text => `<small class="hint warn-text">${esc(text)}</small>`).join("")}</span></label>`;
+  };
+  const free = choices.filter(item => !item.refused).length;
+  return `<fieldset class="wide host-disks"><legend>Disk or partition</legend>${choices.map(row).join("")
+      || '<p class="muted">The host has no disks KVM Edge can see.</p>'}</fieldset>
+    ${free ? "" : '<p class="wide callout warn">Nothing is free: every disk is in use by the host or another VM.</p>'}
+    ${checkField({ scope: "hd", name: "readOnly", label: "Read-only", hint: "The VM can read it, but not change it." })}
+    <p class="wide dialog-note">The VM gets the device itself, by its stable name, with no copy: what it writes is on the disk
+      at once, and the host can't use it while the VM has it. It isn't in KVM Edge's backups or snapshots. Detaching gives it
+      back as it is.</p>`;
 }
 
 // The VM page's tabs: #guests/<uuid>, then /hardware or /snapshots.
@@ -485,6 +508,7 @@ function hardwarePanel(vm) {
   const actions = vm.persistent ? `${button("Boot order", "vm-boot-order", { uuid: vm.uuid }, "small")}
     ${off ? button("Start once from…", "vm-boot-once", { uuid: vm.uuid }, "small") : ""}
     ${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
+    ${button("Add host disk", "vm-host-disk", { uuid: vm.uuid }, "small")}
     ${off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}
     ${button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small")}
     ${button("Add device", "vm-device-add", { uuid: vm.uuid }, "small")}` : "";
@@ -543,9 +567,10 @@ function diskActions(vm, disk) {
   }
   if (disk.device !== "disk") return "";
   const off = vm.state === "shut-off" || vm.state === "crashed";
+  const hostDisk = disk.source.path?.startsWith("/dev/disk/");  // The host's own disk: it can't grow or move.
   return `<button class="text-button" type="button" data-action="vm-disk-settings" ${data}>Settings</button>
-    <button class="text-button" type="button" data-action="vm-disk-resize" ${data}>Grow</button>
-    ${off && !vm.savedState && (disk.source.path || disk.source.volume) ? `<button class="text-button" type="button" data-action="vm-disk-move" ${data}>Move</button>` : ""}
+    ${hostDisk ? "" : `<button class="text-button" type="button" data-action="vm-disk-resize" ${data}>Grow</button>`}
+    ${off && !hostDisk && !vm.savedState && (disk.source.path || disk.source.volume) ? `<button class="text-button" type="button" data-action="vm-disk-move" ${data}>Move</button>` : ""}
     <button class="text-button remove" type="button" data-action="vm-disk-detach" ${data}>Detach</button>`;
 }
 

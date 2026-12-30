@@ -90,6 +90,7 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "cdrom-remove": ("vm-cdrom-remove", {"target": None}),
     "boot": ("vm-boot", {"order": None}),
     "device": ("vm-device", {"kind": None, "action": None, "settings": {}}),
+    "host-disk": ("vm-host-disk", {"device": None, "readOnly": False}),
     "nic-add": ("vm-nic-add", {"network": None}),
     "nic-remove": ("vm-nic-remove", {"mac": None}),
     "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
@@ -423,6 +424,7 @@ VM_AUDITED = {
     "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
     "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"), "clipboard": ("enabled",),
     "boot-once": ("key",), "firmware": ("firmware", "secureBoot", "machine"), "device": ("kind", "action", "settings"),
+    "host-disk": ("device", "readOnly"),
     "cpu": ("mode", "model", "topology", "maxVcpus", "cpuset", "pin"),
     "memory": ("maxMemoryMiB", "balloon", "freePageReporting"),
     "snapshot-create": ("name", "memory", "quiesce"), "snapshot-revert": ("name",), "snapshot-delete": ("name",),
@@ -458,7 +460,7 @@ FIELD_TYPES = {
     "source": TEXT, "stack": TEXT, "folder": TEXT, "dockerfile": TEXT, "tag": TEXT, "args": OBJECT, "platforms": LIST,
     "noCache": BOOL, "push": BOOL, "memoryMb": NUMBER, "cpus": NUMBER + (float,), "minutes": NUMBER,
     "items": LIST, "toPool": TEXT, "toName": TEXT, "removeOld": BOOL, "confirmSeconds": NUMBER,
-    "group": TEXT, "domain": TEXT,
+    "group": TEXT, "domain": TEXT, "device": TEXT, "readOnly": BOOL,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT, "ports": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
@@ -1556,6 +1558,12 @@ class Handler(BaseHTTPRequestHandler):
                 if found is None:
                     return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
                 return self.send_json(HTTPStatus.OK, found)
+            if vm and vm.group(2) == "host-disks":
+                try:
+                    return self.send_json(HTTPStatus.OK, {"available": True,
+                                                          **self.server.agent.call("vm-host-disk-choices", uuid=vm.group(1))})
+                except (AgentUnavailable, AgentRefused) as error:
+                    return self.send_json(HTTPStatus.OK, {"available": False, "reason": str(error)})
             if vm and vm.group(2) == "guest":
                 try:
                     return self.send_json(HTTPStatus.OK, {"available": True,
@@ -2503,6 +2511,7 @@ GET_ROUTES = {
     "/api/vms/start-order": ("The order VMs start in at boot", "vms"),
     "/api/vms/{uuid}/disks": ("A VM's disks", "vms"),
     "/api/vms/{uuid}/definition": ("A VM's libvirt definition", "vms"),
+    "/api/vms/{uuid}/host-disks": ("The host's disks and partitions, and whether this VM can have each", "vms"),
     "/api/vms/{uuid}/guest": ("What the guest agent says", "vms"),
     "/api/vms/{uuid}/snapshots": ("A VM's snapshots", "vms"),
     "/api/vms/{uuid}/console": ("A VM's console, as a WebSocket (with a ticket from POST /api/vms/{uuid}/console)", "vms"),

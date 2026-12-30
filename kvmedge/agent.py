@@ -28,6 +28,7 @@ from xml.etree import ElementTree as ET
 from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
 from .hostnet import HostNetError, HostNetwork
+from . import passthrough
 from . import certlog, firewall
 from .console import Consoles
 from .snapshots import Snapshots
@@ -116,6 +117,8 @@ COMMANDS = {
     "vm-cdrom-remove": ("uuid", "target"),
     "vm-boot": ("uuid", "order"),
     "vm-device": ("uuid", "kind", "action", "settings"),
+    "vm-host-disk": ("uuid", "device", "readOnly"),
+    "vm-host-disk-choices": ("uuid",),
     "vm-nic-add": ("uuid", "network"),
     "vm-nic-remove": ("uuid", "mac"),
     "vm-nic-move": ("uuid", "mac", "network"),
@@ -318,6 +321,7 @@ class Agent:
         self.previews = Previews(self)
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
+        self.passthrough_lock = threading.Lock()
         self.hostnet = HostNetwork(Path(agent_state).parent / "hostnet.json", run, audit=self.host_network_audit,
                                         in_use=self.bridges_in_use)
         self.guest = guest.Guest(self.machines)
@@ -738,6 +742,15 @@ class Agent:
         facts = {"tpm": features.get("vm.tpm", {}).get("available") is not False, "virtiofsd": virtiofsd,
                  "pools": list(self.storage.pool_paths().values())}
         return self.machines.device(uuid, kind, action, settings, facts)
+
+    def vm_host_disk(self, uuid, device, readOnly):
+        self.need_vm(uuid, "give the VM a host disk", SHARED)
+        with self.passthrough_lock:  # Two requests mustn't both find the same disk free.
+            return self.machines.host_disk_attach(uuid, device, readOnly, self.hardware())
+
+    def vm_host_disk_choices(self, uuid):
+        vm = self.machines.find(uuid)
+        return {"choices": passthrough.disk_choices(self.hardware(), vm["name"])}
 
     def vm_boot(self, uuid, order):
         self.need_vm(uuid, "change the boot order", SHARED)

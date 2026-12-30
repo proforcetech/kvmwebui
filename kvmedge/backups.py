@@ -1024,11 +1024,12 @@ class Backups:
     # ---------- making a backup
 
     def disks(self, vm_uuid, xml):
-        """The VM's disks to back up: (target, path) of each disk with a file or device behind it."""
+        """The VM's disks to back up, those with nothing behind them, and the host's own disks given to it,
+        which are left out: a restore would write over a physical disk."""
         parsed = parse_domain(xml)
         if parsed is None:
             raise VmError("libvirt returned a definition KVM Edge can't read.")
-        found, skipped = [], []
+        found, skipped, hosts = [], [], []
         for disk in parsed["disks"]:
             if disk["device"] != "disk" or not disk["target"] or not DISK_TARGET.fullmatch(disk["target"]):
                 continue
@@ -1037,11 +1038,13 @@ class Backups:
             if source.get("kind") == "volume" and source.get("pool") and source.get("volume"):
                 result = self.machines.virsh("vol-path", "--pool", source["pool"], source["volume"])
                 path = result.stdout.strip() if result.returncode == 0 else None
-            if path and path.startswith("/"):
+            if path and path.startswith("/dev/") and self.machines.virsh("vol-pool", path).returncode != 0:
+                hosts.append(disk["target"])  # One of the host's own disks, given to the VM.
+            elif path and path.startswith("/"):
                 found.append({"target": disk["target"], "path": path, "format": disk["format"] or "raw"})
             else:
                 skipped.append(disk["target"])
-        return found, skipped
+        return found, skipped, hosts
 
     def work_dir(self, job):
         base = Path(self.data["workDir"])
@@ -1071,10 +1074,13 @@ class Backups:
             raise VmError("Set the backup passphrase first.")
         xml = self.machines.must("Couldn't read the VM", "dumpxml", "--inactive", vm_uuid)
         running = vm["state"] not in INACTIVE
-        disks, skipped = self.disks(vm_uuid, self.machines.must("Couldn't read the VM", "dumpxml", vm_uuid)
-                                    if running else xml)
+        disks, skipped, hosts = self.disks(vm_uuid, self.machines.must("Couldn't read the VM", "dumpxml", vm_uuid)
+                                           if running else xml)
         if skipped:
             job.notes.append(f"Disks {', '.join(skipped)} aren't files or devices on this host, so they're not in the backup.")
+        if hosts:
+            job.notes.append(f"Disks {', '.join(hosts)} are the host's own disks, given to the VM, so they're not in the "
+                             "backup: back up what's on them from inside the guest.")
         need = sum(self.size_on_disk(disk["path"]) for disk in disks)
         job.total = need
         plan = self.chain_plan(job, vm, disks, running)
@@ -2005,8 +2011,13 @@ class Backups:
                           "or restore the backup as a new VM.")
         if any(job.state in ("queued", "running") and job.vm.get("uuid") == uuid for job in self.jobs):
             raise VmError(f"A backup or restore of {vm['name']} is waiting or running. Let it finish first.")
-        current, _ = self.disks(uuid, self.machines.must("Couldn't read the VM", "dumpxml", "--inactive", uuid))
+        current, _, hosts = self.disks(uuid, self.machines.must("Couldn't read the VM", "dumpxml", "--inactive", uuid))
         current = {disk["target"]: disk["path"] for disk in current}
+        given = sorted({disk["target"] for disk in index["disks"]} & set(hosts))
+        if given:
+            now = "is now one of the host's own disks" if len(given) == 1 else "are now the host's own disks"
+            raise VmError(f"{vm['name']}'s {', '.join(given)} {now}, which a restore won't write over. "
+                          "Restore the backup as a new VM.")
         placements, notes = {}, []
         token = secrets.token_hex(4)
         for disk in index["disks"]:
