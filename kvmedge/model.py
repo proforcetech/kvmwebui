@@ -6,6 +6,7 @@ that caused it, so the UI can point at the exact input that needs attention.
 
 import ipaddress
 import re
+from copy import deepcopy
 import uuid
 
 
@@ -107,7 +108,8 @@ RECORD_FIELDS = {
     # ip6 is reserved by hostname: libvirt's DHCPv6 can't match a VM by its MAC address.
     "guests": ("id", "networkId", "name", "mac", "ip", "ip6"),
     "forwards": ("id", "guestId", "protocol", "externalPort", "targetPort", "from"),
-    "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth", "cloudflareProxy"),
+    "routes": ("id", "guestId", "domain", "targetPort", "upstreamHttps", "redirectWww", "basicAuth", "cloudflareProxy",
+               "path", "stripPath", "targets", "lbPolicy", "healthPath", "headers", "container"),
     "dnsRecords": ("id", "networkId", "type", "name", "value"),
     "hostRules": ("id", "name", "protocol", "ports", "from"),
     # Incoming (from outside, to a VM on a routed network) or outgoing (from a VM).
@@ -119,7 +121,18 @@ RECORD_FIELDS = {
 # with the address of a VM or A record, so it follows that address as it changes.
 RECORD_TYPES = ("A", "alias", "TXT")
 # Per-website options, added after routes first existed.
-ROUTE_DEFAULTS = {"upstreamHttps": False, "redirectWww": False, "basicAuth": None, "cloudflareProxy": False}
+ROUTE_DEFAULTS = {"upstreamHttps": False, "redirectWww": False, "basicAuth": None, "cloudflareProxy": False,
+                  # Phase 17e: part of a site by path, more upstreams, headers, and a container as the target.
+                  "path": "", "stripPath": False, "targets": [], "lbPolicy": "round_robin", "healthPath": "",
+                  "headers": [], "container": None}
+LB_POLICIES = ("round_robin", "least_conn", "ip_hash", "first", "random")
+MAX_TARGETS = 8
+MAX_HEADERS = 16
+URL_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()+,;=:@%/-]{0,200}")
+HEADER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
+# A header's value: no quotes, backslashes or control characters; braces only around a Caddy placeholder.
+HEADER_VALUE = re.compile(r'(?:[^"\\\x00-\x1f\x7f{}]|\{[A-Za-z0-9_.>-]{1,64}\})*')
+CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 MAX_RECORDS = 512
 
 PRIVATE_SUBNETS = tuple(map(ipaddress.IPv4Network, (
@@ -279,7 +292,7 @@ def upgrade(config):
         for route in config["routes"]:
             if isinstance(route, dict):
                 for key, value in ROUTE_DEFAULTS.items():
-                    route.setdefault(key, value)
+                    route.setdefault(key, deepcopy(value))
     if "networks" not in config and isinstance(config.get("network"), dict):
         # Before Phase 5c there was one network, and its settings sat next to the ingress.
         old = config["network"]
@@ -477,6 +490,7 @@ def validate(data):
         elif protocol and external:
             claim("forward", (protocol, external), where("externalPort"))
 
+    sites = {}  # domain -> its first route, whose site-wide settings the others must match.
     for route in data["routes"]:
         rid = record_id("routes", route)
         where = lambda field: ("routes", rid, field)  # noqa: E731
@@ -488,8 +502,14 @@ def validate(data):
             # Caddy itself listens there, so a website would send visitors back to Caddy.
             problems.add("Caddy uses ports 80 and 443 on this host. Choose the port the service listens on.",
                          *where("targetPort"))
+        path = validate_route_extras(route, guests, where, problems)
         if domain:
-            claim("domain", domain, where("domain"))
+            claim("domain", f"{domain}{path or ''}", where("path" if path else "domain"))
+            first = sites.setdefault(domain, route)
+            for name, text in (("cloudflareProxy", "Cloudflare's proxy"), ("redirectWww", "the www redirect")):
+                if first is not route and route[name] != first[name]:
+                    problems.add(f"Routes for {domain} share its certificate and name: set {text} the same for each.",
+                                 *where(name))
         for name in ("upstreamHttps", "redirectWww", "cloudflareProxy"):
             if type(route[name]) is not bool:
                 problems.add("Choose on or off.", *where(name))
@@ -797,7 +817,79 @@ def website_names(data):
         alias = www_alias(route["domain"]) if route.get("redirectWww") else None
         if alias:
             names.append(alias)
-    return names
+    return list(dict.fromkeys(names))  # A hostname with routes for several paths, once.
+
+
+def validate_route_extras(route, guests, where, problems):
+    """A route's path, extra upstreams, health check, headers and container. Returns its path, or None."""
+    path = route["path"]
+    if path != "" and (not isinstance(path, str) or not URL_PATH.fullmatch(path) or "//" in path
+                       or any(part in (".", "..") for part in path.split("/"))):
+        problems.add("Enter a path such as /api, or leave it empty for the whole site.", *where("path"))
+        path = None
+    elif path == "/":
+        problems.add("Leave the path empty for the whole site.", *where("path"))
+        path = None
+    path = (path or "").rstrip("/") or None
+    if type(route["stripPath"]) is not bool:
+        problems.add("Choose on or off.", *where("stripPath"))
+    elif route["stripPath"] and not path:
+        problems.add("Only a route for a path can strip it.", *where("stripPath"))
+    targets = route["targets"]
+    if not isinstance(targets, list) or len(targets) > MAX_TARGETS:
+        problems.add(f"Add up to {MAX_TARGETS} more upstreams.", *where("targets"))
+    else:
+        seen = {(route["guestId"], route["targetPort"])}
+        for target in targets:
+            if not isinstance(target, dict) or set(target) != {"guestId", "targetPort"}:
+                problems.add("Each upstream needs a VM (or this host) and a port.", *where("targets"))
+                break
+            if target["guestId"] not in guests and target["guestId"] != HOST_TARGET:
+                problems.add("Every upstream must be an existing VM, or this host.", *where("targets"))
+                break
+            try:
+                port(target["targetPort"], "Upstream port")
+            except InvalidConfig as error:
+                problems.add(str(error), *where("targets"))
+                break
+            if target["guestId"] == HOST_TARGET and target["targetPort"] in (80, 443):
+                problems.add("Caddy uses ports 80 and 443 on this host. Choose the port the service listens on.",
+                             *where("targets"))
+                break
+            if (target["guestId"], target["targetPort"]) in seen:
+                problems.add("Each upstream once.", *where("targets"))
+                break
+            seen.add((target["guestId"], target["targetPort"]))
+    if route["lbPolicy"] not in LB_POLICIES:
+        problems.add(f"Choose how to share requests: {', '.join(LB_POLICIES)}.", *where("lbPolicy"))
+    health = route["healthPath"]
+    if health != "" and (not isinstance(health, str) or not URL_PATH.fullmatch(health) or ".." in health.split("/")):
+        problems.add("Enter a path to check, such as /health, or leave it empty.", *where("healthPath"))
+    headers = route["headers"]
+    if not isinstance(headers, list) or len(headers) > MAX_HEADERS:
+        problems.add(f"Set up to {MAX_HEADERS} headers.", *where("headers"))
+    else:
+        for header in headers:
+            if not isinstance(header, dict) or set(header) != {"direction", "name", "value"} \
+                    or header["direction"] not in ("up", "down"):
+                problems.add("Each header is sent to the upstream (up) or to visitors (down), with a name and value.",
+                             *where("headers"))
+                break
+            if not isinstance(header["name"], str) or not HEADER_NAME.fullmatch(header["name"]):
+                problems.add("Name headers with letters, digits and hyphens, such as X-Forwarded-Prefix.", *where("headers"))
+                break
+            if not isinstance(header["value"], str) or len(header["value"]) > 256 \
+                    or not HEADER_VALUE.fullmatch(header["value"]):
+                problems.add("A header's value can't have quotes, backslashes or line breaks, and braces only around a "
+                             "Caddy placeholder such as {remote_host}.", *where("headers"))
+                break
+    container = route["container"]
+    if container is not None:
+        if not isinstance(container, str) or not CONTAINER_NAME.fullmatch(container):
+            problems.add("That isn't a container's name.", *where("container"))
+        elif route["guestId"] != HOST_TARGET:
+            problems.add("A container is reached through a port it publishes on this host.", *where("container"))
+    return path
 
 
 def validate_access(access, data, problems):
@@ -1079,8 +1171,18 @@ def describe(section, entry, config):
         if entry["type"] == "TXT":
             return f"DNS TXT record {full(entry['name'])}: {entry['value']}"
         return f"DNS record {full(entry['name'])} → {entry['value']}"
-    text = f"{entry['domain']} → {guest_label(config, entry['guestId'])}:{entry['targetPort']}"
+    target = f"container {entry['container']}" if entry.get("container") else guest_label(config, entry["guestId"])
+    text = f"{entry['domain']}{entry.get('path') or ''} → {target}:{entry['targetPort']}"
     options = []
+    if entry.get("stripPath") and entry.get("path"):
+        options.append(f"without {entry['path']}")
+    if entry.get("targets"):
+        count = len(entry["targets"]) + 1
+        options.append(f"{count} upstreams, {entry.get('lbPolicy', 'round_robin').replace('_', ' ')}")
+    if entry.get("healthPath"):
+        options.append(f"checked at {entry['healthPath']}")
+    if entry.get("headers"):
+        options.append(f"{len(entry['headers'])} header{'s' if len(entry['headers']) != 1 else ''}")
     if entry.get("upstreamHttps"):
         options.append("HTTPS to the service" if entry["guestId"] == HOST_TARGET else "HTTPS to the VM")
     if entry.get("redirectWww") and www_alias(entry["domain"]):

@@ -3897,6 +3897,11 @@ function number(root, name) {
 }
 
 // Replace the records with ids in `replacing` by `entries`, keeping their place in the list.
+// A textarea's non-empty lines.
+function lines(root, name) {
+  return (root.querySelector(`[name="${name}"]`)?.value || "").split("\n").map(line => line.trim()).filter(Boolean);
+}
+
 function withEntries(section, entries, replacing = []) {
   const config = structuredClone(store.saved.config);
   const position = config[section].findIndex(entry => replacing.includes(entry.id));
@@ -4463,6 +4468,8 @@ function dropGuests(config, ids) {
   config.guests = config.guests.filter(guest => !ids.has(guest.id));
   config.forwards = config.forwards.filter(rule => !ids.has(rule.guestId));
   config.routes = config.routes.filter(route => !ids.has(route.guestId));
+  // A website keeps its other upstreams when one VM goes.
+  for (const route of config.routes) route.targets = (route.targets || []).filter(target => !ids.has(target.guestId));
   config.vmRules = config.vmRules.filter(rule => !ids.has(rule.guestId));
   config.firewall.restrictOutbound = config.firewall.restrictOutbound.filter(id => !ids.has(id));
 }
@@ -4587,6 +4594,16 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
     const routeId = editId || newId();
     const auth = entry?.basicAuth;
     const options = Boolean(entry?.upstreamHttps || entry?.redirectWww || auth || entry?.cloudflareProxy);
+    const routing = Boolean(entry?.path || entry?.targets?.length || entry?.healthPath || entry?.headers?.length || entry?.container);
+    const area = (name, label, text, hint) => `<div class="field wide" data-field="${name}"><label for="f-svc-${name}">${label}
+        <span class="optional">optional</span></label><textarea id="f-svc-${name}" name="${name}" rows="2" spellcheck="false"
+        autocomplete="off" aria-describedby="f-svc-${name}-hint f-svc-${name}-msg">${esc(text)}</textarea>
+      <small class="hint" id="f-svc-${name}-hint">${hint}</small><small class="field-msg" id="f-svc-${name}-msg" hidden></small></div>`;
+    const guestNamed = id => id === HOST_TARGET ? "host" : config.guests.find(guest => guest.id === id)?.name || id;
+    const headerLines = direction => (entry?.headers || []).filter(header => header.direction === direction)
+      .map(header => `${header.name}: ${header.value}`).join("\n");
+    const containers = [...new Set([...(store.docker?.containers || []).filter(item => item.ports.some(port => port.public))
+      .map(item => item.name), ...(entry?.container ? [entry.container] : [])])];
     openDialog({
       title: entry ? `Edit ${entry.domain}` : "Add a website",
       back,
@@ -4614,6 +4631,28 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
               hint: "Let's Encrypt often can't reach Caddy through Cloudflare's proxy, so KVM Edge gets a Cloudflare origin certificate instead, and turns the proxy on for the hostname's DNS record. Needs Cloudflare connected, with a token that can edit SSL and Certificates. Set the zone's SSL/TLS mode to Full (strict)." })}
           </div>
         </details>
+        <details class="wide website-options"${routing ? " open" : ""}>
+          <summary>Routing <small>part of the site, more upstreams, health check, headers, container</small><span>Show</span></summary>
+          <div class="form-grid">
+            ${field({ scope: "svc", name: "path", label: "Only this part of the site", value: entry?.path || "", optional: true,
+              placeholder: "/api", maxlength: 200, hint: "A path such as <code>/api</code>, for it and everything under it. Another website for the same hostname can take the rest." })}
+            ${checkField({ scope: "svc", name: "stripPath", label: "Send it without the path", checked: entry?.stripPath,
+              hint: "The web server gets <code>/users</code> for <code>/api/users</code>." })}
+            ${area("targets", "More upstreams", (entry?.targets || []).map(item => `${guestNamed(item.guestId)}:${item.targetPort}`).join("\n"),
+              "One per line, a VM's name or <code>host</code> and the port: <code>web2:8080</code>. Requests are shared between them all.")}
+            ${selectField({ scope: "svc", name: "lbPolicy", label: "Share requests", value: entry?.lbPolicy || "round_robin",
+              options: [["round_robin", "In turn"], ["least_conn", "To the least busy"], ["ip_hash", "By visitor address (sticky)"],
+                ["first", "To the first that's up"], ["random", "At random"]] })}
+            ${field({ scope: "svc", name: "healthPath", label: "Health check path", value: entry?.healthPath || "", optional: true,
+              placeholder: "/health", maxlength: 200, hint: "Caddy asks each upstream for it every 30 seconds, and stops sending visitors to one that doesn't answer with success." })}
+            ${area("headers", "Headers to the web server", headerLines("up"), "One per line: <code>X-Forwarded-Prefix: /api</code>. Caddy placeholders such as <code>{remote_host}</code> work.")}
+            ${area("headersDown", "Headers to visitors", headerLines("down"), "One per line: <code>Strict-Transport-Security: max-age=31536000</code>.")}
+            ${selectField({ scope: "svc", name: "container", label: "The container behind it", value: entry?.container || "",
+              options: [["", "None, or not a container"], ...containers.map(name => [name, name])],
+              hint: "For a website on this host: the container publishing the port, so the page can say which it is." })}
+            <p class="wide dialog-note">WebSocket connections need nothing more: Caddy passes them through.</p>
+          </div>
+        </details>
         <div class="callout wide">After saving, create a DNS <code>A</code> record pointing the hostname to
           ${outsideText(network)}. Caddy gets the HTTPS certificate once DNS resolves.${byHand("TCP ports 80 and 443")}</div>`,
       build: () => {
@@ -4629,6 +4668,19 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
           domain: normalizeDomain(value(dialogFields, "domain")), targetPort: number(dialogFields, "targetPort"),
           upstreamHttps: checked(dialogFields, "upstreamHttps"), redirectWww: checked(dialogFields, "redirectWww"),
           basicAuth, cloudflareProxy: checked(dialogFields, "cloudflareProxy"),
+          path: value(dialogFields, "path").replace(/\/+$/, ""), stripPath: checked(dialogFields, "stripPath"),
+          targets: lines(dialogFields, "targets").map(line => {
+            const at = line.lastIndexOf(":");
+            const name = line.slice(0, at).trim();
+            const guest = name === "host" ? HOST_TARGET : config.guests.find(item => item.name === name)?.id || name;
+            return { guestId: guest, targetPort: Number(line.slice(at + 1)) || 0 };
+          }),
+          lbPolicy: value(dialogFields, "lbPolicy"), healthPath: value(dialogFields, "healthPath"),
+          headers: [["up", "headers"], ["down", "headersDown"]].flatMap(([direction, name]) => lines(dialogFields, name).map(line => {
+            const at = line.indexOf(":");
+            return { direction, name: (at < 0 ? line : line.slice(0, at)).trim(), value: at < 0 ? "" : line.slice(at + 1).trim() };
+          })),
+          container: value(dialogFields, "container") || null,
         };
         return { config: withEntries("routes", [route], [routeId]), section: "routes", ids: [routeId], box: dialogError, route };
       },

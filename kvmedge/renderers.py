@@ -300,8 +300,11 @@ def caddyfile(data, ui_port=DEFAULT_UI_PORT):
     guests = {guest["id"]: guest["ip"] for guest in data["guests"]}
     guests[HOST_TARGET] = HOST_ADDRESS
     blocks = [header]
+    sites = {}  # One site block per hostname, in the order they first appear.
     for route in data["routes"]:
-        blocks.append(website(route, guests[route["guestId"]]))
+        sites.setdefault(route["domain"], []).append(route)
+    for routes in sites.values():
+        blocks.append(website(routes, guests))
     if access["mode"] != "off":
         # KVM Edge's own UI. It still only listens on localhost, and requires sign-in
         # for every request that arrives this way.
@@ -328,28 +331,71 @@ def origin_tls(name):
     return f"\ttls {certificate} {key}\n"
 
 
-def website(route, ip):
-    domain, port = route["domain"], route["targetPort"]
-    lines = [f"{domain} {{"]
-    if route.get("cloudflareProxy"):
-        lines.append(origin_tls(domain).rstrip("\n"))
+def upstream(guests, guest_id, port, https):
+    return f"{'https://' if https else ''}{guests[guest_id]}:{port}"
+
+
+def proxy(route, guests, indent):
+    """The reverse_proxy for one route: its upstreams, how requests are shared and checked, and headers.
+    WebSocket connections need nothing more: Caddy's reverse_proxy passes the upgrade through."""
+    https = route["upstreamHttps"]
+    targets = [upstream(guests, route["guestId"], route["targetPort"], https)]
+    targets += [upstream(guests, target["guestId"], target["targetPort"], https) for target in route.get("targets", [])]
+    inner = []
+    if len(targets) > 1:
+        inner.append(f"lb_policy {route.get('lbPolicy', 'round_robin')}")
+    if route.get("healthPath"):
+        inner += [f"health_uri {route['healthPath']}", "health_interval 30s"]
+    for header in route.get("headers", []):
+        inner.append(f'header_{header["direction"]} {header["name"]} "{header["value"]}"')
+    if https:
+        # The VM's own certificate is usually self-signed. The connection stays on
+        # this host's network, so encrypting it without checking the certificate is
+        # still no weaker than the plain HTTP used otherwise.
+        inner += ["transport http {", "\ttls_insecure_skip_verify", f"\ttls_server_name {route['domain']}", "}"]
+    pad = "\t" * indent
+    if not inner:
+        return [f"{pad}reverse_proxy {' '.join(targets)}"]
+    return [f"{pad}reverse_proxy {' '.join(targets)} {{", *(f"{pad}\t{line}" for line in inner), f"{pad}}}"]
+
+
+def guarded(route, guests, indent):
+    """A route's password, if it has one, and its proxy."""
+    pad = "\t" * indent
+    lines = []
     auth = route["basicAuth"]
     if auth:
         # "basicauth" rather than "basic_auth": Debian's Caddy 2.6 only knows the
         # older name, and newer versions still accept it.
-        lines += ["\tbasicauth {", f"\t\t{auth['username']} {auth['passwordHash']}", "\t}"]
-    if route["upstreamHttps"]:
-        # The VM's own certificate is usually self-signed. The connection stays on
-        # this host's network, so encrypting it without checking the certificate is
-        # still no weaker than the plain HTTP used otherwise.
-        lines += [f"\treverse_proxy https://{ip}:{port} {{", "\t\ttransport http {",
-                  "\t\t\ttls_insecure_skip_verify", f"\t\t\ttls_server_name {domain}", "\t\t}", "\t}"]
+        lines += [f"{pad}basicauth {{", f"{pad}\t{auth['username']} {auth['passwordHash']}", f"{pad}}}"]
+    return lines + proxy(route, guests, indent)
+
+
+def website(routes, guests):
+    """One hostname's site block. Routes for parts of the site (by path) go first, longest path first;
+    without a route for the rest, the rest of the site answers 404."""
+    first = routes[0]
+    domain = first["domain"]
+    lines = [f"{domain} {{"]
+    if first.get("cloudflareProxy"):
+        lines.append(origin_tls(domain).rstrip("\n"))
+    whole = [route for route in routes if not route.get("path")]
+    parts = sorted((route for route in routes if route.get("path")), key=lambda route: -len(route["path"]))
+    if not parts:
+        lines += guarded(whole[0], guests, 1)
     else:
-        lines.append(f"\treverse_proxy {ip}:{port}")
+        for number, route in enumerate(parts, 1):
+            path = route["path"].rstrip("/")
+            # Both /api and everything under /api/, but not /apis. (handle_path takes no named matcher.)
+            lines += [f"\t@part{number} path {path} {path}/*", f"\thandle @part{number} {{"]
+            if route.get("stripPath"):
+                lines.append(f"\t\turi strip_prefix {path}")
+            lines += guarded(route, guests, 2) + ["\t}"]
+        lines += ["\thandle {"] + (guarded(whole[0], guests, 2) if whole else ['\t\trespond "Not found" 404']) + ["\t}"]
     block = "\n".join(lines) + "\n}\n"
-    alias = www_alias(domain) if route["redirectWww"] else None
+    alias = www_alias(domain) if first["redirectWww"] else None
     if alias:
-        tls = origin_tls(domain) if route.get("cloudflareProxy") else ""  # The certificate covers both names.
+        tls = origin_tls(domain) if first.get("cloudflareProxy") else ""  # The certificate covers both names.
         block += f"\n{alias} {{\n{tls}\tredir https://{domain}{{uri}} permanent\n}}\n"
     return block
 
