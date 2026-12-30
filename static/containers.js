@@ -120,6 +120,13 @@ function keptPanel(docker) {
 
 // What saving a stack or creating a container would open to other networks, as the agent listed it, with what to do about it.
 export function exposedBody(exposed, what = "This stack", fix = "stack-publish-locally") {
+  const privileges = exposed.filter(item => item.kind === "privilege");
+  if (privileges.length) {
+    return `<div class="callout warn"><p><strong>${esc(what)} would have more of the host than a container normally does:</strong></p>
+      <ul>${privileges.map(item => `<li>${esc(item.text)}</li>`).join("")}</ul>
+      <p>Anything that takes over the container gets these too. Privileged mode in particular is as good as root on the host.</p>
+      <label class="check-inline"><input type="checkbox" name="acceptExposed"> Give it these, as asked</label></div>`;
+  }
   return `<div class="callout warn"><p><strong>${esc(what)} would be reachable from other networks:</strong></p>
     <ul>${exposed.map(item => `<li>${esc(item.text)}</li>`).join("")}</ul>
     <p>Docker's rules for published ports come before KVM Edge's host firewall, so it doesn't stop them. To keep a port
@@ -844,7 +851,8 @@ export function formatMounts(mounts = []) {
 export function containerBody(docker, spec = null, mode = "create") {
   const images = docker.images.flatMap(image => image.tags);
   const networks = (docker.networks || []).filter(net => !["host", "none"].includes(net.name));
-  const filled = { ports: formatPorts(spec?.ports), mounts: formatMounts(spec?.mounts), env: spec?.env || "" };
+  const filled = { ports: formatPorts(spec?.ports), mounts: formatMounts(spec?.mounts), env: spec?.env || "",
+    devices: formatDevices(spec?.devices) };
   const area = (name, label, rows, placeholder, hint, optional = true) => `<div class="field wide" data-field="${name}">
       <label for="f-ct-${name}">${label}${optional ? ' <span class="optional">optional</span>' : ""}</label>
       <textarea id="f-ct-${name}" name="${name}" class="code-editor" rows="${rows}" spellcheck="false" autocomplete="off"
@@ -880,6 +888,20 @@ export function containerBody(docker, spec = null, mode = "create") {
       <input id="f-ct-memory" name="memoryMiB" type="number" min="6" step="1" placeholder="No limit"${attribute(spec?.memoryMiB)}></div>
     <div class="field" data-field="cpus"><label for="f-ct-cpus">CPU limit <span class="optional">CPUs, optional</span></label>
       <input id="f-ct-cpus" name="cpus" type="number" min="0.01" step="0.01" placeholder="No limit"${attribute(spec?.cpus)}></div>
+    <details class="wide nested-options"${spec?.devices?.length || spec?.gpus || spec?.capAdd?.length || spec?.privileged ? " open" : ""}>
+      <summary>Devices and privileges</summary><div class="form-grid">
+      ${area("devices", "Host devices", 2, "/dev/dri/renderD128&#10;/dev/serial/by-id/usb-…-if00:ro",
+        "One a line, <code>:ro</code> for read-only: a GPU's <code>/dev/dri</code> nodes, serial ports, cameras, sound, HID, I2C, GPIO, <code>/dev/net/tun</code>. Not one whose hardware a VM has, and never a disk.")}
+      <div class="field" data-field="gpus"><label for="f-ct-gpus">NVIDIA GPUs</label>
+        <select id="f-ct-gpus" name="gpus"><option value=""${chosen("", spec?.gpus ? String(spec.gpus) : "")}>None</option>
+          <option value="all"${chosen("all", String(spec?.gpus ?? ""))}>All of them</option>
+          ${[1, 2, 3, 4].map(count => `<option value="${count}"${chosen(String(count), String(spec?.gpus ?? ""))}>${count}</option>`).join("")}</select>
+        <small class="hint">Needs the NVIDIA Container Toolkit. Intel and AMD GPUs are host devices above.</small></div>
+      <div class="field" data-field="capAdd"><label for="f-ct-capAdd">Add capabilities <span class="optional">optional</span></label>
+        <input id="f-ct-capAdd" name="capAdd" placeholder="NET_ADMIN, NET_RAW" autocomplete="off" spellcheck="false"${attribute(spec?.capAdd?.join(", "))}>
+        <small class="hint">Separated by commas. Each is accepted by name before it's saved.</small></div>
+      <label class="check-inline wide"><input type="checkbox" name="privileged"${spec?.privileged ? " checked" : ""}> Privileged: every
+        device of the host, and nearly everything root can do on it</label></div></details>
     <div class="field" data-field="healthCommand"><label for="f-ct-health">Health check <span class="optional">optional</span></label>
       <input id="f-ct-health" name="healthCommand" placeholder="curl -f http://localhost/ || exit 1" autocomplete="off" spellcheck="false"${attribute(spec?.health?.command)}></div>
     <div class="field" data-field="healthInterval"><label for="f-ct-interval">Check every <span class="optional">seconds</span></label>
@@ -907,12 +929,36 @@ export function containerSpec(fields) {
     env: fields.querySelector('[name="env"]').value, ports: parsePorts(text("ports")), mounts: parseMounts(text("mounts")),
     network: text("network"), restart: text("restart"), memoryMiB: number("memoryMiB"), cpus: number("cpus"),
     health: health ? { command: health, interval: number("healthInterval") ?? 30 } : null,
+    ...devicesSpec(fields),
     ...(fields.querySelector('[name="start"]') ? { start: fields.querySelector('[name="start"]').checked } : {}),
   };
 }
 
+// Devices and privileges, only when given: a container without them has none of the keys.
+function devicesSpec(fields) {
+  const extra = {};
+  const devices = parseDevices(fields.querySelector('[name="devices"]')?.value || "");
+  if (devices.length) extra.devices = devices;
+  const gpus = fields.querySelector('[name="gpus"]')?.value || "";
+  if (gpus) extra.gpus = gpus === "all" ? "all" : Number(gpus);
+  const caps = (fields.querySelector('[name="capAdd"]')?.value || "").split(",").map(item => item.trim().toUpperCase()).filter(Boolean);
+  if (caps.length) extra.capAdd = caps;
+  if (fields.querySelector('[name="privileged"]')?.checked) extra.privileged = true;
+  return extra;
+}
+
+export function parseDevices(text) {
+  return text.split("\n").map(line => line.trim()).filter(Boolean).map(line => (line.endsWith(":ro")
+    ? { path: line.slice(0, -3), readOnly: true } : { path: line, readOnly: false }));
+}
+
+export function formatDevices(devices) {
+  return (devices || []).map(item => `${item.path}${item.readOnly ? ":ro" : ""}`).join("\n");
+}
+
 const SPEC_WORDS = { name: "Name", image: "Image", command: "Command", env: "Environment", ports: "Published ports",
-  mounts: "Storage", network: "Network", restart: "Restart", memoryMiB: "Memory limit", cpus: "CPU limit", health: "Health check" };
+  mounts: "Storage", network: "Network", restart: "Restart", memoryMiB: "Memory limit", cpus: "CPU limit", health: "Health check",
+  devices: "Host devices", gpus: "NVIDIA GPUs", capAdd: "Added capabilities", privileged: "Privileged" };
 
 // What an edit changes, field by field, in words; secrets in the environment aren't repeated.
 export function specChanges(before, after) {
@@ -922,6 +968,9 @@ export function specChanges(before, after) {
     if (key === "mounts") return formatMounts(value).split("\n").join(", ");
     if (key === "health") return value.command;
     if (key === "memoryMiB") return `${value} MiB`;
+    if (key === "devices") return formatDevices(value).split("\n").join(", ");
+    if (key === "capAdd") return value.join(", ");
+    if (key === "privileged") return value ? "yes" : "none";
     return String(value);
   };
   const same = (key) => {

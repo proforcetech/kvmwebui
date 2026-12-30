@@ -146,6 +146,25 @@ def twins(inventory, row):
             and (other["vendorId"], other["productId"]) == (row["vendorId"], row["productId"])]
 
 
+def usb_containers(inventory, row):
+    """The containers given a device node on this USB device (16f)."""
+    found = []
+    for key, names in (inventory.get("containers") or {}).items():
+        on = key == f"usb:{row.get('bus')}:{row.get('device')}" or (
+            row.get("sysfs") and key.startswith("/") and (key == row["sysfs"] or key.startswith(row["sysfs"] + "/")))
+        found += [name for name in names if on and name not in found]
+    return found
+
+
+def pci_containers(inventory, row):
+    """The containers given a device node on this PCI device, or the NVIDIA GPUs (16f)."""
+    found = []
+    for key, names in (inventory.get("containers") or {}).items():
+        on = (key == "nvidia" and row.get("driver") == "nvidia") or (key.startswith("/") and row["address"] in pci_in(key))
+        found += [name for name in names if on and name not in found]
+    return found
+
+
 def usb_why_not(inventory, row, vm_name, by_port):
     label = f"{usb_label(row)} ({row['name']})"
     if not inventory.get("vmsKnown"):
@@ -161,6 +180,9 @@ def usb_why_not(inventory, row, vm_name, by_port):
         return f"{vm_name} already has {label}."
     if others:
         return f"{', '.join(others)} already {'has' if len(others) == 1 else 'have'} {label}: a device goes to one VM at a time."
+    boxes = usb_containers(inventory, row)
+    if boxes:
+        return f"The container{'s' if len(boxes) > 1 else ''} {', '.join(boxes)} {'has' if len(boxes) == 1 else 'have'} {label}."
     same = twins(inventory, row)
     if same and not by_port:
         return (f"{', '.join(same)} {'is' if len(same) == 1 else 'are'} the same kind of device, so its IDs don't say which: "
@@ -264,6 +286,10 @@ def pci_why_not(inventory, row, vm_name):
         if others:
             verb = "has" if len(others) == 1 else "have"
             return f"{', '.join(others)} already {verb} {what}: a group goes to one VM at a time."
+        boxes = pci_containers(inventory, member)
+        if boxes:
+            verb = "uses" if len(boxes) == 1 else "use"
+            return f"The container{'s' if len(boxes) > 1 else ''} {', '.join(boxes)} {verb} {what}.{whole}"
     if vm_name in (row.get("vms") or []):
         return f"{vm_name} already has {label}."
     return None

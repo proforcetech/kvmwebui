@@ -708,7 +708,10 @@ class ContainerTests(ContainerCase):
             ({"mounts": [{"type": "nfs", "target": "/a"}]}, "named volume, a host path or tmpfs"),
             ({"network": "nowhere"}, "no Docker network nowhere"), ({"network": "none"}, "doesn't publish ports"),
             ({"restart": "sometimes"}, "restart policy"), ({"memoryMiB": 2}, "memory limit"), ({"cpus": True}, "CPU limit"),
-            ({"health": {"command": ""}}, "health check's command"), ({"privileged": True}, "Unknown setting: privileged"),
+            ({"health": {"command": ""}}, "health check's command"),
+            ({"privileged": True}, "more of the host than a container normally does: privileged mode"),
+            ({"capAdd": ["SYS_MODULE"]}, "doesn't add SYS_MODULE"), ({"pidMode": "host"}, "Unknown setting: pidMode"),
+            ({"devices": [{"path": "/dev/sda"}]}, "hardware, which isn't available here"),
             ({"image": "redis:7"}, "redis:7 isn't on this host yet"),
         ]:
             with self.subTest(changes), self.assertRaisesRegex(DockerError, message):
@@ -827,11 +830,11 @@ class RecreateTests(ContainerCase):
                      lambda: containers.rename(self.docker, WEB, "www")):
             with self.subTest(call), self.assertRaisesRegex(DockerError, "Compose project site: change it in its compose file"):
                 call()
-        Engine.state["containers"][self.app]["inspect"]["HostConfig"]["Privileged"] = True
-        with self.assertRaisesRegex(DockerError, "would lose settings KVM Edge doesn't edit: privileged mode"):
+        Engine.state["containers"][self.app]["inspect"]["HostConfig"]["SecurityOpt"] = ["apparmor=unconfined"]
+        with self.assertRaisesRegex(DockerError, "would lose settings KVM Edge doesn't edit: security options"):
             containers.recreate(self.docker, self.app, self.spec(memoryMiB=64), [], False, 5)
-        self.assertEqual(containers.read_spec(self.docker, self.app)["lost"], ["privileged mode"])
-        del Engine.state["containers"][self.app]["inspect"]["HostConfig"]["Privileged"]
+        self.assertEqual(containers.read_spec(self.docker, self.app)["lost"], ["security options"])
+        del Engine.state["containers"][self.app]["inspect"]["HostConfig"]["SecurityOpt"]
         for spec, message in [(self.spec(name="db"), "There's a container called db already"),
                               (self.spec(name="app.previous"), "kept for the container a recreate replaces"),
                               (self.spec(ports=[{"address": "0.0.0.0", "container": 80}]), "would be reachable")]:
