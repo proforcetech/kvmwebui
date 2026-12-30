@@ -2252,19 +2252,32 @@ function volumeDialog(pool) {
   });
 }
 
-function poolDialog() {
+async function poolDialog() {
+  // What the host has to offer: LVM volume groups, and whether it can mount SMB shares.
+  let sources = null;
+  try {
+    sources = await getJSON("/api/storage/sources");
+  } catch {
+    // Directories and NFS are still offered.
+  }
   storageDialog({
-    title: "Add a storage pool", body: poolBody(field, selectField), submitLabel: "Add pool",
+    title: "Add a storage pool", body: poolBody(field, selectField, sources?.available ? sources : null), submitLabel: "Add pool",
     send: () => {
       if (requiredMissing(dialogFields)) {
         failure(dialogError, { message: "Fill in the fields above." });
         return Promise.resolve(null);
       }
-      const netfs = value(dialogFields, "kind") === "netfs";
+      const kind = value(dialogFields, "kind");
+      const shared = kind === "netfs" || kind === "smb";
       return sendStorage("/api/storage/pools", {
-        name: value(dialogFields, "name"), kind: netfs ? "netfs" : "dir",
-        path: value(dialogFields, netfs ? "mount" : "path"),
-        host: netfs ? value(dialogFields, "host") : "", export: netfs ? value(dialogFields, "export") : "",
+        name: value(dialogFields, "name"), kind,
+        path: kind === "dir" ? value(dialogFields, "path") : shared ? value(dialogFields, "mount") : "",
+        host: shared ? value(dialogFields, "host") : "",
+        export: kind === "netfs" ? value(dialogFields, "export") : kind === "smb" ? value(dialogFields, "share") : "",
+        group: kind === "lvm" ? value(dialogFields, "group") : "",
+        username: kind === "smb" ? value(dialogFields, "username") : "",
+        password: kind === "smb" ? dialogFields.querySelector('[name="password"]').value : "",
+        domain: kind === "smb" ? value(dialogFields, "domain") : "",
       });
     },
     done: answer => [`Added storage pool ${answer.pool}.`, ...answer.notes].join(" "),
@@ -2295,13 +2308,22 @@ async function needPools() {
   return true;
 }
 
+// Keeps the name's extension in step with the format; an LVM pool takes raw volumes, named without one.
 function copyForm(format) {
+  const formats = dialogFields.querySelector('[name="format"]');
+  const name = dialogFields.querySelector('[name="toName"]');
+  const pool = dialogFields.querySelector('[name="toPool"]');
   const sync = () => {
-    const chosen = value(dialogFields, "format");
-    const name = dialogFields.querySelector('[name="toName"]');
-    if (name && /\.(qcow2|raw)$/i.test(name.value)) name.value = copyName(name.value, chosen);
+    const logical = poolByName(pool.value)?.type === "logical";
+    if (logical) formats.value = "raw";
+    for (const option of formats.options) option.disabled = logical && option.value !== "raw";
+    const stem = name.value.replace(/\.(qcow2|raw|img|vmdk|vdi|vhdx|vhd)$/i, "") || name.value;
+    if (logical) name.value = stem;
+    else if (name.value === stem || /\.(qcow2|raw)$/i.test(name.value)) name.value = copyName(name.value, formats.value);
   };
-  dialogFields.querySelector('[name="format"]')?.addEventListener("change", sync);
+  formats?.addEventListener("change", sync);
+  pool?.addEventListener("change", sync);
+  if (pool) sync();
   return format;
 }
 
@@ -5309,6 +5331,12 @@ const actions = {
   "pool-remove": ({ name }) => poolRemoveDialog(name),
   "pool-start": ({ name }) => sendStorage("/api/storage/pools/start", { name })
     .then(() => { setNotice(`Started pool ${name}.`); render(); })
+    .catch(error => showError(error)),
+  "pool-stop": ({ name }) => sendStorage("/api/storage/pools/stop", { name })
+    .then(() => { setNotice(`Stopped pool ${name}. Start it again here, or it starts with the host.`); render(); })
+    .catch(error => showError(error)),
+  "pool-refresh": ({ name }) => sendStorage("/api/storage/pools/refresh", { name })
+    .then(() => { setNotice(`Rescanned pool ${name}.`); render(); })
     .catch(error => showError(error)),
   "pool-create": ({ name }) => sendStorage("/api/storage/pools", { name })
     .then(() => { setNotice(`Created storage pool ${name}.`); render(); })

@@ -24,7 +24,7 @@ from xml.etree import ElementTree as ET
 from unittest import mock
 
 import app
-from kvmedge import storage, vms
+from kvmedge import storage, vms, volumes
 from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
 from kvmedge.console import Consoles
@@ -1542,6 +1542,52 @@ class BrowserTests(unittest.TestCase):
                 break
             self.page.wait_for_timeout(100)
         self.assertTrue((fast / "app2-vda.raw").exists())
+        self.assertEqual(self.errors, [])
+
+    def test_lvm_and_smb_pools(self):
+        from tests.test_poolkinds import FakeLvm
+        lvm = FakeLvm()
+        lvm.volumes[2] = ("vmdata", "web-disk", "-wi-a-----")  # No VM here has it open.
+        self.agent.storage.system = lvm
+        self.agent.storage.devices = lambda: {"/dev/ubuntu-vg/ubuntu-lv", "/dev/ubuntu-vg/swap"}
+        self.agent.storage.smb_dir = self.root / "smb"
+        self.libvirt.add_volume("/images/a.qcow2", capacity=200 * 2 ** 30)  # More than the pool holds, if it filled.
+        devices = mock.patch("kvmedge.poolkinds.host_devices", self.agent.storage.devices)
+        smb = mock.patch("kvmedge.poolkinds.smb_client", return_value=True)
+        trees = mock.patch("kvmedge.volumes.SYSTEM_TREES", tuple(tree for tree in volumes.SYSTEM_TREES if tree != "/tmp"))
+        for patch in (devices, smb, trees):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.page.goto(f"{self.base}/#storage")
+        self.wait_for_text("#view", "% of the pool")
+        self.page.click('[data-action="pool-add"]')
+        self.page.select_option("#f-pool-kind", "lvm")
+        self.assertIn("ubuntu-vg: The host uses ubuntu-lv, swap in it", self.text("#editor"))
+        self.assertEqual(self.page.locator("#f-pool-group option").all_inner_texts()[0][:7], "vmdata ")
+        self.page.fill("#f-pool-name", "fast")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Added storage pool fast. Its volumes are logical volumes in vmdata")
+        self.wait_for_text("#view", "LVM volume group vmdata")
+        # An SMB share: the password goes to the agent's credentials file only.
+        self.page.click('[data-action="pool-add"]')
+        self.page.select_option("#f-pool-kind", "smb")
+        self.assertEqual(self.page.inner_text('[data-field="host"] label'), "SMB server")
+        self.page.fill("#f-pool-name", "nas")
+        self.page.fill("#f-pool-host", "nas.lan")
+        self.page.fill("#f-pool-share", "vms")
+        self.page.fill("#f-pool-username", "kvm")
+        self.page.fill("#f-pool-password", "s3cret")
+        self.page.fill("#f-pool-mount", str(self.root / "nas"))
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Added storage pool nas.")
+        self.wait_for_text("#view", "SMB share //nas.lan/vms")
+        self.assertIn("password=s3cret", (self.root / "smb" / "nas.credentials").read_text())
+        audit = (self.root / "ui" / "audit.jsonl").read_text()
+        self.assertIn('"pool.create"', audit)
+        self.assertNotIn("s3cret", audit)
+        self.page.click('[data-action="pool-stop"][data-name="nas"]')
+        self.wait_for_text("#notice", "Stopped pool nas.")
+        self.assertFalse(self.libvirt.pools["nas"]["active"])
         self.assertEqual(self.errors, [])
 
     def test_cpu_and_memory(self):

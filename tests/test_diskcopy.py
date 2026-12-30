@@ -156,6 +156,27 @@ class CopyTests(Fixture):
         with self.assertRaisesRegex(VmError, "no qemu-img"):
             DiskCopy(self.storage, self.machines, tool="").copy("default", "web.qcow2", "fast", "web2.qcow2", "qcow2")
 
+    def test_into_an_lvm_pool(self):
+        group = self.root / "vg"  # Stands in for /dev/vmdata.
+        group.mkdir()
+        self.libvirt.pools["fast-lvm"] = {"path": str(group), "type": "logical", "active": True, "autostart": True,
+                                          "group": "vmdata"}
+        path = self.image("old.vmdk", data=b"v" * 3000, info={"format": "vmdk", "virtual-size": 3 * GIB})
+        with self.assertRaisesRegex(VmError, "LVM pool are raw"):
+            self.copier.copy("default", "old.vmdk", "fast-lvm", "old", "qcow2")
+        self.copier.copy("default", "old.vmdk", "fast-lvm", "old", "raw")
+        job = self.wait()
+        self.assertEqual((job.state, job.error), ("done", None))
+        self.assertIn(["vol-create-as", "fast-lvm", "old", "3G"], self.libvirt.commands)
+        self.assertIn(f"convert -p -f vmdk -O raw -n {path} {group}/old", self.asked())
+        self.assertEqual((group / "old").read_bytes(), b"v" * 3000)
+        # A failed copy deletes the volume it made.
+        (self.images / ".old.vmdk.fail").write_text("yes")
+        self.copier.copy("default", "old.vmdk", "fast-lvm", "again", "raw")
+        self.assertEqual(self.wait().state, "failed")
+        self.assertIsNone(self.libvirt.volume("fast-lvm", "again"))
+        self.assertIn(["vol-delete", "--pool", "fast-lvm", "again"], self.libvirt.commands)
+
     def test_a_failed_copy_leaves_nothing(self):
         self.image("bad.raw", fail="yes")
         self.copier.copy("default", "bad.raw", "fast", "bad.qcow2", "qcow2")
@@ -205,6 +226,15 @@ class VmTests(Fixture):
         self.assertEqual((disk.find("source").get("file"), disk.find("driver").get("type")), (f"{self.fast}/web.raw", "raw"))
         self.assertFalse(os.path.exists(self.disk))
         self.assertEqual(job.notes, ["Deleted default/web.qcow2."])
+
+    def test_moving_a_disk_into_an_lvm_pool(self):
+        group = self.root / "vg"
+        group.mkdir()
+        self.libvirt.pools["fast-lvm"] = {"path": str(group), "type": "logical", "active": True, "autostart": True}
+        self.copier.move(WEB, "vda", "fast-lvm", "web", "raw", False)
+        self.assertEqual(self.wait().state, "done")
+        disk = self.defined().find("devices/disk")
+        self.assertEqual((disk.get("type"), disk.find("source").get("dev")), ("block", f"{group}/web"))
 
     def test_moving_keeps_the_old_disk_when_asked_or_used(self):
         self.copier.move(WEB, "vda", "fast", "web.qcow2", "qcow2", False)

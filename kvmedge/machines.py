@@ -430,7 +430,8 @@ class Machines:
         if not path or not path.startswith("/"):
             raise VmError(f"{pool}/{name} isn't a file KVM Edge can attach.")
         kind = root.find("target/format")
-        return path, (kind.get("type") if kind is not None else None) or "raw"
+        kind = kind.get("type") if kind is not None else None
+        return path, "raw" if kind in (None, "", "none", "lvm2") else kind  # Logical volumes say none or lvm2.
 
     def check_chain(self, path, name, depth=8):
         """Refuse a volume whose qcow2 backing chain leaves libvirt's storage pools.
@@ -499,11 +500,15 @@ class Machines:
             if type(sizeGiB) is not int or not 1 <= sizeGiB <= 64 * 1024:
                 raise VmError("Choose a size between 1 and 65536 GiB.")
             base = f"{vm['name']}-{target}"
-            name = next((candidate for candidate in [f"{base}.qcow2"] + [f"{base}-{n}.qcow2" for n in range(2, 100)]
+            definition = self.virsh("pool-dumpxml", pool)
+            logical = definition.returncode == 0 and ET.fromstring(definition.stdout).get("type") == "logical"
+            suffix = "" if logical else ".qcow2"  # A logical volume is raw, and named like one.
+            name = next((candidate for candidate in [f"{base}{suffix}"] + [f"{base}-{n}{suffix}" for n in range(2, 100)]
                          if self.virsh("vol-path", "--pool", pool, candidate).returncode != 0), None)
             if name is None:
                 raise VmError(f"{pool} has no free name for a new disk of {vm['name']}.")
-            self.must(f"Couldn't create a disk in {pool}", "vol-create-as", pool, name, f"{sizeGiB}G", "--format", "qcow2")
+            self.must(f"Couldn't create a disk in {pool}", "vol-create-as", pool, name, f"{sizeGiB}G",
+                      *([] if logical else ["--format", "qcow2"]))
             created = name
         path, kind = self.pool_volume(pool, name)
         if kind == "iso":
@@ -515,7 +520,8 @@ class Machines:
             self.check_chain(path, name)
         try:
             notes = self.change_device(vm, f"Couldn't attach {name} to {vm['name']}", "attach-disk", uuid, path, target,
-                                       "--driver", "qemu", "--subdriver", kind, "--targetbus", "virtio")
+                                       "--driver", "qemu", "--subdriver", kind, "--targetbus", "virtio",
+                                       *(["--sourcetype", "block"] if path.startswith("/dev/") else []))
         except VmError:
             if created:
                 self.virsh("vol-delete", "--pool", pool, created)

@@ -98,8 +98,11 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "snapshot-delete": ("vm-snapshot-delete", {"name": None}),
 }
 STORAGE_ACTIONS = {
-    "/api/storage/pools": ("pool-create", {"name": None, "kind": "standard", "path": "", "host": "", "export": ""}),
+    "/api/storage/pools": ("pool-create", {"name": None, "kind": "standard", "path": "", "host": "", "export": "",
+                                           "group": "", "username": "", "password": "", "domain": ""}),
     "/api/storage/pools/start": ("pool-start", {"name": None}),
+    "/api/storage/pools/stop": ("pool-stop", {"name": None}),
+    "/api/storage/pools/refresh": ("pool-refresh", {"name": None}),
     "/api/storage/pools/remove": ("pool-remove", {"name": None}),
     "/api/storage/volumes": ("volume-create", {"pool": None, "name": None, "sizeGiB": None, "format": "qcow2"}),
     "/api/storage/volumes/delete": ("volume-delete", {"pool": None, "name": None}),
@@ -260,8 +263,10 @@ AUDITED = {
     "/api/vms/power-many": audited("vm.power-many", keep=("uuids", "action")),
     "/api/vms/start-order": audited("vm.start-order", keep=("items",)),
     "/api/alerts/silence": audited("alerts.silence", keep=("key", "hours")),
-    "/api/storage/pools": audited("pool.create", "pool", "name", "name", ("kind", "path", "host", "export")),
+    "/api/storage/pools": audited("pool.create", "pool", "name", "name", ("kind", "path", "host", "export", "group", "username")),
     "/api/storage/pools/start": audited("pool.start", "pool", "name", "name"),
+    "/api/storage/pools/stop": audited("pool.stop", "pool", "name", "name"),
+    "/api/storage/pools/refresh": audited("pool.refresh", "pool", "name", "name"),
     "/api/storage/pools/remove": audited("pool.remove", "pool", "name", "name"),
     "/api/storage/volumes": audited("volume.create", "volume", ("pool", "name"), "name", ("sizeGiB", "format")),
     "/api/storage/volumes/delete": audited("volume.delete", "volume", ("pool", "name"), "name"),
@@ -413,6 +418,7 @@ FIELD_TYPES = {
     "dumps": LIST,
     "mode": TEXT, "cpuset": TEXT, "maxVcpus": NUMBER, "maxMemoryMiB": NUMBER, "pin": BOOL, "balloon": BOOL,
     "freePageReporting": BOOL, "topology": OBJECT, "items": LIST, "toPool": TEXT, "toName": TEXT, "removeOld": BOOL,
+    "group": TEXT, "domain": TEXT,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT, "ports": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
@@ -1346,6 +1352,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.docker_action("docker-stats", {}, {})
             if path == "/api/backups":
                 return self.backup_action("backup-state", {}, {})
+            if path == "/api/storage/sources":
+                try:
+                    return self.send_json(HTTPStatus.OK, {"available": True, **self.server.agent.call("pool-sources")})
+                except (AgentUnavailable, AgentRefused) as error:
+                    return self.send_json(HTTPStatus.OK, {"available": False, "reason": str(error)})
             if path == "/api/storage":
                 return self.send_json(HTTPStatus.OK, {**self.server.storage.get(refresh="refresh" in query),
                                                       **storage_jobs(self.server.agent)})

@@ -287,6 +287,8 @@ class FakeLibvirt:
 
     @staticmethod
     def pool_source(pool):
+        if "group" in pool:
+            return f"<source><name>{pool['group']}</name></source>"
         if "source" not in pool:
             return ""
         host, path, kind = pool["source"]
@@ -366,6 +368,17 @@ class FakeLibvirt:
             self.pools[plain[0]] = {"path": option("--target"), "type": plain[1], "active": False, "autostart": False}
             if plain[1] == "netfs":
                 self.pools[plain[0]]["source"] = (option("--source-host"), option("--source-path"), option("--source-format"))
+            if plain[1] == "logical":
+                self.pools[plain[0]]["group"] = option("--source-name")
+            return Result(0)
+        if name == "pool-define":
+            with open(plain[0]) as source:
+                self.defined_pool = source.read()
+            root = ET.fromstring(self.defined_pool)
+            self.pools[root.findtext("name")] = {
+                "path": root.findtext("target/path"), "type": root.get("type"), "active": False, "autostart": False,
+                "source": (root.find("source/host").get("name"), root.find("source/dir").get("path"),
+                           root.find("source/format").get("type"))}
             return Result(0)
         if name == "pool-destroy":
             self.pools[plain[0]]["active"] = False
@@ -397,7 +410,8 @@ class FakeLibvirt:
             if path in self.volumes:
                 return Result(1, stderr="error: storage volume name already in use")
             backing = rest[rest.index("--backing-vol") + 1] if "--backing-vol" in rest else None
-            self.add_volume(path, pool, format=rest[rest.index("--format") + 1], capacity=int(size[:-1]) * 2 ** 30,
+            self.add_volume(path, pool, format=rest[rest.index("--format") + 1] if "--format" in rest else "raw",
+                            capacity=int(size[:-1]) * 2 ** 30,
                             backing=backing)
             return Result(0)
         if name == "vol-resize":
@@ -549,9 +563,11 @@ class FakeLibvirt:
         if name == "attach-disk":
             source, target = plain[1], plain[2]
             device = rest[rest.index("--type") + 1] if "--type" in rest else "disk"
+            block = "--sourcetype" in rest and rest[rest.index("--sourcetype") + 1] == "block"
+
             def attach(root):
-                disk = ET.SubElement(root.find("devices"), "disk", type="file", device=device)
-                ET.SubElement(disk, "source", file=source)
+                disk = ET.SubElement(root.find("devices"), "disk", type="block" if block else "file", device=device)
+                ET.SubElement(disk, "source", **({"dev": source} if block else {"file": source}))
                 ET.SubElement(disk, "target", dev=target, bus=rest[rest.index("--targetbus") + 1])
             return self.change_xml(domain, flags, attach)
         if name in ("attach-device", "detach-device"):
