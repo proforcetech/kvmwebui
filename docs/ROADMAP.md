@@ -2000,3 +2000,28 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - **Add host disk** on the VM's Hardware tab: free devices to choose, the others disabled with the reason, warnings, and a read-only option.
   - Host disks show as **Host disk**, without Grow or Move.
 - **Tests:** refusals over the fake host (root disk, /boot, LVM, a mounted USB disk, a VM's NVMe drive and its partition, a partition given to another VM, libvirt not answering, paths that aren't the host's disks); the attach flags; detach; delete; backups and restore; a browser test.
+
+## Phase 16d: USB devices, given to a VM (done)
+
+- **`passthrough.check_usb` and `usb_choices`**, against the hardware inventory:
+  - **Refused:**
+    - hubs, and devices behind something the host needs, such as a USB disk it has mounted;
+    - devices another VM has;
+    - anything, when libvirt doesn't list the VMs;
+    - devices with no IDs.
+  - **Two alike:** when two devices with the same IDs are plugged in, matching by ID is refused. They must be matched by port.
+- **XML:** `<hostdev type='usb' managed='yes'>`, with `startupPolicy='optional'` so the VM starts while the device is unplugged. It matches the vendor and product IDs, plus the bus and device numbers when matched by port.
+  - **Adding:** with `attach-device`, live when the VM runs, and always saved.
+- **`Machines.hostdev(uuid, action, key)`:**
+  - **remove:** any host device.
+  - **reconnect:** a running VM's USB device after it was unplugged; detach live if it can, then attach live.
+  - **Keys:** devices are named by the key `vms.describe_device` gives: `hostdev:usb:VVVV:PPPP[:BUS.DEV]`.
+- **The VM page:** says whether each USB device is plugged in now, reading `/sys/bus/usb/devices`, which anyone can read.
+- **API:**
+  - agent: `vm-host-usb` (uuid, device, byPort), `vm-host-usb-choices` and `vm-hostdev` (uuid, action, key);
+  - app: `POST /api/vms/<uuid>/host-usb` and `/hostdev`, both audited, and `GET /api/vms/<uuid>/host-usb`.
+- **UI:**
+  - **Add USB device:** an option to match only in the current port, which changes which devices can be chosen as it's ticked.
+  - **Device rows:** Reconnect (running VMs) and Remove.
+- **Tests:** IDs or port; hubs; the host's USB disk; another VM's device; libvirt not answering; two alike; attach, reconnect and remove; a browser test with two identical keyboards.
+- **Not covered:** reattaching by itself when a device is plugged in again. That needs a udev rule calling the agent; Reconnect does it by hand.

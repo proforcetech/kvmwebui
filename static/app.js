@@ -12,7 +12,7 @@ import {
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import {
-  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, hostDiskBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, hostDiskBody, hostUsbBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
 } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
@@ -3062,6 +3062,58 @@ async function hostDiskDialog(uuid) {
   wideDialog();
 }
 
+async function hostUsbDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  let found;
+  try {
+    found = await getJSON(`/api/vms/${encodeURIComponent(uuid)}/host-usb`);
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  if (!found.available) {
+    openDialog({ title: "Add a USB device", body: `<p class="wide callout warn">${esc(found.reason)}</p>` });
+    return;
+  }
+  hardwareDialog({
+    uuid, title: `Give ${vm.name} a USB device`, submitLabel: "Give it", body: hostUsbBody(found.choices),
+    request: () => {
+      const chosen = dialogFields.querySelector('[name="hostUsb"]:checked');
+      if (!chosen) {
+        failure(dialogError, new Error("Choose a USB device."), false);
+        return [null];
+      }
+      return ["host-usb", { device: chosen.value, byPort: checked(dialogFields, "byPort") }];
+    },
+    done: answer => `${vm.name} has ${answer.label}.`,
+  });
+  // Matching by port can make a device possible (two alike) or impossible (no numbers): say which.
+  const byPort = dialogFields.querySelector('[name="byPort"]');
+  const update = () => {
+    for (const radio of dialogFields.querySelectorAll('[name="hostUsb"]')) {
+      const reason = byPort.checked ? radio.dataset.refusedPort : radio.dataset.refused;
+      radio.disabled = Boolean(reason);
+      if (reason) radio.checked = false;
+      radio.closest(".choice-row").classList.toggle("disabled", Boolean(reason));
+      radio.closest(".choice-row").querySelector("[data-reason]").textContent = reason;
+    }
+  };
+  byPort.addEventListener("change", update);
+  wideDialog();
+}
+
+async function hostdevChange(uuid, action, key) {
+  const vm = vmByUuid(uuid);
+  try {
+    const answer = await sendVm(uuid, "hostdev", { action, key });
+    render();
+    setNotice([action === "remove" ? `Removed the device from ${vm?.name || "the VM"}.` : "Reconnected it.", ...answer.notes].join(" "));
+  } catch (error) {
+    showError(error);
+  }
+}
+
 function diskDetachDialog(uuid, target) {
   const vm = vmByUuid(uuid);
   if (!vm) return;
@@ -5749,6 +5801,8 @@ const actions = {
   "vm-reserve": ({ uuid, mac }) => reserveVm(uuid, mac),
   "vm-disk-add": ({ uuid }) => diskAddDialog(uuid),
   "vm-host-disk": ({ uuid }) => hostDiskDialog(uuid),
+  "vm-host-usb": ({ uuid }) => hostUsbDialog(uuid),
+  "vm-hostdev": ({ uuid, do: action, key }) => hostdevChange(uuid, action, key),
   "fw-toggle": ({ on }) => firewallToggle(on),
   "fw-log": ({ on }) => firewallLogging(on),
   "fw-rule": ({ id, protocol, port }) => firewallRuleDialog({ id, protocol, port }),

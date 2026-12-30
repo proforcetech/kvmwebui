@@ -119,6 +119,9 @@ COMMANDS = {
     "vm-device": ("uuid", "kind", "action", "settings"),
     "vm-host-disk": ("uuid", "device", "readOnly"),
     "vm-host-disk-choices": ("uuid",),
+    "vm-host-usb": ("uuid", "device", "byPort"),
+    "vm-host-usb-choices": ("uuid",),
+    "vm-hostdev": ("uuid", "action", "key"),
     "vm-nic-add": ("uuid", "network"),
     "vm-nic-remove": ("uuid", "mac"),
     "vm-nic-move": ("uuid", "mac", "network"),
@@ -751,6 +754,19 @@ class Agent:
     def vm_host_disk_choices(self, uuid):
         vm = self.machines.find(uuid)
         return {"choices": passthrough.disk_choices(self.hardware(), vm["name"])}
+
+    def vm_host_usb(self, uuid, device, byPort):
+        self.need_vm(uuid, "give the VM a USB device", SHARED)
+        with self.passthrough_lock:
+            return self.machines.host_usb_attach(uuid, device, byPort, self.hardware())
+
+    def vm_host_usb_choices(self, uuid):
+        vm = self.machines.find(uuid)
+        return {"choices": passthrough.usb_choices(self.hardware(), vm["name"])}
+
+    def vm_hostdev(self, uuid, action, key):
+        self.need_vm(uuid, "change the VM's host devices", SHARED)
+        return self.machines.hostdev(uuid, action, key)
 
     def vm_boot(self, uuid, order):
         self.need_vm(uuid, "change the boot order", SHARED)

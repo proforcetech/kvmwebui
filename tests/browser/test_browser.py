@@ -1325,6 +1325,39 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("is left as it is", self.text("#notice"))
         self.assertEqual(self.errors, [])
 
+    def test_a_usb_device_given_by_port_reconnected_and_removed(self):
+        from kvmedge import hardware, vms
+        from tests import fakehardware
+        root = Path(fakehardware.build(self.root / "hardware"))
+        # A second keyboard like the first: only the port tells them apart.
+        fakehardware.Builder(root).usb("1-5", "/sys/devices/pci0000:00/0000:00:14.0", "046d", "c31c", "00", "Logitech",
+                                       "USB Keyboard", devnum=6, interface_class="03")
+        self.agent.hardware = lambda: hardware.gather(hardware.Tree(root), lambda: fakehardware.DEFINITIONS + [
+            (name, texts) for name, texts in self.agent.machines.definitions()])
+        patch = mock.patch.object(vms, "USB_DEVICES", str(root / "sys/bus/usb/devices"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        self.page.click('[data-action="vm-host-usb"]')
+        self.wait_for_text("#editor", "a hub: give a VM the devices behind it instead")
+        self.assertIn("home already has Silicon Labs", self.text("#editor"))
+        self.assertIn("1-5 is the same kind of device", self.text('[data-usb="1-3"]'))
+        self.assertTrue(self.page.is_disabled('[name="hostUsb"][value="1-3"]'))
+        self.page.check("#f-usb-byPort")
+        self.assertFalse(self.page.is_disabled('[name="hostUsb"][value="1-3"]'))
+        self.page.check('[name="hostUsb"][value="1-3"]')
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "has Logitech USB Keyboard.")
+        row = self.page.locator('tr[data-device="hostdev:usb:046d:c31c:1.4"]')
+        self.assertIn("Logitech USB Keyboard, in port 1-4 only", row.inner_text())
+        row.locator('[data-do="reconnect"]').click()
+        self.wait_for_text("#notice", "Reconnected it.")
+        row.locator('[data-do="remove"]').click()
+        self.wait_for_text("#notice", "The host has it back.")
+        self.page.wait_for_selector('tr[data-device^="hostdev:usb"]', state="detached")
+        self.assertEqual(self.errors, [])
+
     def test_a_disks_settings(self):
         self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
         self.page.click('[data-action="vm-disk-settings"][data-target="vdb"]')

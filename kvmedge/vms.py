@@ -63,6 +63,44 @@ def device(kind, key, label, detail, **extra):
     return {"kind": kind, "key": key, "label": label, "detail": detail, **extra}
 
 
+def hex_id(text):
+    """A USB ID as four lowercase hex digits: 0x10C4 and 10c4 are both 10c4."""
+    text = (text or "").lower()
+    return (text[2:] if text.startswith("0x") else text).rjust(4, "0")[-4:] if text else "????"
+
+
+USB_DEVICES = "/sys/bus/usb/devices"
+
+
+def usb_plugged(vendor, product, bus=None, number=None, root=None):
+    """{"label"} for a plugged-in USB device with these IDs (and bus and device numbers, when given), or None.
+    sysfs is readable by anyone, so the UI reads it itself."""
+    root = root or USB_DEVICES
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return None
+    for name in names:
+        if ":" in name or name.startswith("usb"):
+            continue
+        read = lambda field: _read(os.path.join(root, name, field))  # noqa: E731
+        if (read("idVendor"), read("idProduct")) != (vendor, product):
+            continue
+        if bus and number and (read("busnum"), read("devnum")) != (str(int(bus, 0)), str(int(number, 0))):
+            continue
+        label = " ".join(part for part in (read("manufacturer"), read("product")) if part) or f"{vendor}:{product}"
+        return {"label": label}
+    return None
+
+
+def _read(path):
+    try:
+        with open(path) as handle:
+            return handle.read().strip().lower() if path.endswith(("idVendor", "idProduct")) else handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def describe_device(element, index):
     """One device other than a disk or network interface, for the hardware table."""
     tag = element.tag
@@ -119,8 +157,15 @@ def describe_device(element, index):
         kind = element.get("type")
         source = element.find("source")
         if kind == "usb" and source is not None:
-            what = f"vendor {text_of(source, 'vendor', 'id')}, product {text_of(source, 'product', 'id')}"
-        elif source is not None and source.find("address") is not None:
+            vendor, product = (hex_id(text_of(source, name, "id")) for name in ("vendor", "product"))
+            bus, number = text_of(source, "address", "bus"), text_of(source, "address", "device")
+            port = f"{bus}.{number}" if bus and number else None
+            plugged = usb_plugged(vendor, product, bus, number)
+            what = (f"{plugged['label'] if plugged else f'{vendor}:{product}'}"
+                    + (f", in port {bus}-{number} only" if port else "") + ("" if plugged else ", not plugged in"))
+            return device("hostdev", f"hostdev:usb:{vendor}:{product}" + (f":{port}" if port else ""), "Host USB device",
+                          what, type=kind, vendorId=vendor, productId=product, present=bool(plugged))
+        if source is not None and source.find("address") is not None:
             address = source.find("address")
             what = ":".join(address.get(part, "?").replace("0x", "") for part in ("domain", "bus", "slot")) \
                 + "." + address.get("function", "0").replace("0x", "")

@@ -545,6 +545,46 @@ class Machines:
         self.log(f"VM {vm['name']} ({uuid}): host disk {path} as {target}{' read-only' if readOnly else ''}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "target": target, "device": path, "notes": warnings + notes}
 
+    def host_usb_attach(self, uuid, name, byPort, inventory):
+        """Give the VM a USB device plugged into the host, by its IDs or by the port it's in (passthrough)."""
+        from . import passthrough
+        vm = self.editable(uuid)
+        row, xml = passthrough.check_usb(inventory, name, vm["name"], byPort)
+        notes = self.with_xml(xml, lambda path: self.change_device(
+            vm, f"Couldn't give {passthrough.usb_label(row)} to {vm['name']}", "attach-device", uuid, path))
+        self.log(f"VM {vm['name']} ({uuid}): USB device {row['vendorId']}:{row['productId']}"
+                 + (f" at {row['bus']}-{row['device']}" if byPort else ""))
+        if not byPort:
+            notes.append("It's found by its IDs, so it comes back wherever it's plugged in, when the VM next starts. "
+                         "While the VM runs, use Reconnect after plugging it in again.")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "label": passthrough.usb_label(row), "notes": notes}
+
+    def hostdev(self, uuid, action, key):
+        """Remove one of the host's devices from the VM, or (running, USB) reconnect it after it was unplugged."""
+        from . import passthrough
+        if action not in ("remove", "reconnect"):
+            raise VmError("Choose remove or reconnect.")
+        vm = self.editable(uuid)
+        root = ET.fromstring(self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", uuid))
+        found = [element for index, element in enumerate(root.findall("devices/hostdev"))
+                 if isinstance(key, str) and passthrough.hostdev_key(element, index) == key]
+        if not found:
+            raise VmError(f"{vm['name']} has no such host device.")
+        xml = ET.tostring(found[0], encoding="unicode")
+        if action == "remove":
+            notes = self.with_xml(xml, lambda path: self.change_device(
+                vm, f"Couldn't remove the device from {vm['name']}", "detach-device", uuid, path))
+            self.log(f"VM {vm['name']} ({uuid}): host device {key} removed")
+            return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes + ["The host has it back."]}
+        if found[0].get("type") != "usb" or vm["state"] in INACTIVE:
+            raise VmError("Only a USB device of a running VM can be reconnected: a VM that starts finds it by itself.")
+        # The running VM may still hold it, or have dropped it when it was unplugged: detach if it can, then attach.
+        self.with_xml(xml, lambda path: self.virsh("detach-device", uuid, path, "--live"))
+        self.with_xml(xml, lambda path: self.must(f"Couldn't reconnect it to {vm['name']}: is it plugged in?",
+                                                  "attach-device", uuid, path, "--live"))
+        self.log(f"VM {vm['name']} ({uuid}): host device {key} reconnected")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": []}
+
     def disk(self, vm, target, devices=("disk",)):
         if not isinstance(target, str) or not DISK_TARGET.fullmatch(target):
             raise VmError("That isn't a disk's name, such as vda.")
