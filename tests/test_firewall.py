@@ -39,7 +39,8 @@ class SettingsTests(unittest.TestCase):
         old = example_config()
         del old["firewall"], old["hostRules"]
         upgraded = upgrade(old)
-        self.assertEqual((upgraded["firewall"], upgraded["hostRules"]), ({"hostInput": False, "restrictOutbound": []}, []))
+        self.assertEqual((upgraded["firewall"], upgraded["hostRules"]),
+                         ({"hostInput": False, "restrictOutbound": [], "logDrops": False}, []))
         validate(upgraded)
 
     def test_good_rules(self):
@@ -268,7 +269,7 @@ class LockoutTests(unittest.TestCase):
             state = json.loads(connection.getresponse().read())
             connection.close()
         self.assertEqual(state, {"sshPorts": [22], "sshClients": ["198.51.100.7"], "loaded": False, "vmLoaded": False, "counters": {},
-                                 "countersError": "no agent"})
+                                 "countersError": "no agent", "pending": None})
 
 
 if __name__ == "__main__":

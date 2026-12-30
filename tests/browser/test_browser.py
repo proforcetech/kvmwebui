@@ -8,6 +8,7 @@ they're skipped, unless KVM_EDGE_BROWSER_TESTS=required, as in CI, which install
 """
 
 import grp
+import json
 import hashlib
 import os
 import re
@@ -24,7 +25,7 @@ from xml.etree import ElementTree as ET
 from unittest import mock
 
 import app
-from kvmedge import storage, vms, volumes
+from kvmedge import model, storage, vms, volumes
 from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
 from kvmedge.console import Consoles
@@ -1588,6 +1589,33 @@ class BrowserTests(unittest.TestCase):
         self.page.click('[data-action="pool-stop"][data-name="nas"]')
         self.wait_for_text("#notice", "Stopped pool nas.")
         self.assertFalse(self.libvirt.pools["nas"]["active"])
+        self.assertEqual(self.errors, [])
+
+    def test_everything_the_firewall_does(self):
+        from tests.test_firewallview import LISTING
+        host = self.agent.applier.host
+        host.ruleset = LISTING
+        host.kernel = ("2026-12-29T10:00:01+0000 edge kernel: kvm-edge-drop: IN=eth0 OUT= SRC=203.0.113.9 DST=192.168.1.5 "
+                       "PROTO=TCP SPT=51515 DPT=3389\n")
+        config = model.upgrade(json.loads(json.dumps(self.ui.store.get()["config"])))
+        config["firewall"]["hostInput"] = True
+        config["hostRules"] = [{"id": "a" * 32, "name": "SSH", "protocol": "tcp", "ports": "22", "from": []}]
+        self.agent.state.data["applied"] = {"revision": 1, "appliedAt": "2026-12-29T09:00:00Z",
+                                            "config": json.loads(json.dumps(config))}
+        config["firewall"]["logDrops"] = True  # Saved, not applied.
+        self.ui.store.update({"revision": self.ui.store.get()["revision"], "config": config})
+        self.page.goto(f"{self.base}/#firewall/all")
+        self.wait_for_text("#view", "Not known (a guess, from its names)")
+        view = self.text("#view")
+        for expected in ("Saved, not applied yet", "Logging connections the host firewall drops: off → on",
+                         "Into this host SSH", "firewalld", "drops by default", "inet firewalld, inet mystery drop incoming",
+                         "203.0.113.9", "3389"):
+            self.assertIn(expected, view)
+        self.assertEqual(self.page.locator(".fw-tables .badge.good").count(), 1)  # Only its own table is KVM Edge's.
+        self.page.click('[data-action="fw-log"][data-on="false"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Turned off logging of dropped connections.")
+        self.assertFalse(self.ui.store.get()["config"]["firewall"]["logDrops"])
         self.assertEqual(self.errors, [])
 
     def test_cpu_and_memory(self):

@@ -1751,3 +1751,30 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - copies and moves into LVM;
   - a browser test.
 - **Left for later:** iSCSI, ZFS and Ceph pools, and whole-disk (`disk`) pools, which would partition a disk.
+
+## Phase 17d: Everything the firewall does, in one place (done)
+
+- **`kvmedge/firewallview.py`, through the agent's `firewall-inventory`:**
+  - **tables:** every nftables table from `nft -j list ruleset`, with:
+    - an owner: certain for KVM Edge's three tables; for the rest, guessed from table and chain names (libvirt, Docker by either backend, ufw, firewalld, iptables, not known);
+    - hooks with their policies, and the rule count.
+  - **docker:** from Docker's `/info` (`FirewallBackend`), `iptables -V` and whether `DOCKER-USER` exists. Notes cover the cases KVM Edge can't see or work with: legacy iptables, no `DOCKER-USER`, the nftables backend.
+  - **drops:** the newest 100 logged drops, parsed from `journalctl -k`.
+- **Logging drops:** the new `firewall.logDrops` setting (default off) adds `limit rate 10/minute burst 20 packets log prefix "kvm-edge-drop: "` before the host table's final drop. It's validated, summarized in change lists, and saved as a revision like other firewall changes.
+- **What's not applied:** `GET /api/firewall` reports `pending`, the change lines between the applied revision and what's saved, for the firewall's parts only. `?inventory=1` adds the inventory.
+- **UI:** an **Everything** tab (`#firewall/all`), with these panels:
+  - pending changes;
+  - one table of KVM Edge's rules with their counters;
+  - containers' reachability (published ports by exposure, host network, own addresses) and Docker's backend;
+  - dropped connections, with **Log drops**;
+  - every table on the host, calling out other tables that drop input by default.
+
+  The inventory is read when the tab opens, then every 30 seconds.
+- **Tests:**
+  - owners, hooks and counts from a ruleset;
+  - Docker backend notes;
+  - drop log parsing and limits;
+  - the log rule's place;
+  - pending changes limited to the firewall's parts;
+  - a browser test.
+- **Left for later:** logging VM traffic drops, and per-container egress rules.

@@ -835,3 +835,8 @@ nav a .nav-count[hidden] { display: none; }
 .start-order-wait { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .start-order-wait input { width: 64px; min-height: 30px; border: 1px solid #dce4f0; border-radius: 6px; padding: 2px 6px; }
 .pool-space .provision-over { color: #a35200; font-weight: 600; }
+
+/* The firewall's Everything tab */
+.fw-pending { padding: 0 18px 14px; }
+.fw-note { margin: 0 18px 12px; }
+.fw-tables tr.unmanaged td:first-child code { color: var(--muted); }

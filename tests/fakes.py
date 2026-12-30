@@ -156,6 +156,15 @@ class FakeHost:
     def nft_table_exists(self, tables=None):
         return self.table
 
+    def nft_ruleset(self):
+        return getattr(self, "ruleset", None)
+
+    def iptables_version(self):
+        return getattr(self, "iptables", "iptables v1.8.10 (nf_tables)")
+
+    def kernel_log(self, lines=3000):
+        return getattr(self, "kernel", "")
+
     def nft_listing(self, table):
         listings = getattr(self, "listings", {})
         return listings.get(table[1]) if self.table else None

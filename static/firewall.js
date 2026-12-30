@@ -1,7 +1,7 @@
 // The Firewall page: which of this host's ports accept new connections.
 
 import { esc, store } from "./api.js";
-import { button, heading } from "./views.js";
+import { button, changeList, heading } from "./views.js";
 
 const PROTOCOLS = { tcp: "TCP", udp: "UDP", both: "TCP and UDP" };
 const VM_PROTOCOLS = { any: "All traffic", ...PROTOCOLS };
@@ -93,13 +93,120 @@ function counter(key) {
 }
 
 function tabs(which) {
-  return `<nav class="console-tabs firewall-tabs" aria-label="Firewall">
-    <a href="#firewall"${which === "vms" ? "" : ' aria-selected="true"'}>This host</a>
-    <a href="#firewall/vms"${which === "vms" ? ' aria-selected="true"' : ""}>VM traffic</a></nav>`;
+  const tab = (href, key, label) => `<a href="${href}"${which === key ? ' aria-selected="true"' : ""}>${label}</a>`;
+  return `<nav class="console-tabs firewall-tabs" aria-label="Firewall">${tab("#firewall", "", "This host")}
+    ${tab("#firewall/vms", "vms", "VM traffic")}${tab("#firewall/all", "all", "Everything")}</nav>`;
 }
 
 export function firewallPage(which = "") {
-  return which === "vms" ? vmTrafficPage() : hostPage();
+  return which === "vms" ? vmTrafficPage() : which === "all" ? overviewPage() : hostPage();
+}
+
+// Every rule in one place, saying whose it is: KVM Edge's own, then containers', then the other firewalls on this host.
+function overviewPage() {
+  const config = store.saved.config;
+  const state = store.firewall;
+  const inventory = state?.inventory;
+  const on = hostFirewallOn(config);
+  const row = (where, traffic, peers, key, edit, idle = "") => `<tr${idle ? ' class="idle"' : ""}>
+      <td data-label="Where">${where}${idle ? `<p class="inline-warning">Not in effect. ${esc(idle)}</p>` : ""}</td>
+      <td data-label="Traffic">${traffic}</td><td data-label="Addresses">${peers}</td>
+      <td class="numeric" data-label="Packets">${key && !idle ? counter(key) : "—"}</td>
+      <td class="row-actions">${edit ? `<a class="text-button" href="${edit}">Change</a>` : ""}</td></tr>`;
+  const list = entries => entries.length ? entries.map(entry => `<code>${esc(entry)}</code>`).join(" ") : "Anywhere";
+  const name = rule => rule.name ? ` <strong>${esc(rule.name)}</strong>` : "";
+  const rows = [
+    ...(on ? alwaysAllowed(config).filter(([key]) => key !== "replies").map(([key, text]) => row("Into this host, always allowed",
+      esc(text), "Anywhere", key, "")) : []),
+    ...config.hostRules.map(rule => row(`Into this host${name(rule)}`, esc(trafficText(rule.protocol, rule.ports)), list(rule.from),
+      rule.id, "#firewall", on ? "" : "The host firewall is off.")),
+    ...config.forwards.map(rule => row(`Port forward to ${esc(guestById(config, rule.guestId)?.name || "")}`,
+      esc(`${rule.protocol.toUpperCase()} ${rule.externalPort} → ${rule.targetPort}`), list(rule.from), rule.id, "#forwards")),
+    ...config.vmRules.map(rule => row(`${rule.direction === "in" ? "Into" : "Out of"} ${esc(guestById(config, rule.guestId)?.name || "")}${name(rule)}`,
+      esc(trafficText(rule.protocol, rule.ports)), list(rule.addresses), rule.id, "#firewall/vms", idleReason(rule, config))),
+    ...config.networkRules.map(rule => row(`${esc(networkById(config, rule.fromNetworkId)?.name || "")} → ${esc(networkById(config, rule.toNetworkId)?.name || "")}${name(rule)}`,
+      esc(trafficText(rule.protocol, rule.ports)), "Between networks", rule.id, "#firewall/vms", idleReason(rule, config))),
+  ].join("");
+  const pending = state?.pending?.length ? `<section class="panel"><div class="panel-head"><div><h2>Saved, not applied yet</h2>
+      <p>These firewall changes take effect when the latest revision is applied.</p></div>
+      <div class="heading-actions"><a class="button small primary" href="#deploy">Review and apply</a></div></div>
+    <div class="fw-pending">${changeList(state.pending)}</div></section>` : "";
+  const ours = `<section class="panel"><div class="panel-head"><div><h2>KVM Edge's rules</h2>
+      <p>Everything KVM Edge's own firewall tables do, as applied, with each rule's packets since it was loaded.
+        ${on ? "New connections to this host that no rule allows are dropped." : "The host firewall is off: connections to this host aren't filtered by KVM Edge."}</p></div></div>
+    <div class="table-wrap"><table class="fw-all fw-stack"><thead><tr><th scope="col">Where</th><th scope="col">Traffic</th>
+      <th scope="col">Addresses</th><th scope="col" class="numeric">Packets</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="5">No rules.</td></tr>'}</tbody></table></div></section>`;
+  return `${heading("Firewall", "Every rule that filters this host's traffic, and whose it is.")}${tabs("all")}
+    <div class="firewall-page">${pending}${ours}${containersPanel()}${dropsPanel(config, state)}${tablesPanel(inventory, state)}</div>
+    <p class="page-foot muted">KVM Edge changes only its own tables. A packet any table drops stays dropped, so another
+      firewall's rules can block what KVM Edge allows.</p>`;
+}
+
+const REACH = { everywhere: "from anywhere", public: "on a public address", lan: "on a LAN address", local: "only from this host",
+  address: "on one address" };
+
+function containersPanel() {
+  const docker = store.docker;
+  const backend = store.firewall?.inventory?.docker;
+  if (!docker?.available && !backend?.present) return "";
+  const rows = (docker?.containers || []).map(container => {
+    const published = container.ports.filter(port => port.public);
+    let text;
+    if (container.hostNetwork) text = "Uses this host's network: the ports it listens on are this host's, and the host firewall applies.";
+    else if (container.ownAddresses.length) {
+      text = `Has its own address on ${container.ownAddresses.map(item => `${esc(item.network)} (${esc(item.driver)})`).join(", ")}:
+        KVM Edge's firewall doesn't see that traffic.`;
+    } else if (published.length) {
+      text = published.map(port => `<span class="pill">${esc(port.protocol.toUpperCase())}</span> <code>${esc(port.public)}</code> →
+        <code>${esc(port.private)}</code> ${esc(REACH[port.exposure] || port.exposure)}`).join("<br>");
+    } else return "";
+    return `<tr><td><a href="#containers/${esc(container.name)}"><strong>${esc(container.name)}</strong></a>
+      <span class="muted">${esc(container.state)}</span></td><td>${text}</td></tr>`;
+  }).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Containers</h2>
+      <p>${esc(backend?.published || "Published container ports are forwarded by Docker's own rules, before this host's input firewall.")}</p></div></div>
+    ${backend?.present ? `<p class="muted-pad">Docker's firewall: <strong>${esc(backend.backend)}</strong>${backend.iptables ? `, ${esc(backend.iptables)}` : ""}.
+      ${backend.userChain ? "KVM Edge lets VM traffic through its DOCKER-USER chain." : ""}</p>
+      ${backend.notes.map(note => `<div class="callout warn fw-note">${esc(note)}</div>`).join("")}` : ""}
+    ${rows ? `<div class="table-wrap"><table class="fw-containers"><thead><tr><th scope="col">Container</th><th scope="col">Reachable</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>` : '<p class="muted-pad">No container publishes a port or has an address of its own.</p>'}</section>`;
+}
+
+function dropsPanel(config, state) {
+  if (!hostFirewallOn(config)) return "";
+  const logging = config.firewall.logDrops;
+  const drops = state?.inventory?.drops || [];
+  const rows = drops.map(item => `<tr><td>${esc(item.at ? new Date(item.at).toLocaleString() : "")}</td>
+    <td><code>${esc(item.src || "")}</code>${item.sourcePort ? `<span class="muted">:${esc(item.sourcePort)}</span>` : ""}</td>
+    <td><span class="pill">${esc((item.protocol || "").toUpperCase())}</span> ${item.port ? `<code>${esc(item.port)}</code>` : ""}</td>
+    <td>${esc(item.in || "")}</td></tr>`).join("");
+  return `<section class="panel"><div class="panel-head"><div><h2>Dropped connections</h2>
+      <p>${logging ? "The host firewall logs up to 10 dropped connections a minute to the kernel log. The latest are below."
+        : "Turn on logging to see which connections the host firewall drops, and from where."}</p></div>
+      <div class="heading-actions">${button(logging ? "Stop logging" : "Log drops", "fw-log", { on: logging ? "false" : "true" }, "small")}</div></div>
+    ${logging ? (rows ? `<div class="table-wrap"><table class="fw-drops"><thead><tr><th scope="col">When</th><th scope="col">From</th>
+      <th scope="col">To port</th><th scope="col">Interface</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : '<p class="muted-pad">None logged yet, or the latest revision isn\'t applied.</p>') : ""}</section>`;
+}
+
+function tablesPanel(inventory, state) {
+  if (!inventory) return `<section class="panel"><div class="panel-head"><div><h2>Firewalls on this host</h2>
+    <p>${state?.countersError ? esc(state.countersError) : "Reading…"}</p></div></div></section>`;
+  if (!inventory.tablesRead) return `<section class="panel"><div class="panel-head"><div><h2>Firewalls on this host</h2>
+    <p>nft couldn't list this host's tables.</p></div></div></section>`;
+  const rows = inventory.tables.map(table => `<tr${table.managed ? "" : ' class="unmanaged"'}>
+      <td><code>${esc(table.family)} ${esc(table.name)}</code></td>
+      <td>${table.managed ? '<span class="badge good">KVM Edge</span>' : `${esc(table.ownerText)} <span class="muted">(a guess, from its names)</span>`}</td>
+      <td>${table.hooks.map(hook => `${esc(hook.hook)}${hook.policy === "drop" ? ' <span class="badge warning">drops by default</span>' : ""}`).join(", ") || '<span class="muted">None</span>'}</td>
+      <td class="numeric">${esc(table.rules)}</td></tr>`).join("");
+  const blocking = inventory.tables.filter(table => !table.managed && table.drops.includes("input"));
+  return `<section class="panel"><div class="panel-head"><div><h2>Firewalls on this host</h2>
+      <p>Every nftables table, with who keeps it. Only KVM Edge's are changed here.</p></div></div>
+    ${blocking.length ? `<div class="callout warn fw-note">${blocking.map(table => `<code>${esc(table.family)} ${esc(table.name)}</code>`).join(", ")}
+      ${blocking.length === 1 ? "drops" : "drop"} incoming connections by default too, so a port KVM Edge allows can still be blocked there.</div>` : ""}
+    <div class="table-wrap"><table class="fw-tables"><thead><tr><th scope="col">Table</th><th scope="col">Kept by</th>
+      <th scope="col">Hooks</th><th scope="col" class="numeric">Rules</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
 function hostPage() {
