@@ -40,6 +40,8 @@ class FakeHost:
         for name in self.links:
             (self.root / "sys/class/net" / name / "device").mkdir(parents=True)
         (self.root / "etc/netplan").mkdir(parents=True)
+        (self.root / "usr/sbin").mkdir(parents=True)
+        (self.root / "usr/sbin/netplan").touch()
         (self.root / "etc/netplan/50-cloud-init.yaml").write_text(CLOUD)
 
     def run(self, *command, check=False, timeout=None):
@@ -239,6 +241,14 @@ class ApplyTests(unittest.TestCase):
         self.network.confirm()
         with self.assertRaises(HostNetError):
             self.network.apply(BRIDGE, 5)  # Too short to confirm in.
+
+    def test_without_netplan_nothing_is_tried(self):
+        (self.root / "host/usr/sbin/netplan").unlink()
+        self.assertFalse(self.network.state()["netplan"]["available"])
+        with self.assertRaises(HostNetError) as caught:
+            self.network.apply(BRIDGE, 60)
+        self.assertIn("netplan isn't installed", str(caught.exception))
+        self.assertEqual(self.netplan(), [])
 
     def test_preview_says_what_changes_and_warns(self):
         found = self.network.preview({"bridges": [{"name": "br0", "interfaces": ["eno1"], "addresses": ["192.168.1.30/24"],

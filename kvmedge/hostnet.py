@@ -106,7 +106,9 @@ def read_facts(run, root="/"):
         for interface in interfaces:
             if re.search(rf"^\s+[\"']?{re.escape(interface)}[\"']?\s*:", text, re.MULTILINE):
                 defined.setdefault(interface, []).append(name)
-    available = bool(shutil.which("netplan")) or (Path(root) / "usr/sbin/netplan").exists()
+    # Under another root (tests, or a chroot), only that root's netplan counts.
+    available = (bool(shutil.which("netplan")) if str(root) == "/"
+                 else any((Path(root) / folder / "netplan").exists() for folder in ("usr/sbin", "usr/bin")))
     return {"interfaces": sorted(interfaces.values(), key=lambda item: item["name"]), "routes": routes,
             "netplan": {"available": available, "files": files, "own": OWN_FILE in files}, "definedIn": defined}
 
