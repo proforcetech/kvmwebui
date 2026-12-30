@@ -26,7 +26,7 @@ import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
   connectBody, containerBody, containerById, containerSpec, containersPage, adoptBody, diffBody, exposedBody, gitReviewBody, gitSourceFields, imageBody, serviceBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
   openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
-  specChanges, stackBody, buildBody,
+  specChanges, stackBody, buildBody, catalogBody, catalogFormBody,
 } from "./containers.js";
 import {
   alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody, stackReplacePreview, stackRestoreBody, stackRestorePreview, volumeRestoreBody,
@@ -1573,8 +1573,72 @@ function containerPublishLocally() {
   area.focus();
 }
 
-async function stackDialog(name = null) {
-  let stack = null;
+// The app catalog: its templates, and importing one.
+async function catalogDialog() {
+  let templates;
+  try {
+    templates = (await sendJSON("/api/catalog", "GET")).templates;
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  openDialog({ title: "App catalog", body: "" });
+  showCatalog(templates);
+  wideDialog();
+}
+
+// The catalog's list in the open dialog, with its import field ready.
+function showCatalog(templates) {
+  store.catalog = templates;
+  dialogFields.innerHTML = catalogBody(templates);
+  dialogFields.querySelector('[name="import"]').addEventListener("change", async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    try {
+      const template = JSON.parse(await file.text());
+      const answer = await sendJSON("/api/catalog/import", "POST", { template });
+      showCatalog(answer.templates);
+      dialogError.hidden = true;
+      setNotice(answer.replaced ? `Imported ${answer.template.name} version ${answer.template.version}, in place of version ${answer.replaced}.`
+        : `Imported ${answer.template.name}.`);
+    } catch (error) {
+      failure(dialogError, error instanceof SyntaxError ? new Error("That file isn't JSON.") : error, false);
+    }
+  });
+}
+
+// One template's parameters, then the stack it makes, to check and save.
+function catalogUseDialog(id) {
+  const template = (store.catalog || []).find(item => item.id === id);
+  if (!template) return;
+  openDialog({
+    title: `Start ${template.name}`, submitLabel: "Continue",
+    body: `<div class="field wide" data-field="stackName"><label for="f-cat-stackName">Stack name</label>
+        <input id="f-cat-stackName" name="stackName" value="${esc(template.id.replace(/[^a-z0-9_-]/g, "-"))}" maxlength="63"
+          autocomplete="off" spellcheck="false"></div>${catalogFormBody(template)}`,
+    submit: async () => {
+      const values = {};
+      for (const parameter of template.parameters || []) {
+        const raw = value(dialogFields, parameter.name);
+        values[parameter.name] = ["port", "number"].includes(parameter.type) && raw !== "" ? Number(raw) : raw;
+      }
+      let made;
+      try {
+        made = await sendJSON("/api/catalog/render", "POST", { id, values });
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+      const stackName = value(dialogFields, "stackName");
+      dialog.addEventListener("close", () => stackDialog(null, { name: stackName, ...made }), { once: true });
+      return true;
+    },
+  });
+  active.context.freeText = true;
+}
+
+async function stackDialog(name = null, made = null) {
+  let stack = made;
   if (name) {
     try {
       stack = (await sendDocker("stack", { name })).stack;
@@ -1584,8 +1648,10 @@ async function stackDialog(name = null) {
     }
   }
   dockerDialog({
-    title: name ? `Edit ${name}` : "New stack", submitLabel: name ? "Save" : "Create",
-    body: stackBody(stack, !name),
+    title: name ? `Edit ${name}` : made ? "Check the new stack" : "New stack", submitLabel: name ? "Save" : "Create",
+    body: `${made ? `<div class="wide callout">${[made.generated.length ? `Made ${made.generated.join(", ")}: kept in the .env below.` : "",
+      ...made.notes].filter(Boolean).map(esc).join(" ") || "Made from the app catalog."}${made.website
+      ? ` Once it's saved, a website for <strong>${esc(made.website.hostname)}</strong> is offered.` : ""}</div>` : ""}${stackBody(stack, !name, made?.name || "")}`,
     send: async () => {
       const stackName = name || dialogFields.querySelector('[name="name"]').value.trim();
       const start = checked(dialogFields, "start");
@@ -1604,6 +1670,11 @@ async function stackDialog(name = null) {
         box.innerHTML = exposedBody(error.answer.exposed);
         box.scrollIntoView({ block: "nearest" });
         return null;
+      }
+      if (made?.website) {
+        // The website for it, in its own dialog once this one closes.
+        const { hostname, port } = made.website;
+        dialog.addEventListener("close", () => exposeForm({ guestId: HOST_TARGET, service: "web", port, domain: hostname }), { once: true });
       }
       if (!start) return saved;
       try {
@@ -4629,7 +4700,7 @@ function exposeDialog(context = {}) {
   });
 }
 
-function exposeForm({ guestId = "", service, editKind = null, editId = null, back = null, port = null }) {
+function exposeForm({ guestId = "", service, editKind = null, editId = null, back = null, port = null, domain = "" }) {
   if (!editKind && !canExpose(service)) return;
   const { config } = store.saved;
   const { network } = config;
@@ -4679,7 +4750,7 @@ function exposeForm({ guestId = "", service, editKind = null, editId = null, bac
       title: entry ? `Edit ${entry.domain}` : "Add a website",
       back,
       body: `${targetSelect}
-        ${field({ scope: "svc", name: "domain", label: "Hostname", value: entry?.domain, wide: true,
+        ${field({ scope: "svc", name: "domain", label: "Hostname", value: entry?.domain ?? domain, wide: true,
           placeholder: "app.example.com", hint: "You can paste a full URL; only the hostname is kept." })}
         ${field({ scope: "svc", name: "targetPort", label: "Web server port", type: "number", value: entry?.targetPort ?? port ?? 80,
           hint: "The port the web server listens on, on the VM or on 127.0.0.1. Caddy adds HTTPS in front of it." })}
@@ -5396,6 +5467,20 @@ const actions = {
   "docker-detail-hide": ({ id }) => loadContainerDetail(id),
   "docker-pull": () => pullDialog(),
   "docker-build": () => buildDialog(),
+  catalog: () => catalogDialog(),
+  "catalog-use": ({ id }) => {
+    dialog.addEventListener("close", () => catalogUseDialog(id), { once: true });
+    dialog.close();
+  },
+  "catalog-remove": async ({ id }) => {
+    try {
+      const answer = await sendJSON("/api/catalog/remove", "POST", { id });
+      showCatalog(answer.templates);
+      setNotice("Removed the template. Stacks made from it aren't touched.");
+    } catch (error) {
+      failure(dialogError, error, false);
+    }
+  },
   "docker-builder-create": async () => {
     try {
       setNotice("Creating a builder for several platforms. This can take a minute.");

@@ -31,7 +31,8 @@ from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import agent as agent_protocol, audit as auditing, checks, discovery, dns, firewall, health, qr, snapshots, storage, vms, websocket
+from kvmedge import (agent as agent_protocol, audit as auditing, catalog, checks, discovery, dns, firewall, health, qr, snapshots,
+                     storage, vms, websocket)
 from kvmedge import alerting, hostinfo, metrics, topology
 from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
@@ -42,6 +43,7 @@ from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, al
                            take_site_passwords, upgrade, validate, website_names)
 from kvmedge.origincerts import from_cloudflare, old_caddy_message, wanted as origin_wanted
 from kvmedge.publicdns import OriginIssuer, ProviderError, PublicDns, Stale
+from kvmedge.catalog import Catalog, CatalogError
 from kvmedge.renderers import artifacts, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
 from kvmedge.watch import Watcher
@@ -259,6 +261,10 @@ AUDITED = {
     "/api/account/recovery": audited("account.recovery-codes"),
     "/api/account/delete": audited("account.delete"),
     "/api/dns/provider": audited("dns.connect"),
+    # Rendering only reads: the stack it's for is saved, and recorded, by stack.save.
+    "/api/catalog/render": None,
+    "/api/catalog/import": audited("catalog.import", "template", "template.id", "template.name", ("template.version",)),
+    "/api/catalog/remove": audited("catalog.remove", "template", "id", "id"),
     "/api/dns/provider/disconnect": audited("dns.disconnect"),
     "/api/dns/provider/follow": audited("dns.follow", keep=("follow",)),
     "/api/dns/public": audited("dns.update", keep=("changes",)),
@@ -979,6 +985,7 @@ def setup(server, state_dir, agent_socket):
     server.remote_hosts = RemoteHosts(server)
     server.hash_password = caddy_hash_password
     server.public_dns = PublicDns(Path(state_dir) / "dns-provider.json")
+    server.catalog = Catalog(Path(state_dir) / "catalog.json")
     server.origin = OriginIssuer(server.public_dns, agent_for_origin(server))
     server.metrics = metrics.Metrics(Path(state_dir) / "metrics.json", vms=lambda: server.vms.recent(300)["vms"],
                                      domstats=lambda: vms.parse_domstats(discovery.virsh(
@@ -1360,6 +1367,15 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if path == "/api/dns/public":
                 return self.send_json(HTTPStatus.OK, self.public_dns_state(refresh="refresh" in query))
+            if path == "/api/catalog":
+                return self.send_json(HTTPStatus.OK, {"templates": self.server.catalog.list()})
+            if path == "/api/catalog/export":
+                try:
+                    template = self.server.catalog.export(query.get("id", [""])[0])
+                except CatalogError as error:
+                    return self.send_json(HTTPStatus.NOT_FOUND, {"error": str(error)})
+                return self.respond(HTTPStatus.OK, (json.dumps(template, indent=2) + "\n").encode(), "application/json",
+                                    filename=f"{template['id']}.kvm-edge-template.json")
             if path == "/api/firewall":
                 return self.send_json(HTTPStatus.OK, firewall_state(self.server, inventory="inventory" in query))
             if path == "/api/router":
@@ -1593,7 +1609,7 @@ class Handler(BaseHTTPRequestHandler):
         shell = SHELL_PATH.fullmatch(path)
         known = shell or (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
                  or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS or path in HOST_ACTIONS
-                 or path in ALERT_ACTIONS
+                 or path in ALERT_ACTIONS or path in CATALOG_ACTIONS
                  or path in ("/api/validate", "/api/vms/create", "/api/tasks/cancel", "/api/storage/upload",
                              "/api/docker/build-context", "/api/preview")
                  or restore or vm)
@@ -1665,6 +1681,15 @@ class Handler(BaseHTTPRequestHandler):
             except AuthError as error:
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "field": error.field})
             except (OSError, ValueError) as error:
+                return self.storage_error(error)
+        if path in CATALOG_ACTIONS:
+            if not isinstance(payload, dict):
+                return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object."})
+            try:
+                return getattr(self, CATALOG_ACTIONS[path])(payload)
+            except CatalogError as error:
+                return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "field": error.field})
+            except OSError as error:
                 return self.storage_error(error)
         if path in DNS_ACTIONS:
             if not isinstance(payload, dict):
@@ -2054,6 +2079,21 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- public DNS
 
+    # ---------- the app catalog
+
+    def catalog_render(self, payload):
+        template = self.server.catalog.get(payload.get("id"))
+        self.send_json(HTTPStatus.OK, catalog.render(template, payload.get("values", {})))
+
+    def catalog_import(self, payload):
+        template, replaced = self.server.catalog.add(payload.get("template"))
+        self.send_json(HTTPStatus.OK, {"template": template, "replaced": replaced,
+                                       "templates": self.server.catalog.list()})
+
+    def catalog_remove(self, payload):
+        self.server.catalog.remove(payload.get("id"))
+        self.send_json(HTTPStatus.OK, {"templates": self.server.catalog.list()})
+
     def public_dns_state(self, refresh=False):
         config = self.server.store.get()["config"]
         return self.server.public_dns.state(public_names(config), dns.expected_address(config["network"]),
@@ -2237,6 +2277,12 @@ ACCOUNT_ACTIONS = {  # path -> Handler method
     "/api/account/delete": "delete_account",
 }
 
+
+CATALOG_ACTIONS = {  # path -> Handler method. The catalog lives in the UI: nothing here reaches the agent.
+    "/api/catalog/render": "catalog_render",
+    "/api/catalog/import": "catalog_import",
+    "/api/catalog/remove": "catalog_remove",
+}
 
 DNS_ACTIONS = {  # path -> Handler method
     "/api/dns/provider": "connect_dns",

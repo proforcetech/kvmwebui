@@ -90,7 +90,7 @@ function stacksPanel(docker) {
   }
   const busy = new Set((docker.stackJobs || []).filter(job => job.state === "running").map(job => job.stack));
   const jobs = (docker.stackJobs || []).filter(recent);
-  const add = `${button("From Git", "docker-stack-git", {}, "small")}${button("New stack", "docker-stack-new", {}, "small primary")}`;
+  const add = `${button("App catalog", "catalog", {}, "small")}${button("From Git", "docker-stack-git", {}, "small")}${button("New stack", "docker-stack-new", {}, "small primary")}`;
   return `<section class="panel"><div class="panel-head"><div><h2>Stacks</h2>
       <p>Groups of containers from a compose file KVM Edge keeps. Compose ${esc(docker.compose)}.</p></div>
       <div class="heading-actions">${add}</div></div>
@@ -171,9 +171,9 @@ export function publishLocally(text) {
   return { text: lines.join("\n"), changed };
 }
 
-export function stackBody(stack, creating) {
+export function stackBody(stack, creating, name = "") {
   return `${creating ? `<div class="field wide" data-field="name"><label for="f-st-name">Name</label>
-      <div class="input-row"><input id="f-st-name" name="name" maxlength="63" placeholder="grafana" data-required
+      <div class="input-row"><input id="f-st-name" name="name" maxlength="63" placeholder="grafana" value="${esc(name)}" data-required
         autocomplete="off" spellcheck="false" aria-describedby="f-st-name-hint"></div>
       <small class="hint" id="f-st-name-hint">The Compose project's name: lowercase letters, digits, - and _. Containers are named after it.</small></div>` : ""}
     <div class="field wide" data-field="compose"><label for="f-st-compose">compose.yaml</label>
@@ -181,13 +181,52 @@ export function stackBody(stack, creating) {
         placeholder="services:&#10;  web:&#10;    image: nginx:1.27&#10;    ports:&#10;      - 127.0.0.1:8080:80&#10;    restart: unless-stopped"
         aria-describedby="f-st-compose-hint">${esc(stack?.compose || "")}</textarea>
       <small class="hint" id="f-st-compose-hint">Compose checks it before it's saved. Publish ports on 127.0.0.1 and add a website
-        to reach them with HTTPS; relative paths such as <code>./data</code> are in the stack's directory${stack ? `, <code>${esc(stack.directory)}</code>` : ""}.</small></div>
+        to reach them with HTTPS; relative paths such as <code>./data</code> are in the stack's directory${stack?.directory ? `, <code>${esc(stack.directory)}</code>` : ""}.</small></div>
     <div class="field wide" data-field="env"><label for="f-st-env">.env <span class="optional">optional</span></label>
       <textarea id="f-st-env" name="env" class="code-editor" rows="4" spellcheck="false" autocomplete="off"
         placeholder="POSTGRES_PASSWORD=…" aria-describedby="f-st-env-hint">${esc(stack?.env || "")}</textarea>
       <small class="hint" id="f-st-env-hint">Variables for the compose file, such as passwords, kept beside it readable by root only.</small></div>
     <div class="wide" data-exposed></div>
     <label class="check-inline wide"><input type="checkbox" name="start" checked> ${creating ? "Start it after saving" : "Apply the changes: make containers again where they changed"}</label>`;
+}
+
+// ---------- the app catalog
+
+export function catalogBody(templates) {
+  const tile = template => `<li class="catalog-item"><div><strong>${esc(template.name)}</strong>
+      <small class="muted">version ${esc(template.version)}${template.builtin ? "" : " · imported"}</small>
+      ${template.description ? `<p>${esc(template.description)}</p>` : ""}</div>
+    <div class="row-actions">${button("Use", "catalog-use", { id: template.id }, "small primary")}
+      <a class="text-button" href="/api/catalog/export?id=${encodeURIComponent(template.id)}" download>Export</a>
+      ${template.builtin ? "" : `<button class="text-button remove" type="button" data-action="catalog-remove" data-id="${esc(template.id)}">Remove</button>`}</div></li>`;
+  return `<p class="wide dialog-lead">Apps to start as a stack. Built-in ones use pinned image versions and publish their port on
+      127.0.0.1 only, for a website in front of them.</p>
+    <ul class="catalog-list wide">${templates.map(tile).join("")}</ul>
+    <div class="field wide"><label for="f-cat-import">Import a template <span class="optional">optional</span></label>
+      <input id="f-cat-import" name="import" type="file" accept=".json,application/json">
+      <small class="hint">A <code>.kvm-edge-template.json</code> file, such as one exported here. A newer version of one you imported replaces it.</small></div>`;
+}
+
+const PARAMETER_FIELDS = {
+  port: (parameter, scope) => field({ scope, name: parameter.name, label: parameter.label || parameter.name, type: "number",
+    value: parameter.default ?? "", min: 1, max: 65535, hint: parameter.hint || "Published on 127.0.0.1 only: a website reaches it." }),
+  number: (parameter, scope) => field({ scope, name: parameter.name, label: parameter.label || parameter.name, type: "number",
+    value: parameter.default ?? "", min: parameter.min ?? -1e9, max: parameter.max ?? 1e9, hint: parameter.hint || "" }),
+  secret: (parameter, scope) => field({ scope, name: parameter.name, label: parameter.label || parameter.name, type: "password",
+    optional: true, autocomplete: "new-password", hint: parameter.hint || "Leave empty to have one made." }),
+  hostname: (parameter, scope) => field({ scope, name: parameter.name, label: parameter.label || parameter.name,
+    value: parameter.default || "", optional: parameter.required !== true, placeholder: "app.example.com", wide: true,
+    hint: parameter.hint || "With a hostname, a website for it is offered once the stack is saved." }),
+  choice: (parameter, scope) => selectField({ scope, name: parameter.name, label: parameter.label || parameter.name,
+    value: parameter.default || parameter.choices[0], options: parameter.choices.map(choice => [choice, choice]), hint: parameter.hint || "" }),
+  text: (parameter, scope) => field({ scope, name: parameter.name, label: parameter.label || parameter.name,
+    value: parameter.default || "", optional: parameter.required === false, hint: parameter.hint || "", maxlength: 256 }),
+};
+
+export function catalogFormBody(template) {
+  return `${template.description ? `<p class="wide dialog-lead">${esc(template.description)}</p>` : ""}
+    ${(template.parameters || []).map(parameter => PARAMETER_FIELDS[parameter.type](parameter, "cat")).join("")}
+    <p class="wide dialog-note">Next, the stack's compose file and .env are shown to check, with these values in the .env, before anything is saved.</p>`;
 }
 
 // Websites that send to this host's loopback on a port.

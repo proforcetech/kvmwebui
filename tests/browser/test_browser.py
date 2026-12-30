@@ -1700,6 +1700,35 @@ class BrowserTests(unittest.TestCase):
         self.assertNotIn("args", build.get("details", {}))
         self.assertEqual(self.errors, [])
 
+    def test_an_app_from_the_catalog_becomes_a_stack_and_a_website(self):
+        self.with_docker()
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="catalog"]')
+        self.wait_for_text("#editor", "Uptime Kuma")
+        self.page.click('[data-action="catalog-use"][data-id="whoami"]')
+        self.wait_for_text("#editor", "Website hostname")
+        self.page.fill("#f-cat-HTTP_PORT", "80")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#dialog-error", "Caddy uses ports 80 and 443")
+        self.page.fill("#f-cat-HTTP_PORT", "8085")
+        self.page.fill("#f-cat-HOSTNAME", "who.example.com")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#editor", "Check the new stack")
+        self.assertEqual(self.page.input_value("#f-st-name"), "whoami")
+        self.assertIn("HTTP_PORT='8085'", self.page.input_value("#f-st-env"))
+        self.assertIn("kvm-edge-catalog: whoami 1", self.page.input_value("#f-st-compose"))
+        self.page.uncheck('[name="start"]')
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#editor", "Add a website")
+        self.assertEqual(self.page.input_value("#f-svc-domain"), "who.example.com")
+        self.assertEqual(self.page.input_value("#f-svc-targetPort"), "8085")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "Saved who.example.com.")
+        route = self.ui.store.get()["config"]["routes"][-1]
+        self.assertEqual((route["domain"], route["guestId"], route["targetPort"]), ("who.example.com", "host", 8085))
+        self.assertIn("whoami", self.agent.stacks.names())
+        self.assertEqual([error for error in self.errors if "status of 422" not in error], [])  # Port 80, refused.
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"
