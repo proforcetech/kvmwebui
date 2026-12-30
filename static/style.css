@@ -820,3 +820,10 @@ td[data-health] { min-width: 210px; }
 nav a .nav-count { width: auto; margin-left: auto; min-width: 20px; padding: 1px 6px; border-radius: 10px; background: #c8323f; color: #fff;
   font-size: 11px; font-weight: 750; text-align: center; }
 nav a .nav-count[hidden] { display: none; }
+
+/* A VM's guest, as its agent reports it */
+.guest-disks { display: grid; gap: 10px; padding: 4px 18px 16px; }
+.guest-fs { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; font-size: 12px; }
+.guest-fs .meter { grid-column: 1 / -1; }
+.guest-frozen { margin: 0 18px 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.guest-fs .meter.full i { background: #c8323f; }

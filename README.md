@@ -457,6 +457,14 @@ The **Virtual machines** page also shows every VM libvirt runs on the host (`qem
 The page has:
 
 - **Power:** start, shut down, reboot, pause and resume, plus **Force reset** and **Force off**, which ask first because the guest loses anything it hasn't written to disk. Shutting down asks the guest operating system, which decides when. If the VM is still running after 30 seconds, the page offers **Force off**; a guest needs ACPI support or the QEMU guest agent to act on shutdown requests.
+- **Guest**, while the VM runs, shows what the QEMU guest agent in it reports, read again every half minute:
+  - its system and kernel, host name and time zone;
+  - its addresses (useful for VMs on a bridge, which KVM Edge doesn't hand addresses to);
+  - who's signed in;
+  - each filesystem's use;
+  - whether its filesystems are frozen, as a backup or snapshot that stopped part-way can leave them, with **Thaw them**.
+
+  **Shut down from inside** and **Reboot from inside** ask the agent rather than send an ACPI button press, which some guests ignore. **Set its clock from the host** fixes the time after a pause or a restored snapshot. Without the agent channel, the panel offers **Add the channel**; it's also under **Add device**. The guest needs the agent itself: `sudo apt install qemu-guest-agent` on Debian or Ubuntu (VMs made from cloud images have it), or the VirtIO guest tools on Windows.
 - **Use**, updated every few seconds while the VM runs: CPU as a share of the VM's vCPUs, memory in use, and disk and network traffic. Memory comes from the guest when its balloon driver reports it (Linux has one built in); otherwise the page shows what the VM holds on the host, and says so.
 - **Settings:** name, vCPUs, memory, and whether the VM starts with the host. New vCPU and memory counts are saved in libvirt, and take effect at once when the VM runs and the new value fits within what it started with. Otherwise the page shows the new value "at next start": shut the VM down and start it again (rebooting from inside the guest isn't enough). A running VM can't be renamed. A VM that describes its vCPUs one by one or splits its memory into NUMA cells has to be changed with `virsh edit`, and the page says so.
 - **Hardware**, every device in one table:

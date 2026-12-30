@@ -1,5 +1,6 @@
 """A VM's other virtual devices: video, sound, random numbers, a watchdog, a tablet, a serial
-console, the USB and SCSI controllers, a TPM, and folders shared from the host with virtiofs.
+console, the USB and SCSI controllers, a TPM, the guest agent's channel, and folders shared from the
+host with virtiofs.
 
 edit() changes a saved definition in place, for vm-device: each kind has a few fixed choices
 and its own checks, so no XML is taken from the browser. Changes take effect at the VM's next
@@ -14,7 +15,7 @@ from xml.etree import ElementTree as ET
 from .machines import VmError
 from .volumes import pool_dir, under
 
-KINDS = ("video", "sound", "rng", "watchdog", "tablet", "serial", "usb", "scsi", "tpm", "filesystem")
+KINDS = ("video", "sound", "rng", "watchdog", "tablet", "serial", "usb", "scsi", "tpm", "filesystem", "agent")
 ACTIONS = ("add", "change", "remove")
 VIDEO_MODELS = ("virtio", "qxl", "vga", "bochs", "ramfb", "none")
 SOUND_MODELS = ("ich9", "ich6", "ac97", "usb")
@@ -24,7 +25,8 @@ USB_MODELS = ("qemu-xhci", "nec-xhci", "ich9-ehci1", "none")
 TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,35}")
 WORDS = {"video": "the video card", "sound": "the sound card", "rng": "the random number generator",
          "watchdog": "the watchdog", "tablet": "the tablet", "serial": "the serial console", "usb": "the USB controller",
-         "scsi": "the SCSI controller", "tpm": "the TPM", "filesystem": "the shared folder"}
+         "scsi": "the SCSI controller", "tpm": "the TPM", "filesystem": "the shared folder",
+         "agent": "the guest agent channel"}
 
 
 def devices(root):
@@ -178,6 +180,24 @@ def tablet(root, found, action, settings, facts):
     return ["The pointer in the graphical console follows yours exactly."]
 
 
+def agent(root, found, action, settings, facts):
+    existing = [item for item in found.findall("channel")
+                if item.find("target") is not None and item.find("target").get("name") == "org.qemu.guest_agent.0"]
+    if action == "remove":
+        if not existing:
+            raise VmError("It has no guest agent channel.")
+        remove_all(found, existing)
+        return ["Without it, the VM's page can't show what its guest reports, and backups can't freeze its filesystems."]
+    if action != "add":
+        raise VmError("A guest agent channel can be added or removed.")
+    if existing:
+        raise VmError("It has a guest agent channel already.")
+    element = ET.SubElement(found, "channel", {"type": "unix"})
+    ET.SubElement(element, "target", {"type": "virtio", "name": "org.qemu.guest_agent.0"})
+    return ["The guest needs the agent itself: sudo apt install qemu-guest-agent on Debian or Ubuntu, or the VirtIO "
+            "guest tools on Windows."]
+
+
 def serial(root, found, action, settings, facts):
     serials = [item for item in found.findall("serial") if item.get("type") == "pty"]
     consoles = [item for item in found.findall("console")
@@ -314,5 +334,5 @@ def filesystem(root, found, action, settings, facts):
             "and permissions, and the VM can change anything in the folder."]
 
 
-HANDLERS = {"video": video, "sound": sound, "rng": rng, "watchdog": watchdog, "tablet": tablet, "serial": serial,
+HANDLERS = {"agent": agent, "video": video, "sound": sound, "rng": rng, "watchdog": watchdog, "tablet": tablet, "serial": serial,
             "usb": usb, "scsi": scsi, "tpm": tpm, "filesystem": filesystem}

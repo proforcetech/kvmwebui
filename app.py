@@ -68,6 +68,7 @@ SHELL_PATH = re.compile(r"/api/docker/containers/([0-9a-f]{12,64})/shell")
 VM_PATH = re.compile(r"/api/vms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([a-z-]+)")
 VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their defaults)
     "power": ("vm-power", {"action": None}),
+    "guest": ("vm-guest", {"action": None}),
     "settings": ("vm-settings", {"name": None, "vcpus": None, "memoryMiB": None, "autostart": None}),
     "delete": ("vm-delete", {"disks": []}),
     "disk-add": ("vm-disk-add", {"pool": None, "name": None, "sizeGiB": None}),
@@ -363,7 +364,7 @@ AUDITED = {
 }
 # Requests about one VM, by the path's ending: /api/vms/<uuid>/<ending>.
 VM_AUDITED = {
-    "power": ("action",), "settings": ("name", "vcpus", "memoryMiB", "autostart"), "delete": ("disks",),
+    "power": ("action",), "guest": ("action",), "settings": ("name", "vcpus", "memoryMiB", "autostart"), "delete": ("disks",),
     "disk-add": ("pool", "name", "sizeGiB"), "disk-resize": ("target", "sizeGiB"), "disk-detach": ("target",),
     "disk-settings": ("target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
     "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",),
@@ -1344,6 +1345,12 @@ class Handler(BaseHTTPRequestHandler):
                 if found is None:
                     return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
                 return self.send_json(HTTPStatus.OK, found)
+            if vm and vm.group(2) == "guest":
+                try:
+                    return self.send_json(HTTPStatus.OK, {"available": True,
+                                                          **self.server.agent.call("vm-guest-info", uuid=vm.group(1))})
+                except (AgentUnavailable, AgentRefused) as error:
+                    return self.send_json(HTTPStatus.OK, {"available": False, "reason": str(error)})
             if vm and vm.group(2) == "snapshots":
                 found = self.snapshot_list(vm.group(1))
                 if found is None:
