@@ -488,6 +488,18 @@ The page has:
   - **a shared folder**: a directory on this host that a Linux guest mounts with `sudo mount -t virtiofs <tag> /mnt/<tag>`. It needs `virtiofsd` (`sudo apt install virtiofsd`) and a shut-off VM, and the VM gets shared memory for it. The folder can't be a system directory or a storage pool, or hold one, and the VM can change anything in it.
 
   A running VM gets the change at its next start.
+- **CPU and memory**, on the Hardware tab, shows the CPU the guest sees and how far it can grow.
+  - **Change CPU** sets:
+    - **The model:** the host's own CPU (the default for new VMs, and the fastest), a copy of the host's CPU model, or a named model this host can run (libvirt lists them), which looks the same on any host. Windows may ask to be activated again after a change.
+    - **The most vCPUs:** a maximum above what the VM starts with lets you raise its vCPU count in its settings while it runs.
+    - **The topology:** sockets × cores × threads, which must multiply to that maximum, for software licensed per socket. Automatic leaves it to libvirt.
+    - **Host CPUs:** a list such as `2-5`, to keep the VM on those. Optionally **pin** each vCPU to its own host CPU from the list, for steadier timing.
+  - **Change memory** sets:
+    - **The most memory:** a maximum above what the VM starts with lets its memory be raised while it runs. The guest needs its balloon driver for that (Linux has one; Windows needs the VirtIO drivers).
+    - **The memory balloon:** on or off.
+    - **Free page reporting:** the guest hands memory it isn't using back to the host.
+
+  The settings dialog's vCPU and memory counts stay below a maximum you've set, and go up together past it. A VM that sets out each vCPU or NUMA cell in detail keeps its count and topology; change those with `virsh edit`. A running VM gets new CPU and memory settings at its next start, and the page lists them under **Restart needed**.
 - **Firmware and machine**, on the Hardware tab, shows the firmware (BIOS or UEFI, and Secure Boot), the machine type, the firmware variables file, and whether the VM has a TPM. **Change**, on a shut-off VM, changes:
   - **The firmware:** a system installed with BIOS won't start with UEFI, or the reverse, and the dialog warns before you switch.
   - **Secure Boot:** this needs UEFI and a q35 machine type.

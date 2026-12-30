@@ -271,6 +271,7 @@ class FakeLibvirt:
         self.blockjobs = {}  # disk target -> what `virsh blockjob --info` says about it
         self.no_live = set()  # subcommands a running VM can't take with --live
         self.version = "11.3.0"
+        self.domcaps = None  # What `virsh domcapabilities` prints, if anything.
 
     def add(self, name, uuid, state="shut off", persistent=True, autostart=False, stats=None, **xml):
         definition = domain_xml(name, uuid, **xml)
@@ -329,6 +330,8 @@ class FakeLibvirt:
             self.before[name]()
         if name in self.refuse:
             return Result(1, stderr=f"error: Failed\nerror: {self.refuse[name]}")
+        if name == "domcapabilities":
+            return Result(0, self.domcaps) if self.domcaps else Result(1, stderr="error: no capabilities here")
         if name == "blockjob":
             target = [word for word in rest if not word.startswith("--")][-1]
             return Result(0, self.blockjobs.get(target, f"No current block job for {target}"))

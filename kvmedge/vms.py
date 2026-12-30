@@ -248,6 +248,60 @@ def boot_keys(parsed):
     return keys
 
 
+def expand_cpus(text):
+    """"0-3,6" as [0, 1, 2, 3, 6], or None if it isn't such a list."""
+    if not isinstance(text, str) or not re.fullmatch(r"\d{1,4}(-\d{1,4})?(,\d{1,4}(-\d{1,4})?)*", text):
+        return None
+    found = []
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        first, last = int(first), int(last or first)
+        if last < first or last - first > 1024:
+            return None
+        found += range(first, last + 1)
+    return sorted(set(found))
+
+
+def cpu_settings(root):
+    """The CPU model, topology and placement KVM Edge shows and edits."""
+    cpu = root.find("cpu")
+    vcpu = root.find("vcpu")
+    topology = cpu.find("topology") if cpu is not None else None
+    model = cpu.find("model") if cpu is not None else None
+    pins = {item.get("vcpu"): item.get("cpuset") for item in root.findall("cputune/vcpupin")}
+
+    def level(name):
+        try:
+            return int(topology.get(name, "1")) if topology is not None else None
+        except ValueError:
+            return None
+    return {
+        "mode": (cpu.get("mode") or ("custom" if model is not None else None)) if cpu is not None else None,
+        "model": (model.text or "").strip() or None if model is not None else None,
+        "topology": None if topology is None else {name: level(name) for name in ("sockets", "dies", "cores", "threads")},
+        "cpuset": vcpu.get("cpuset") if vcpu is not None else None,
+        "pinned": [pins[key] for key in sorted(pins, key=lambda key: int(key) if (key or "").isdigit() else 0)],
+        "numa": cpu is not None and cpu.find("numa") is not None,
+    }
+
+
+def balloon_settings(root):
+    balloon = root.find("devices/memballoon")
+    return {"balloon": None if balloon is None else balloon.get("model"),
+            "freePageReporting": balloon is not None and balloon.get("freePageReporting") == "on"}
+
+
+def cpu_words(cpu):
+    """The CPU settings in a few words, for the list of what changes at the next start."""
+    model = {"host-passthrough": "the host's CPU", "host-model": "a copy of the host's CPU model"}.get(
+        cpu.get("mode"), cpu.get("model") or "the default model")
+    topology = cpu.get("topology")
+    shape = f", {topology['sockets']}×{topology['cores']}×{topology['threads']}" if topology else ""
+    placed = f", pinned to {', '.join(cpu['pinned'])}" if cpu.get("pinned") else \
+        f", on host CPUs {cpu['cpuset']}" if cpu.get("cpuset") else ""
+    return f"{model}{shape}{placed}"
+
+
 def parse_domain(text):
     """The parts of a domain definition the UI shows and edits, or None."""
     try:
@@ -317,6 +371,8 @@ def parse_domain(text):
         "graphics": [item.get("type") for item in root.findall("devices/graphics") if item.get("type")],
         "devices": devices(root),
         "boot": boot_order(root),
+        "cpu": cpu_settings(root),
+        **balloon_settings(root),
         # Layouts KVM Edge doesn't edit: changing the CPU or memory count would need them redone.
         "fixedLayout": {
             "vcpus": root.find("vcpus") is not None,
@@ -504,6 +560,16 @@ def pending_changes(live, saved):
             changes.append({"key": key, "text": f"{now['label']}: removed at next start"})
         elif now["detail"] != later["detail"]:
             changes.append({"key": key, "text": f"{now['label']}: {now['detail']} now, {later['detail']} at next start"})
+    for key, count, label, unit in (("maxVcpus", "vcpus", "Most vCPUs", ""),
+                                    ("maxMemoryMiB", "memoryMiB", "Most memory", " MiB")):
+        # Only with a ceiling above the count, on either side: otherwise the count's line says it all.
+        ceiling = saved.get(key) != saved.get(count) or live.get(key) != live.get(count)
+        if saved.get(key) != live.get(key) and ceiling:
+            changes.append({"key": key, "text": f"{label}: {live.get(key)}{unit} now, {saved.get(key)}{unit} at next start"})
+    if live.get("cpu") and saved.get("cpu") and cpu_words(live["cpu"]) != cpu_words(saved["cpu"]):
+        changes.append({"key": "cpu", "text": f"CPU: {cpu_words(live['cpu'])} now, {cpu_words(saved['cpu'])} at next start"})
+    if (live.get("balloon"), live.get("freePageReporting")) != (saved.get("balloon"), saved.get("freePageReporting")):
+        changes.append({"key": "balloon", "text": "Memory balloon: changes at next start"})
     if live.get("boot") != saved.get("boot"):
         changes.append({"key": "boot", "text": "Boot order: changes at next start"})
     return changes

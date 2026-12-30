@@ -532,6 +532,93 @@ export function firmwarePanel(vm) {
     </dl></section>`;
 }
 
+const CPU_MODES = { "host-passthrough": "The host's CPU", "host-model": "A copy of the host's CPU model", custom: "A named model" };
+
+function cpuText(vm) {
+  const cpu = vm.cpu || {};
+  const model = cpu.mode === "custom" || (!cpu.mode && cpu.model) ? `Model <code>${esc(cpu.model)}</code>`
+    : cpu.mode ? esc(CPU_MODES[cpu.mode] || cpu.mode) : "libvirt's default model";
+  const shape = cpu.topology ? ` · ${cpu.topology.sockets} socket${cpu.topology.sockets === 1 ? "" : "s"} × ${cpu.topology.cores} cores × ${cpu.topology.threads} thread${cpu.topology.threads === 1 ? "" : "s"}` : "";
+  return `${model}${shape}`;
+}
+
+export function cpuMemoryPanel(vm) {
+  const cpu = vm.cpu || {};
+  const editable = vm.persistent;
+  const placement = cpu.pinned?.length ? `Each vCPU pinned: ${cpu.pinned.map(esc).join(", ")}`
+    : cpu.cpuset ? `On host CPUs ${esc(cpu.cpuset)}` : "Any host CPU";
+  const balloon = vm.balloon === "none" ? "Off" : `On${vm.freePageReporting ? ", free memory goes back to the host" : ""}`;
+  return `<section class="panel"><div class="panel-head"><div><h2>CPU and memory</h2>
+      <p>The CPU the guest sees, and how far vCPUs and memory can grow while it runs.</p></div>
+      ${editable ? `<div class="heading-actions">${button("Change CPU", "vm-cpu", { uuid: vm.uuid }, "small")}
+        ${button("Change memory", "vm-memory", { uuid: vm.uuid }, "small")}</div>` : ""}</div>
+    <dl class="details">
+      <div><dt>CPU</dt><dd>${cpuText(vm)}${pendingMark(vm, "cpu")}</dd></div>
+      <div><dt>vCPUs</dt><dd>${esc(vm.vcpus)}${vm.maxVcpus > vm.vcpus ? ` <small class="muted">up to ${esc(vm.maxVcpus)} while it runs</small>` : ""}${pendingMark(vm, "maxVcpus")}</dd></div>
+      <div><dt>Runs on</dt><dd>${placement}</dd></div>
+      <div><dt>Memory</dt><dd>${esc(formatMemory(vm.memoryMiB))}${vm.maxMemoryMiB > vm.memoryMiB ? ` <small class="muted">up to ${esc(formatMemory(vm.maxMemoryMiB))} while it runs</small>` : ""}${pendingMark(vm, "maxMemoryMiB")}</dd></div>
+      <div><dt>Memory balloon</dt><dd>${balloon}${pendingMark(vm, "balloon")}</dd></div>
+    </dl></section>`;
+}
+
+export function cpuBody(vm, choices, hostCpus) {
+  const cpu = vm.cpu || {};
+  const mode = cpu.mode || (cpu.model ? "custom" : "host-passthrough");
+  const models = [...new Set([...(choices.models || []), ...(cpu.model ? [cpu.model] : [])])];
+  const topology = cpu.topology;
+  const fixed = vm.fixedLayout?.vcpus || cpu.numa;
+  const option = (value, label, disabled = false) => `<option value="${esc(value)}"${value === mode ? " selected" : ""}${disabled ? " disabled" : ""}>${esc(label)}</option>`;
+  return `<div class="field wide"><label for="f-cpu-mode">CPU</label>
+      <select id="f-cpu-mode" name="mode">
+        ${option("host-passthrough", "The host's CPU: fastest, with every feature it has", choices.hostPassthrough === false)}
+        ${option("host-model", `A copy of the host's CPU model${choices.hostModel ? ` (${choices.hostModel})` : ""}: nearly as fast, and more portable`)}
+        ${option("custom", "A named model: the same CPU on any host that can run it", !models.length)}
+      </select>
+      <small class="hint">Windows may ask to be activated again when the CPU changes.</small></div>
+    <div class="field wide" data-cpu-part="custom"${mode === "custom" ? "" : " hidden"}><label for="f-cpu-model">Model</label>
+      <select id="f-cpu-model" name="model">${models.map(name => `<option${name === cpu.model ? " selected" : ""}>${esc(name)}</option>`).join("")}</select>
+      <small class="hint">The models this host can run, as libvirt reports them.</small></div>
+    <div class="field" data-field="maxVcpus"><label for="f-cpu-max">Most vCPUs</label>
+      <div class="input-row"><input id="f-cpu-max" name="maxVcpus" type="number" min="${esc(vm.vcpus)}" max="${esc(hostCpus)}"
+        value="${esc(vm.maxVcpus)}" inputmode="numeric"${fixed ? " readonly" : ""}></div>
+      <small class="hint">It starts with ${esc(vm.vcpus)}. A higher maximum lets vCPUs be added while it runs.</small></div>
+    <div class="field"><label for="f-cpu-layout">Topology</label>
+      <select id="f-cpu-layout" name="layout"${fixed ? " disabled" : ""}>
+        <option value="auto"${topology ? "" : " selected"}>Automatic</option>
+        <option value="manual"${topology ? " selected" : ""}>Sockets, cores and threads</option></select>
+      <small class="hint">Some software is licensed per socket.</small></div>
+    <div class="wide field-group" data-cpu-part="manual"${topology ? "" : " hidden"}>
+      ${["sockets", "cores", "threads"].map(name => `<div class="field"><label for="f-cpu-${name}">${name[0].toUpperCase()}${name.slice(1)}</label>
+        <div class="input-row"><input id="f-cpu-${name}" name="${name}" type="number" min="1" max="256" inputmode="numeric"
+          value="${esc(topology?.[name] ?? (name === "cores" ? vm.maxVcpus : 1))}"></div></div>`).join("")}
+      <p class="wide dialog-note">Sockets × cores × threads must equal the most vCPUs.</p></div>
+    <div class="field wide"><label for="f-cpu-cpuset">Host CPUs <span class="optional">optional</span></label>
+      <div class="input-row"><input id="f-cpu-cpuset" name="cpuset" value="${esc(cpu.pinned?.length ? cpu.pinned.join(",") : cpu.cpuset || "")}"
+        placeholder="Any of the host's ${esc(hostCpus)}" maxlength="200" autocomplete="off" spellcheck="false"></div>
+      <small class="hint">Numbered from 0, such as 2-5 or 0,2,4. Keeps this VM off the others, or near its devices.</small></div>
+    <div class="field check wide"><label for="f-cpu-pin"><input id="f-cpu-pin" name="pin" type="checkbox"${cpu.pinned?.length ? " checked" : ""}>
+      <span>Pin each vCPU to its own host CPU from the list</span></label>
+      <small class="hint">Steadier timing for latency-sensitive guests; list at least as many host CPUs as the most vCPUs.</small></div>
+    ${fixed ? `<p class="wide dialog-note">${esc(vm.name)} sets out its vCPUs or NUMA cells in detail, so its count and topology are kept as they are.</p>` : ""}
+    ${vm.state === "shut-off" || vm.state === "crashed" ? "" : `<p class="wide dialog-note">${esc(vm.name)} gets these when it's shut down and started again.</p>`}`;
+}
+
+export function memoryBody(vm, hostMiB) {
+  const gib = mib => +(mib / 1024).toFixed(3);
+  return `<div class="field wide" data-field="maxMemory"><label for="f-mem-max">Most memory</label>
+      <div class="input-row"><input id="f-mem-max" name="maxMemory" type="number" min="${gib(vm.memoryMiB)}" max="${hostMiB ? gib(hostMiB) : 1024}"
+        step="0.125" inputmode="decimal" value="${gib(vm.maxMemoryMiB)}"><span class="input-suffix">GiB</span></div>
+      <small class="hint">It starts with ${esc(formatMemory(vm.memoryMiB))}. More lets it be given memory while it runs, through the balloon.</small></div>
+    <div class="field check wide"><label for="f-mem-balloon"><input id="f-mem-balloon" name="balloon" type="checkbox"${vm.balloon === "none" ? "" : " checked"}>
+      <span>Memory balloon</span></label>
+      <small class="hint">Lets memory be handed to and taken from the running guest, and reports how much it uses. Linux has the driver
+        built in; Windows needs the VirtIO drivers.</small></div>
+    <div class="field check wide"><label for="f-mem-fpr"><input id="f-mem-fpr" name="freePageReporting" type="checkbox"${vm.freePageReporting ? " checked" : ""}>
+      <span>Give free memory back to the host</span></label>
+      <small class="hint">The guest reports memory it isn't using, and the host takes it back. Needs a recent guest kernel; costs a little CPU.</small></div>
+    ${vm.state === "shut-off" || vm.state === "crashed" ? "" : `<p class="wide dialog-note">${esc(vm.name)} gets these when it's shut down and started again.</p>`}`;
+}
+
 export function firmwareBody(vm) {
   const uefi = feature("vm.uefi").available !== false;
   const secure = feature("vm.secureBoot").available !== false;
@@ -594,7 +681,9 @@ export function vmPage(uuid, tab = "") {
     ${stalledNotice(vm)}
     ${restartNotice(vm, chosen)}
     ${chosen === "snapshots" ? "" : installNotice(vm)}`;
-  if (chosen === "hardware") return `${top}<div class="vm-detail single">${hardwarePanel(vm)}${firmwarePanel(vm)}${definitionPanel(vm)}</div>`;
+  if (chosen === "hardware") {
+    return `${top}<div class="vm-detail single">${hardwarePanel(vm)}${cpuMemoryPanel(vm)}${firmwarePanel(vm)}${definitionPanel(vm)}</div>`;
+  }
   if (chosen === "snapshots") return `${top}<div class="vm-detail single">${snapshotsPanel(vm)}${backupsPanel(vm)}</div>`;
   return `${top}
     <div class="vm-detail">

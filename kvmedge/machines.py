@@ -16,7 +16,8 @@ import tempfile
 import time
 from xml.etree import ElementTree as ET
 
-from .vms import UUID, boot_keys, disk_tuning, host_capacity, owned, parse_domain, to_bytes
+from .capabilities import parse_domcaps
+from .vms import UUID, boot_keys, disk_tuning, expand_cpus, host_capacity, owned, parse_domain, to_bytes
 
 
 LIBVIRT_URI = "qemu:///system"
@@ -27,6 +28,9 @@ VOLUME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
 NETWORK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 MIN_MEMORY_MIB = 128
+CPU_MODES = ("host-passthrough", "host-model", "custom")
+CPU_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+MAX_TOPOLOGY = 256  # Sockets, cores or threads.
 MAX_DISKS = 32
 # virsh domstate's words, and the action each state allows.
 INACTIVE = {"shut off", "crashed"}
@@ -88,6 +92,13 @@ def set_vcpus(root, count):
                 topology.set(level, "1")
         topology.set("cores", str(count // threads))
         topology.set("threads", str(threads))
+
+
+def set_current(vcpu, count, maximum):
+    if count == maximum:
+        vcpu.attrib.pop("current", None)
+    else:
+        vcpu.set("current", str(count))
 
 
 def set_memory(root, mib):
@@ -184,10 +195,20 @@ class Machines:
         saved = parse_domain(text)
         if saved is None:
             raise VmError(f"libvirt returned settings for {vm['name']} that KVM Edge can't read.")
-        # A changed count, or one whose maximum differs: KVM Edge keeps the two equal.
-        new_vcpus = vcpus if vcpus is not None and {saved["vcpus"], saved["maxVcpus"]} != {vcpus} else None
-        new_memory = memoryMiB if memoryMiB is not None \
-            and {saved["memoryMiB"], saved["maxMemoryMiB"]} != {memoryMiB} else None
+        # A changed count, or one whose maximum differs: KVM Edge keeps the two equal, unless a higher
+        # maximum was chosen (the CPU and memory dialogs), which a count up to it keeps.
+        vcpu_ceiling = saved["maxVcpus"] > saved["vcpus"] and vcpus is not None and vcpus <= saved["maxVcpus"]
+        memory_ceiling = saved["maxMemoryMiB"] > saved["memoryMiB"] and memoryMiB is not None \
+            and memoryMiB <= saved["maxMemoryMiB"]
+        if vcpu_ceiling:
+            new_vcpus = vcpus if vcpus != saved["vcpus"] else None
+        else:
+            new_vcpus = vcpus if vcpus is not None and {saved["vcpus"], saved["maxVcpus"]} != {vcpus} else None
+        if memory_ceiling:
+            new_memory = memoryMiB if memoryMiB != saved["memoryMiB"] else None
+        else:
+            new_memory = memoryMiB if memoryMiB is not None \
+                and {saved["memoryMiB"], saved["maxMemoryMiB"]} != {memoryMiB} else None
         if new_vcpus is not None and saved["fixedLayout"]["vcpus"]:
             raise VmError(f"{vm['name']} lists each vCPU separately (a <vcpus> element), so change its count with "
                           f"virsh edit {vm['name']}.")
@@ -199,9 +220,17 @@ class Machines:
             limit = to_bytes(root.find("maxMemory"))
             if new_memory is not None and limit is not None and new_memory * 1024 * 1024 > limit:
                 raise VmError(f"{vm['name']} can have at most {limit // 1024 // 1024} MiB (its maxMemory setting).")
-            if new_vcpus is not None:
+            if new_vcpus is not None and vcpu_ceiling:
+                set_current(root.find("vcpu"), new_vcpus, saved["maxVcpus"])
+            elif new_vcpus is not None:
                 set_vcpus(root, new_vcpus)
-            if new_memory is not None:
+            if new_memory is not None and memory_ceiling:
+                element = root.find("currentMemory")
+                if element is None:
+                    element = ET.SubElement(root, "currentMemory")
+                element.set("unit", "KiB")
+                element.text = str(new_memory * 1024)
+            elif new_memory is not None:
                 set_memory(root, new_memory)
             self.define(vm, ET.tostring(root, encoding="unicode"))
             if active:
@@ -820,6 +849,178 @@ class Machines:
                 notes.append(f"Its machine type is now {now} (was {saved['machine']}). Windows may ask to be activated "
                              "again, as it sees new hardware.")
         self.log(f"VM {vm['name']} ({uuid}): firmware={firmware} secureBoot={secureBoot} machine={machine}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def cpu_choices(self):
+        """What the host offers: {"hostPassthrough", "hostModel", "models"}, from libvirt's domain capabilities."""
+        for virttype in ("kvm", "qemu"):
+            result = self.virsh("domcapabilities", "--virttype", virttype)
+            found = parse_domcaps(result.stdout) if result.returncode == 0 else None
+            if found:
+                return found["cpu"]
+        return {"hostPassthrough": True, "hostModel": None, "models": []}
+
+    def cpu(self, uuid, mode, model, topology, maxVcpus, cpuset, pin):
+        """Change a VM's CPU model, its topology (sockets × cores × threads), the most vCPUs it can have
+        (more than it starts with lets vCPUs be added while it runs), and which host CPUs it runs on:
+        all of them, a set (cpuset), or each vCPU pinned to its own host CPU from the set (pin)."""
+        vm = self.editable(uuid)
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        saved = parse_domain(text)
+        capacity = self.capacity()
+        if mode not in CPU_MODES:
+            raise VmError("Choose the host's CPU, a copy of its model, or a named model.")
+        choices = self.cpu_choices()
+        if mode == "custom":
+            if not isinstance(model, str) or not CPU_MODEL.fullmatch(model):
+                raise VmError("Choose a CPU model.")
+            if choices["models"] and model not in choices["models"]:
+                raise VmError(f"This host can't run the CPU model {model}. Choose one from the list.")
+        elif mode == "host-passthrough" and choices["hostPassthrough"] is False:
+            raise VmError("This host can't give VMs its own CPU. Choose a model instead.")
+        if type(maxVcpus) is not int or not saved["vcpus"] <= maxVcpus <= capacity["cpus"]:
+            raise VmError(f"Choose from {saved['vcpus']} (the vCPUs {vm['name']} starts with) to {capacity['cpus']} "
+                          "(this host's CPUs) as the most vCPUs. Lower the vCPU count first to go below it.")
+        if saved["fixedLayout"]["vcpus"] and maxVcpus != saved["maxVcpus"]:
+            raise VmError(f"{vm['name']} lists each vCPU separately (a <vcpus> element), so change its count with "
+                          f"virsh edit {vm['name']}.")
+        if topology is not None:
+            if not isinstance(topology, dict) or any(type(topology.get(name)) is not int
+                                                     or not 1 <= topology[name] <= MAX_TOPOLOGY
+                                                     for name in ("sockets", "cores", "threads")):
+                raise VmError("Give the sockets, cores and threads as whole numbers, or leave the topology automatic.")
+            product = topology["sockets"] * topology["cores"] * topology["threads"]
+            if product != maxVcpus:
+                raise VmError(f"Sockets × cores × threads is {product}; it must equal the most vCPUs, {maxVcpus}.")
+        if (topology is not None or maxVcpus != saved["maxVcpus"]) and saved["cpu"]["numa"]:
+            raise VmError(f"{vm['name']} divides its CPUs into NUMA cells, so change its topology with "
+                          f"virsh edit {vm['name']}.")
+        cpus = None
+        if cpuset not in (None, ""):
+            cpus = expand_cpus(cpuset)
+            if not cpus or cpus[-1] >= capacity["cpus"]:
+                raise VmError(f"List host CPUs as numbers and ranges from 0 to {capacity['cpus'] - 1}, such as 2-5,8.")
+        if type(pin) is not bool:
+            raise VmError("Pinning is on or off.")
+        if pin and (cpus is None or len(cpus) < maxVcpus):
+            raise VmError(f"Pinning gives each vCPU its own host CPU: list at least {maxVcpus} host CPUs.")
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        cpu = root.find("cpu")
+        if cpu is None:
+            cpu = ET.SubElement(root, "cpu")
+        if (cpu.get("mode") or "custom") != mode or mode == "custom":
+            for child in [item for item in cpu if item.tag in ("model", "feature", "vendor")]:
+                cpu.remove(child)
+        for name in ("match", "check", "migratable"):
+            cpu.attrib.pop(name, None)
+        cpu.set("mode", mode)
+        if mode == "host-passthrough":
+            cpu.set("check", "none")
+            cpu.set("migratable", "on")
+        else:
+            cpu.set("check", "partial")
+        if mode == "custom":
+            cpu.set("match", "exact")
+            element = ET.Element("model", fallback="forbid")
+            element.text = model
+            cpu.insert(0, element)
+        for child in cpu.findall("topology"):
+            cpu.remove(child)
+        if topology is not None:
+            element = ET.Element("topology", sockets=str(topology["sockets"]), dies="1",
+                                 cores=str(topology["cores"]), threads=str(topology["threads"]))
+            cpu.insert(len(cpu.findall("model")), element)
+        vcpu = root.find("vcpu")
+        if vcpu is None:
+            vcpu = ET.SubElement(root, "vcpu")
+        vcpu.text = str(maxVcpus)
+        set_current(vcpu, saved["vcpus"], maxVcpus)
+        if cpus and not pin:
+            vcpu.set("cpuset", cpuset)
+        else:
+            vcpu.attrib.pop("cpuset", None)
+        cputune = root.find("cputune")
+        if cputune is not None:
+            for child in cputune.findall("vcpupin"):
+                cputune.remove(child)
+        if pin:
+            if cputune is None:
+                cputune = ET.SubElement(root, "cputune")
+            for index in range(maxVcpus):
+                cputune.insert(index, ET.Element("vcpupin", vcpu=str(index), cpuset=str(cpus[index])))
+        if cputune is not None and not len(cputune) and not cputune.attrib:
+            root.remove(cputune)
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        notes = []
+        if vm["state"] not in INACTIVE:
+            notes.append(f"{vm['name']} gets the new CPU settings when it's shut down and started again.")
+        if maxVcpus > saved["vcpus"]:
+            notes.append(f"It starts with {saved['vcpus']} vCPU{'' if saved['vcpus'] == 1 else 's'}; raise the count up "
+                         f"to {maxVcpus} in its settings, even while it runs.")
+        self.log(f"VM {vm['name']} ({uuid}): cpu mode={mode} model={model} topology={topology} maxVcpus={maxVcpus} "
+                 f"cpuset={cpuset!r} pin={pin}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
+
+    def memory(self, uuid, maxMemoryMiB, balloon, freePageReporting):
+        """Change the most memory a VM can have (more than it starts with lets the balloon hand it more while it
+        runs), whether it has a balloon device, and whether that returns free guest memory to the host."""
+        vm = self.editable(uuid)
+        text = self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", "--security-info", uuid)
+        saved = parse_domain(text)
+        most = self.capacity()["memoryMiB"] or 1024 * 1024
+        if type(maxMemoryMiB) is not int or not saved["memoryMiB"] <= maxMemoryMiB <= most:
+            raise VmError(f"Choose from {saved['memoryMiB']} MiB (what {vm['name']} starts with) to {most} MiB "
+                          "(this host's total) as the most memory. Lower its memory first to go below it.")
+        if type(balloon) is not bool or type(freePageReporting) is not bool:
+            raise VmError("The balloon and free page reporting are on or off.")
+        if maxMemoryMiB > saved["memoryMiB"] and not balloon:
+            raise VmError("Memory above what the VM starts with is handed over by the balloon: turn it on, or set the "
+                          "most memory to what it starts with.")
+        if freePageReporting and not balloon:
+            raise VmError("Free page reporting works through the balloon: turn it on too.")
+        if saved["fixedLayout"]["memory"] and maxMemoryMiB != saved["maxMemoryMiB"]:
+            raise VmError(f"{vm['name']} divides its memory into NUMA cells, so change it with virsh edit {vm['name']}.")
+        preserve_namespaces(text)
+        root = ET.fromstring(text)
+        limit = to_bytes(root.find("maxMemory"))
+        if limit is not None and maxMemoryMiB * 1024 * 1024 > limit:
+            raise VmError(f"{vm['name']} can have at most {limit // 1024 // 1024} MiB (its maxMemory setting).")
+        for tag, mib in (("memory", maxMemoryMiB), ("currentMemory", saved["memoryMiB"])):
+            element = root.find(tag)
+            if element is None:
+                element = ET.SubElement(root, tag)
+            element.attrib.clear()
+            element.set("unit", "KiB")
+            element.text = str(mib * 1024)
+        devices = root.find("devices")
+        if devices is None:
+            devices = ET.SubElement(root, "devices")
+        element = devices.find("memballoon")
+        if element is None:
+            element = ET.SubElement(devices, "memballoon")
+        if balloon:
+            element.set("model", "virtio")
+            if freePageReporting:
+                element.set("freePageReporting", "on")
+            else:
+                element.attrib.pop("freePageReporting", None)
+        else:
+            element.attrib.clear()
+            for child in list(element):
+                element.remove(child)
+            element.set("model", "none")
+        self.define(vm, ET.tostring(root, encoding="unicode"))
+        notes = []
+        if vm["state"] not in INACTIVE and (maxMemoryMiB, balloon, freePageReporting) != (
+                saved["maxMemoryMiB"], saved["balloon"] != "none", saved["freePageReporting"]):
+            notes.append(f"{vm['name']} gets the new memory settings when it's shut down and started again.")
+        if maxMemoryMiB > saved["memoryMiB"]:
+            notes.append(f"It starts with {saved['memoryMiB']} MiB; raise its memory up to {maxMemoryMiB} MiB in its "
+                         "settings, even while it runs. The guest needs a balloon driver (Linux has one built in; "
+                         "Windows needs the VirtIO drivers).")
+        self.log(f"VM {vm['name']} ({uuid}): memory max={maxMemoryMiB} balloon={balloon} "
+                 f"freePageReporting={freePageReporting}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": notes}
 
     def set_aside_nvram(self, path):

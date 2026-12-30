@@ -271,6 +271,16 @@ class ReadingTests(unittest.TestCase):
         web, db = sorted(listing["vms"], key=lambda vm: vm["name"], reverse=True)
         self.assertEqual((web["state"], web["autostart"], web["persistent"]), ("running", True, True))
         self.assertEqual(web["next"], {"vcpus": 4})
+        self.assertEqual([item["text"] for item in web["pending"]][:1], ["vCPUs: 2 now, 4 at next start"])
+        self.assertFalse(any("Most" in item["text"] for item in web["pending"]))
+        root = ET.fromstring(domain_xml("web", WEB, vcpus=4, memory_mib=2048))
+        root.find("vcpu").set("current", "2")
+        root.append(ET.fromstring("<cpu mode='host-model'/>"))
+        libvirt.domains[WEB]["xml"] = ET.tostring(root, encoding="unicode")
+        web = next(vm for vm in vms.gather(libvirt.read)["vms"] if vm["name"] == "web")
+        texts = [item["text"] for item in web["pending"]]
+        self.assertIn("Most vCPUs: 2 now, 4 at next start", texts)
+        self.assertIn("CPU: the default model now, a copy of the host's CPU model at next start", texts)
         self.assertEqual(web["disks"][0]["capacity"], 10 * 2 ** 30)
         self.assertIsNotNone(web["usage"])
         self.assertEqual((db["state"], db["usage"], db["next"]), ("shut-off", None, {}))
@@ -354,8 +364,8 @@ class SettingsTests(unittest.TestCase):
         root = self.saved()
         self.assertEqual((root.findtext("vcpu"), root.find("vcpu").get("current")), ("6", None))
         self.assertEqual(root.find("cpu/topology").attrib, {"sockets": "1", "dies": "1", "cores": "3", "threads": "2"})
-        self.assertEqual((root.findtext("memory"), root.findtext("currentMemory")), ("3145728", "3145728"))
-        self.assertEqual(result["notes"], [])
+        self.assertEqual((root.findtext("memory"), root.findtext("currentMemory")), ("4194304", "3145728"))
+        self.assertEqual(result["notes"], [])  # 3 GiB is below its 4 GiB ceiling, which stays.
         self.assertIn(["dumpxml", "--inactive", "--security-info", WEB], self.libvirt.commands)
 
     def test_redefining_keeps_secrets_and_namespaced_metadata(self):
@@ -365,10 +375,15 @@ class SettingsTests(unittest.TestCase):
         self.assertIn("<libosinfo:os id=\"http://debian.org/debian/12\"", text)
         self.assertIn("<qemu:commandline>", text)
 
-    def test_an_odd_count_drops_hyperthreads_from_the_topology(self):
+    def test_a_count_under_the_ceiling_keeps_it_and_its_topology(self):
         self.machines.settings(WEB, None, 3, None, None)
+        self.assertEqual((self.saved().findtext("vcpu"), self.saved().find("vcpu").get("current")), ("4", "3"))
+        self.assertEqual(self.saved().find("cpu/topology").attrib["cores"], "2")
+
+    def test_an_odd_count_drops_hyperthreads_from_the_topology(self):
+        self.machines.settings(WEB, None, 5, None, None)
         self.assertEqual(self.saved().find("cpu/topology").attrib,
-                         {"sockets": "1", "dies": "1", "cores": "3", "threads": "1"})
+                         {"sockets": "1", "dies": "1", "cores": "5", "threads": "1"})
 
     def test_a_running_vm_changes_at_once_when_it_can(self):
         self.libvirt.domains[WEB]["state"] = "running"

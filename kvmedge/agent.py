@@ -93,6 +93,8 @@ COMMANDS = {
     "vm-clipboard": ("uuid", "enabled"),
     "vm-boot-once": ("uuid", "key"),
     "vm-firmware": ("uuid", "firmware", "secureBoot", "machine"),
+    "vm-cpu": ("uuid", "mode", "model", "topology", "maxVcpus", "cpuset", "pin"),
+    "vm-memory": ("uuid", "maxMemoryMiB", "balloon", "freePageReporting"),
     "vm-nic-settings": ("uuid", "mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"),
     "vm-disk-settings": ("uuid", "target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
     "vm-cdrom": ("uuid", "target", "pool", "name"),
@@ -630,6 +632,14 @@ class Agent:
     def vm_boot_once(self, uuid, key):
         self.need_vm(uuid, "start the VM", SHARED)
         return self.machines.boot_once(uuid, key)
+
+    def vm_cpu(self, uuid, mode, model, topology, maxVcpus, cpuset, pin):
+        self.need_vm(uuid, "change the VM's CPU settings")
+        return self.machines.cpu(uuid, mode, model, topology, maxVcpus, cpuset, pin)
+
+    def vm_memory(self, uuid, maxMemoryMiB, balloon, freePageReporting):
+        self.need_vm(uuid, "change the VM's memory settings")
+        return self.machines.memory(uuid, maxMemoryMiB, balloon, freePageReporting)
 
     def vm_firmware(self, uuid, firmware, secureBoot, machine):
         self.need_vm(uuid, "change the VM's firmware")

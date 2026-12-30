@@ -122,6 +122,12 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(parse_domcaps(ET.tostring(loaders_only, encoding="unicode"))["efi"])
         for text in ("", None, "<capabilities/>", "not xml"):
             self.assertIsNone(parse_domcaps(text))
+        self.assertEqual(found["cpu"], {"hostPassthrough": False, "hostModel": None, "models": []})  # Not listed.
+        cpu = parse_domcaps("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
+                            "<mode name='host-model' supported='no'/><mode name='custom' supported='yes'>"
+                            "<model usable='yes'>qemu64</model><model usable='no'>EPYC</model><model>Haswell</model>"
+                            "</mode></cpu></domainCapabilities>")["cpu"]
+        self.assertEqual(cpu, {"hostPassthrough": True, "hostModel": None, "models": ["Haswell", "qemu64"]})
 
     def test_pool_types(self):
         self.assertEqual(parse_pool_types(POOLCAPS), ["dir", "fs", "netfs"])

@@ -104,8 +104,13 @@ def parse_domcaps(text):
     features = root.find("features")
     backup = features.find("backup") if features is not None else None
     vcpu = root.find("vcpu")
+    modes = {mode.get("name"): mode for mode in root.findall("cpu/mode") if mode.get("supported") == "yes"}
     return {
         "machine": root.findtext("machine"),
+        "cpu": {"hostPassthrough": "host-passthrough" in modes,
+                "hostModel": (modes["host-model"].findtext("model") or None) if "host-model" in modes else None,
+                "models": sorted({model.text for model in modes["custom"].findall("model")
+                                  if model.text and model.get("usable") != "no"}) if "custom" in modes else []},
         "maxVcpus": int(vcpu.get("max")) if vcpu is not None and (vcpu.get("max") or "").isdigit() else None,
         # Firmware autoselection lists "efi" when it found UEFI firmware descriptors; older libvirt only lists loaders.
         "efi": "efi" in values(os_, "firmware") or any("OVMF" in path or "edk2" in path for path in loaders),
@@ -344,7 +349,8 @@ def report(facts, clock=time.time):
          str(groups) if groups else None)
 
     return {"checkedAt": datetime.fromtimestamp(clock(), timezone.utc).isoformat(timespec="seconds")
-            .replace("+00:00", "Z"), "items": items, "features": features}
+            .replace("+00:00", "Z"), "items": items, "features": features,
+            "cpu": (domcaps or {}).get("cpu") or {"hostPassthrough": None, "hostModel": None, "models": []}}
 
 
 class Capabilities:
