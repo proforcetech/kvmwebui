@@ -51,7 +51,11 @@ POWER = {
     "forceoff": (("destroy",), {"running", "idle", "blocked", "paused", "in shutdown", "pmsuspended"}, "force off"),
     "pause": (("suspend",), {"running", "idle", "blocked"}, "pause"),
     "resume": (("resume",), {"paused"}, "resume"),
+    # Its memory to disk, and stopped: the next start carries on where it was.
+    "save": (("managedsave",), {"running", "idle", "blocked", "paused"}, "save the state of"),
+    "discard-save": (("managedsave-remove",), INACTIVE, "discard the saved state of"),
 }
+MAX_MANY = 64  # VMs in one request for several.
 STATE_WORDS = {"shut off": "shut off", "crashed": "crashed", "paused": "paused", "in shutdown": "shutting down",
                "pmsuspended": "suspended by its guest", "running": "running", "idle": "running", "blocked": "running"}
 
@@ -163,6 +167,23 @@ class Machines:
         self.must(f"Couldn't {verb} {vm['name']}", *command, uuid)
         self.log(f"VM {vm['name']} ({uuid}): {action}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "notes": []}
+
+    def power_many(self, uuids, action, check=lambda uuid: None):
+        """The same power action for several VMs, each on its own: [{uuid, name, error}]. check(uuid) raises
+        when another task holds the VM."""
+        if not isinstance(uuids, list) or not 1 <= len(uuids) <= MAX_MANY or len(set(map(str, uuids))) != len(uuids):
+            raise VmError(f"Choose from 1 to {MAX_MANY} different VMs.")
+        if not isinstance(action, str) or action not in POWER:
+            raise VmError(f"Unknown action. Choose one of: {', '.join(POWER)}.")
+        results = []
+        for uuid in uuids:
+            try:
+                check(uuid)
+                name = self.power(uuid, action)["vm"]["name"]
+                results.append({"uuid": uuid, "name": name, "error": None})
+            except VmError as error:
+                results.append({"uuid": uuid, "name": None, "error": str(error)})
+        return {"results": results, "notes": []}
 
     def checked_settings(self, vm, name, vcpus, memory_mib, autostart):
         capacity = self.capacity()

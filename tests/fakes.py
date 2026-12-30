@@ -341,6 +341,7 @@ class FakeLibvirt:
         if name == "list":
             chosen = [uuid for uuid, d in self.domains.items()
                       if ("--autostart" not in flags or d["autostart"]) and ("--persistent" not in flags or d["persistent"])
+                      and ("--with-managed-save" not in flags or d.get("saved"))
                       and ("--all" in flags or d["state"] != "shut off")]
             return Result(0, "\n".join(chosen if "--uuid" in flags else [self.domains[u]["name"] for u in chosen]))
         if name == "domstats":
@@ -519,6 +520,14 @@ class FakeLibvirt:
             return Result(0, json.dumps({"return": self.guest.get("freeze", "thawed")}))
         if name == "domtime":
             return Result(0)
+        if name == "managedsave":
+            domain.update(state="shut off", saved=True)
+            return Result(0)
+        if name == "managedsave-remove":
+            domain["saved"] = False
+            return Result(0)
+        if name == "start":
+            domain["saved"] = False
         transitions = {"start": "running", "shutdown": "shut off", "destroy": "shut off", "suspend": "paused",
                        "resume": "running", "dompmwakeup": "running", "reboot": None, "reset": None}
         if name in transitions:

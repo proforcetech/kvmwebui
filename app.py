@@ -204,7 +204,9 @@ VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firm
 MAX_UPLOAD = 64 * 1024 ** 3
 UPLOAD_CHUNK = 1024 * 1024
 # The host itself: restarting or shutting it down, reviewed first.
-HOST_ACTIONS = {"/api/host/power": ("host-power", {"action": None, "hostname": ""})}
+HOST_ACTIONS = {"/api/host/power": ("host-power", {"action": None, "hostname": ""}),
+                "/api/vms/power-many": ("vm-power-many", {"uuids": None, "action": None}),
+                "/api/vms/start-order": ("vm-start-order-set", {"items": None})}
 AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
     "/api/apply": ("apply", True),
     "/api/confirm": ("confirm", True),
@@ -252,6 +254,8 @@ AUDITED = {
     "/api/router/detect": audited("router.detect"),
     "/api/router/check": audited("router.check"),
     "/api/alerts/settings": audited("alerts.settings"),
+    "/api/vms/power-many": audited("vm.power-many", keep=("uuids", "action")),
+    "/api/vms/start-order": audited("vm.start-order", keep=("items",)),
     "/api/alerts/silence": audited("alerts.silence", keep=("key", "hours")),
     "/api/storage/pools": audited("pool.create", "pool", "name", "name", ("kind", "path", "host", "export")),
     "/api/storage/pools/start": audited("pool.start", "pool", "name", "name"),
@@ -402,7 +406,7 @@ FIELD_TYPES = {
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST, "stacks": LIST, "volumeNames": LIST, "binds": LIST,
     "dumps": LIST,
     "mode": TEXT, "cpuset": TEXT, "maxVcpus": NUMBER, "maxMemoryMiB": NUMBER, "pin": BOOL, "balloon": BOOL,
-    "freePageReporting": BOOL, "topology": OBJECT,
+    "freePageReporting": BOOL, "topology": OBJECT, "items": LIST,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT, "ports": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
@@ -1308,6 +1312,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.server.metrics.overview())
             if path == "/api/metrics/series":
                 return self.metrics_series(query)
+            if path == "/api/vms/start-order":
+                try:
+                    return self.send_json(HTTPStatus.OK, {"available": True, **self.server.agent.call("vm-start-order")})
+                except (AgentUnavailable, AgentRefused) as error:
+                    return self.send_json(HTTPStatus.OK, {"available": False, "reason": str(error), "items": []})
             if path == "/api/alerts":
                 return self.send_json(HTTPStatus.OK, self.server.alerting.state(self.server.metrics.overview()))
             if path == "/api/own-copies":

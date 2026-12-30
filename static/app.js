@@ -12,7 +12,7 @@ import {
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import {
-  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, firmwareBody, cpuBody, memoryBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
 } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
@@ -179,6 +179,8 @@ const POWER_DONE = {
   reset: name => `Reset ${name}.`,
   forceoff: name => `Turned ${name} off.`,
   pause: name => `Paused ${name}. It keeps its memory, but gets no CPU time until you resume it.`,
+  save: name => `Saved ${name}'s state and stopped it. Starting it carries on where it was.`,
+  "discard-save": name => `Discarded ${name}'s saved state. Its next start boots afresh.`,
   resume: name => `Resumed ${name}.`,
 };
 
@@ -217,6 +219,77 @@ function vmPower(uuid, power) {
     return;
   }
   runPower(vm, power).catch(error => showError(error));
+}
+
+// The same power action for several VMs.
+function manyDialog() {
+  const list = store.vms?.vms || [];
+  openDialog({
+    title: "Several VMs", submitLabel: "Go", body: manyBody(list),
+    submit: async () => {
+      const uuids = [...dialogFields.querySelectorAll('[name="vm"]:checked')].map(box => box.value);
+      if (!uuids.length) {
+        failure(dialogError, new Error("Tick at least one VM."), false);
+        return false;
+      }
+      try {
+        const answer = await sendJSON("/api/vms/power-many", "POST", { uuids, action: value(dialogFields, "action") });
+        const done = answer.results.filter(item => !item.error);
+        const failed = answer.results.filter(item => item.error);
+        setNotice([`Done for ${done.length} of ${answer.results.length}.`, ...failed.map(item => item.error)].join(" "), failed.length > 0);
+        refreshVms();
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
+let loadingStartOrder = false;
+async function refreshStartOrder() {
+  if (loadingStartOrder) return;
+  loadingStartOrder = true;
+  try {
+    store.startOrder = await getJSON("/api/vms/start-order");
+  } catch (error) {
+    store.startOrder = { available: false, reason: error.message, items: [] };
+  } finally {
+    loadingStartOrder = false;
+  }
+  if (currentPage() === "guests" && safeToRender()) render();
+}
+
+function startOrderDialog() {
+  const list = (store.vms?.vms || []).filter(vm => vm.persistent);
+  if (store.startOrder && !store.startOrder.available) {
+    showError(new Error(store.startOrder.reason));
+    return;
+  }
+  const last = store.startOrder?.lastRun;
+  const lastLine = last ? `<p class="wide dialog-note">At the last boot: ${last.results.map(item => esc(`${item.name || item.uuid} ${item.result}`
+    + (item.error ? ` (${item.error})` : ""))).join(", ") || "nothing to start"}.</p>` : "";
+  openDialog({
+    title: "Start order at boot", submitLabel: "Save", body: `${startOrderBody(list, store.startOrder?.items || [])}${lastLine}`,
+    submit: async () => {
+      const items = [...dialogFields.querySelectorAll("[data-order-item]")]
+        .filter(row => row.querySelector("[data-order-on]").checked)
+        .map(row => ({ uuid: row.dataset.orderItem, delay: Number(row.querySelector("[data-order-delay]").value || 0) }));
+      try {
+        const answer = await sendJSON("/api/vms/start-order", "POST", { items });
+        store.startOrder = { available: true, ...answer.startOrder };
+        setNotice([items.length ? `Saved the start order: ${items.length} VM${items.length === 1 ? "" : "s"}.` : "No VMs start in order now.",
+          ...(answer.notes || [])].join(" "));
+        refreshVms();
+        render();
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
 }
 
 function vmSettingsDialog(uuid) {
@@ -3535,6 +3608,7 @@ function render() {
   if (page === "backups" && pageArgument() && store.backupList?.destination !== pageArgument() && !loadingList) {
     listBackups(pageArgument());
   }
+  if (page === "guests" && !store.startOrder && !loadingStartOrder) refreshStartOrder();
   if (page === "guests") {
     showUsage();
     if (!vmTimer && !loadingVms) refreshVms();
@@ -4999,6 +5073,16 @@ const actions = {
     render();
   },
   "vm-memory": ({ uuid }) => memoryDialog(uuid),
+  "vm-many": () => manyDialog(),
+  "vm-start-order": () => startOrderDialog(),
+  "order-move": ({ uuid, by }) => {
+    const item = dialogFields.querySelector(`[data-order-item="${CSS.escape(uuid)}"]`);
+    const other = Number(by) < 0 ? item?.previousElementSibling : item?.nextElementSibling;
+    if (!item || !other) return;
+    if (Number(by) < 0) other.before(item);
+    else other.after(item);
+    item.querySelector(`[data-by="${by}"]`).focus();
+  },
   "boot-move": ({ key, by }) => {
     const item = dialogFields.querySelector(`[data-boot-item="${CSS.escape(key)}"]`);
     const other = Number(by) < 0 ? item?.previousElementSibling : item?.nextElementSibling;

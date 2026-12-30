@@ -16,6 +16,7 @@ export const store = {
   vmShutdowns: {},
   firewall: null,   // SSH ports and sessions, and each host firewall rule's packet counter
   vmDefinitions: {}, // uuid -> its libvirt XML, read when asked for on its Hardware tab
+  startOrder: null,  // KVM Edge's start order at boot, from the agent
   guestInfo: {},    // uuid -> what its guest agent reports, with when it was read
   snapshots: {},    // uuid -> the VM's snapshots, read when its page opens
   storage: null,    // storage pools, their volumes, and downloads and uploads under way

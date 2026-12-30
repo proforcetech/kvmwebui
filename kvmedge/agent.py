@@ -49,7 +49,7 @@ from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
 from . import audit as auditing
 from .audit import Audit, AuditError
 from .previews import PREVIEWED, Changed, Previews
-from . import checks, guest, selfbackup
+from . import checks, guest, selfbackup, startorder
 from .volumes import POOL_NAME
 
 
@@ -86,6 +86,9 @@ COMMANDS = {
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-guest-info": ("uuid",),
+    "vm-power-many": ("uuids", "action"),
+    "vm-start-order": (),
+    "vm-start-order-set": ("items",),
     "vm-guest": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
     "vm-delete": ("uuid", "disks"),
@@ -298,6 +301,7 @@ class Agent:
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
         self.guest = guest.Guest(self.machines)
+        self.start_order = startorder.StartOrder(Path(agent_state).parent / "start-order.json", self.machines)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
         self.creator = Creator(self.machines, self.storage)
         self.consoles = Consoles(self.machines)
@@ -352,6 +356,7 @@ class Agent:
             if self.state.data["pending"]:
                 self.rollback("the agent restarted before the change was confirmed", by_agent=True)
         self.tasks.recover()
+        self.start_order.at_boot()
 
     def stop(self):
         if self.timer:
@@ -586,6 +591,15 @@ class Agent:
         self.need_vm(uuid, "start or stop the VM", SHARED)
         return self.machines.power(uuid, action)
 
+    def vm_power_many(self, uuids, action):
+        return self.machines.power_many(uuids, action, lambda uuid: self.need_vm(uuid, "start or stop the VM", SHARED))
+
+    def vm_start_order(self):
+        return self.start_order.state()
+
+    def vm_start_order_set(self, items):
+        return self.start_order.set(items)
+
     def vm_guest_info(self, uuid):
         return self.guest.info(uuid)
 
@@ -595,7 +609,10 @@ class Agent:
 
     def vm_settings(self, uuid, name, vcpus, memoryMiB, autostart):
         self.need_vm(uuid, "change the VM", SHARED)
-        return self.machines.settings(uuid, name, vcpus, memoryMiB, autostart)
+        answer = self.machines.settings(uuid, name, vcpus, memoryMiB, autostart)
+        if autostart is True:  # libvirt starts it now: it leaves KVM Edge's start order.
+            self.start_order.forget(uuid)
+        return answer
 
     def vm_delete(self, uuid, disks):
         self.need_vm(uuid, "delete the VM")

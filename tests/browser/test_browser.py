@@ -1453,6 +1453,39 @@ class BrowserTests(unittest.TestCase):
         self.page.wait_for_selector('[data-action="vm-device"][data-kind="agent"]')
         self.assertEqual(self.errors, [])
 
+    def test_saved_state_several_vms_and_the_start_order(self):
+        db = "99999999-2222-3333-4444-555555555555"
+        self.libvirt.add("db", db)
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.page.click('[data-action="vm-power"][data-power="save"]')
+        self.wait_for_text("#notice", "Saved web's state and stopped it.")
+        self.page.wait_for_selector('[data-action="vm-power"][data-power="discard-save"]')
+        self.assertTrue(self.libvirt.domains[WEB]["saved"])
+        self.wait_for_text("#view", "Saved")
+        # Several at once: one that's already running doesn't stop the other.
+        self.libvirt.domains[db]["state"] = "running"
+        self.page.goto(f"{self.base}/#guests")
+        self.page.click('[data-action="vm-many"]')
+        self.page.select_option("#f-many-action", "start")
+        self.page.check(f'.many-vms input[value="{WEB}"]')
+        self.page.check(f'.many-vms input[value="{db}"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Done for 1 of 2. db is already running.")
+        self.assertEqual((self.libvirt.domains[WEB]["state"], self.libvirt.domains[WEB]["saved"]), ("running", False))
+        # The start order: db first, then web after 20 seconds.
+        self.page.click('[data-action="vm-start-order"]')
+        self.page.click(f'[data-action="order-move"][data-uuid="{db}"][data-by="-1"]')
+        for uuid in (db, WEB):
+            self.page.check(f'[data-order-item="{uuid}"] [data-order-on]')
+        self.page.fill(f'[data-order-item="{db}"] [data-order-delay]', "20")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Saved the start order: 2 VMs.")
+        self.assertEqual(self.agent.start_order.state()["items"], [{"uuid": db, "delay": 20}, {"uuid": WEB, "delay": 0}])
+        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.wait_for_text("#view", "Yes, 2nd in the start order")
+        self.assertEqual(self.errors, [])
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"

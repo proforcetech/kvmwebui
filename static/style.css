@@ -827,3 +827,10 @@ nav a .nav-count[hidden] { display: none; }
 .guest-fs .meter { grid-column: 1 / -1; }
 .guest-frozen { margin: 0 18px 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .guest-fs .meter.full i { background: #c8323f; }
+
+/* Several VMs, and the start order */
+.many-vms { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; max-height: 320px; overflow: auto; }
+.many-vms label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.start-order li { gap: 10px; }
+.start-order-wait { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.start-order-wait input { width: 64px; min-height: 30px; border: 1px solid #dce4f0; border-radius: 6px; padding: 2px 6px; }

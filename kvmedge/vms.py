@@ -606,6 +606,7 @@ def gather(virsh=discovery.virsh, usage=None):
     uuids = [uuid for uuid in lines(listing) if UUID.fullmatch(uuid)][:MAX_DOMAINS]
     autostart = set(lines(virsh("list", "--all", "--uuid", "--autostart")))
     persistent = set(lines(virsh("list", "--all", "--uuid", "--persistent")))
+    saved_state = set(lines(virsh("list", "--all", "--uuid", "--with-managed-save") or ""))
     stats = parse_domstats(virsh("domstats", "--state", "--cpu-total", "--balloon", "--interface", "--block"))
     with ThreadPoolExecutor(max_workers=8) as pool:
         live = list(pool.map(lambda uuid: parse_domain(virsh("dumpxml", uuid) or ""), uuids))
@@ -618,6 +619,7 @@ def gather(virsh=discovery.virsh, usage=None):
         domain_stats = stats.get(definition["name"], {})
         state = STATES.get(domain_stats.get("state.state"), "unknown")
         vms.append(describe(definition, inactive, state, domain_stats, uuid in autostart, uuid in persistent, usage))
+        vms[-1]["savedState"] = state == "shut-off" and uuid in saved_state
     usage.forget({vm["uuid"] for vm in vms})
     vms.sort(key=lambda vm: vm["name"].lower())
     return {"available": True, "host": host_capacity(), "vms": vms}
