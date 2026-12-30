@@ -71,9 +71,12 @@ class AgentTests(unittest.TestCase):
     def test_unconfirmed_change_rolls_back_by_itself(self):
         agent = self.make_agent(confirm_seconds=0.05)
         agent.handle({"command": "apply", "revision": 1})
+        timer = agent.timer
         deadline = time.time() + 2
         while agent.state.data["pending"] and time.time() < deadline:
             time.sleep(0.02)
+        # The rollback finishes writing its state before the directory is cleaned up.
+        timer.join(5)
         self.assertIsNone(agent.state.data["pending"])
         self.assertIn("wasn't confirmed in time", agent.state.data["lastResult"]["message"])
         self.assertEqual(self.host.networks, {})
