@@ -564,7 +564,21 @@ function usageTab() {
     <div class="table-wrap"><table class="hardware usage-now">
       <thead><tr><th scope="col">What</th><th scope="col">CPU</th><th scope="col">Memory</th><th scope="col">Disk</th><th scope="col">Network</th><th scope="col"></th></tr></thead>
       <tbody>${objects.map(item => usageRow(item, chosen)).join("")}</tbody></table></div></section>`;
-  return `${controls}${sources ? `<div class="callout warn"><p>Not sampled:</p><ul>${sources}</ul></div>` : ""}${charts}${table}`;
+  return `${controls}${sources ? `<div class="callout warn"><p>Not sampled:</p><ul>${sources}</ul></div>` : ""}${charts}${table}${scrapePanel()}`;
+}
+
+// Metrics for Prometheus: GET /metrics, with a token that opens nothing else.
+function scrapePanel() {
+  const token = store.metricsToken;
+  const actions = token?.set
+    ? `${button("Make a new token", "metrics-token", { change: "create" }, "small")}${button("Revoke", "metrics-token", { change: "revoke" }, "small danger-text")}`
+    : button("Make a token", "metrics-token", { change: "create" }, "small");
+  return `<section class="panel"><div class="panel-head"><div><h2>Metrics for Prometheus</h2>
+      <p>These figures, and VMs' states, alerts, health checks and scheduled actions, at <code>/metrics</code> in Prometheus'
+        format. A signed-in browser can read it; a scraper uses a token, which opens <code>/metrics</code> and nothing else.</p></div>
+      <div class="heading-actions">${token ? actions : ""}</div></div>
+    <p class="panel-note">${!token ? "Checking…" : token.set ? `A token is set, made ${esc(new Date(token.createdAt).toLocaleString())}.`
+      : "No token yet."} See <code>docs/API.md</code> for a scrape configuration.</p></section>`;
 }
 
 export function hostPage(tab = "") {

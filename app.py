@@ -46,6 +46,8 @@ from kvmedge.origincerts import from_cloudflare, old_caddy_message, wanted as or
 from kvmedge.publicdns import OriginIssuer, ProviderError, PublicDns, Stale
 from kvmedge.catalog import Catalog, CatalogError
 from kvmedge.configfile import ConfigFileError
+from kvmedge.exporter import CONTENT_TYPE as METRICS_TYPE, MetricsToken, render as metrics_text
+from kvmedge import openapi
 from kvmedge.schedules import Schedules, ScheduleError
 from kvmedge.renderers import artifacts, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
@@ -271,6 +273,7 @@ AUDITED = {
     "/api/schedules": audited("schedules.save"),
     "/api/schedules/run": audited("schedule.run-now", "schedule", "id", "id", reply=("outcome",)),
     "/api/config/import/check": None,  # Only reads: what an import would change.
+    "/api/metrics/token": audited("metrics.token", keep=("action",)),
     "/api/config/import": audited("config.import", "config", keep=("file.host", "file.revision"), reply=("revision",)),
     "/api/dns/provider/disconnect": audited("dns.disconnect"),
     "/api/dns/provider/follow": audited("dns.follow", keep=("follow",)),
@@ -871,6 +874,38 @@ def reachability(server):
     return found
 
 
+SCRAPE_SECONDS = 15  # What /metrics asks the agent for is asked at most this often.
+
+
+def scrape(server):
+    """The text for GET /metrics, from what the web UI keeps, and the agent at most every SCRAPE_SECONDS."""
+    problems = {}
+    now = time.monotonic()
+    cached = server.scraped
+    if not cached or now - cached["at"] >= SCRAPE_SECONDS:
+        try:
+            health = health_state(server)
+        except (OSError, ValueError) as error:
+            health, problems["health"] = None, str(error)
+        try:
+            applied = (server.agent.call("status").get("applied") or {}).get("revision")
+        except (AgentUnavailable, AgentRefused) as error:
+            applied, problems["agent"] = None, str(error)
+        cached = server.scraped = {"at": now, "health": health, "applied": applied, "problems": dict(problems)}
+    problems = dict(cached["problems"])
+    overview = server.metrics.overview()
+    for source, why in (overview.get("sources") or {}).items():
+        if why:
+            problems[f"usage:{source}"] = why
+    try:
+        vms = server.vms.recent(300)["vms"]
+    except (OSError, ValueError, KeyError) as error:
+        vms, problems["vms"] = None, str(error)
+    return metrics_text(overview=overview, vms=vms, alerts=server.alerting.state(), health=cached["health"],
+                        schedules=server.schedules.state(), revision=server.store.get()["revision"],
+                        applied=cached["applied"], version=installed_version(), problems=problems)
+
+
 def schedule_actor(schedule):
     return {"kind": "schedule", "name": schedule["name"] or f"schedule {schedule['id']}", "via": None, "address": None,
             "session": None}
@@ -1019,6 +1054,8 @@ def setup(server, state_dir, agent_socket):
     server.hash_password = caddy_hash_password
     server.public_dns = PublicDns(Path(state_dir) / "dns-provider.json")
     server.catalog = Catalog(Path(state_dir) / "catalog.json")
+    server.metrics_token = MetricsToken(Path(state_dir) / "metrics-token.json")
+    server.scraped = {}  # What /metrics read from the agent lately: {"at", "health", "applied"}.
     server.schedules = Schedules(Path(state_dir) / "schedules.json", run=lambda schedule: run_schedule(server, schedule),
                                  record=lambda schedule, outcome, message: record_schedule(server, schedule, outcome, message))
     server.origin = OriginIssuer(server.public_dns, agent_for_origin(server))
@@ -1143,6 +1180,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.FORBIDDEN, {"error": "Remote access isn't allowed from your address."})
                 return False
         if path in OPEN_PATHS or (method == "GET" and (path == "/" or STATIC_FILE.fullmatch(path) or path in VENDOR_FILES)):
+            return True
+        # A scraper's token opens /metrics, and nothing else.
+        if path == "/metrics" and method == "GET" and self.server.metrics_token.allows(self.headers.get("Authorization")):
             return True
         if self.server.accounts.exists() and not self.session("full"):
             self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in to continue.", "signIn": True})
@@ -1421,6 +1461,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.public_dns_state(refresh="refresh" in query))
             if path == "/api/schedules":
                 return self.send_json(HTTPStatus.OK, self.server.schedules.state())
+            if path == "/metrics":
+                return self.respond(HTTPStatus.OK, scrape(self.server).encode(), METRICS_TYPE)
+            if path == "/api/metrics/token":
+                return self.send_json(HTTPStatus.OK, self.server.metrics_token.state())
+            if path == "/api/openapi.json":
+                return self.send_json(HTTPStatus.OK, openapi_document())
             if path == "/api/config/export":
                 return self.config_export("hashes" in query)
             if path == "/api/catalog":
@@ -2133,6 +2179,16 @@ class Handler(BaseHTTPRequestHandler):
     def schedule_run(self, payload):
         self.send_json(HTTPStatus.OK, self.server.schedules.run_now(payload.get("id")))
 
+    def metrics_token_change(self, payload):
+        """Make a new token for scraping /metrics, shown this once, or revoke it: {"action": "create" or "revoke"}."""
+        if payload.get("action") == "create":
+            token = self.server.metrics_token.create()
+            return self.send_json(HTTPStatus.OK, {"token": token, **self.server.metrics_token.state()})
+        if payload.get("action") == "revoke":
+            self.server.metrics_token.revoke()
+            return self.send_json(HTTPStatus.OK, self.server.metrics_token.state())
+        return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send action: create or revoke.", "field": "action"})
+
     def config_export(self, hashes):
         saved = self.server.store.get()
         exported = configfile.export(saved, hashes=hashes, host=socket.gethostname())
@@ -2381,6 +2437,7 @@ LOCAL_ACTIONS = {  # path -> Handler method, for what the UI keeps itself: these
     "/api/schedules/run": "schedule_run",
     "/api/config/import/check": "config_import_check",
     "/api/config/import": "config_import",
+    "/api/metrics/token": "metrics_token_change",
     "/api/catalog/import": "catalog_import",
     "/api/catalog/remove": "catalog_remove",
 }
@@ -2402,6 +2459,80 @@ ROUTER_ACTIONS = {  # path -> Watcher method, each run now rather than when it's
 }
 
 
+# GET routes for the API's description: path -> (summary, tag). tests.test_openapi checks it lists every one.
+GET_ROUTES = {
+    "/api/status": ("The agent's state, and what's applied", "status"),
+    "/api/session": ("Whether this browser is signed in, and the account's state", "session"),
+    "/api/config": ("The saved configuration and its revision", "config"),
+    "/api/config/export": ("The configuration as a file (?hashes=1 keeps website password hashes)", "config"),
+    "/api/revisions": ("Every saved revision, with what changed", "config"),
+    "/api/deploy": ("What applying would change (?plan=1 for the agent's plan)", "deploy"),
+    "/api/bundle": ("The generated files as a zip", "deploy"),
+    "/api/artifacts/{name}": ("One generated file", "deploy"),
+    "/api/host": ("The host's interfaces and addresses", "host"),
+    "/api/system": ("The host's system: release, kernel, time and updates", "host"),
+    "/api/capabilities": ("What this host can do, and what to install", "host"),
+    "/api/health": ("KVM Edge's own health checks", "host"),
+    "/api/hardware": ("Disks, network interfaces, PCI and USB devices", "host"),
+    "/api/hardware/health": ("The disks' SMART health", "host"),
+    "/api/topology": ("Every network, who's on it and the ports published", "host"),
+    "/api/own-copies": ("KVM Edge's own settings: copies kept before updates and restores", "host"),
+    "/api/metrics": ("Usage now: the host, each VM and container", "metrics"),
+    "/api/metrics/series": ("Usage over time for one object (?key=…&range=1h|6h|24h|7d|30d)", "metrics"),
+    "/api/metrics/token": ("Whether a token for scraping /metrics is set", "metrics"),
+    "/api/openapi.json": ("This description", "meta"),
+    "/api/dns": ("Whether each public name resolves to this host", "dns"),
+    "/api/dns/public": ("The DNS provider's records for this host's names", "dns"),
+    "/api/router": ("The router: UPnP forwards and the public address", "router"),
+    "/api/firewall": ("The firewall's rules and what's applied (?inventory=1 for every rule)", "firewall"),
+    "/api/vms": ("Every VM, with its state (?refresh=1 reads it again)", "vms"),
+    "/api/vms/start-order": ("The order VMs start in at boot", "vms"),
+    "/api/vms/{uuid}/disks": ("A VM's disks", "vms"),
+    "/api/vms/{uuid}/definition": ("A VM's libvirt definition", "vms"),
+    "/api/vms/{uuid}/guest": ("What the guest agent says", "vms"),
+    "/api/vms/{uuid}/snapshots": ("A VM's snapshots", "vms"),
+    "/api/vms/{uuid}/console": ("A VM's console, as a WebSocket (with a ticket from POST /api/vms/{uuid}/console)", "vms"),
+    "/api/storage": ("Storage pools and volumes, with their jobs", "storage"),
+    "/api/storage/sources": ("Disks, volume groups and shares a pool can be made from", "storage"),
+    "/api/backups": ("Backup settings, destinations, schedules and jobs", "backups"),
+    "/api/docker": ("Containers, images, volumes, networks and stacks", "docker"),
+    "/api/docker/stats": ("Each container's CPU and memory", "docker"),
+    "/api/docker/containers/{id}/shell": ("A shell in a container, as a WebSocket (with a ticket)", "docker"),
+    "/api/catalog": ("The app catalog's templates", "catalog"),
+    "/api/catalog/export": ("One template as a file (?id=…)", "catalog"),
+    "/api/schedules": ("Scheduled actions, with their next and last runs", "schedules"),
+    "/api/tasks": ("Running and recent tasks", "tasks"),
+    "/api/alerts": ("Alerts, their settings and what happened", "alerts"),
+    "/api/audit": ("The audit log, filtered (?actor=…&action=…&outcome=…&before=…)", "audit"),
+}
+UPLOAD = {"type": "string", "format": "binary"}
+OTHER_POSTS = {  # path -> (summary, tag, body schema, content type)
+    "/api/validate": ("Check a draft configuration without saving it", "config", {"type": "object"}, "application/json"),
+    "/api/revisions/{revision}/restore": ("Save an earlier revision as the next one", "config",
+                                          {"type": "object", "properties": {"revision": {"type": "integer"}}},
+                                          "application/json"),
+    "/api/preview": ("What a dangerous change would do, and its confirmation", "preview",
+                     {"type": "object", "properties": {"path": {"type": "string"}, "payload": {"type": "object"}},
+                      "required": ["path", "payload"]}, "application/json"),
+    "/api/vms/create": ("Create a VM", "vms", {"type": "object"}, "application/json"),
+    "/api/tasks/cancel": ("Cancel a task", "tasks", {"type": "object", "properties": {"id": {"type": "string"}}},
+                          "application/json"),
+    "/api/storage/upload": ("Upload an ISO or disk image (?name=…)", "storage", UPLOAD, "application/octet-stream"),
+    "/api/docker/build-context": ("Upload a tar archive to build an image from", "docker", UPLOAD, "application/octet-stream"),
+}
+
+
+def openapi_document():
+    handlers = {method: (getattr(Handler, method).__doc__ or "").strip().split("\n")[0]
+                for table in (ACCOUNT_ACTIONS, LOCAL_ACTIONS, DNS_ACTIONS) for method in table.values()}
+    return openapi.build({
+        "FIELD_TYPES": FIELD_TYPES, "AUDITED": AUDITED, "PREVIEWED": PREVIEWED, "GET_ROUTES": GET_ROUTES,
+        "AGENT_ACTIONS": AGENT_ACTIONS, "STORAGE_ACTIONS": STORAGE_ACTIONS, "BACKUP_ACTIONS": BACKUP_ACTIONS,
+        "DOCKER_ACTIONS": DOCKER_ACTIONS, "HOST_ACTIONS": HOST_ACTIONS, "VM_ACTIONS": VM_ACTIONS,
+        "ACCOUNT_ACTIONS": ACCOUNT_ACTIONS, "LOCAL_ACTIONS": LOCAL_ACTIONS, "DNS_ACTIONS": DNS_ACTIONS,
+        "ALERT_ACTIONS": ALERT_ACTIONS, "ROUTER_ACTIONS": ROUTER_ACTIONS, "OTHER_POSTS": OTHER_POSTS, "DOCS": handlers})
+
+
 def reset_sign_in(state_dir):
     path = Path(state_dir) / "auth.json"
     if not path.exists():
@@ -2419,9 +2550,13 @@ def main():
     parser.add_argument("--state-dir", type=Path, default=ROOT / "state")
     parser.add_argument("--agent-socket", type=Path, default=Path("/run/kvm-edge/agent.sock"),
                         help="The apply agent's socket. Without an agent, the UI exports bundles instead.")
+    parser.add_argument("--openapi", action="store_true", help="Print the API's OpenAPI description and exit.")
     parser.add_argument("--reset-sign-in", action="store_true",
                         help="Remove the sign-in account (if you've lost your password or authenticator) and exit.")
     args = parser.parse_args()
+    if args.openapi:
+        print(json.dumps(openapi_document(), indent=2))
+        return
     if args.reset_sign_in:
         reset_sign_in(args.state_dir)
         return

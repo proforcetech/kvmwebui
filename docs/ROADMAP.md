@@ -1913,3 +1913,32 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - following a scheduled stack job to its end;
   - importing parts of a configuration;
   - bulk actions over the API in one request.
+
+## Phase 19g: Metrics for Prometheus, the API's description (done)
+
+- **`kvmedge/exporter.py`: `GET /metrics`** in Prometheus text format (0.0.4). It covers:
+  - usage gauges per object (`kind`, `name` and `key` labels; no sample, no line);
+  - VM states and vCPUs;
+  - alerts firing, pending and waiting;
+  - health checks by status, and maintenance;
+  - scheduled actions;
+  - the saved, applied and unapplied revisions;
+  - `kvm_edge_up` with the release, and `kvm_edge_source_error` for sources that couldn't be read.
+
+  The health checks and the agent's status are cached for 15 s, so scrapes don't add load.
+- **`MetricsToken`:** one bearer token for `/metrics` only.
+  - **Storage:** a SHA-256 in `metrics-token.json` (0600), compared in constant time.
+  - **Life cycle:** made (shown once), replaced or revoked with `POST /api/metrics/token`, audited as `metrics.token`.
+  - **The gate:** `begin()` lets it through for `GET /metrics` alone. Everything else still needs a session.
+- **`kvmedge/openapi.py`:** an OpenAPI 3.1 description built from app.py's route tables.
+  - **Writes:** each path's fields and JSON types from `FIELD_TYPES` and the defaults, its audit action, and whether it needs a preview. Handlers' docstrings describe the routes that take free-form bodies.
+  - **Reads:** an explicit `GET_ROUTES` table.
+  - **Shared parts:** error responses, and the cookie and bearer security schemes.
+  - **Where it's served:** `GET /api/openapi.json` and `app.py --openapi`, with the copy committed as `docs/openapi.json`.
+  - **Drift checks:** tests check that every GET literal in `do_GET`, every VM ending, every POST table and `Handler.post`'s paths are described, that `$ref`s resolve, and that the committed copy is current.
+- **`docs/API.md`:**
+  - reaching the API through the tunnel, signing in, and the `Origin` and preview rules;
+  - curl and Python standard-library clients;
+  - a Prometheus scrape configuration and Grafana queries.
+- **UI:** Metrics for Prometheus on Host → Usage, with Make a token (shown once), Make a new token and Revoke.
+- **Left for later:** typed response schemas, per-user API tokens (19d, after 19c's roles), and counters with Prometheus' `_total` semantics.

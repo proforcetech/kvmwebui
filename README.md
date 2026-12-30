@@ -295,6 +295,14 @@ The settings and the alerts' state are kept in `alerts.json` in the web UI's sta
 
 Backups have their own schedules, under [Backups](#backups).
 
+## API and metrics
+
+Scripts can use the same JSON API as the web UI's pages:
+- [`docs/openapi.json`](docs/openapi.json) describes every route;
+- [`docs/API.md`](docs/API.md) shows signing in, reading and changing things with curl and Python, and the rules for writes.
+
+**Metrics for Prometheus.** `GET /metrics` gives the usage figures, VMs' states, alerts, health checks, scheduled actions and revisions in Prometheus' format. **Make a token** under **Host → Usage** gives a token that opens `/metrics` and nothing else, for Prometheus to send as a bearer token. [`docs/API.md`](docs/API.md#metrics-for-prometheus) has a scrape configuration.
+
 ## Audit log
 
 The **Audit log** page lists who changed what on this host, and how it went, newest first. You can filter it by words, by who, by result and by date, and export it as CSV or JSON lines. It records:
