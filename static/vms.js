@@ -318,6 +318,23 @@ export function hostUsbBody(choices) {
       plug it in again and choose Reconnect, or restart the VM.</p>`;
 }
 
+// Choosing a PCI device: it goes with the rest of its IOMMU group, at the VM's next start.
+export function hostPciBody(choices, iommu, running) {
+  const row = item => `<label class="choice-row${item.refused ? " disabled" : ""}" data-pci-choice="${esc(item.address)}">
+      <input type="radio" name="hostPci" value="${esc(item.address)}"${item.refused ? " disabled" : ""}>
+      <span><strong>${esc(item.label)}</strong>${item.gpu ? ' <span class="badge neutral">GPU</span>' : ""}
+        <small class="muted">${esc([item.address, item.className, item.driver && `driver ${item.driver}`,
+          item.group !== null && `IOMMU group ${item.group}`].filter(Boolean).join(" · "))}</small>
+        ${item.refused ? `<small class="hint">${esc(item.refused)}</small>`
+          : item.warnings.map(text => `<small class="hint warn-text">${esc(text)}</small>`).join("")}</span></label>`;
+  return `${iommu && !iommu.on ? `<div class="wide callout warn">The IOMMU is off. ${esc(iommu.hint || "")}</div>` : ""}
+    <fieldset class="wide host-disks"><legend>PCI device</legend>${choices.map(row).join("")
+      || '<p class="muted">The host has no PCI devices KVM Edge can see.</p>'}</fieldset>
+    <p class="wide dialog-note">libvirt moves the device from the host's driver to vfio-pci when the VM starts, and gives it
+      back when the VM stops. ${running ? "The VM gets it at its next start: it isn't added while it runs." : ""}
+      If the host ever keeps one on vfio-pci, <strong>Give back to the host</strong> on the Host page's Hardware tab returns it.</p>`;
+}
+
 // The VM page's tabs: #guests/<uuid>, then /hardware or /snapshots.
 export const VM_TABS = { "": "Overview", hardware: "Hardware", snapshots: "Snapshots and backups" };
 
@@ -531,6 +548,7 @@ function hardwarePanel(vm) {
     ${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
     ${button("Add host disk", "vm-host-disk", { uuid: vm.uuid }, "small")}
     ${button("Add USB device", "vm-host-usb", { uuid: vm.uuid }, "small")}
+    ${button("Add PCI device", "vm-host-pci", { uuid: vm.uuid }, "small")}
     ${off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}
     ${button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small")}
     ${button("Add device", "vm-device-add", { uuid: vm.uuid }, "small")}` : "";

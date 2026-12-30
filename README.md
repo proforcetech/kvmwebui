@@ -449,6 +449,23 @@ On a VM's Hardware tab, **Add host disk** gives it a whole disk or a partition, 
   - **Plugged in again:** choose **Reconnect**, or restart the VM.
 - **Remove** gives it back to the host.
 
+#### Giving a VM a PCI device
+
+**Add PCI device** on a VM's Hardware tab gives it a PCI device, such as a GPU, a network card or a controller, through VFIO. The IOMMU has to be on; the Hardware tab says how to turn it on if it isn't.
+- **IOMMU groups:** a device goes with the rest of its IOMMU group (bridges aside), since the devices in a group can't be kept apart. A GPU takes its audio device with it, for example. Removing one removes the group.
+- **Refused:**
+  - **What the host needs, and any group holding one:** the display the host boots with, the controller of a disk it has mounted, the network card behind the default route, and PCI bridges.
+  - **A controller of something a VM has:** for example, an NVMe drive given to a VM as a disk, or a USB controller with a VM's USB device on it.
+  - **Another VM's device, or one in a group another VM has.**
+  - **libvirt doesn't answer:** nothing is called free.
+- **When it takes effect:** at the VM's next start, never while it runs. libvirt moves the device from the host's driver to `vfio-pci` when the VM starts, and gives it back when the VM stops.
+- **Warnings:** the dialog says when the host is using the device now (its driver, or a network interface that's up), and that GPUs may need their ROM, a reset quirk or vendor settings.
+
+**If something goes wrong:**
+1. **A device the host needs is left on `vfio-pci`** (for example, after a VM crashed): choose **Give back to the host** on its row in the Host page's Hardware tab. That runs `virsh nodedev-reattach`. It's refused while a running VM has the device.
+2. **The VM won't start, or the host hangs when it does:** restart the host. libvirt doesn't move a device before a VM starts, so the host comes up with its own drivers. Then **Remove** the device from the VM before starting it again.
+3. **No way into the page:** remove it with `sudo virsh edit VM`. Delete the `<hostdev type='pci'>` elements.
+
 ### Network map
 
 The Host page's **Network map** tab shows every network on the host in one place, and where they collide. It only reads: networks KVM Edge doesn't manage are shown as found, and never changed.

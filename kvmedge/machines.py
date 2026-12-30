@@ -559,18 +559,53 @@ class Machines:
                          "While the VM runs, use Reconnect after plugging it in again.")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "label": passthrough.usb_label(row), "notes": notes}
 
-    def hostdev(self, uuid, action, key):
-        """Remove one of the host's devices from the VM, or (running, USB) reconnect it after it was unplugged."""
+    def host_pci_attach(self, uuid, address, inventory):
+        """Give the VM a PCI device and the rest of its IOMMU group, managed: libvirt moves them to vfio-pci when
+        the VM starts and back to the host when it stops. Saved for the next start only, never hotplugged: a
+        device leaving the host's driver while things run is where hosts hang."""
+        from . import passthrough
+        vm = self.editable(uuid)
+        row, members, warnings = passthrough.check_pci(inventory, address, vm["name"])
+        added = []
+        try:
+            for member, xml in members:
+                self.with_xml(xml, lambda path: self.must(f"Couldn't give {member} to {vm['name']}", "attach-device", uuid,
+                                                          path, "--config"))
+                added.append(xml)
+        except VmError:
+            for xml in added:
+                self.with_xml(xml, lambda path: self.virsh("detach-device", uuid, path, "--config"))
+            raise
+        self.log(f"VM {vm['name']} ({uuid}): PCI {', '.join(member for member, _ in members)}")
+        notes = warnings + ([f"{vm['name']} gets it when it next starts: shut it down, then start it."]
+                            if vm["state"] not in INACTIVE else [])
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "label": passthrough.pci_label(row),
+                "addresses": [member for member, _ in members], "notes": notes}
+
+    def hostdev(self, uuid, action, key, also=()):
+        """Remove one of the host's devices from the VM, with the keys in also that it has (a PCI device's IOMMU
+        group), or (running, USB) reconnect it after it was unplugged."""
         from . import passthrough
         if action not in ("remove", "reconnect"):
             raise VmError("Choose remove or reconnect.")
         vm = self.editable(uuid)
         root = ET.fromstring(self.must(f"Couldn't read {vm['name']}'s settings", "dumpxml", "--inactive", uuid))
-        found = [element for index, element in enumerate(root.findall("devices/hostdev"))
-                 if isinstance(key, str) and passthrough.hostdev_key(element, index) == key]
+        keyed = [(passthrough.hostdev_key(element, index), element)
+                 for index, element in enumerate(root.findall("devices/hostdev"))]
+        found = [element for name, element in keyed if isinstance(key, str) and name == key]
         if not found:
             raise VmError(f"{vm['name']} has no such host device.")
         xml = ET.tostring(found[0], encoding="unicode")
+        if action == "remove" and found[0].get("type") == "pci":
+            # Saved only: a running VM keeps it until it stops, and libvirt gives it back to the host then.
+            for element in [found[0], *[element for name, element in keyed if name in also and name != key]]:
+                text = ET.tostring(element, encoding="unicode")
+                self.with_xml(text, lambda path: self.must(f"Couldn't remove the device from {vm['name']}", "detach-device",
+                                                           uuid, path, "--config"))
+            self.log(f"VM {vm['name']} ({uuid}): host device {key} removed, with {list(also)}")
+            return {"vm": {"uuid": uuid, "name": vm["name"]},
+                    "notes": ["The host gets it back when the VM next stops." if vm["state"] not in INACTIVE
+                              else "The host has it back."]}
         if action == "remove":
             notes = self.with_xml(xml, lambda path: self.change_device(
                 vm, f"Couldn't remove the device from {vm['name']}", "detach-device", uuid, path))

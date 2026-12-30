@@ -245,7 +245,8 @@ function pciRow(device) {
     <td><code>${esc(device.address)}</code></td><td>${device.group ?? '<span class="muted">—</span>'}</td>
     <td><strong>${esc(name)}</strong>${device.gpu ? ' <span class="badge neutral">GPU</span>' : ""}<br>
       <span class="muted">${esc([device.vendor, device.className].filter(Boolean).join(" · "))} · <code>${esc(device.vendorId)}:${esc(device.deviceId)}</code></span></td>
-    <td>${device.driver ? `<code>${esc(device.driver)}</code>` : '<span class="muted">None</span>'}</td>
+    <td>${device.driver ? `<code>${esc(device.driver)}</code>` : '<span class="muted">None</span>'}${device.driver === "vfio-pci"
+      && !device.bridge ? `<br>${button("Give back to the host", "pci-reattach", { address: device.address }, "small")}` : ""}</td>
     <td>${useCell(device)}</td></tr>`;
 }
 

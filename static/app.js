@@ -12,7 +12,7 @@ import {
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import {
-  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, hostDiskBody, hostUsbBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, hostDiskBody, hostPciBody, hostUsbBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
 } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
@@ -3103,6 +3103,47 @@ async function hostUsbDialog(uuid) {
   wideDialog();
 }
 
+async function hostPciDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  let found;
+  try {
+    found = await getJSON(`/api/vms/${encodeURIComponent(uuid)}/host-pci`);
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  if (!found.available) {
+    openDialog({ title: "Add a PCI device", body: `<p class="wide callout warn">${esc(found.reason)}</p>` });
+    return;
+  }
+  hardwareDialog({
+    uuid, title: `Give ${vm.name} a PCI device`, submitLabel: "Give it", danger: true,
+    body: hostPciBody(found.choices, found.iommu, vm.state !== "shut-off" && vm.state !== "crashed"),
+    request: () => {
+      const chosen = dialogFields.querySelector('[name="hostPci"]:checked');
+      if (!chosen) {
+        failure(dialogError, new Error("Choose a PCI device."), false);
+        return [null];
+      }
+      return ["host-pci", { device: chosen.value }];
+    },
+    done: answer => `${vm.name} has ${answer.label}${answer.addresses.length > 1 ? `, with ${answer.addresses.slice(1).join(", ")}` : ""}.`,
+  });
+  wideDialog();
+}
+
+async function pciReattach(address) {
+  try {
+    const answer = await sendJSON("/api/hardware/pci-reattach", "POST", { device: address });
+    setNotice(`Gave ${answer.label} back to the host's own driver.`);
+    store.hardware = null;
+    await refreshHardware();
+  } catch (error) {
+    showError(error);
+  }
+}
+
 async function hostdevChange(uuid, action, key) {
   const vm = vmByUuid(uuid);
   try {
@@ -5802,6 +5843,8 @@ const actions = {
   "vm-disk-add": ({ uuid }) => diskAddDialog(uuid),
   "vm-host-disk": ({ uuid }) => hostDiskDialog(uuid),
   "vm-host-usb": ({ uuid }) => hostUsbDialog(uuid),
+  "vm-host-pci": ({ uuid }) => hostPciDialog(uuid),
+  "pci-reattach": ({ address }) => pciReattach(address),
   "vm-hostdev": ({ uuid, do: action, key }) => hostdevChange(uuid, action, key),
   "fw-toggle": ({ on }) => firewallToggle(on),
   "fw-log": ({ on }) => firewallLogging(on),

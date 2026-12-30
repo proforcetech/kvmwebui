@@ -93,6 +93,7 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "host-disk": ("vm-host-disk", {"device": None, "readOnly": False}),
     "host-usb": ("vm-host-usb", {"device": None, "byPort": False}),
     "hostdev": ("vm-hostdev", {"action": None, "key": None}),
+    "host-pci": ("vm-host-pci", {"device": None}),
     "nic-add": ("vm-nic-add", {"network": None}),
     "nic-remove": ("vm-nic-remove", {"mac": None}),
     "nic-move": ("vm-nic-move", {"mac": None, "network": None}),
@@ -228,6 +229,7 @@ UPLOAD_CHUNK = 1024 * 1024
 # The host itself: restarting or shutting it down, reviewed first.
 HOST_ACTIONS = {"/api/host/power": ("host-power", {"action": None, "hostname": ""}),
                 "/api/host/network/preview": ("host-network-preview", {"spec": None}),
+                "/api/hardware/pci-reattach": ("host-pci-reattach", {"device": None}),
                 "/api/host/network/apply": ("host-network-apply", {"spec": None, "confirmSeconds": 120}),
                 "/api/host/network/confirm": ("host-network-confirm", {}),
                 "/api/host/network/rollback": ("host-network-rollback", {}),
@@ -282,6 +284,7 @@ AUDITED = {
     "/api/config/import/check": None,  # Only reads: what an import would change.
     "/api/metrics/token": audited("metrics.token", keep=("action",)),
     "/api/host/network/preview": None,  # Only reads: the file a change would write.
+    "/api/hardware/pci-reattach": audited("host.pci-reattach", keep=("device",)),
     "/api/host/network/apply": audited("host.network-apply", keep=("confirmSeconds",)),
     "/api/host/network/confirm": audited("host.network-confirm"),
     "/api/host/network/rollback": audited("host.network-rollback"),
@@ -427,6 +430,7 @@ VM_AUDITED = {
     "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"), "clipboard": ("enabled",),
     "boot-once": ("key",), "firmware": ("firmware", "secureBoot", "machine"), "device": ("kind", "action", "settings"),
     "host-disk": ("device", "readOnly"), "host-usb": ("device", "byPort"), "hostdev": ("action", "key"),
+    "host-pci": ("device",),
     "cpu": ("mode", "model", "topology", "maxVcpus", "cpuset", "pin"),
     "memory": ("maxMemoryMiB", "balloon", "freePageReporting"),
     "snapshot-create": ("name", "memory", "quiesce"), "snapshot-revert": ("name",), "snapshot-delete": ("name",),
@@ -1560,8 +1564,9 @@ class Handler(BaseHTTPRequestHandler):
                 if found is None:
                     return self.send_json(HTTPStatus.NOT_FOUND, {"error": "That VM doesn't exist any more."})
                 return self.send_json(HTTPStatus.OK, found)
-            if vm and vm.group(2) in ("host-disks", "host-usb"):
-                command = {"host-disks": "vm-host-disk-choices", "host-usb": "vm-host-usb-choices"}[vm.group(2)]
+            if vm and vm.group(2) in ("host-disks", "host-usb", "host-pci"):
+                command = {"host-disks": "vm-host-disk-choices", "host-usb": "vm-host-usb-choices",
+                           "host-pci": "vm-host-pci-choices"}[vm.group(2)]
                 try:
                     return self.send_json(HTTPStatus.OK, {"available": True, **self.server.agent.call(command, uuid=vm.group(1))})
                 except (AgentUnavailable, AgentRefused) as error:
@@ -2515,6 +2520,7 @@ GET_ROUTES = {
     "/api/vms/{uuid}/definition": ("A VM's libvirt definition", "vms"),
     "/api/vms/{uuid}/host-disks": ("The host's disks and partitions, and whether this VM can have each", "vms"),
     "/api/vms/{uuid}/host-usb": ("The USB devices plugged into the host, and whether this VM can have each", "vms"),
+    "/api/vms/{uuid}/host-pci": ("The host's PCI devices, and whether this VM can have each with its IOMMU group", "vms"),
     "/api/vms/{uuid}/guest": ("What the guest agent says", "vms"),
     "/api/vms/{uuid}/snapshots": ("A VM's snapshots", "vms"),
     "/api/vms/{uuid}/console": ("A VM's console, as a WebSocket (with a ticket from POST /api/vms/{uuid}/console)", "vms"),

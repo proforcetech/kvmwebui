@@ -1,4 +1,5 @@
-"""Giving a VM the host's own hardware: whole disks and partitions (16c), and USB devices (16d).
+"""Giving a VM the host's own hardware: whole disks and partitions (16c), USB devices (16d), and PCI
+devices through VFIO (16e).
 
 Every check reads the hardware inventory (hardware.gather), which already follows mounts,
 swap, and the LVM, RAID and dm-crypt volumes built on a device, and reads every VM's saved and
@@ -13,7 +14,7 @@ Nothing is formatted, partitioned or wiped. Detaching leaves the device as it wa
 import re
 from xml.etree import ElementTree as ET
 
-from .hardware import main_reason
+from .hardware import main_reason, pci_in
 from .machines import VmError
 
 # Signatures the host may act on at its next boot, even if nothing uses them now.
@@ -200,3 +201,145 @@ def hostdev_key(element, index=0):
     """The key vms.describe_device gives a hostdev, so the page can name one to remove."""
     from .vms import describe_device
     return describe_device(element, index)["key"]
+
+
+# ---------- PCI devices (VFIO)
+
+PCI_ADDRESS = re.compile(r"([0-9a-f]{4}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])")
+
+
+def pci_label(row):
+    named = " ".join(part for part in (row.get("vendor"), row.get("device") or row.get("className")) if part)
+    return named or f"{row.get('className') or 'PCI device'} {row.get('vendorId')}:{row.get('deviceId')}"
+
+
+def behind(inventory):
+    """{PCI address: [what a VM has behind it]}: a disk, interface or USB device given to a VM goes with its controller."""
+    found = {}
+
+    def add(sysfs, what):
+        for address in pci_in(sysfs):
+            if what not in found.setdefault(address, []):
+                found[address].append(what)
+    for disk in inventory.get("disks", []):
+        for vm in disk.get("vms") or []:
+            add(disk.get("sysfs"), f"its disk {disk['name']}, which {vm} has")
+    for nic in inventory.get("nics", []):
+        if nic.get("kind") == "physical":
+            for vm in nic.get("vms") or []:
+                add(nic.get("sysfs"), f"its interface {nic['name']}, which {vm} uses")
+    for row in inventory.get("usb", []):
+        for vm in row.get("vms") or []:
+            add(row.get("sysfs"), f"the USB device {usb_label(row)}, which {vm} has")
+    return found
+
+
+def pci_rows(inventory):
+    return {row["address"]: row for row in inventory.get("pci", [])}
+
+
+def pci_why_not(inventory, row, vm_name):
+    """Why the device, with the rest of its IOMMU group, can't go to vm_name, or None."""
+    label = f"{pci_label(row)} ({row['address']})"
+    iommu = inventory.get("iommu") or {}
+    if not iommu.get("on"):
+        return f"The IOMMU is off, so no PCI device can be given to a VM safely. {iommu.get('hint') or ''}".strip()
+    if not inventory.get("vmsKnown"):
+        return "libvirt didn't list the VMs, so KVM Edge can't tell whether another VM has it."
+    if row.get("bridge"):
+        return f"{label} is a PCI bridge, which stays with the host: give a VM the devices behind it instead."
+    if row.get("group") is None:
+        return f"{label} has no IOMMU group, so it can't be given to a VM."
+    rows, held = pci_rows(inventory), behind(inventory)
+    group = [row, *[rows[address] for address in row.get("groupPeers") or [] if address in rows]]
+    for member in group:
+        alone = member is row
+        what = label if alone else f"{member['address']}, in the same IOMMU group"
+        whole = "" if alone else " A group goes to a VM whole."
+        if member.get("host"):
+            return f"The host needs {what}: {member['host'][0]}.{whole}"
+        if held.get(member["address"]):
+            return f"{what[0].upper() + what[1:]} controls {held[member['address']][0]}.{whole}"
+        others = [vm for vm in member.get("vms") or [] if vm != vm_name]
+        if others:
+            verb = "has" if len(others) == 1 else "have"
+            return f"{', '.join(others)} already {verb} {what}: a group goes to one VM at a time."
+    if vm_name in (row.get("vms") or []):
+        return f"{vm_name} already has {label}."
+    return None
+
+
+def pci_warnings(inventory, row):
+    rows = pci_rows(inventory)
+    group = [row, *[rows[address] for address in row.get("groupPeers") or [] if address in rows]]
+    found = []
+    if len(group) > 1:
+        peers = ", ".join(f"{pci_label(member)} ({member['address']})" for member in group[1:])
+        found.append(f"Its IOMMU group goes with it: {peers}.")
+    for member in group:
+        if member.get("driver") and member["driver"] != "vfio-pci":
+            found.append(f"{member['address']} uses the host's {member['driver']} driver now. libvirt moves it to vfio-pci "
+                         "when the VM starts, and back when it stops; the host can't use it in between.")
+        for nic in inventory.get("nics", []):
+            if nic.get("pci") == member["address"] and (nic.get("addresses") or nic.get("state") == "up"):
+                having = f" with {', '.join(nic['addresses'])}" if nic.get("addresses") else ""
+                found.append(f"It runs {nic['name']}, which is up{having}: the host loses it while the VM runs.")
+    if row.get("gpu"):
+        found.append("A GPU may need its ROM, a reset quirk or vendor settings in the guest to work, and some only reset "
+                     "when the host restarts. Try it on a host you can reach without it.")
+    return found
+
+
+def pci_choices(inventory, vm_name):
+    return [{"address": row["address"], "label": pci_label(row), "className": row.get("className"), "driver": row.get("driver"),
+             "group": row.get("group"), "peers": row.get("groupPeers") or [], "gpu": row.get("gpu"),
+             "refused": pci_why_not(inventory, row, vm_name), "warnings": pci_warnings(inventory, row)}
+            for row in inventory.get("pci", []) if not row.get("bridge")]
+
+
+def pci_xml(address):
+    domain, bus, slot, function = PCI_ADDRESS.fullmatch(address).groups()
+    hostdev = ET.Element("hostdev", mode="subsystem", type="pci", managed="yes")
+    source = ET.SubElement(hostdev, "source")
+    ET.SubElement(source, "address", domain=f"0x{domain}", bus=f"0x{bus}", slot=f"0x{slot}", function=f"0x{function}")
+    return ET.tostring(hostdev, encoding="unicode")
+
+
+def check_pci(inventory, address, vm_name):
+    """(row, [(address, XML)] for the device and the rest of its group that vm_name doesn't have yet, warnings)."""
+    if not isinstance(address, str) or not PCI_ADDRESS.fullmatch(address):
+        raise VmError("Choose a PCI device by its address, such as 0000:02:00.0.")
+    row = pci_rows(inventory).get(address)
+    if row is None:
+        raise VmError(f"The host has no PCI device at {address}.")
+    reason = pci_why_not(inventory, row, vm_name)
+    if reason:
+        raise VmError(reason)
+    rows = pci_rows(inventory)
+    group = [address, *[peer for peer in row.get("groupPeers") or [] if vm_name not in (rows[peer].get("vms") or [])]]
+    return row, [(member, pci_xml(member)) for member in group], pci_warnings(inventory, row)
+
+
+def pci_group_keys(inventory, key):
+    """The keys of a PCI device's IOMMU group peers, so removing one removes the group that can't work apart."""
+    if not isinstance(key, str) or not key.startswith("hostdev:pci:"):
+        return []
+    row = pci_rows(inventory).get(key[len("hostdev:pci:"):])
+    return [f"hostdev:pci:{peer}" for peer in (row.get("groupPeers") or [])] if row else []
+
+
+def check_reattach(inventory, address, running):
+    """A device left on vfio-pci that no running VM has, to give back to the host's own driver.
+    running is the names of the running VMs."""
+    if not isinstance(address, str) or not PCI_ADDRESS.fullmatch(address):
+        raise VmError("Choose a PCI device by its address, such as 0000:02:00.0.")
+    row = pci_rows(inventory).get(address)
+    if row is None:
+        raise VmError(f"The host has no PCI device at {address}.")
+    if row.get("driver") != "vfio-pci":
+        raise VmError(f"{pci_label(row)} isn't on vfio-pci: the host has it already.")
+    using = [vm for vm in row.get("vms") or [] if vm in running]
+    if using:
+        raise VmError(f"{', '.join(using)} {'is' if len(using) == 1 else 'are'} running with it. Stop "
+                      f"{'it' if len(using) == 1 else 'them'} first: libvirt gives it back when the VM stops.")
+    return row, "pci_" + address.replace(":", "_").replace(".", "_")
