@@ -27,6 +27,7 @@ from xml.etree import ElementTree as ET
 
 from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
+from .hostnet import HostNetError, HostNetwork
 from . import certlog, firewall
 from .console import Consoles
 from .snapshots import Snapshots
@@ -66,6 +67,11 @@ COMMANDS = {
     "origin-install": ("name", "domains", "certificate", "cloudflareId"),
     "origin-list": (),
     "apply": ("revision",),
+    "host-network": (),
+    "host-network-preview": ("spec",),
+    "host-network-apply": ("spec", "confirmSeconds"),
+    "host-network-confirm": (),
+    "host-network-rollback": (),
     "confirm": ("revision",),
     "rollback": (),
     "certificates": ("names",),
@@ -312,6 +318,8 @@ class Agent:
         self.previews = Previews(self)
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
+        self.hostnet = HostNetwork(Path(agent_state).parent / "hostnet.json", run, audit=self.host_network_audit,
+                                        in_use=self.bridges_in_use)
         self.guest = guest.Guest(self.machines)
         self.start_order = startorder.StartOrder(Path(agent_state).parent / "start-order.json", self.machines)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
@@ -374,9 +382,11 @@ class Agent:
             if self.state.data["pending"]:
                 self.rollback("the agent restarted before the change was confirmed", by_agent=True)
         self.tasks.recover()
+        self.hostnet.recover()
         self.start_order.at_boot()
 
     def stop(self):
+        self.hostnet.disarm()
         if self.timer:
             self.timer.cancel()
         self.backups.stop()
@@ -417,7 +427,7 @@ class Agent:
         except Exposed as error:
             return {"ok": False, "error": str(error), "exposed": error.exposures, **self.status()}
         except (AgentError, InvalidConfig, HostError, Blocked, ApplyFailed, VmError, DestinationError, DockerError,
-                OriginError, TaskError, AuditError) as error:
+                OriginError, TaskError, AuditError, HostNetError) as error:
             return {"ok": False, "error": str(error), **self.status()}
         except Changed as error:
             return {"ok": False, "error": str(error), "changed": True, **self.status()}
@@ -1196,6 +1206,33 @@ class Agent:
             if entry and entry.get("config"):
                 found |= {name for name, _ in wanted(upgrade(deepcopy(entry["config"])))}
         return found
+
+    # ---------- the host's own network (bridges, VLANs and bonds through netplan)
+
+    def bridges_in_use(self):
+        """Host bridges the applied configuration's bridged networks use."""
+        applied = (self.state.data.get("applied") or {}).get("config") or {}
+        return {network.get("bridge") for network in applied.get("networks", [])
+                if isinstance(network, dict) and network.get("kind") == "bridged" and network.get("bridge")}
+
+    def host_network_audit(self, action, outcome, error, reason):
+        self.audit.record(action, outcome, auditing.AGENT, {"type": "host", "id": "network", "name": "Host network"},
+                          error=error, details={"reason": reason})
+
+    def host_network(self):
+        return {"network": self.hostnet.state()}
+
+    def host_network_preview(self, spec):
+        return {"preview": self.hostnet.preview(spec)}
+
+    def host_network_apply(self, spec, confirmSeconds):
+        return {"network": self.hostnet.apply(spec, confirmSeconds)}
+
+    def host_network_confirm(self):
+        return {"network": self.hostnet.confirm()}
+
+    def host_network_rollback(self):
+        return {"network": self.hostnet.rollback()}
 
     def origin_list(self):
         return {"certificates": self.origin.installed()}

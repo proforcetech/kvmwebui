@@ -1,7 +1,7 @@
 // The Host page: how KVM Edge is, what this host can do, and how to fix what's missing.
 
 import { esc, store } from "./api.js";
-import { button, heading } from "./views.js";
+import { button, checkField, field, heading, selectField } from "./views.js";
 import { formatBytes } from "./vms.js";
 
 const BADGES = {
@@ -154,7 +154,8 @@ function itemRow(item) {
 }
 
 // The Host page's tabs: #host, and #host/hardware.
-export const HOST_TABS = { "": "Software and health", usage: "Usage", hardware: "Hardware", network: "Network map" };
+export const HOST_TABS = { "": "Software and health", usage: "Usage", hardware: "Hardware", network: "Network map",
+  interfaces: "Bridges and VLANs" };
 
 function hostTabs(tab) {
   const link = ([key, label]) => `<a role="tab" href="#host${key ? `/${key}` : ""}" aria-selected="${key === tab}"${
@@ -567,6 +568,127 @@ function usageTab() {
   return `${controls}${sources ? `<div class="callout warn"><p>Not sampled:</p><ul>${sources}</ul></div>` : ""}${charts}${table}${scrapePanel()}`;
 }
 
+// ---------- bridges, VLANs and bonds
+
+const DEVICE_KINDS = { bridges: "Bridge", bonds: "Bond", vlans: "VLAN" };
+
+export function hostNetDraft() {
+  return store.hostNetDraft || store.hostNetwork?.spec;
+}
+
+function addressing(entry) {
+  const parts = [entry.dhcp4 && "DHCP", entry.dhcp6 && "DHCPv6", ...(entry.addresses || [])].filter(Boolean);
+  return parts.length ? parts.map(esc).join(", ") : '<span class="muted">No address</span>';
+}
+
+function pendingPanel(pending) {
+  const checking = pending.health === "checking" || pending.health === "applying";
+  return `<div class="callout ${checking ? "" : "warn"} host-net-pending" data-host-net-pending>
+      <p><strong>${checking ? "Checking the host's network…" : "Keep this change?"}</strong>
+        ${checking ? "The host's addresses and default route are being checked." : `It's rolled back in <strong data-seconds-left>${pending.secondsLeft}</strong> seconds unless you keep it.
+        Check that SSH and this page still work, in a new connection if you can.`}</p>
+      <ul>${pending.changes.map(change => `<li>${esc(change)}</li>`).join("")}</ul>
+      <div class="row-actions">${checking ? "" : button("Keep it", "host-network-confirm", {}, "primary")}
+        ${button("Roll back now", "host-network-rollback", {}, "danger-text")}</div></div>`;
+}
+
+function interfacesTab() {
+  const state = store.hostNetwork;
+  if (!state) return '<p class="state-line muted">Reading the host\'s network…</p>';
+  if (!state.available) return `<div class="callout warn">The host's network can't be read without KVM Edge's agent: ${esc(state.reason)}</div>`;
+  if (!state.netplan.available) {
+    return `<div class="callout warn">netplan isn't installed, and KVM Edge sets up the host's own network with it. On Debian,
+      set up a bridge by hand as the README's bridged networks section says, or install <code>netplan.io</code>.</div>`;
+  }
+  const draft = hostNetDraft();
+  const owned = new Set(Object.keys(DEVICE_KINDS).flatMap(kind => draft[kind].map(entry => entry.name)));
+  const adopted = new Set(draft.adopted.map(item => item.name));
+  const changed = store.hostNetDraft && JSON.stringify(store.hostNetDraft) !== JSON.stringify(state.spec);
+  const rows = state.interfaces.map(item => `<tr><td><strong>${esc(item.name)}</strong>${item.master ? `<small class="muted">in ${esc(item.master)}</small>` : ""}</td>
+      <td>${esc(item.physical ? "Physical" : item.kind || "Virtual")}</td><td><code>${esc(item.mac)}</code></td>
+      <td>${item.addresses.map(esc).join(", ") || '<span class="muted">—</span>'}${item.dynamic ? ' <span class="badge neutral">DHCP</span>' : ""}</td>
+      <td>${owned.has(item.name) || adopted.has(item.name) ? '<span class="badge good">KVM Edge</span>'
+        : (state.definedIn[item.name] || []).map(esc).join(", ") || '<span class="muted">Nothing</span>'}</td></tr>`).join("");
+  const devices = Object.entries(DEVICE_KINDS).flatMap(([kind, label]) => draft[kind].map(entry => `<tr>
+      <td><strong>${esc(entry.name)}</strong></td><td>${label}${kind === "vlans" ? ` ${entry.id} on ${esc(entry.link)}`
+        : entry.interfaces.length ? ` of ${entry.interfaces.map(esc).join(", ")}` : ""}${kind === "bonds" ? `, ${esc(entry.mode)}` : ""}</td>
+      <td>${addressing(entry)}</td>
+      <td class="row-actions">${button("Edit", "host-net-edit", { kind, name: entry.name }, "small")}
+        ${button("Remove", "host-net-remove", { kind, name: entry.name }, "small danger-text")}</td></tr>`)).join("");
+  const route = state.routes["4"];
+  return `${state.pending ? pendingPanel(state.pending) : ""}
+    ${state.last && !state.pending ? `<div class="callout${state.last.outcome === "rolled-back" || state.last.outcome === "refused" ? " warn" : ""}">${esc(state.last.message)}</div>` : ""}
+    <section class="panel"><div class="panel-head"><div><h2>Set up by KVM Edge</h2>
+        <p>In <code>/etc/netplan/90-kvm-edge.yaml</code>. Other netplan files are left alone, except for an interface you take over.</p></div>
+        <div class="heading-actions">${button("Add a bridge", "host-net-edit", { kind: "bridges" }, "small")}
+          ${button("Add a VLAN", "host-net-edit", { kind: "vlans" }, "small")}${button("Add a bond", "host-net-edit", { kind: "bonds" }, "small")}</div></div>
+      ${devices ? `<div class="table-wrap"><table><thead><tr><th scope="col">Name</th><th scope="col">What</th><th scope="col">Addresses</th>
+        <th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${devices}</tbody></table></div>`
+        : '<p class="muted-pad">Nothing yet. A bridge over the wired interface lets bridged networks put VMs on the LAN.</p>'}
+      ${draft.adopted.length ? `<p class="panel-note">Taken over: ${draft.adopted.map(item => `<strong>${esc(item.name)}</strong>`).join(", ")}.</p>` : ""}
+      ${changed ? `<div class="panel-note row-actions"><span>Not applied yet.</span>${button("Review and apply", "host-net-review", {}, "primary")}
+        ${button("Discard changes", "host-net-discard", {}, "small")}</div>` : ""}
+    </section>
+    <section class="panel"><div class="panel-head"><div><h2>Interfaces</h2><p>${route ? `The default route is through
+        <strong>${esc(route.dev)}</strong>${route.via ? `, via ${esc(route.via)}` : ""}.` : "There's no default route."}</p></div></div>
+      <div class="table-wrap"><table><thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">MAC</th>
+        <th scope="col">Addresses</th><th scope="col">Set up in</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <p class="panel-note">A change is checked by netplan first, then applied. If the host loses its default route or the
+        addresses asked for, it's rolled back at once; if it isn't kept in time, as when it cuts off the SSH tunnel, it's
+        rolled back then. The files from before each change are kept in the agent's <code>netplan-backups</code> folder.</p>
+    </section>`;
+}
+
+function addressingFields(entry) {
+  return `${checkField({ scope: "hn", name: "dhcp4", label: "IPv4 address by DHCP", checked: entry.dhcp4 })}
+    ${checkField({ scope: "hn", name: "dhcp6", label: "IPv6 by DHCPv6 and router advertisements", checked: entry.dhcp6 })}
+    <div class="field wide"><label for="f-hn-addresses">Fixed addresses <span class="optional">optional</span></label>
+      <textarea id="f-hn-addresses" name="addresses" rows="2" spellcheck="false" placeholder="192.168.1.10/24">${esc((entry.addresses || []).join("\n"))}</textarea>
+      <small class="hint">One a line, with the prefix.</small></div>
+    ${field({ scope: "hn", name: "gateway4", label: "IPv4 gateway", value: entry.gateway4 || "", optional: true, placeholder: "192.168.1.1" })}
+    ${field({ scope: "hn", name: "gateway6", label: "IPv6 gateway", value: entry.gateway6 || "", optional: true })}
+    ${field({ scope: "hn", name: "nameservers", label: "Name servers", value: (entry.nameservers || []).join(", "), optional: true,
+      wide: true, placeholder: "1.1.1.1, 9.9.9.9", hint: "Separated by commas." })}`;
+}
+
+// The dialog for one of KVM Edge's devices. Interfaces set up elsewhere are taken over when chosen.
+export function hostNetDeviceBody(kind, entry) {
+  const state = store.hostNetwork;
+  const draft = hostNetDraft();
+  const own = Object.keys(DEVICE_KINDS).flatMap(other => draft[other].map(item => ({ ...item, kind: other })));
+  const value = entry || { name: "", interfaces: [], dhcp4: false, dhcp6: false, addresses: [], nameservers: [], mode: "active-backup",
+    id: 10, link: "", stp: false, mac: null };
+  const physical = state.interfaces.filter(item => item.physical);
+  const candidates = kind === "vlans"
+    ? [...physical, ...own.filter(item => item.kind !== "vlans" && item.name !== value.name)]
+    : [...physical, ...(kind === "bridges" ? own.filter(item => item.kind === "bonds") : [])];
+  const note = item => {
+    const files = state.definedIn[item.name];
+    if (draft.adopted.some(other => other.name === item.name)) return "taken over";
+    if (files) return `set up in ${files.join(", ")}: choosing it takes it over`;
+    if (item.addresses?.length) return `has ${item.addresses.join(", ")}: choosing it takes it over`;
+    return "";
+  };
+  const members = kind === "vlans"
+    ? selectField({ scope: "hn", name: "link", label: "On", value: value.link,
+      options: candidates.map(item => [item.name, `${item.name}${note(item) ? ` (${note(item)})` : ""}`]) })
+    : `<fieldset class="wide many-vms"><legend>Interfaces in it</legend>${candidates.map(item => `<label>
+        <input type="checkbox" name="member" value="${esc(item.name)}"${value.interfaces.includes(item.name) ? " checked" : ""}>
+        <strong>${esc(item.name)}</strong> <small class="muted">${esc(note(item))}</small></label>`).join("")
+        || '<p class="muted">No free interfaces.</p>'}</fieldset>`;
+  return `${field({ scope: "hn", name: "deviceName", label: "Name", value: value.name, placeholder: kind === "bridges" ? "br0" : kind === "bonds" ? "bond0" : "vlan10",
+      readonly: Boolean(entry), maxlength: 15 })}
+    ${kind === "vlans" ? field({ scope: "hn", name: "vlanId", label: "VLAN ID", type: "number", value: value.id, min: 1, max: 4094 }) : ""}
+    ${kind === "bonds" ? selectField({ scope: "hn", name: "mode", label: "Mode", value: value.mode,
+      options: ["active-backup", "balance-rr", "balance-xor", "broadcast", "802.3ad", "balance-tlb", "balance-alb"].map(mode => [mode, mode]),
+      hint: "active-backup works with any switch; 802.3ad needs LACP on the switch." }) : ""}
+    ${members}
+    ${kind === "bridges" ? checkField({ scope: "hn", name: "keepMac", label: "Use the first interface's MAC address",
+      checked: entry ? Boolean(entry.mac) : true, hint: "So DHCP gives the bridge the address the interface had." }) : ""}
+    <p class="wide dialog-note">An interface taken over brings its addresses here. A device inside a bridge or bond has none of its own.</p>
+    ${addressingFields(value)}`;
+}
+
 // Metrics for Prometheus: GET /metrics, with a token that opens nothing else.
 function scrapePanel() {
   const token = store.metricsToken;
@@ -589,6 +711,10 @@ export function hostPage(tab = "") {
   if (chosen === "network") {
     return `${heading("Host", "Every network on this host, who is on it, the ports published, and where they collide.",
       store.topology ? button("Check again", "topology-refresh") : "")}${hostTabs(chosen)}${networkTab()}`;
+  }
+  if (chosen === "interfaces") {
+    return `${heading("Host", "The host's own bridges, VLANs and bonds, set up through netplan, with a timed rollback.",
+      store.hostNetwork?.available ? button("Check again", "host-network-refresh") : "")}${hostTabs(chosen)}${interfacesTab()}`;
   }
   if (chosen === "hardware") {
     return `${heading("Host", "The disks, network interfaces, PCI and USB devices in this host, and what uses each.",

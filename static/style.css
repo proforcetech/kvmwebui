@@ -848,3 +848,5 @@ nav a .nav-count[hidden] { display: none; }
 .schedule-message { max-width: 42ch; }
 .schedule-days { display: flex; flex-wrap: wrap; gap: 12px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
 .schedule-days label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.code-block { background: #0f1b2d; color: #e5edf8; border-radius: 8px; padding: 10px 12px; font-size: 12px; overflow: auto; max-height: 320px; }
+.host-net-pending ul { margin: 6px 0 10px; }

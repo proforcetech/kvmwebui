@@ -224,6 +224,10 @@ MAX_BUILD_CONTEXT = 1024 ** 3
 UPLOAD_CHUNK = 1024 * 1024
 # The host itself: restarting or shutting it down, reviewed first.
 HOST_ACTIONS = {"/api/host/power": ("host-power", {"action": None, "hostname": ""}),
+                "/api/host/network/preview": ("host-network-preview", {"spec": None}),
+                "/api/host/network/apply": ("host-network-apply", {"spec": None, "confirmSeconds": 120}),
+                "/api/host/network/confirm": ("host-network-confirm", {}),
+                "/api/host/network/rollback": ("host-network-rollback", {}),
                 "/api/vms/power-many": ("vm-power-many", {"uuids": None, "action": None}),
                 "/api/vms/start-order": ("vm-start-order-set", {"items": None})}
 AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
@@ -274,6 +278,10 @@ AUDITED = {
     "/api/schedules/run": audited("schedule.run-now", "schedule", "id", "id", reply=("outcome",)),
     "/api/config/import/check": None,  # Only reads: what an import would change.
     "/api/metrics/token": audited("metrics.token", keep=("action",)),
+    "/api/host/network/preview": None,  # Only reads: the file a change would write.
+    "/api/host/network/apply": audited("host.network-apply", keep=("confirmSeconds",)),
+    "/api/host/network/confirm": audited("host.network-confirm"),
+    "/api/host/network/rollback": audited("host.network-rollback"),
     "/api/config/import": audited("config.import", "config", keep=("file.host", "file.revision"), reply=("revision",)),
     "/api/dns/provider/disconnect": audited("dns.disconnect"),
     "/api/dns/provider/follow": audited("dns.follow", keep=("follow",)),
@@ -449,7 +457,7 @@ FIELD_TYPES = {
     "freePageReporting": BOOL, "topology": OBJECT,
     "source": TEXT, "stack": TEXT, "folder": TEXT, "dockerfile": TEXT, "tag": TEXT, "args": OBJECT, "platforms": LIST,
     "noCache": BOOL, "push": BOOL, "memoryMb": NUMBER, "cpus": NUMBER + (float,), "minutes": NUMBER,
-    "items": LIST, "toPool": TEXT, "toName": TEXT, "removeOld": BOOL,
+    "items": LIST, "toPool": TEXT, "toName": TEXT, "removeOld": BOOL, "confirmSeconds": NUMBER,
     "group": TEXT, "domain": TEXT,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT, "ports": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
@@ -1461,6 +1469,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.public_dns_state(refresh="refresh" in query))
             if path == "/api/schedules":
                 return self.send_json(HTTPStatus.OK, self.server.schedules.state())
+            if path == "/api/host/network":
+                try:
+                    return self.send_json(HTTPStatus.OK, {"available": True, **self.server.agent.call("host-network")["network"]})
+                except (AgentUnavailable, AgentRefused) as error:
+                    return self.send_json(HTTPStatus.OK, {"available": False, "reason": str(error)})
             if path == "/metrics":
                 return self.respond(HTTPStatus.OK, scrape(self.server).encode(), METRICS_TYPE)
             if path == "/api/metrics/token":
@@ -2476,6 +2489,7 @@ GET_ROUTES = {
     "/api/hardware": ("Disks, network interfaces, PCI and USB devices", "host"),
     "/api/hardware/health": ("The disks' SMART health", "host"),
     "/api/topology": ("Every network, who's on it and the ports published", "host"),
+    "/api/host/network": ("The host's interfaces, KVM Edge's bridges, VLANs and bonds, and a change waiting", "host"),
     "/api/own-copies": ("KVM Edge's own settings: copies kept before updates and restores", "host"),
     "/api/metrics": ("Usage now: the host, each VM and container", "metrics"),
     "/api/metrics/series": ("Usage over time for one object (?key=…&range=1h|6h|24h|7d|30d)", "metrics"),
