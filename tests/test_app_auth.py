@@ -76,7 +76,7 @@ class AuthAppTests(unittest.TestCase):
     def remote_config(self):
         config = example_config()
         config["access"] = {"mode": "hostname", "hostname": REMOTE, "address": "", "port": 8443, "allowFrom": [],
-                            "cloudflareProxy": False}
+                            "cloudflareProxy": False, "idleMinutes": 720, "maxHours": 168, "viewOnly": False}
         return config
 
     def code(self):
@@ -101,7 +101,8 @@ class AuthAppTests(unittest.TestCase):
 
     def test_without_an_account_only_local_requests_work(self):
         self.assertEqual(self.call("GET", "/api/session")[1], {
-            "account": False, "signedIn": True, "stage": None, "remote": False, "clientAddress": None, "accessUrl": None})
+            "account": False, "signedIn": True, "stage": None, "remote": False, "viewOnly": False, "clientAddress": None,
+            "accessUrl": None})
         self.assertEqual(self.call("GET", "/api/config")[0], 200)
         status, body = self.save(self.remote_config())
         self.assertEqual(status, 422)
@@ -165,7 +166,8 @@ class AuthAppTests(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/config", cookie=False)[0], 401)
         self.assertEqual(self.call("GET", "/app.js", cookie=False)[0], 200)  # The sign-in page itself.
         status, session = self.call("GET", "/api/session", cookie=False)
-        self.assertEqual(session, {"account": True, "signedIn": False, "stage": None, "remote": False, "clientAddress": None,
+        self.assertEqual(session, {"account": True, "signedIn": False, "stage": None, "remote": False, "viewOnly": False,
+                                   "clientAddress": None,
                                    "accessUrl": None})  # No username before signing in.
         self.assertEqual(self.call("POST", "/api/session/end", {})[0], 200)
         self.assertIsNone(self.cookie)
@@ -208,6 +210,37 @@ class AuthAppTests(unittest.TestCase):
         status, body = self.call("POST", "/api/account/delete", {"password": PASSWORD}, host=REMOTE)
         self.assertEqual(status, 422)
         self.assertIn("Turn off remote access first", body["error"])
+
+    def test_view_only_remote_access_refuses_changes_but_not_the_ssh_tunnel(self):
+        self.create_account()
+        config = self.remote_config()
+        config["access"]["viewOnly"] = True
+        self.assertEqual(self.save(config)[0], 200)
+        local, self.cookie = self.cookie, None
+        self.sign_in(host=REMOTE)  # Signing in is still allowed.
+        status, session = self.call("GET", "/api/session", host=REMOTE)
+        self.assertTrue(session["viewOnly"])
+        self.assertEqual(self.call("GET", "/api/config", host=REMOTE)[0], 200)
+        revision = self.call("GET", "/api/config", host=REMOTE)[1]["revision"]
+        status, body = self.call("PUT", "/api/config", {"revision": revision, "config": self.remote_config()}, host=REMOTE)
+        self.assertEqual((status, body["error"]), (403, "Remote access is view only. Make changes through the SSH tunnel."))
+        self.assertEqual(self.call("POST", "/api/session/end", {}, host=REMOTE)[0], 200)  # So is signing out.
+        self.cookie = local
+        self.assertFalse(self.call("GET", "/api/session")[1]["viewOnly"])
+        self.assertEqual(self.save(self.remote_config())[0], 200)  # Through the tunnel, changes still work.
+
+    def test_remote_sessions_end_by_the_policy(self):
+        self.create_account()
+        config = self.remote_config()
+        config["access"]["idleMinutes"] = 5
+        self.assertEqual(self.save(config)[0], 200)
+        self.server.sessions.clock = lambda: self.now
+        local, self.cookie = self.cookie, None
+        self.sign_in(host=REMOTE)
+        self.now += 301
+        self.assertEqual(self.call("GET", "/api/config", host=REMOTE)[0], 401)
+        self.cookie = local
+        self.assertEqual(self.call("GET", "/api/config")[0], 200)
 
     def test_behind_cloudflares_proxy_the_visitors_own_address_counts(self):
         self.create_account()

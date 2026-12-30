@@ -1,5 +1,6 @@
-"""Public DNS records at Cloudflare, so a website's hostname points at this host
-without a trip to the provider's dashboard.
+"""Public DNS records at a DNS provider, so a website's hostname points at this host
+without a trip to the provider's dashboard. Cloudflare is the only provider so far;
+PROVIDERS says which client speaks for each, and Provider what one has to do.
 
 The UI process talks to Cloudflare directly: the token never reaches the root
 agent, and is kept like auth.json (0600, next to the configuration). Records
@@ -56,7 +57,40 @@ def cloudflare_message(payload):
     return " ".join(messages)
 
 
-class Cloudflare:
+class Provider:
+    """What a DNS provider's client offers, made from the saved token. Records are dicts with
+    id, type, name, content and, where the provider has them, proxied and comment. Calls raise
+    ProviderError with a message for people."""
+
+    label = "the DNS provider"
+
+    def zones(self):
+        """[{"id", "name"}] the token can edit."""
+        raise NotImplementedError
+
+    def records(self, zone, name):
+        """Every record at exactly this name."""
+        raise NotImplementedError
+
+    def managed(self, zone):
+        """Records KVM Edge created in the zone."""
+        raise NotImplementedError
+
+    def create(self, zone, name, content, proxied=False, record_type="A"):
+        raise NotImplementedError
+
+    def update(self, zone, record, content=None, proxied=None):
+        raise NotImplementedError
+
+    def delete(self, zone, record):
+        raise NotImplementedError
+
+    def ssl_mode(self, zone):
+        """A proxy's TLS mode for the zone, or None where the provider has no proxy."""
+        return None
+
+
+class Cloudflare(Provider):
     """The handful of Cloudflare API calls KVM Edge needs."""
 
     def __init__(self, token, opener=None):
@@ -112,9 +146,11 @@ class Cloudflare:
         found = self.pages(f"/zones/{quote(zone)}/dns_records", {"comment.exact": COMMENT}, 100)
         return [record for record in found if record.get("comment") == COMMENT]
 
-    def create(self, zone, name, content, proxied=False):
+    label = "Cloudflare"
+
+    def create(self, zone, name, content, proxied=False, record_type="A"):
         self.call("POST", f"/zones/{quote(zone)}/dns_records", body={
-            "type": "A", "name": name, "content": content, "ttl": 1, "proxied": proxied, "comment": COMMENT})
+            "type": record_type, "name": name, "content": content, "ttl": 1, "proxied": proxied, "comment": COMMENT})
 
     def update(self, zone, record, content=None, proxied=None):
         body = {**({"content": content} if content else {}), **({"proxied": True} if proxied else {})}
@@ -182,17 +218,20 @@ def proxy_message(expected, mode, zone):
     return "proxied", message
 
 
-def plan(names, expected, zones, existing, managed, proxied=(), modes=None):
-    """What should change at Cloudflare so every name points at `expected`.
+def plan(names, expected, zones, existing, managed, proxied=(), modes=None, expected6=None):
+    """What should change at the provider so every name points at `expected`, and at
+    `expected6` over IPv6 when this host has a public IPv6 address.
 
     existing maps each name that has a zone to the records at it; managed lists
     the records KVM Edge created, each with its "zone". Names in proxied go
     through Cloudflare's proxy: their records are created proxied, or have the
     proxy turned on. Names not in it are left as they are. modes maps zone IDs
-    to their SSL/TLS mode, where known. Returns one item per name, for display,
-    and the changes, in the order they must run."""
+    to their SSL/TLS mode, where known. Without expected6, AAAA records KVM Edge
+    made are removed and others are left for the DNS check to point out. Returns
+    one item per name, for display, and the changes, in the order they must run."""
     proxied, modes = set(proxied), modes or {}
     items, changes = [], []
+    pointed = f"{expected} and {expected6}" if expected6 else expected
     for name in names:
         zone = zone_for(name, zones)
         if zone is None:
@@ -201,52 +240,78 @@ def plan(names, expected, zones, existing, managed, proxied=(), modes=None):
                                      "hosted, or give the token access to that zone."})
             continue
         records = existing.get(name, [])
-        a = [record for record in records if record.get("type") == "A"]
         cname = [record for record in records if record.get("type") == "CNAME"]
         before = len(changes)
         for record in cname:
             changes.append(change("delete", zone["id"], name, f"Remove the CNAME record {name} → "
                                   f"{record.get('content')}, so it can have an A record", "CNAME",
                                   record.get("content", ""), record["id"]))
-        right = [record for record in a if record.get("content") == expected]
-        wrong = [record for record in a if record.get("content") != expected]
         proxy = name in proxied
-        through = " through Cloudflare's proxy" if proxy else ""
-        if not a:
-            changes.append(change("create", zone["id"], name, f"Create {name} → {expected}{through}", content=expected,
-                                  proxied=proxy))
-        elif not right:
-            first, wrong = wrong[0], wrong[1:]
-            turn_on = proxy and not first.get("proxied")
-            changes.append(change("update", zone["id"], name, f"Point {name} at {expected} "
-                                  f"(now {first.get('content')})" + (", through Cloudflare's proxy" if turn_on else ""),
-                                  content=expected, record=first["id"], was=first.get("content", ""), proxied=turn_on))
-        elif proxy and not any(record.get("proxied") for record in right):
-            changes.append(change("update", zone["id"], name, f"Turn on Cloudflare's proxy for {name}",
-                                  record=right[0]["id"], was=expected, proxied=True))
-        for record in wrong:
-            changes.append(change("delete", zone["id"], name, f"Remove the extra A record {name} → "
-                                  f"{record.get('content')}", content=record.get("content", ""), record=record["id"]))
+        right = point(changes, zone, name, records, "A", expected, proxy)
+        if expected6:
+            point(changes, zone, name, records, "AAAA", expected6, proxy)
         if len(changes) > before:
             items.append({"name": name, "status": "change", "message": "; ".join(
                 item["text"] for item in changes[before:]) + "."})
         elif proxy:
-            status, message = proxy_message(expected, modes.get(zone["id"]), zone["name"])
+            status, message = proxy_message(pointed, modes.get(zone["id"]), zone["name"])
             items.append({"name": name, "status": status, "message": message})
         elif any(record.get("proxied") for record in right):
             items.append({"name": name, "status": "proxyWarning",
-                          "message": f"Points to {expected} through Cloudflare's proxy, which often keeps Let's Encrypt "
+                          "message": f"Points to {pointed} through Cloudflare's proxy, which often keeps Let's Encrypt "
                                      "from giving Caddy a certificate. Mark it as behind Cloudflare's proxy in KVM Edge, "
                                      "so it gets a Cloudflare origin certificate instead."})
         else:
-            items.append({"name": name, "status": "ok", "message": f"Points to {expected}."})
+            items.append({"name": name, "status": "ok", "message": f"Points to {pointed}."})
     wanted = set(names)
     for record in managed:
-        if record.get("type") == "A" and record.get("name") not in wanted:
-            changes.append(change("delete", record["zone"], record["name"],
-                                  f"Remove {record['name']} → {record.get('content')}: no website uses it now",
-                                  content=record.get("content", ""), record=record["id"]))
+        kind = record.get("type")
+        if kind == "A" and record.get("name") not in wanted:
+            reason = "no website uses it now"
+        elif kind == "AAAA" and record.get("name") not in wanted:
+            reason = "no website uses it now"
+        elif kind == "AAAA" and not expected6:
+            reason = "this host has no public IPv6 address set now"
+        else:
+            continue
+        changes.append(change("delete", record["zone"], record["name"],
+                              f"Remove {record['name']} → {record.get('content')}: {reason}", kind,
+                              content=record.get("content", ""), record=record["id"]))
     return {"items": items, "changes": changes}
+
+
+def point(changes, zone, name, records, kind, expected, proxy):
+    """Add the changes that leave name with one record of this kind, holding expected.
+    Returns the records that already hold it."""
+    found = [record for record in records if record.get("type") == kind]
+    right = [record for record in found if same_address(record.get("content"), expected)]
+    wrong = [record for record in found if not same_address(record.get("content"), expected)]
+    through = " through Cloudflare's proxy" if proxy else ""
+    label = "" if kind == "A" else " (IPv6)"
+    if not found:
+        changes.append(change("create", zone["id"], name, f"Create {name} → {expected}{through}", kind, content=expected,
+                              proxied=proxy))
+    elif not right:
+        first, wrong = wrong[0], wrong[1:]
+        turn_on = proxy and not first.get("proxied")
+        changes.append(change("update", zone["id"], name, f"Point {name}{label} at {expected} "
+                              f"(now {first.get('content')})" + (", through Cloudflare's proxy" if turn_on else ""), kind,
+                              content=expected, record=first["id"], was=first.get("content", ""), proxied=turn_on))
+    elif proxy and not any(record.get("proxied") for record in right):
+        changes.append(change("update", zone["id"], name, f"Turn on Cloudflare's proxy for {name}{label}", kind,
+                              record=right[0]["id"], was=expected, proxied=True))
+    for record in wrong:
+        changes.append(change("delete", zone["id"], name, f"Remove the extra {kind} record {name} → "
+                              f"{record.get('content')}", kind, content=record.get("content", ""), record=record["id"]))
+    return right
+
+
+def same_address(one, other):
+    """Whether two addresses are the same, however IPv6 is written."""
+    try:
+        return ipaddress.ip_address(one) == ipaddress.ip_address(other)
+    except (TypeError, ValueError):
+        return one == other
 
 
 def blocker(expected):
@@ -260,12 +325,18 @@ def blocker(expected):
     return None
 
 
-class PublicDns:
-    """The Cloudflare connection, and the records it should hold for the saved configuration."""
+PROVIDERS = {"cloudflare": Cloudflare}
 
-    def __init__(self, path, client=Cloudflare, clock=time.monotonic, seconds=CACHE_SECONDS):
+
+class PublicDns:
+    """The DNS provider connection, and the records it should hold for the saved configuration."""
+
+    def __init__(self, path, client=None, clock=time.monotonic, seconds=CACHE_SECONDS, providers=None):
         self.path = Path(path)
-        self.client = client
+        # Each provider's client, by the name saved with its token. client stands in for Cloudflare's.
+        self.providers = dict(providers or PROVIDERS)
+        if client is not None:
+            self.providers["cloudflare"] = client
         self.clock = clock
         self.seconds = seconds
         self.lock = threading.RLock()
@@ -293,17 +364,26 @@ class PublicDns:
         finally:
             Path(pending).unlink(missing_ok=True)
 
-    def connect(self, token):
+    def client(self, token, provider=None):
+        """The client for the connected provider (or the one named), made with its token."""
+        name = provider or (self.load() or {}).get("provider", "cloudflare")
+        if name not in self.providers:
+            raise ProviderError(f"KVM Edge doesn't know the DNS provider {name!r}. Connect one again.")
+        return self.providers[name](token)
+
+    def connect(self, token, provider="cloudflare"):
         token = token.strip() if isinstance(token, str) else ""
+        if provider not in self.providers:
+            raise ProviderError("Choose a DNS provider KVM Edge knows.", "provider")
         if not re.fullmatch(TOKEN, token, re.ASCII):
             raise ProviderError("Paste the API token Cloudflare showed when you created it.", "token")
-        zones = self.client(token).zones()
+        zones = self.client(token, provider).zones()
         if not zones:
             raise ProviderError("This token can't see any zones. Give it Zone → DNS → Edit for your domains, "
                                 "and Zone → Zone → Read if they still don't appear. Websites behind Cloudflare's "
                                 "proxy also need Zone → SSL and Certificates → Edit.", "token")
         with self.lock:
-            self.save({"provider": "cloudflare", "token": token, "zones": zones, "touched": [], "follow": True})
+            self.save({"provider": provider, "token": token, "zones": zones, "touched": [], "follow": True})
             self.cache = None
 
     def disconnect(self):
@@ -315,7 +395,8 @@ class PublicDns:
         data = self.load()
         if not data:
             return {"connected": False}
-        return {"connected": True, "provider": "cloudflare", "zones": sorted(zone["name"] for zone in data["zones"]),
+        return {"connected": True, "provider": data.get("provider", "cloudflare"),
+                "zones": sorted(zone["name"] for zone in data["zones"]),
                 "follow": data.get("follow", True)}
 
     def set_follow(self, follow):
@@ -332,7 +413,7 @@ class PublicDns:
 
     # ---------- planning and changing records
 
-    def gather(self, data, names, expected, proxied=()):
+    def gather(self, data, names, expected, proxied=(), expected6=None):
         api = self.client(data["token"])
         zones = api.zones()
         if zones != data["zones"]:
@@ -356,32 +437,32 @@ class PublicDns:
             zone = zone_for(name, zones)
             if zone and zone["id"] not in modes:
                 modes[zone["id"]] = api.ssl_mode(zone["id"])
-        return plan(names, expected, zones, existing, managed, proxied, modes)
+        return plan(names, expected, zones, existing, managed, proxied, modes, expected6)
 
-    def state(self, names, expected, refresh=False, proxied=()):
+    def state(self, names, expected, refresh=False, proxied=(), expected6=None):
         with self.lock:
             data = self.load()
             if not data:
                 return {"connected": False}
-            base = {**self.summary(), "expected": expected, "items": [], "changes": []}
+            base = {**self.summary(), "expected": expected, "expected6": expected6, "items": [], "changes": []}
             reason = blocker(expected)
             if reason:
                 return {**base, "blocker": reason}
-            key = (tuple(names), expected, tuple(sorted(proxied)))
+            key = (tuple(names), expected, tuple(sorted(proxied)), expected6)
             if not refresh and self.cache and self.cache[0] == key and self.clock() - self.cache[1] < self.seconds:
                 return self.cache[2]
             try:
-                state = {**base, **self.gather(data, names, expected, proxied)}
+                state = {**base, **self.gather(data, names, expected, proxied, expected6)}
                 state["zones"] = sorted(zone["name"] for zone in data["zones"])
             except ProviderError as error:
                 return {**base, "error": str(error)}
             self.cache = (key, self.clock(), state)
             return state
 
-    def apply(self, names, expected, keys, proxied=()):
+    def apply(self, names, expected, keys, proxied=(), expected6=None):
         """Make the changes the person reviewed, if they're still exactly what's needed."""
         with self.lock:
-            state = self.state(names, expected, refresh=True, proxied=proxied)
+            state = self.state(names, expected, refresh=True, proxied=proxied, expected6=expected6)
             if not state.get("connected"):
                 raise ProviderError("Connect Cloudflare first.")
             if state.get("blocker"):
@@ -400,7 +481,8 @@ class PublicDns:
                         if item["zone"] not in data["touched"]:
                             data["touched"].append(item["zone"])
                             self.save(data)
-                        api.create(item["zone"], item["name"], item["content"], proxied=item["proxied"])
+                        api.create(item["zone"], item["name"], item["content"], proxied=item["proxied"],
+                                   record_type=item["type"])
                     elif item["action"] == "update":
                         api.update(item["zone"], item["record"], item["content"] or None, proxied=item["proxied"])
                     else:
@@ -412,7 +494,7 @@ class PublicDns:
                 self.cache = None
             return {"done": done}
 
-    def follow(self, names, old, new, proxied=()):
+    def follow(self, names, old, new, proxied=(), expected6=None):
         """When the public address changes from old to new, repoint the records that
         pointed at old, without waiting for someone to review them: they were right
         a moment ago. Anything else still waits for review. None when Cloudflare
@@ -421,7 +503,7 @@ class PublicDns:
             data = self.load()
             if not data or not data.get("follow", True):
                 return None
-            state = self.state(names, new, refresh=True, proxied=proxied)
+            state = self.state(names, new, refresh=True, proxied=proxied, expected6=expected6)
             problem = state.get("blocker") or state.get("error")
             if problem:
                 return {"done": [], "error": problem}
@@ -429,7 +511,7 @@ class PublicDns:
             done = []
             try:
                 for item in state["changes"]:
-                    if item["action"] == "update" and item["was"] == old:
+                    if item["action"] == "update" and item["type"] == "A" and item["was"] == old:
                         api.update(item["zone"], item["record"], item["content"], proxied=item["proxied"])
                         done.append(f"Pointed {item['name']} at {new}")
             except ProviderError as error:

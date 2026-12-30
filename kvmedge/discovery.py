@@ -69,7 +69,7 @@ def parse_interfaces(links, addresses):
         name = link.get("ifname")
         if name:
             found[name] = {
-                "name": name, "addresses": [],
+                "name": name, "addresses": [], "addresses6": [],
                 "up": "UP" in link.get("flags", []),
                 "loopback": "LOOPBACK" in link.get("flags", []),
                 # Present with `ip -d`: the link type, and the bridge it belongs to.
@@ -78,11 +78,14 @@ def parse_interfaces(links, addresses):
             }
     for link in addresses or []:
         name = link.get("ifname")
-        entry = found.setdefault(name, {"name": name, "addresses": [], "up": True, "loopback": False,
+        entry = found.setdefault(name, {"name": name, "addresses": [], "addresses6": [], "up": True, "loopback": False,
                                         "kind": None, "master": None})
         for info in link.get("addr_info", []):
             if info.get("family") == "inet" and info.get("local"):
                 entry["addresses"].append(f"{info['local']}/{info.get('prefixlen', 32)}")
+            elif info.get("family") == "inet6" and info.get("local") and info.get("scope") == "global":
+                # Global ones only, for the public IPv6 address websites can use.
+                entry["addresses6"].append(f"{info['local']}/{info.get('prefixlen', 128)}")
     return [entry for entry in found.values() if entry["name"]]
 
 
@@ -263,7 +266,7 @@ def in_use_networks(interfaces, routes, libvirt, skip_bridges=(), skip_networks=
 
 def gather():
     links = run_json("ip", "-j", "-d", "link", "show")
-    addresses = run_json("ip", "-j", "-4", "addr", "show")
+    addresses = run_json("ip", "-j", "addr", "show")  # Both families: IPv6 for the public IPv6 address.
     routes = run_json("ip", "-j", "-4", "route", "show", "table", "main")
     interfaces = parse_interfaces(links, addresses)
     default_route = parse_default_route(routes, interfaces)

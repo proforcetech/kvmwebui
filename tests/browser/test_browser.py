@@ -1646,6 +1646,24 @@ class BrowserTests(unittest.TestCase):
             self.assertIn(expected, view)
         self.assertEqual([error for error in self.errors if "status of 422" not in error], [])  # The refused header.
 
+    def test_public_ipv6_and_website_names_inside_a_network(self):
+        self.page.goto(f"{self.base}/#network")
+        self.page.fill("#f-net-publicAddress6", "fe80::1")
+        self.page.click("#ingress-form button[type=submit]")
+        self.wait_for_text("#f-net-publicAddress6-msg", "public IPv6 address")
+        self.page.fill("#f-net-publicAddress6", "2606:4700::10")
+        self.page.click("#ingress-form button[type=submit]")
+        self.wait_for_text("#notice", "Ingress settings saved.")
+        self.assertEqual(self.ui.store.get()["config"]["network"]["publicAddress6"], "2606:4700::10")
+        self.page.goto(f"{self.base}/#dns")
+        self.page.click('[data-action="edit-domain"]')
+        self.wait_for_text("#editor", "Also answer for your websites")
+        self.page.check("#f-dns-websiteNames")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "will be named name.internal")
+        self.assertTrue(self.ui.store.get()["config"]["networks"][0]["websiteNames"])
+        self.assertEqual([error for error in self.errors if "status of 422" not in error], [])  # The refused address.
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"

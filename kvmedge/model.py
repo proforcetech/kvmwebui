@@ -21,6 +21,8 @@ INGRESS_DEFAULTS = {
     "wanInterface": "eth0",
     "ingressAddress": "",
     "publicAddress": "",
+    # This host's public IPv6 address, for websites' AAAA records. Empty for none: IPv6 visitors use IPv4.
+    "publicAddress6": "",
     # Behind a home router the ingress address is private. KVM Edge then looks up
     # the router's public address itself and keeps publicAddress current.
     "publicAddressAuto": True,
@@ -41,6 +43,9 @@ NETWORK_DEFAULTS = {
     # An IPv6 /64 the provider routes to this host, for NAT and routed networks; empty for none.
     # VMs get public addresses from it: IPv6 has no NAT here, so the firewall decides what reaches them.
     "subnet6": "",
+    # libvirt's DNS server also answers websites' hostnames with this host's address on the network,
+    # so VMs reach them directly instead of through the public address.
+    "websiteNames": False,
 }
 MAX_NETWORKS = 16
 # In each IPv6 subnet the host is ::1, and DHCPv6 hands out ::8000 to ::ffff to VMs without a
@@ -76,7 +81,11 @@ def default_network(name="kvm-edge", **values):
 # Cloudflare origin certificate, and visitors' addresses come from Cloudflare.
 ACCESS_MODES = ("off", "hostname", "address")
 ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443, "allowFrom": [],
-                   "cloudflareProxy": False}
+                   "cloudflareProxy": False,
+                   # How long a session that signed in remotely lasts: idle, then at most. The SSH tunnel
+                   # keeps the longer defaults. viewOnly refuses every change made through remote access.
+                   "idleMinutes": 720, "maxHours": 168, "viewOnly": False}
+IDLE_MINUTES, MAX_HOURS = (5, 720), (1, 168)
 MAX_ALLOW_FROM = 32
 # The host's own firewall: off until turned on, then only what rules allow gets in.
 # VMs listed in restrictOutbound may only open the outgoing connections their rules allow.
@@ -192,6 +201,16 @@ def address(value, label):
         return ipaddress.IPv4Address(value)
     except ValueError as error:
         raise InvalidConfig(f"Invalid {label}.") from error
+
+
+def address6(value):
+    """A plain IPv6 address, without a zone or prefix."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9A-Fa-f:.]{2,45}", value, re.ASCII):
+        raise InvalidConfig("Enter an IPv6 address, such as 2001:db8::10.")
+    try:
+        return ipaddress.IPv6Address(value)
+    except ValueError as error:
+        raise InvalidConfig("Enter an IPv6 address, such as 2001:db8::10.") from error
 
 
 def port(value, label):
@@ -313,6 +332,13 @@ def upgrade(config):
         # An address someone typed stays theirs; an empty one is looked up from now on.
         ingress.setdefault("publicAddressAuto", ingress.get("publicAddress", "") == "")
         ingress.setdefault("upnp", False)
+        ingress.setdefault("publicAddress6", "")
+    for network in config.get("networks") if isinstance(config.get("networks"), list) else []:
+        if isinstance(network, dict):
+            network.setdefault("websiteNames", False)
+    if isinstance(config.get("access"), dict):
+        for key in ("idleMinutes", "maxHours", "viewOnly"):
+            config["access"].setdefault(key, ACCESS_DEFAULTS[key])
     return config
 
 
@@ -404,6 +430,11 @@ def validate(data):
         if public and not public.is_global:
             problems.add("Enter the internet-facing public IPv4 address, or leave this empty.",
                          *at("publicAddress"))
+    if ingress_settings["publicAddress6"] != "":
+        public6 = problems.check(at("publicAddress6"), address6, ingress_settings["publicAddress6"])
+        if public6 and not public6.is_global:
+            problems.add("Enter this host's public IPv6 address, such as 2001:db8::10, or leave this empty.",
+                         *at("publicAddress6"))
     for name in ("publicAddressAuto", "upnp"):
         if type(ingress_settings[name]) is not bool:
             problems.add("Choose on or off.", *at(name))
@@ -613,6 +644,11 @@ def validate_network(network, nid, data, wan, ingress, guests, claim, problems):
                      "another network type.", *at("type"))
     elif records and network["domain"] == "":
         problems.add("Enter a domain for VM names, such as internal, before adding DNS records.", *at("domain"))
+    if type(network["websiteNames"]) is not bool:
+        problems.add("Choose on or off.", *at("websiteNames"))
+    elif network["websiteNames"] and (bridged or network["domain"] == ""):
+        problems.add("Only a NAT, routed or isolated network with a domain for VM names has a DNS server here to "
+                     "answer for websites.", *at("websiteNames"))
     return {"kind": kind, "name": name or "this network", "subnet": subnet, "gateway": gateway, "domain": domain,
             "subnet6": subnet6}
 
@@ -806,7 +842,27 @@ def internal_dns(data, network):
                 add(record["name"], ip)
         elif record["type"] == "TXT":
             txt[f"{record['name']}.{domain}"] = record["value"]
+    if network.get("websiteNames"):
+        # Caddy on this host answers at its address on the network. Names behind Cloudflare's proxy
+        # stay with public DNS: their origin certificate is only trusted by Cloudflare.
+        here = [network["gateway"]] + ([ipv6_gateway(network["subnet6"])] if network.get("subnet6")
+                                       and network["type"] in ("nat", "routed") else [])
+        for name in local_website_names(data):
+            for ip in here:
+                hosts.setdefault(ip, []).append(name)
     return hosts, txt
+
+
+def local_website_names(data):
+    """Hostnames VMs can reach on this host directly: websites, and remote access by hostname,
+    except those behind Cloudflare's proxy."""
+    proxied = {route["domain"] for route in data["routes"] if route.get("cloudflareProxy")}
+    names = [name for name in website_names(data)
+             if name not in proxied and not any(name == www_alias(domain) for domain in proxied)]
+    access = data["access"]
+    if access["mode"] == "hostname" and not access.get("cloudflareProxy"):
+        names.append(access["hostname"])
+    return list(dict.fromkeys(names))
 
 
 def website_names(data):
@@ -916,6 +972,12 @@ def validate_access(access, data, problems):
     if type(access["cloudflareProxy"]) is not bool:
         problems.add("Choose on or off.", *at("cloudflareProxy"))
     validate_allow_from(access["allowFrom"], problems.add, at("allowFrom"))
+    for field, (low, high), unit in (("idleMinutes", IDLE_MINUTES, "minutes"), ("maxHours", MAX_HOURS, "hours")):
+        value = access[field]
+        if type(value) is not int or not low <= value <= high:
+            problems.add(f"Enter {low} to {high} {unit}.", *at(field))
+    if type(access["viewOnly"]) is not bool:
+        problems.add("Choose on or off.", *at("viewOnly"))
 
 
 def port_range(text):
@@ -1195,11 +1257,13 @@ def describe(section, entry, config):
 
 
 INGRESS_LABELS = {"wanInterface": "Ingress interface", "ingressAddress": "Ingress address",
-                  "publicAddress": "Public address", "publicAddressAuto": "Detect the public address",
+                  "publicAddress": "Public address", "publicAddress6": "Public IPv6 address",
+                  "publicAddressAuto": "Detect the public address",
                   "upnp": "Open router ports with UPnP"}
 NETWORK_LABELS = {
     "name": "name", "type": "type", "inbound": "incoming connections", "bridge": "bridge", "subnet": "subnet",
     "gateway": "gateway", "domain": "domain for VM names", "subnet6": "IPv6 subnet",
+    "websiteNames": "answers websites' hostnames",
 }
 
 
@@ -1217,6 +1281,8 @@ def network_changes(old, new, named=True):
             was, now = INBOUND_LABELS.get(was or "open", was), INBOUND_LABELS.get(now, now)
         elif key in ("gateway", "domain") and new.get("type") == "bridged":
             continue  # Not used on a bridged network.
+        elif key == "websiteNames":
+            was, now = ("on" if was else "off"), ("on" if now else "off")
         if was != now:
             subject = f"Network {new['name']} {label}" if named else f"Network {label}"
             found.append({"kind": "changed", "text": f"{subject}: {was or '(empty)'} → {now or '(empty)'}"})
@@ -1242,6 +1308,13 @@ def changes(before, after):
     if was and now and was_proxied != now_proxied:
         summary.append({"kind": "changed", "text": "Remote access behind Cloudflare's proxy: "
                                                    f"{'on' if was_proxied else 'off'} → {'on' if now_proxied else 'off'}"})
+    for key, text in (("idleMinutes", "Remote sessions sign out when idle for (minutes)"),
+                      ("maxHours", "Remote sessions sign in again after (hours)"),
+                      ("viewOnly", "Remote access is view only")):
+        old, new = before.get("access", {}).get(key, ACCESS_DEFAULTS[key]), after["access"].get(key, ACCESS_DEFAULTS[key])
+        if old != new:
+            old, new = (("on" if old else "off"), ("on" if new else "off")) if isinstance(new, bool) else (old, new)
+            summary.append({"kind": "changed", "text": f"{text}: {old} → {new}"})
     old_allow, new_allow = before.get("access", {}).get("allowFrom", []), after["access"].get("allowFrom", [])
     if now and list(old_allow) != list(new_allow):
         summary.append({"kind": "changed", "text": "Remote access allowed from: "

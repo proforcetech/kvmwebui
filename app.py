@@ -743,7 +743,8 @@ def deploy_detected(server, before, revision):
 
 def follow_dns(server, old, new):
     config = server.store.get()["config"]
-    return server.public_dns.follow(public_names(config), old, new, proxied_names(config))
+    return server.public_dns.follow(public_names(config), old, new, proxied_names(config),
+                                    dns.expected_address6(config["network"]))
 
 
 def agent_for_origin(server):
@@ -951,6 +952,12 @@ def setup(server, state_dir, agent_socket):
     server.audit = Audit(Path(state_dir) / "audit.jsonl")
     server.reviews = Reviews()
     server.sessions = Sessions()
+
+    def remote_limits():
+        access = server.store.get()["config"]["access"]
+        return access.get("idleMinutes", 720) * 60, access.get("maxHours", 168) * 3600
+
+    server.sessions.remote_limits = remote_limits
     server.tickets = Tickets()
     server.throttle = Throttle()
     server.remote_hosts = RemoteHosts(server)
@@ -1078,10 +1085,20 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         if path in OPEN_PATHS or (method == "GET" and (path == "/" or STATIC_FILE.fullmatch(path) or path in VENDOR_FILES)):
             return True
-        if not self.server.accounts.exists() or self.session("full"):
-            return True
-        self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in to continue.", "signIn": True})
-        return False
+        if self.server.accounts.exists() and not self.session("full"):
+            self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in to continue.", "signIn": True})
+            return False
+        if self.remote and method != "GET" and self.view_only():
+            self.send_json(HTTPStatus.FORBIDDEN, {"error": "Remote access is view only. Make changes through the SSH tunnel."})
+            return False
+        return True
+
+    def view_only(self):
+        """Whether the saved remote access policy refuses changes made through remote access."""
+        try:
+            return self.server.store.get()["config"]["access"].get("viewOnly") is True
+        except (OSError, ValueError, KeyError, AttributeError):
+            return True  # Can't tell: refuse, as a change through the SSH tunnel still works.
 
     def origin(self):
         return f"{'https' if self.remote else 'http'}://{self.authority}"
@@ -1321,8 +1338,9 @@ class Handler(BaseHTTPRequestHandler):
                 domains = public_names(config)
                 return self.send_json(HTTPStatus.OK, {
                     "expected": dns.expected_address(config["network"]),
-                    "results": dns.check(domains, dns.expected_address(config["network"]),
-                                         refresh="refresh" in query),
+                    "expected6": dns.expected_address6(config["network"]),
+                    "results": dns.check(domains, dns.expected_address(config["network"]), refresh="refresh" in query,
+                                         expected6=dns.expected_address6(config["network"])),
                 })
             if path == "/api/dns/public":
                 return self.send_json(HTTPStatus.OK, self.public_dns_state(refresh="refresh" in query))
@@ -1441,6 +1459,7 @@ class Handler(BaseHTTPRequestHandler):
             "signedIn": signed_in,
             "stage": "second-factor" if account and session and session["stage"] == "password" else None,
             "remote": self.remote,
+            "viewOnly": self.remote and self.view_only(),
             "clientAddress": self.client() if self.remote else None,
             "accessUrl": url,
             **({"username": account["username"], "totp": account["totp"],
@@ -1992,7 +2011,8 @@ class Handler(BaseHTTPRequestHandler):
     def public_dns_state(self, refresh=False):
         config = self.server.store.get()["config"]
         return self.server.public_dns.state(public_names(config), dns.expected_address(config["network"]),
-                                            refresh=refresh, proxied=proxied_names(config))
+                                            refresh=refresh, proxied=proxied_names(config),
+                                            expected6=dns.expected_address6(config["network"]))
 
     def connect_dns(self, payload):
         self.server.public_dns.connect(payload.get("token"))
@@ -2012,7 +2032,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the changes you reviewed."})
         config = self.server.store.get()["config"]
         result = self.server.public_dns.apply(public_names(config), dns.expected_address(config["network"]), keys,
-                                              proxied_names(config))
+                                              proxied_names(config), dns.expected_address6(config["network"]))
         self.send_json(HTTPStatus.OK, {**result, "state": self.public_dns_state()})
 
     def renew_origin(self, payload):
@@ -2043,7 +2063,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "That username or password isn't right."})
         # Every account has two-factor sign-in, so a password alone never signs in.
         self.server.sessions.revoke(self.token())
-        self.set_session(self.server.sessions.create("password"))
+        self.set_session(self.server.sessions.create("password", self.remote))
         self.send_json(HTTPStatus.OK, {"stage": "second-factor"})
 
     def verify(self, payload):
@@ -2058,7 +2078,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "That code isn't right. Enter the code your "
                                                            "authenticator app shows now, or a recovery code."})
         self.server.throttle.succeeded(self.client())
-        self.set_session(self.server.sessions.promote(self.token()))
+        self.set_session(self.server.sessions.promote(self.token(), self.remote))
         left = self.server.accounts.summary()["recoveryLeft"]
         self.send_json(HTTPStatus.OK, {"signedIn": True, "usedRecovery": used == "recovery", "recoveryLeft": left})
 
@@ -2094,7 +2114,7 @@ class Handler(BaseHTTPRequestHandler):
         codes = self.server.accounts.create(payload.get("username"), payload.get("password"),
                                             payload.get("secret"), str(payload.get("code", "")))
         self.server.sessions.revoke_all()
-        self.set_session(self.server.sessions.create("full"))
+        self.set_session(self.server.sessions.create("full", self.remote))
         self.send_json(HTTPStatus.OK, {**self.session_state_after(), "recoveryCodes": codes})
 
     @staticmethod
@@ -2124,7 +2144,7 @@ class Handler(BaseHTTPRequestHandler):
     def rotate_session(self):
         """After a security change, sign out every other browser and renew this one's cookie."""
         self.server.sessions.revoke_all()
-        self.set_session(self.server.sessions.create("full"))
+        self.set_session(self.server.sessions.create("full", self.remote))
 
     def start_new_phone(self, payload):
         """Step one of moving two-factor sign-in to a new phone: a new secret to scan."""

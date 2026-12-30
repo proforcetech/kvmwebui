@@ -24,6 +24,7 @@ def two_networks(kind="isolated"):
     config["networks"].append({
         "id": BACKEND_ID, "name": "backend", "type": kind, "inbound": "open", "bridge": "virbr-kvm1",
         "subnet": "192.168.121.0/24", "gateway": "192.168.121.1", "domain": "backend.internal", "subnet6": "",
+        "websiteNames": False,
     })
     config["guests"].append({"id": DB_ID, "networkId": BACKEND_ID, "name": "db", "mac": "52:54:00:00:00:02",
                              "ip": "192.168.121.10", "ip6": ""})
@@ -139,7 +140,7 @@ class UpgradeTests(unittest.TestCase):
         network = first["networks"][0]
         self.assertEqual(network["id"], network_uuid("kvm-edge").hex)
         self.assertEqual(set(first["network"]), {"wanInterface", "ingressAddress", "publicAddress",
-                                                 "publicAddressAuto", "upnp"})
+                                                 "publicAddressAuto", "upnp", "publicAddress6"})
         self.assertEqual(first["guests"][0]["networkId"], network["id"])
         self.assertEqual(first["dnsRecords"][0]["networkId"], network["id"])
 
