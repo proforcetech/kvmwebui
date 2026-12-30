@@ -38,6 +38,7 @@ from .destinations import DestinationError
 from .docker import Docker, DockerError
 from . import adoption, containers, dockerobjects, images
 from .gitstacks import GitStacks
+from .imagebuild import Builder
 from .registries import Registries
 from .stacks import Exposed, Stacks
 from .model import InvalidConfig, fields, hostname, upgrade, validate
@@ -196,6 +197,10 @@ COMMANDS = {
     "docker-registry-logout": ("server",),
     "docker-registry-tags": ("server", "repository"),
     "docker-build-cache": (),
+    "docker-build": ("source", "stack", "upload", "folder", "dockerfile", "tag", "args", "platforms", "pull", "noCache",
+                     "push", "memoryMb", "cpus", "minutes"),
+    "docker-build-info": (),
+    "docker-builder-create": (),
     "docker-prune": ("what",),
     "docker-shell": ("id", "cols", "rows", "shell", "user", "workDir"),
     "docker-shell-resize": ("exec", "cols", "rows"),
@@ -320,10 +325,12 @@ class Agent:
         self.registries = Registries(Path(agent_state).parent / "docker-config", lambda: self.docker)
         self.docker.auth = self.registries.auth_header
         self.stacks.engine = lambda: self.docker
+        # Image builds: from a stack's folder, or an uploaded archive unpacked beside the stacks.
+        self.builder = Builder(self.stacks, self.storage.uploads, Path(agent_state).parent / "builds")
         # Read when used, so tests can swap the stacks and Docker in use.
         self.backups.stacks, self.backups.docker = (lambda: self.stacks), (lambda: self.docker)
         # One registry for every module's tasks, so they can't race each other.
-        for owner in (self.storage, self.backups, self.docker, self.stacks):
+        for owner in (self.storage, self.backups, self.docker, self.stacks, self.builder):
             owner.tasks = self.tasks
         self.disk_copy = diskcopy.DiskCopy(self.storage, self.machines)
         self.tasks.recovering("disk-copy", lambda record: self.disk_copy.recover(record))
@@ -331,6 +338,7 @@ class Agent:
         for kind, recover in (("download", self.storage.recover), ("upload", self.storage.recover),
                               ("backup", self.backups.recover), ("restore", self.backups.recover),
                               ("pull", self.docker.recover), ("stack", self.stacks.recover),
+                              ("image-build", self.builder.recover),
                               ("recreate", lambda record: containers.recover(self.docker, record)),
                               ("snapshot-delete", Snapshots.recover)):
             self.tasks.recovering(kind, recover)
@@ -791,6 +799,7 @@ class Agent:
         state = self.docker.state()
         if state["available"]:
             state.update(self.stacks.state(state["containers"]))
+            state["buildJobs"] = self.builder.describe_jobs()
             try:
                 state["registries"] = self.registries.list()
             except DockerError as error:
@@ -877,6 +886,18 @@ class Agent:
 
     def docker_build_cache(self):
         return images.build_cache(self.docker)
+
+    def docker_build(self, **request):
+        self.builder.stacks = self.stacks  # Tests swap the stacks in use.
+        return self.builder.build(**request)
+
+    def docker_build_info(self):
+        self.builder.stacks = self.stacks
+        return {"info": self.builder.info(refresh=True), "jobs": self.builder.describe_jobs()}
+
+    def docker_builder_create(self):
+        self.builder.stacks = self.stacks
+        return self.builder.create_builder()
 
     def docker_logs(self, id, tail, stream):
         return self.docker.logs(id, tail, stream)

@@ -171,6 +171,11 @@ DOCKER_ACTIONS = {
     "/api/docker/image-tag": ("docker-image-tag", {"image": None, "reference": None}),
     "/api/docker/image-updates": ("docker-image-updates", {}),
     "/api/docker/build-cache": ("docker-build-cache", {}),
+    "/api/docker/build": ("docker-build", {"source": None, "stack": None, "upload": None, "folder": "", "dockerfile": "",
+                                           "tag": None, "args": {}, "platforms": [], "pull": False, "noCache": False,
+                                           "push": False, "memoryMb": None, "cpus": None, "minutes": None}),
+    "/api/docker/build-info": ("docker-build-info", {}),
+    "/api/docker/builder-create": ("docker-builder-create", {}),
     "/api/docker/push": ("docker-push", {"reference": None}),
     "/api/docker/registries": ("docker-registries", {}),
     "/api/docker/registry-login": ("docker-registry-login", {"server": None, "username": None, "password": None}),
@@ -208,6 +213,7 @@ DOCKER_ACTIONS = {
 VM_CREATE = ("vm-create", {"name": None, "vcpus": None, "memoryMiB": None, "firmware": "bios", "disk": None,
                            "install": None, "network": None, "mac": None, "autostart": False, "start": True})
 MAX_UPLOAD = 64 * 1024 ** 3
+MAX_BUILD_CONTEXT = 1024 ** 3
 UPLOAD_CHUNK = 1024 * 1024
 # The host itself: restarting or shutting it down, reviewed first.
 HOST_ACTIONS = {"/api/host/power": ("host-power", {"action": None, "hostname": ""}),
@@ -334,6 +340,13 @@ AUDITED = {
     "/api/docker/image-tag": audited("image.tag", "image", "image", "image", ("reference",)),
     "/api/docker/image-updates": audited("image.check-updates"),
     "/api/docker/build-cache": None,
+    # Build arguments aren't kept: they may hold private values.
+    "/api/docker/build": audited("image.build", "image", "tag", "tag", ("source", "stack", "folder", "dockerfile",
+                                                                        "platforms", "pull", "noCache", "push", "memoryMb",
+                                                                        "cpus", "minutes")),
+    "/api/docker/build-context": audited("image.build-context", keep=("size",)),
+    "/api/docker/build-info": None,
+    "/api/docker/builder-create": audited("docker.builder-create"),
     "/api/docker/push": audited("image.push", "image", "reference", "reference"),
     "/api/docker/registries": None,
     # The password or token is never kept.
@@ -417,12 +430,15 @@ FIELD_TYPES = {
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST, "stacks": LIST, "volumeNames": LIST, "binds": LIST,
     "dumps": LIST,
     "mode": TEXT, "cpuset": TEXT, "maxVcpus": NUMBER, "maxMemoryMiB": NUMBER, "pin": BOOL, "balloon": BOOL,
-    "freePageReporting": BOOL, "topology": OBJECT, "items": LIST, "toPool": TEXT, "toName": TEXT, "removeOld": BOOL,
+    "freePageReporting": BOOL, "topology": OBJECT,
+    "source": TEXT, "stack": TEXT, "folder": TEXT, "dockerfile": TEXT, "tag": TEXT, "args": OBJECT, "platforms": LIST,
+    "noCache": BOOL, "push": BOOL, "memoryMb": NUMBER, "cpus": NUMBER + (float,), "minutes": NUMBER,
+    "items": LIST, "toPool": TEXT, "toName": TEXT, "removeOld": BOOL,
     "group": TEXT, "domain": TEXT,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT, "ports": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }
-KINDS = {str: "text", int: "a whole number", bool: "true or false", list: "a list", dict: "an object"}
+KINDS = {str: "text", int: "a whole number", float: "a number", bool: "true or false", list: "a list", dict: "an object"}
 
 
 def type_problem(payload):
@@ -1579,7 +1595,7 @@ class Handler(BaseHTTPRequestHandler):
                  or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS or path in HOST_ACTIONS
                  or path in ALERT_ACTIONS
                  or path in ("/api/validate", "/api/vms/create", "/api/tasks/cancel", "/api/storage/upload",
-                             "/api/preview")
+                             "/api/docker/build-context", "/api/preview")
                  or restore or vm)
         if not known:
             return self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
@@ -1599,6 +1615,8 @@ class Handler(BaseHTTPRequestHandler):
     def post(self, path, restore, vm, shell):
         if path == "/api/storage/upload":
             return self.upload()
+        if path == "/api/docker/build-context":
+            return self.build_context()
         payload = self.json_body()
         if payload is REPLIED:
             return
@@ -1788,7 +1806,7 @@ class Handler(BaseHTTPRequestHandler):
                        "docker-pull", "docker-push", "docker-image-remove", "docker-image-tag", "docker-prune",
                        "docker-stack-save", "docker-stack-rollback", "docker-stack-adopt", "docker-stack-git-deploy",
                        "docker-stack-action", "docker-stack-service", "docker-stack-remove", "docker-stack-restore",
-                       "docker-stack-delete-kept"):
+                       "docker-stack-delete-kept", "docker-build"):
             try:
                 answer["docker"] = self.server.agent.call("docker-state")["docker"]
             except (AgentUnavailable, AgentRefused):
@@ -1924,32 +1942,66 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(urlsplit(self.path).query)
         pool, name = query.get("pool", [""])[0], query.get("name", [""])[0]
         self.audit_payload({"pool": pool, "name": name})
-        # The same checks as JSON writes: another site can't make a browser send this,
-        # and octet-stream isn't a type a cross-site form can post without asking first.
-        if self.headers.get_all("Origin") != [self.origin()]:
-            self.close_connection = True
-            return self.send_json(HTTPStatus.FORBIDDEN, {"error": "Uploads require the UI's own origin."})
-        if self.headers.get_content_type() != "application/octet-stream":
-            self.close_connection = True
-            return self.send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Send the file as application/octet-stream."})
-        lengths = self.headers.get_all("Content-Length", [])
-        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > 12:
-            self.close_connection = True
-            return self.send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "Send the file's length."})
-        length = int(lengths[0])
-        self.audit_event["details"]["size"] = length
-        if not 0 < length <= MAX_UPLOAD:
-            self.close_connection = True
-            return self.send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                                  {"error": f"Upload files up to {MAX_UPLOAD // 1024 ** 3} GiB."})
+        if not self.upload_allowed(MAX_UPLOAD, f"Upload files up to {MAX_UPLOAD // 1024 ** 3} GiB."):
+            return
         if not storage.POOL_NAME.fullmatch(pool) or not storage.VOLUME_NAME.fullmatch(name):
             self.close_connection = True
             return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {
                 "error": "Name the file with letters, numbers, dots, hyphens, underscores, or plus signs."})
+        upload = self.receive_upload()
+        if upload is None:
+            return
+        reply = self.call_agent("storage-import", {"upload": None, "pool": None, "name": None},
+                                {"upload": upload, "pool": pool, "name": name})
+        if reply is None:
+            (self.server.uploads / f"{upload}.part").unlink(missing_ok=True)
+            return
+        self.send_json(HTTPStatus.OK, {"job": reply.get("job"),
+                                       "storage": {**self.server.storage.get(refresh=True),
+                                                   **storage_jobs(self.server.agent)}})
+
+    def build_context(self):
+        """Receive an image's build context, a tar archive, for a build to use next."""
+        self.audit_payload({})
+        if not self.upload_allowed(MAX_BUILD_CONTEXT, "Upload a build context of up to 1 GiB."):
+            return
+        upload = self.receive_upload()
+        if upload is not None:
+            self.send_json(HTTPStatus.OK, {"upload": upload})
+
+    def upload_allowed(self, limit, too_large):
+        """Check an upload's origin, type and length before reading it. False after an error reply."""
+        # The same checks as JSON writes: another site can't make a browser send this,
+        # and octet-stream isn't a type a cross-site form can post without asking first.
+        if self.headers.get_all("Origin") != [self.origin()]:
+            self.close_connection = True
+            self.send_json(HTTPStatus.FORBIDDEN, {"error": "Uploads require the UI's own origin."})
+            return False
+        if self.headers.get_content_type() != "application/octet-stream":
+            self.close_connection = True
+            self.send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Send the file as application/octet-stream."})
+            return False
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > 12:
+            self.close_connection = True
+            self.send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "Send the file's length."})
+            return False
+        self.upload_length = int(lengths[0])
+        self.audit_event["details"]["size"] = self.upload_length
+        if not 0 < self.upload_length <= limit:
+            self.close_connection = True
+            self.send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": too_large})
+            return False
+        return True
+
+    def receive_upload(self):
+        """Read the checked upload into the upload directory. Its ID, or None after an error reply."""
+        length = self.upload_length
         self.server.uploads.mkdir(mode=0o700, exist_ok=True)
         if shutil.disk_usage(self.server.uploads).free < length:
             self.close_connection = True
-            return self.send_json(HTTPStatus.INSUFFICIENT_STORAGE, {"error": "This host doesn't have room for the file."})
+            self.send_json(HTTPStatus.INSUFFICIENT_STORAGE, {"error": "This host doesn't have room for the file."})
+            return None
         upload = secrets.token_hex(16)
         target = self.server.uploads / f"{upload}.part"
         self.connection.settimeout(60)  # A browser that stops sending mustn't hold this thread forever.
@@ -1965,15 +2017,9 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             target.unlink(missing_ok=True)
             self.close_connection = True
-            return self.send_json(HTTPStatus.BAD_REQUEST, {"error": f"The upload failed: {error}"})
-        reply = self.call_agent("storage-import", {"upload": None, "pool": None, "name": None},
-                                {"upload": upload, "pool": pool, "name": name})
-        if reply is None:
-            target.unlink(missing_ok=True)
-            return
-        self.send_json(HTTPStatus.OK, {"job": reply.get("job"),
-                                       "storage": {**self.server.storage.get(refresh=True),
-                                                   **storage_jobs(self.server.agent)}})
+            self.send_json(HTTPStatus.BAD_REQUEST, {"error": f"The upload failed: {error}"})
+            return None
+        return upload
 
     def validate_draft(self, payload):
         """Report every error and warning for a draft without saving it."""

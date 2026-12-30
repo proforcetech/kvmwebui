@@ -1664,6 +1664,42 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(self.ui.store.get()["config"]["networks"][0]["websiteNames"])
         self.assertEqual([error for error in self.errors if "status of 422" not in error], [])  # The refused address.
 
+    def test_an_image_is_built_from_an_uploaded_archive(self):
+        from kvmedge.imagebuild import Builder
+        from tests.test_imagebuild import INSPECT, Done, FakeProcess, archive
+        self.with_docker()
+        commands = []
+
+        def run(argv, **options):
+            return Done(0, "github.com/docker/buildx v0.12.1 x\n") if argv[1:3] == ["buildx", "version"] else Done(0, INSPECT)
+
+        def popen(argv, **options):
+            commands.append(argv)
+            return FakeProcess(["#5 [2/2] RUN make", "#6 exporting to image"])
+
+        # In a real install the UI and the agent share /var/lib/kvm-edge/uploads.
+        self.agent.builder = Builder(self.agent.stacks, self.ui.uploads, self.root / "agent" / "builds", run=run,
+                                     popen=popen, tasks=self.agent.tasks, log=lambda *a: None)
+        context = self.root / "app.tar.gz"
+        context.write_bytes(archive({"Dockerfile": "FROM busybox\n", "Makefile": "all:\n"}))
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-build"]')
+        self.wait_for_text("#editor", "BuildKit v0.12.1 builds")
+        self.assertIn("64-bit Arm", self.text("#editor"))
+        self.page.set_input_files("#f-build-file", str(context))
+        self.page.fill("#f-build-tag", "myapp:1.0")
+        self.page.fill("#f-build-args", "VERSION=1.2")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "Building myapp:1.0.")
+        self.wait_for_text("#view", "myapp:1.0 from an uploaded archive")
+        self.wait_for_text("#view", "Built myapp:1.0.")
+        self.assertEqual(commands[0][-2], "--load")
+        self.assertIn("VERSION=1.2", commands[0])
+        events = [json.loads(line) for line in (self.root / "ui" / "audit.jsonl").read_text().splitlines()]
+        build = next(event for event in events if event["action"] == "image.build")
+        self.assertNotIn("args", build.get("details", {}))
+        self.assertEqual(self.errors, [])
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"

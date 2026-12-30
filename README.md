@@ -771,6 +771,21 @@ KVM Edge doesn't browse a volume's files: reach them through a container that mo
 
 Each shows what goes before anything does.
 
+**Building images.** **Build image** builds from a Dockerfile.
+- **Where the files come from:**
+  - **A stack's folder**, its own files or its Git checkout: files KVM Edge already keeps.
+  - **An archive from your computer:** a `.tar`, `.tar.gz` or `.tar.xz` of up to 1 GiB, such as `tar czf app.tar.gz -C app .`. Every entry is checked first: nothing outside the archive's own folder, no links out of it, nothing but files, folders and links, and at most 4 GiB and 100,000 files unpacked. It's unpacked into a folder only the agent can use, and deleted when the build ends.
+  - **Folder inside it** and **Dockerfile** say where in either the build's files are.
+- **The image:** name it, such as `myapp:1.0`, with a registry's address to **push** it there, using the login kept under Registries.
+- **Build arguments** go one per line. They're left out of the audit log and the build's output, but Docker keeps them in the image's history, so don't pass secrets that way.
+- **Options:** **Pull newer base images first** and **Build every step again** (no cache).
+- **How it builds:**
+  - **BuildKit** (`docker buildx`) when it's installed, otherwise the classic builder.
+  - **Platforms** such as 64-bit Arm can be chosen when the builder supports them (with QEMU's binfmt support for foreign ones). Several at once need a push, since Docker keeps one platform per tag on this host. They also need a builder with the `docker-container` driver; **Create one** makes it.
+  - **A memory or CPU limit** means the classic builder, which can apply them; BuildKit can't limit a single build.
+  - **Stop it after** ends a build that takes too long (60 minutes unless you say otherwise).
+- **While it builds:** the output shows under Images, and **Cancel** stops it.
+
 **Registries.** Under **Registries**, **Add login** signs in to a private registry, such as `ghcr.io`, a cloud registry or your own:
 - **The login:** a user name, and a password or (better) an access token with only the rights needed.
 - **Where it's kept:** Docker checks the login with the registry first. KVM Edge keeps it where Docker's client and Compose look for it, root's only, so pulls of private images work for containers and stacks alike.

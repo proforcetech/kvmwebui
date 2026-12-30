@@ -26,7 +26,7 @@ import { REVIEW_LOADING, impactHtml } from "./review.js";
 import {
   connectBody, containerBody, containerById, containerSpec, containersPage, adoptBody, diffBody, exposedBody, gitReviewBody, gitSourceFields, imageBody, serviceBody, logLines, logsBody, networkBody, registryTagList, registryTagsBody,
   openOutputs, portsLocally, processesBody, publishLocally, pullsRunning, shellHeading, shellKey, shellOptions, shellTarget,
-  specChanges, stackBody,
+  specChanges, stackBody, buildBody,
 } from "./containers.js";
 import {
   alertsBody, backupsPage, destinationBody, showAlertFields, destinationById, hostKeysBody, passphraseBody, restoreBody, runBody, runningBackups, stackBackupBody, stackReplacePreview, stackRestoreBody, stackRestorePreview, volumeRestoreBody,
@@ -1284,6 +1284,75 @@ async function processesDialog(id) {
 function scrollLogs() {
   const pre = dialogFields.querySelector(".container-logs");
   if (pre) pre.scrollTop = pre.scrollHeight;
+}
+
+// Build an image: from a stack's folder, or from an archive uploaded first.
+async function buildDialog() {
+  let info;
+  try {
+    info = (await sendDocker("build-info", {})).info;
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  openDialog({
+    title: "Build an image", submitLabel: "Build",
+    body: buildBody(info, store.docker?.stacks || []),
+    submit: async () => {
+      const stack = value(dialogFields, "stack");
+      const file = dialogFields.querySelector('[name="file"]').files[0];
+      if (!stack && !file) {
+        failure(dialogError, { message: "Choose an archive to build from." });
+        return false;
+      }
+      const number = name => (value(dialogFields, name) === "" ? null : Number(value(dialogFields, name)));
+      const args = {};
+      for (const line of lines(dialogFields, "args")) {
+        const at = line.indexOf("=");
+        args[at < 0 ? line : line.slice(0, at).trim()] = at < 0 ? "" : line.slice(at + 1);
+      }
+      const request = {
+        source: stack ? "stack" : "upload", ...(stack ? { stack } : {}),
+        folder: value(dialogFields, "folder"), dockerfile: value(dialogFields, "dockerfile"), tag: value(dialogFields, "tag"),
+        args, platforms: [...dialogFields.querySelectorAll('[name="platform"]:checked')].map(box => box.value),
+        push: checked(dialogFields, "push"), pull: checked(dialogFields, "pull"), noCache: checked(dialogFields, "noCache"),
+        memoryMb: number("memoryMb"), cpus: number("cpus"), minutes: number("minutes"),
+      };
+      try {
+        if (!stack) request.upload = await uploadContext(file);
+        const answer = await sendDocker("build", request);
+        setNotice(`Building ${answer.job.tag}. Its output shows under Images.`);
+        render();
+        refreshDocker();
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+  wideDialog();
+  const source = dialogFields.querySelector('[name="stack"]');
+  source.addEventListener("change", () => {
+    dialogFields.querySelector("[data-build-upload]").hidden = Boolean(source.value);
+  });
+}
+
+// Send a build context to the UI, which keeps it for the agent. Its upload ID.
+function uploadContext(file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/docker/build-context");
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.onload = () => {
+      let answer = {};
+      try { answer = JSON.parse(xhr.responseText); } catch { /* reported below */ }
+      if (xhr.status === 200 && answer.upload) resolve(answer.upload);
+      else reject(new Error(answer.error || "The upload failed."));
+    };
+    xhr.onerror = () => reject(new Error("The upload stopped. Check your connection to KVM Edge and try again."));
+    xhr.send(file);
+  });
 }
 
 function pullDialog() {
@@ -5326,6 +5395,18 @@ const actions = {
   "docker-detail-reveal": ({ id }) => loadContainerDetail(id, true),
   "docker-detail-hide": ({ id }) => loadContainerDetail(id),
   "docker-pull": () => pullDialog(),
+  "docker-build": () => buildDialog(),
+  "docker-builder-create": async () => {
+    try {
+      setNotice("Creating a builder for several platforms. This can take a minute.");
+      await sendDocker("builder-create", {});
+      setNotice("Created a builder for several platforms.");
+      if (dialog.open) dialog.close();
+      buildDialog();
+    } catch (error) {
+      showError(error);
+    }
+  },
   "docker-image-remove": ({ image, label }) => dockerDialog({
     title: `Remove ${label}?`, submitLabel: "Remove", danger: true,
     body: '<p class="wide">The image is deleted from this host. Pull it again to use it.</p>',
