@@ -552,6 +552,21 @@ The **Storage** page shows libvirt's storage pools with their free space, and ea
 - **Upload** sends a file from your browser, with a progress bar. Over an SSH tunnel that's as fast as your connection, so for large ISOs a download on the host is usually quicker. The UI writes the file to its own state directory, and the agent copies it into the pool, opening it without following links.
 - **New volume** creates an empty qcow2 or raw volume, and **Delete** removes a volume no VM uses, directly or as the base image of another volume.
 
+**Copying, converting, moving and cloning disks** each run as a task on the Tasks page, with `qemu-img` (`sudo apt install qemu-utils`):
+
+- **Copy**, beside a volume, copies it into a directory pool as qcow2 or raw. This also brings in disks from other hypervisors: upload or download a VMware (`.vmdk`), VirtualBox (`.vdi`) or Hyper-V (`.vhdx`, `.vhd`) disk, then copy it to qcow2.
+  - Backing files are folded in, so the copy stands on its own.
+  - The pool must have room for it, as `qemu-img measure` works it out.
+  - A disk a running VM uses isn't copied, since the copy wouldn't be consistent.
+- **Move**, beside a shut-off VM's disk on its **Hardware** tab, copies the disk to another pool or format and points the VM at the copy. It can also delete the disk where it was, unless something else still uses it. A VM with snapshots or a saved state keeps its disks where they are, since those refer to them.
+- **Clone**, on a shut-off VM's page, makes a new VM with its settings and full copies of its disks.
+  - The clone gets a new UUID and new MAC addresses, and a copy of its UEFI settings.
+  - CD-ROMs and read-only disks are shared with the original. Its cloud-init seed is left out.
+  - Its TPM starts empty.
+  - Inside, the clone is still the same system: change its host name, machine ID and SSH host keys before both run on one network.
+
+Disk images can name other files: a backing file, a separate data file, or a VMDK's other parts. KVM Edge follows those one at a time before `qemu-img` reads them. It only copies an image whose files are all plain files in storage pools, so a disk brought in from elsewhere can't copy the host's own files into a volume.
+
 **The ISO library:**
 
 - **Finding a volume.** With more than a few volumes, a search box finds them by name, and **ISOs only** hides disk images.

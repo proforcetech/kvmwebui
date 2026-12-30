@@ -1689,3 +1689,34 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - a damaged file;
   - several VMs at once, and saved state;
   - a browser test.
+
+## Phase 16h: Copying, converting, moving and cloning disks (done)
+
+- **`kvmedge/diskcopy.py`.** Each operation is a `disk-copy` task with `qemu-img convert -p`, whose progress the task shows. A copy is written under a hidden part-file name, then renamed and made root-only (0600); a failed, cancelled or interrupted one is removed.
+- **Checking images first.** The chain is followed one image at a time with `qemu-img info -U`, never with `--backing-chain`. Every file must be a plain file under a pool's directory. Refused:
+  - backing files elsewhere, or `json:` pseudo-files;
+  - external data files;
+  - multi-file VMDKs;
+  - formats other than qcow2, raw, vmdk, vdi, vhdx and vpc.
+
+  The space needed comes from `qemu-img measure` (falling back to the virtual size), plus 256 MiB, against the pool's free space.
+- **`volume-copy`** (pool, name, toPool, toName, format): into a directory pool as qcow2 or raw. Refused while a running VM uses the source. Audited as `volume.copy`.
+- **`vm-disk-move`** (uuid, target, pool, name, format, removeOld): the VM must be shut off, without snapshots or a saved state, and holds its lock exclusively. When the copy is done, the saved definition's disk becomes a file disk on the copy, with any `backingStore` dropped. With `removeOld`, the original is deleted unless another VM or a backing chain uses it.
+- **`vm-clone`** (uuid, name): copies each writable disk to `NAME-TARGET.FORMAT` in its pool (non-qcow2/raw disks become qcow2).
+  - Shared: CD-ROMs and read-only or shareable disks.
+  - Dropped: the cloud-init seed, the UUID and MAC addresses.
+  - The NVRAM file is copied to `NAME_VARS.fd`.
+  - The notes cover guest identity, and an empty TPM when there is one.
+- **UI:**
+  - **Copy** on volumes, which suggests the new name and says when it converts;
+  - **Move** on a shut-off VM's disks;
+  - a **Clone** panel on a shut-off VM.
+- **Tests:**
+  - with a fake `qemu-img` that logs what it was asked to open: a conversion, every refusal (outside files are never opened), chain folding, space, failure cleanup and restart recovery;
+  - moving, with and without deleting, and its refusals;
+  - cloning, and a failed clone;
+  - a browser test.
+- **Left for later:**
+  - live block migration (`virsh blockcopy`) of a running VM's disk;
+  - copying into LVM or other non-directory pools (with 16g);
+  - downloading a volume through the browser.

@@ -96,7 +96,9 @@ function volumeRow(pool, volume) {
       ? `<br><small class="muted">${esc(formatBytes(volume.allocation))} on disk</small>` : ""}</td>
     <td>${esc(volume.format || "—")}</td>
     <td>${[...users, ...bases].join(", ") || '<span class="muted">Not in use</span>'}</td>
-    <td class="row-actions">${busy ? "" : `<button class="text-button remove" type="button" data-action="volume-delete"
+    <td class="row-actions">${volume.iso || volume.seed ? "" : `<button class="text-button" type="button" data-action="volume-copy"
+      data-pool="${esc(pool.name)}" data-name="${esc(volume.name)}" data-format="${esc(volume.format || "")}">Copy</button>`}${busy ? ""
+      : `<button class="text-button remove" type="button" data-action="volume-delete"
       data-pool="${esc(pool.name)}" data-name="${esc(volume.name)}">Delete</button>`}</td>
   </tr>`;
 }
@@ -230,4 +232,30 @@ export function volumeBody(pool, field, selectField) {
       options: [["qcow2", "qcow2 (grows as it fills)"], ["raw", "raw (full size at once)"]] })}
     ${field({ scope: "vol", name: "volume", label: "Name", wide: true, placeholder: "data.qcow2" })}
     ${field({ scope: "vol", name: "size", label: "Size, GiB", type: "number", value: 20, min: 1, max: 65536 })}`;
+}
+
+// Pools a copy can go into: running directory pools.
+export function copyPools() {
+  return (store.storage?.pools || []).filter(pool => pool.active && ["dir", "netfs"].includes(pool.type));
+}
+
+// web.vmdk -> web.qcow2, as the agent names copies in another format.
+export function copyName(name, format) {
+  const stem = name.replace(/\.(qcow2|raw|img|vmdk|vdi|vhdx|vhd)$/i, "") || name;
+  return `${stem}.${format}`;
+}
+
+export function copyBody({ name, pool, format, selectField, field, checkField, removable = false }) {
+  const pools = copyPools();
+  const out = ["qcow2", "raw"].includes(format) ? format : "qcow2";
+  return `${selectField({ scope: "copy", name: "toPool", label: "Into pool", value: pools.some(item => item.name === pool) ? pool : pools[0]?.name,
+      options: pools.map(item => [item.name, `${item.name}${item.available !== null ? ` (${formatBytes(item.available)} free)` : ""}`]) })}
+    ${selectField({ scope: "copy", name: "format", label: "Format", value: out,
+      options: [["qcow2", "qcow2: grows as it fills, supports snapshots"], ["raw", "raw: a plain image, a little faster"]] })}
+    ${field({ scope: "copy", name: "toName", label: "Name", value: copyName(name, out), maxlength: 128, wide: true,
+      hint: "Backing files are folded in, so the copy stands on its own." })}
+    ${removable ? checkField({ scope: "copy", name: "removeOld", label: "Delete the disk where it was, once the VM uses the copy",
+      hint: "Kept if anything else still uses it." }) : ""}
+    ${format && !["qcow2", "raw"].includes(format) ? `<p class="wide dialog-note">It's a ${esc(format)} image, as VMware, VirtualBox or
+      Hyper-V make them: the copy is converted, and the original stays as it is.</p>` : ""}`;
 }

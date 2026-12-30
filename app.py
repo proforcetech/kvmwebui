@@ -69,6 +69,8 @@ VM_PATH = re.compile(r"/api/vms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their defaults)
     "power": ("vm-power", {"action": None}),
     "guest": ("vm-guest", {"action": None}),
+    "disk-move": ("vm-disk-move", {"target": None, "pool": None, "name": None, "format": "qcow2", "removeOld": False}),
+    "clone": ("vm-clone", {"name": None}),
     "settings": ("vm-settings", {"name": None, "vcpus": None, "memoryMiB": None, "autostart": None}),
     "delete": ("vm-delete", {"disks": []}),
     "disk-add": ("vm-disk-add", {"pool": None, "name": None, "sizeGiB": None}),
@@ -101,6 +103,7 @@ STORAGE_ACTIONS = {
     "/api/storage/pools/remove": ("pool-remove", {"name": None}),
     "/api/storage/volumes": ("volume-create", {"pool": None, "name": None, "sizeGiB": None, "format": "qcow2"}),
     "/api/storage/volumes/delete": ("volume-delete", {"pool": None, "name": None}),
+    "/api/storage/volumes/copy": ("volume-copy", {"pool": None, "name": None, "toPool": None, "toName": None, "format": "qcow2"}),
     "/api/storage/download": ("storage-download", {"pool": None, "url": None, "name": None, "sha256": None}),
     "/api/storage/jobs/cancel": ("storage-cancel", {"job": None}),
     "/api/storage/cloud-image": ("storage-cloud-image", {"image": None}),
@@ -262,6 +265,7 @@ AUDITED = {
     "/api/storage/pools/remove": audited("pool.remove", "pool", "name", "name"),
     "/api/storage/volumes": audited("volume.create", "volume", ("pool", "name"), "name", ("sizeGiB", "format")),
     "/api/storage/volumes/delete": audited("volume.delete", "volume", ("pool", "name"), "name"),
+    "/api/storage/volumes/copy": audited("volume.copy", "volume", ("pool", "name"), "name", ("toPool", "toName", "format")),
     "/api/storage/download": audited("volume.download", "volume", ("pool", "name"), "name", ("url", "sha256")),
     "/api/storage/checksum": audited("volume.checksum", "volume", ("pool", "name"), "name"),
     "/api/storage/upload": audited("volume.upload", "volume", ("pool", "name"), "name", ("size",)),
@@ -368,7 +372,9 @@ AUDITED = {
 }
 # Requests about one VM, by the path's ending: /api/vms/<uuid>/<ending>.
 VM_AUDITED = {
-    "power": ("action",), "guest": ("action",), "settings": ("name", "vcpus", "memoryMiB", "autostart"), "delete": ("disks",),
+    "power": ("action",), "guest": ("action",), "clone": ("name",),
+    "disk-move": ("target", "pool", "name", "format", "removeOld"),
+    "settings": ("name", "vcpus", "memoryMiB", "autostart"), "delete": ("disks",),
     "disk-add": ("pool", "name", "sizeGiB"), "disk-resize": ("target", "sizeGiB"), "disk-detach": ("target",),
     "disk-settings": ("target", "bus", "cache", "io", "discard", "readonly", "serial", "iops", "bytesPerSec"),
     "cdrom": ("target", "pool", "name"), "cdrom-remove": ("target",), "boot": ("order",),
@@ -406,7 +412,7 @@ FIELD_TYPES = {
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST, "stacks": LIST, "volumeNames": LIST, "binds": LIST,
     "dumps": LIST,
     "mode": TEXT, "cpuset": TEXT, "maxVcpus": NUMBER, "maxMemoryMiB": NUMBER, "pin": BOOL, "balloon": BOOL,
-    "freePageReporting": BOOL, "topology": OBJECT, "items": LIST,
+    "freePageReporting": BOOL, "topology": OBJECT, "items": LIST, "toPool": TEXT, "toName": TEXT, "removeOld": BOOL,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT, "ports": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }

@@ -1486,6 +1486,64 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#view", "Yes, 2nd in the start order")
         self.assertEqual(self.errors, [])
 
+    def test_copying_moving_and_cloning_disks(self):
+        from tests.test_diskcopy import FAKE
+        app_vm = "77777777-2222-3333-4444-555555555555"
+        images, fast = self.root / "pool-images", self.root / "pool-fast"
+        images.mkdir()
+        fast.mkdir()
+        self.libvirt.pools["local"] = {"path": str(images), "type": "dir", "active": True, "autostart": True}
+        self.libvirt.pools["fast"] = {"path": str(fast), "type": "dir", "active": True, "autostart": True}
+        (images / "old.vmdk").write_bytes(b"vmdk" * 512)
+        (images / ".old.vmdk.info").write_text('{"format": "vmdk"}')
+        self.libvirt.add_volume(str(images / "old.vmdk"), "local", format="vmdk")
+        (images / "app.qcow2").write_bytes(b"app!" * 512)
+        self.libvirt.add_volume(str(images / "app.qcow2"), "local")
+        self.libvirt.add("app", app_vm, disks=[("vda", str(images / "app.qcow2"), "disk", "qcow2")])
+        script = self.root / "qemu-img"
+        script.write_text(FAKE)
+        script.chmod(0o755)
+        os.environ["FAKE_QEMU_LOG"] = str(self.root / "qemu.log")
+        self.addCleanup(os.environ.pop, "FAKE_QEMU_LOG", None)
+        self.agent.disk_copy.tool = str(script)
+        # A VMware disk, converted into another pool.
+        self.page.goto(f"{self.base}/#storage")
+        self.page.click('[data-action="volume-copy"][data-name="old.vmdk"]')
+        self.assertEqual(self.page.input_value("#f-copy-toName"), "old.qcow2")
+        self.assertIn("It's a vmdk image", self.text("#editor"))
+        self.page.select_option("#f-copy-toPool", "fast")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Copying old.vmdk. It's on the Tasks page until it's done.")
+        self.page.wait_for_function("() => document.querySelector('#view').innerText.includes('Not in use')")
+        for _ in range(50):
+            if (fast / "old.qcow2").exists():
+                break
+            self.page.wait_for_timeout(100)
+        self.assertEqual((fast / "old.qcow2").read_bytes(), b"vmdk" * 512)
+        # Moving app's disk, then cloning app.
+        self.page.goto(f"{self.base}/#guests/{app_vm}/hardware")
+        self.page.click('[data-action="vm-disk-move"][data-target="vda"]')
+        self.assertNotEqual(self.page.input_value("#f-copy-toPool"), "local")  # Another pool than its own.
+        self.page.select_option("#f-copy-toPool", "fast")
+        self.page.select_option("#f-copy-format", "raw")
+        self.assertEqual(self.page.input_value("#f-copy-toName"), "app.raw")
+        self.page.check("#f-copy-removeOld")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Moving vda of app.")
+        self.page.wait_for_function("() => document.querySelector('#view').innerText.includes('app.raw')")
+        self.assertFalse((images / "app.qcow2").exists())
+        self.page.goto(f"{self.base}/#guests/{app_vm}")
+        self.page.click('[data-action="vm-clone"]')
+        self.page.fill("#f-clone-name", "app2")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Cloning app.")
+        for _ in range(50):
+            if any(domain["name"] == "app2" for domain in self.libvirt.domains.values()):
+                break
+            self.page.wait_for_timeout(100)
+        self.assertTrue((fast / "app2-vda.raw").exists())
+        self.assertEqual(self.errors, [])
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"
