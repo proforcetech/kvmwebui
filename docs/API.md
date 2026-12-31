@@ -18,7 +18,7 @@ The rules:
   2. `POST /api/session/verify` with the authenticator's code;
   3. send back the `kvmedge_session` cookie the server sets.
 
-  The code is needed every time, so this suits scripts run by a person.
+  The code is needed every time, so this suits scripts run by a person. (In the browser, a [sign-in provider](../README.md#several-accounts-and-roles) can stand in for the password; scripts use an API token instead.)
 - **With an API token**, for unattended scripts and services: send `Authorization: Bearer kvme_…` with each request, and no cookie. An owner makes tokens under **Remote access → API tokens**, and the token is shown only once.
   - **Role:** each token has one, admin, operator, backup operator or viewer, and can do what an account with that role can.
   - **Limits:** a token can be limited to some VMs and stacks. It can then only make requests about those. `GET /api/vms` and `GET /api/docker` list only those, and anything else is refused with 403.

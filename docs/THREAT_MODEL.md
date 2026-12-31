@@ -165,6 +165,7 @@ The review changed nothing here. Phase 14j/15d then added the exposure classes, 
 ## Accepted risks
 
 - **Compose, container shells, pools and VM disks are root's to give.** Owners and admins can use all of them. Operators, backup operators and viewers can't reach them: the server checks each request's route, and its action where that matters, against the role (19c). A route not in the role table is for admins.
+- **A sign-in provider stands in for the password, not the code** (19f). KVM Edge accepts an identity only when it's linked to an account. It still asks for its own authenticator code, so someone who controls the provider still needs a person's phone. KVM Edge trusts the provider's HTTPS certificate as the system does, and checks the ID token's signature, issuer, audience, expiry and nonce. The state is bound to the browser by a cookie, against sign-in CSRF.
 - **Without an account, anyone who reaches `127.0.0.1` is the administrator.** That includes other local users of the host, not just the SSH tunnel. Create an account on a host other people can log in to; then every visit needs a password and a code.
 - **Releases are trusted on GitHub's TLS and the repository's account.** `kvm-edge update` doesn't check a signature. Signed releases would need a key kept outside GitHub.
 - **Docker logs and `inspect` data** can hold secrets an image prints or sets. They're shown to the administrator, never recorded in the audit log, and never sent elsewhere.

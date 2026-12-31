@@ -76,7 +76,8 @@ class AccountTests(unittest.TestCase):
         self.assertTrue(self.accounts.check_password("admin", "correct horse battery"))
         self.assertFalse(self.accounts.check_password("admin", "wrong password!"))
         self.assertFalse(self.accounts.check_password("root", "correct horse battery"))
-        self.assertEqual(self.accounts.summary("admin"), {"username": "admin", "role": "owner", "totp": True, "recoveryLeft": 8})
+        self.assertEqual(self.accounts.summary("admin"), {"username": "admin", "role": "owner", "totp": True, "recoveryLeft": 8,
+                                                            "linked": None})
         with self.assertRaises(auth.AuthError):
             self.accounts.create("other", "another long password", self.secret, self.code(1))
 

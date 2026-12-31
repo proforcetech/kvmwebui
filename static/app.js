@@ -10,7 +10,7 @@ import {
   forwardsPage, guestsPage, heading, networkById, networkEditPage, networkOf, networkPage, outsideText, overview, pages,
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
   totpSetupBody, upstreamVia, HOST_TARGET, inviteLinkBody, invitePage, peopleSection, roleLabel, roleOptions, ROLE_NOTES,
-  tokenCreateBody, tokenShownBody, tokensSection,
+  tokenCreateBody, tokenShownBody, tokensSection, providerBody, providerSection, PROVIDER_MESSAGES,
 } from "./views.js";
 import {
   VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, hostDiskBody, hostPciBody, hostUsbBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
@@ -601,6 +601,93 @@ function usersChanged(answer, message) {
   store.users = answer;
   setNotice(message);
   showPeople();
+}
+
+let loadingOidc = false;
+
+async function refreshOidc() {
+  loadingOidc = true;
+  try {
+    store.oidc = await getJSON("/api/oidc");
+  } catch (error) {
+    store.oidc = { error: error.message };
+  } finally {
+    loadingOidc = false;
+  }
+  showOidc();
+}
+
+function showOidc() {
+  const section = view.querySelector("#oidc");
+  if (section) section.outerHTML = providerSection();
+}
+
+// Off to the provider: it sends the browser back to /api/oidc/callback, which comes back here.
+async function providerGo(purpose) {
+  try {
+    const { url } = await sendJSON("/api/oidc/start", "POST", { purpose });
+    location.assign(url);
+  } catch (error) {
+    const box = view.querySelector("#sign-in-form .form-error");
+    if (box) failure(box, error);
+    else showError(error);
+  }
+}
+
+function providerDialog() {
+  openDialog({
+    title: "Sign-in provider", submitLabel: "Check and save", body: providerBody(store.oidc),
+    submit: async () => {
+      for (const message of dialogFields.querySelectorAll(".field-msg")) message.hidden = true;
+      const secret = dialogFields.querySelector('[name="clientSecret"]').value;
+      try {
+        store.oidc = await sendJSON("/api/oidc", "POST", {
+          issuer: value(dialogFields, "issuer"), clientId: value(dialogFields, "clientId"), label: value(dialogFields, "label"),
+          clientSecret: secret || (store.oidc.provider?.hasSecret ? null : "") });
+        await refreshSession();
+        showOidc();
+        setNotice(`KVM Edge can reach ${store.oidc.provider.label}. People can link their accounts to it under Remote access.`);
+        return true;
+      } catch (error) {
+        accountFailure(dialogFields, dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+function providerRemoveDialog() {
+  openDialog({
+    title: "Remove the sign-in provider?", submitLabel: "Remove", danger: true,
+    body: '<p class="wide">Signing in through it stops. Everyone can still sign in with their password. Links to it are kept, in case you set it up again.</p>',
+    submit: async () => {
+      try {
+        store.oidc = await sendJSON("/api/oidc/remove", "POST", {});
+        await refreshSession();
+        showOidc();
+        setNotice("Removed the sign-in provider.");
+        return true;
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+async function providerUnlink(username) {
+  try {
+    if (username) {
+      usersChanged(await sendJSON("/api/users/oidc-unlink", "POST", { username }), `${username} can no longer sign in with the provider.`);
+    } else {
+      await sendJSON("/api/account/oidc/unlink", "POST", {});
+      await refreshSession();
+      render();
+      setNotice("Your account is unlinked from the provider.");
+    }
+  } catch (error) {
+    showError(error);
+  }
 }
 
 let loadingTokens = false;
@@ -3921,8 +4008,19 @@ function agentReady() {
   return Boolean(store.deploy?.agent?.available);
 }
 
+// What the sign-in provider's return means, from ?oidc=<code>: shown once, then taken out of the address.
+function providerMessage() {
+  const params = new URLSearchParams(location.search);
+  const code = params.get("oidc");
+  if (!code) return null;
+  params.delete("oidc");
+  history.replaceState(null, "", `${location.pathname}${params.size ? `?${params}` : ""}${location.hash}`);
+  return PROVIDER_MESSAGES[code] || PROVIDER_MESSAGES.failed;
+}
+
 async function load() {
   view.setAttribute("aria-busy", "true");
+  const fromProvider = providerMessage();
   try {
     if (location.hash.startsWith("#invite=")) {
       await showInvite(decodeURIComponent(location.hash.slice("#invite=".length)));
@@ -3931,8 +4029,10 @@ async function load() {
     store.session = await getJSON("/api/session");
     store.users = null;
     store.tokens = null;
+    store.oidc = null;
     if (!store.session.signedIn) {
       showSignIn(store.session.stage);
+      if (fromProvider) setNotice(...fromProvider);
       return;
     }
     document.body.classList.remove("signed-out");
@@ -3942,6 +4042,7 @@ async function load() {
     store.host = host.status === "fulfilled" ? host.value : null;
     setNotice();
     render();
+    if (fromProvider) setNotice(...fromProvider);
     refreshContext();
     refreshStatus();
     refreshCapabilities();
@@ -4235,6 +4336,7 @@ function render() {
   if (page === "host" && pageArgument() === "usage" && !usageTimer && !store.usageLoading) refreshUsage();
   if (page === "access" && store.session?.can?.users && !store.users && !loadingUsers) refreshUsers();
   if (page === "access" && store.session?.can?.users && !store.tokens && !loadingTokens) refreshTokens();
+  if (page === "access" && store.session?.can?.users && !store.oidc && !loadingOidc) refreshOidc();
   if (page === "host" && pageArgument() === "usage" && !store.metricsToken && store.session?.can?.admin !== false) {
     getJSON("/api/metrics/token").then(state => {
       store.metricsToken = state;
@@ -5940,7 +6042,7 @@ function showSignIn(stage) {
   setNotice();
   pageValidator?.cancel();
   pageValidator = null;
-  view.innerHTML = signInPage(stage);
+  view.innerHTML = signInPage(stage, store.session?.oidc);
   view.querySelector("input")?.focus();
 }
 
@@ -6579,6 +6681,12 @@ const actions = {
   "sign-out": signOut,
   "user-invite": () => inviteDialog(),
   "token-create": () => tokenCreateDialog(),
+  "oidc-signin": () => providerGo("signin"),
+  "oidc-link": () => providerGo("link"),
+  "oidc-settings": () => providerDialog(),
+  "oidc-remove": () => providerRemoveDialog(),
+  "oidc-unlink-own": () => providerUnlink(null),
+  "oidc-unlink-user": ({ username }) => providerUnlink(username),
   "token-rotate": ({ id, name }) => tokenRotateDialog(id, name),
   "token-revoke": ({ id, name }) => tokenRevokeDialog(id, name),
   "user-role": ({ username, role }) => userRoleDialog(username, role),

@@ -332,6 +332,49 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.api(rotated, "/api/vms")[0], 401)
         self.assertEqual(self.errors, [])
 
+    def test_linking_a_provider_then_signing_in_with_it_and_the_code(self):
+        from tests.fakeoidc import Provider
+        provider = Provider().start()
+        self.addCleanup(provider.stop)
+        provider.person = {"sub": "owner-1", "email": "admin@example.com"}
+        clock = [time.time()]
+        self.ui.accounts.clock = lambda: clock[0]
+        secret = auth.new_secret()
+        self.ui.accounts.create("admin", "correct horse battery", secret, auth.totp_code(secret, int(clock[0] // 30)))
+        self.page.goto(f"{self.base}/#access")
+        self.sign_in_page(self.page, "admin", "correct horse battery", secret, clock)
+        self.wait_for_text("#oidc", "Set up")
+        self.page.click('[data-action="oidc-settings"]')
+        self.assertIn("/api/oidc/callback", self.text("#editor"))
+        self.page.fill("#f-oidc-issuer", provider.issuer)
+        self.page.fill("#f-oidc-clientId", "kvm-edge")
+        self.page.fill("#f-oidc-clientSecret", "shh")
+        self.page.fill("#f-oidc-label", "Authentik")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "KVM Edge can reach Authentik")
+        self.page.reload()
+        self.page.click('[data-action="oidc-link"]')
+        self.wait_for_text("#notice", "Your account is linked")
+        self.assertNotIn("oidc=", self.page.url)
+        self.wait_for_text("#view", "linked to admin@example.com")
+        self.page.click('#sidebar-foot [data-action="sign-out"]')
+        self.page.wait_for_selector('[data-action="oidc-signin"]')
+        self.page.click('[data-action="oidc-signin"]')
+        self.page.wait_for_selector('#sign-in-form[data-stage="code"]')
+        self.wait_for_text("#notice", "Signed in with your provider")
+        clock[0] += 30
+        self.page.fill("#f-signin-code", auth.totp_code(secret, int(clock[0] // 30)))
+        self.page.click('#sign-in-form [type="submit"]')
+        self.page.wait_for_selector("body:not(.signed-out) #view:not([aria-busy])")
+        self.assertIn("admin", self.text("#sidebar-foot"))
+        # Someone the provider knows, but no account is linked to: refused.
+        self.page.click('#sidebar-foot [data-action="sign-out"]')
+        provider.person = {"sub": "stranger", "email": "eve@example.com"}
+        self.page.click('[data-action="oidc-signin"]')
+        self.wait_for_text("#notice", "No KVM Edge account is linked")
+        self.page.wait_for_selector('#sign-in-form[data-stage="password"]')
+        self.assertEqual(self.errors, [])
+
     def test_every_page_opens_without_errors(self):
         self.page.goto(f"{self.base}/#overview")
         for name in PAGES:

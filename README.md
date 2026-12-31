@@ -228,6 +228,12 @@ KVM Edge checks the role for every request, not just which buttons it shows. Any
 
 **API tokens** are for scripts and services. Under **Remote access → API tokens**, an owner makes a token with a role. It can also be limited to some VMs and stacks: it then reaches only those, and lists show only those. The token is shown once, and only a hash of it is kept. Rotating it gives a new secret, and the old one can keep working for a while so whatever uses it can switch. The audit log names the token, and the list shows when and from where each was last used. See [the API guide](docs/API.md#reaching-it).
 
+**A sign-in provider** (OpenID Connect: Authentik, Keycloak, Google, Entra ID and others) can stand in for passwords. An owner sets it up under **Remote access → Sign-in provider**: make a client for KVM Edge in the provider (the authorization code flow), register the redirect URI KVM Edge shows, and enter the issuer URL, client ID and, if there is one, the client secret. Then each person links it to their own account under Remote access, and **Sign in with …** appears on the sign-in page.
+- **Who gets in:** someone the provider signs in, but whose identity isn't linked to an account, is refused. Roles stay the ones an owner chose in KVM Edge.
+- **Codes:** KVM Edge still asks for its own authenticator code after the provider.
+- **The checks:** the flow uses PKCE, a nonce, and a state bound to the browser. The ID token's issuer, audience, expiry and signature are all checked, with RS256 against the provider's keys or HS256 with the client secret.
+- **Turning it off:** removing the provider stops it, and everyone can still sign in with their password.
+
 **Locked out?** If someone else is an owner, they can remove your account and invite you again. If you're the only owner and you lose your password, or your phone and your recovery codes, remove every account on the host and restart the UI:
 
 ```sh
@@ -235,7 +241,7 @@ sudo -u kvm-edge python3 /opt/kvm-edge/app.py --state-dir /var/lib/kvm-edge --re
 sudo systemctl restart kvm-edge-ui
 ```
 
-This removes the API tokens too. KVM Edge then answers only through the tunnel again, without sign-in, until you create a new owner account and invite the others again. Remote access stays configured but refuses every request in the meantime.
+This removes the API tokens too; the sign-in provider's settings stay, but nothing is linked to them. KVM Edge then answers only through the tunnel again, without sign-in, until you create a new owner account and invite the others again. Remote access stays configured but refuses every request in the meantime.
 
 ## Live status
 

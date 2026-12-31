@@ -24,10 +24,12 @@ ADMINS = ("owner", "admin")
 
 # Every signed-in account, whatever its role: its own sign-in and account.
 OWN = {"/api/session", "/api/session/verify", "/api/session/end", "/api/account/password", "/api/account/totp/start",
-       "/api/account/totp/finish", "/api/account/recovery", "/api/account/delete", "GET /api/session"}
+       "/api/account/totp/finish", "/api/account/recovery", "/api/account/delete", "GET /api/session",
+       "/api/account/oidc/unlink"}
 # Owners only: the other accounts.
 OWNERS = {"/api/users/invite", "/api/users/withdraw", "/api/users/role", "/api/users/remove", "GET /api/users",
-          "/api/tokens", "/api/tokens/rotate", "/api/tokens/revoke", "GET /api/tokens"}
+          "/api/tokens", "/api/tokens/rotate", "/api/tokens/revoke", "GET /api/tokens",
+          "/api/oidc", "/api/oidc/remove", "GET /api/oidc", "/api/users/oidc-unlink"}
 
 # What a viewer reads. GETs that aren't here are for admins.
 VIEW = {

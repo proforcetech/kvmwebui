@@ -40,6 +40,7 @@ from kvmedge.previews import PREVIEWED
 from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
 from kvmedge.tickets import Busy, Tickets
 from kvmedge.apitokens import ApiTokens
+from kvmedge.oidc import Oidc, OidcError
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
@@ -255,7 +256,8 @@ AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
 }
 # Reachable without a signed-in session; each handler checks what it allows.
 OPEN_PATHS = {"/api/session", "/api/session/verify", "/api/session/end", "/api/account/begin", "/api/account",
-              "/api/invite/check", "/api/invite/begin", "/api/invite/accept"}
+              "/api/invite/check", "/api/invite/begin", "/api/invite/accept", "/api/oidc/start", "/api/oidc/callback"}
+OIDC_COOKIE = "kvmedge_oidc"
 COOKIE = "kvmedge_session"
 REPLIED = object()  # json_body already sent an error response.
 ACTING = threading.local()  # Who the request this thread answers is from, for the agent: {"actor", "request"}.
@@ -295,6 +297,12 @@ AUDITED = {
     "/api/tokens": audited("token.create", "token", name="name", keep=("role", "scope", "days"), reply=("created",)),
     "/api/tokens/rotate": audited("token.rotate", "token", "id", keep=("graceMinutes",)),
     "/api/tokens/revoke": audited("token.revoke", "token", "id"),
+    "/api/oidc": audited("oidc.save", keep=("issuer", "clientId", "label")),
+    "/api/oidc/remove": audited("oidc.remove"),
+    "/api/oidc/start": None,  # What it starts is recorded when the provider sends the browser back.
+    "/api/oidc/callback": audited("session.provider"),
+    "/api/account/oidc/unlink": audited("account.provider-unlink"),
+    "/api/users/oidc-unlink": audited("user.provider-unlink", "user", "username"),
     "/api/invite/check": None,
     "/api/invite/begin": None,
     "/api/invite/accept": audited("user.accept-invite", reply=("username",)),
@@ -475,7 +483,8 @@ FIELD_TYPES = {
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "stream": TEXT, "shell": TEXT, "user": TEXT, "server": TEXT, "username": TEXT, "password": TEXT, "repository": TEXT,
     "override": TEXT, "profiles": LIST, "older": NUMBER, "newer": NUMBER, "revision": NUMBER, "digest": TEXT,
-    "role": TEXT, "invite": TEXT, "scope": OBJECT, "days": NUMBER, "graceMinutes": NUMBER,
+    "role": TEXT, "invite": TEXT, "scope": OBJECT, "days": NUMBER, "graceMinutes": NUMBER, "issuer": TEXT, "clientId": TEXT,
+    "clientSecret": TEXT, "label": TEXT, "purpose": TEXT,
     "ref": TEXT, "token": TEXT, "service": TEXT, "count": NUMBER, "volume": TEXT, "newName": TEXT, "confirm": TEXT,
     "commit": TEXT,
     "deploy": BOOL,
@@ -1097,6 +1106,7 @@ def setup(server, state_dir, agent_socket):
     server.catalog = Catalog(Path(state_dir) / "catalog.json")
     server.metrics_token = MetricsToken(Path(state_dir) / "metrics-token.json")
     server.api_tokens = ApiTokens(Path(state_dir) / "api-tokens.json")
+    server.oidc = Oidc(Path(state_dir) / "oidc.json")
     server.scraped = {}  # What /metrics read from the agent lately: {"at", "health", "applied"}.
     server.schedules = Schedules(Path(state_dir) / "schedules.json", run=lambda schedule: run_schedule(server, schedule),
                                  record=lambda schedule, outcome, message: record_schedule(server, schedule, outcome, message))
@@ -1154,6 +1164,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- responses
 
+    def redirect(self, location):
+        self.extra_headers = [("Location", location)]
+        self.respond(HTTPStatus.SEE_OTHER, b"", "text/plain; charset=utf-8")
+
     def respond(self, status, body, content_type, filename=None):
         self.replied = int(status)
         self.audit_end()  # Before the reply, so the event is there for whoever reads the log next.
@@ -1175,6 +1189,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", cookie)
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        for name, value in getattr(self, "extra_headers", None) or ():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1203,6 +1219,7 @@ class Handler(BaseHTTPRequestHandler):
         self.replied = None
         self.fresh_token = None
         self.api_token = None
+        self.audit_status = None
         ACTING.context = None
         hosts = self.headers.get_all("Host", [])
         if len(hosts) != 1:
@@ -1440,7 +1457,7 @@ class Handler(BaseHTTPRequestHandler):
         ACTING.context = None
         if event is None:
             return
-        status = self.replied or 500  # No reply: the handler failed.
+        status = self.audit_status or self.replied or 500  # No reply: the handler failed.
         if status < 400:
             outcome = "ok"
         elif status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
@@ -1551,6 +1568,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, self.users_state())
             if path == "/api/tokens":
                 return self.send_json(HTTPStatus.OK, self.tokens_state())
+            if path == "/api/oidc":
+                return self.send_json(HTTPStatus.OK, self.oidc_state())
+            if path == "/api/oidc/callback":
+                return self.oidc_callback(query)
             if path == "/api/host":
                 return self.send_json(HTTPStatus.OK, discovery.host_facts(refresh="refresh" in query))
             if path == "/api/dns":
@@ -1713,12 +1734,13 @@ class Handler(BaseHTTPRequestHandler):
             "signedIn": signed_in,
             "stage": "second-factor" if accounts and session and session["stage"] == "password" else None,
             "role": self.role() if signed_in else None, "can": roles.can(self.role()) if signed_in else None,
+            "oidc": {"label": label} if accounts and (label := self.server.oidc.label()) else None,
             "remote": self.remote,
             "viewOnly": self.remote and self.view_only(),
             "clientAddress": self.client() if self.remote else None,
             "accessUrl": url,
-            **({"username": account["username"], "totp": account["totp"],
-                "recoveryLeft": account["recoveryLeft"]} if account and signed_in else {}),
+            **({"username": account["username"], "totp": account["totp"], "recoveryLeft": account["recoveryLeft"],
+                "linked": account["linked"]} if account and signed_in else {}),
         }
 
     def deploy_state(self, with_plan=False):
@@ -2496,7 +2518,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"account": account is not None, "signedIn": True, "stage": None, "remote": self.remote,
                 "role": self.role(), "can": roles.can(self.role()),
                 **({"username": account["username"], "totp": account["totp"],
-                    "recoveryLeft": account["recoveryLeft"]} if account else {})}
+                    "recoveryLeft": account["recoveryLeft"], "linked": account["linked"]} if account else {})}
 
     def require_signed_in(self):
         """The signed-in account's name."""
@@ -2604,6 +2626,104 @@ class Handler(BaseHTTPRequestHandler):
         self.server.api_tokens.revoke(payload.get("id"))
         self.send_json(HTTPStatus.OK, self.tokens_state())
 
+    # ---------- a sign-in provider (19f)
+
+    def oidc_state(self):
+        urls = [f"{self.origin()}/api/oidc/callback"]
+        try:
+            remote = access_url(self.server.store.get()["config"]["access"])
+        except (OSError, ValueError, KeyError):
+            remote = None
+        if remote and f"{remote.rstrip('/')}/api/oidc/callback" not in urls:
+            urls.append(f"{remote.rstrip('/')}/api/oidc/callback")
+        return {"provider": self.server.oidc.public(), "redirectUris": urls}
+
+    def oidc_save(self, payload):
+        self.server.oidc.save(payload.get("issuer"), payload.get("clientId"), payload.get("clientSecret"), payload.get("label"))
+        self.send_json(HTTPStatus.OK, self.oidc_state())
+
+    def oidc_remove(self, payload):
+        self.server.oidc.remove()
+        self.send_json(HTTPStatus.OK, self.oidc_state())
+
+    def oidc_start(self, payload):
+        """Where to send the browser to sign in with the provider, or to link this account to it."""
+        purpose = payload.get("purpose")
+        if purpose not in ("signin", "link"):
+            raise AuthError("Sign in, or link your account.")
+        if not self.server.accounts.exists():
+            raise AuthError("Create an account first.")
+        if purpose == "signin" and self.throttled():
+            return None
+        name = self.require_signed_in() if purpose == "link" else None
+        url, binding = self.server.oidc.start(purpose, f"{self.origin()}/api/oidc/callback", name)
+        # Lax, unlike the session cookie: the provider sends the browser back from its own site.
+        secure = "; Secure" if self.remote else ""
+        self.set_cookies.append(f"{OIDC_COOKIE}={binding}; Path=/api/oidc; Max-Age=600; HttpOnly; SameSite=Lax{secure}")
+        self.send_json(HTTPStatus.OK, {"url": url})
+
+    def oidc_callback(self, query):
+        """The provider sent the browser back. Off to the page again, with what happened as a code it explains."""
+        self.audit_begin("/api/oidc/callback")
+        secure = "; Secure" if self.remote else ""
+        self.set_cookies.append(f"{OIDC_COOKIE}=; Path=/api/oidc; Max-Age=0; HttpOnly; SameSite=Lax{secure}")
+
+        def back(code, error=None, status=None):
+            if error and self.audit_event is not None:
+                self.audit_event["error"] = error
+            self.audit_status = status
+            return self.redirect(f"/?oidc={code}" + ("#access" if code == "linked" else ""))
+
+        if self.server.throttle.wait(self.client()):
+            return back("throttled", "Too many attempts.", HTTPStatus.TOO_MANY_REQUESTS)
+
+        def one(name):
+            return query.get(name, [None])[0]
+
+        try:
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
+            cookies = {}
+        binding = cookies[OIDC_COOKIE].value if OIDC_COOKIE in cookies else None
+        if one("error"):
+            # The person cancelled, or the provider refused them. The state is used up either way.
+            self.server.oidc.pending.pop(one("state") or "", None)
+            return back("refused", f"The provider answered {one('error')[:100]}.", HTTPStatus.UNAUTHORIZED)
+        try:
+            found = self.server.oidc.finish(one("state"), binding, one("code"))
+        except OidcError as error:
+            self.server.throttle.failed(self.client())
+            return back(error.code, str(error), HTTPStatus.UNAUTHORIZED)
+        if self.audit_event is not None:
+            self.audit_event["details"].update({"purpose": found["purpose"], "identity": found["display"]})
+        if found["purpose"] == "link":
+            try:
+                self.server.accounts.link(found["username"], found["issuer"], found["subject"], found["display"])
+            except AuthError as error:
+                return back("taken", str(error), HTTPStatus.CONFLICT)
+            if self.audit_event is not None:
+                self.audit_event["details"]["username"] = found["username"]
+            return back("linked")
+        username = self.server.accounts.find_linked(found["issuer"], found["subject"])
+        if not username:
+            self.server.throttle.failed(self.client())
+            return back("unknown", f"No account is linked to {found['display']}.", HTTPStatus.UNAUTHORIZED)
+        if self.audit_event is not None:
+            self.audit_event["details"]["username"] = username
+        # The provider stands in for the password: KVM Edge's own code comes next, as after a password.
+        self.server.sessions.revoke(self.token())
+        self.set_session(self.server.sessions.create("password", self.remote, username))
+        return back("code")
+
+    def oidc_unlink_own(self, payload):
+        name = self.require_signed_in()
+        self.server.accounts.unlink(name)
+        self.send_json(HTTPStatus.OK, self.session_state_after())
+
+    def oidc_unlink_user(self, payload):
+        self.server.accounts.unlink(payload.get("username"))
+        self.send_json(HTTPStatus.OK, self.users_state())
+
     def invite_check(self, payload):
         if self.throttled():
             return None
@@ -2658,6 +2778,11 @@ ACCOUNT_ACTIONS = {  # path -> Handler method
     "/api/tokens": "token_create",
     "/api/tokens/rotate": "token_rotate",
     "/api/tokens/revoke": "token_revoke",
+    "/api/oidc": "oidc_save",
+    "/api/oidc/remove": "oidc_remove",
+    "/api/oidc/start": "oidc_start",
+    "/api/account/oidc/unlink": "oidc_unlink_own",
+    "/api/users/oidc-unlink": "oidc_unlink_user",
     "/api/invite/check": "invite_check",
     "/api/invite/begin": "invite_begin",
     "/api/invite/accept": "invite_accept",
@@ -2698,6 +2823,9 @@ GET_ROUTES = {
     "/api/session": ("Whether this browser is signed in, and the account's state", "session"),
     "/api/users": ("The accounts, their roles, and open invitations (owners)", "session"),
     "/api/tokens": ("API tokens: their roles, limits, expiry and last use, never their secrets (owners)", "session"),
+    "/api/oidc": ("The sign-in provider's settings, without the client secret, and the redirect URIs to register (owners)",
+                  "session"),
+    "/api/oidc/callback": ("Where the sign-in provider sends the browser back (redirects to the page)", "session"),
     "/api/config": ("The saved configuration and its revision", "config"),
     "/api/config/export": ("The configuration as a file (?hashes=1 keeps website password hashes)", "config"),
     "/api/revisions": ("Every saved revision, with what changed", "config"),

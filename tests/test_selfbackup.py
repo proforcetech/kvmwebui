@@ -371,7 +371,7 @@ class RestoreTests(Base):
         self.out.truncate(0)
         self.assertEqual(self.tool(source).restore(export, listing=True), 0)
         self.assertIn("with secrets", self.out.getvalue())
-        self.assertIn("the sign-in account: 1 file", self.out.getvalue())
+        self.assertIn("the sign-in accounts, API tokens and sign-in provider: 1 file", self.out.getvalue())
         folder = self.root / "look"
         self.assertEqual(self.tool(source).restore(export, extract=folder), 0)
         self.assertEqual(json.loads((folder / "state" / "dns-provider.json").read_text()), {"token": "cf-token"})

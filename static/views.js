@@ -1155,7 +1155,7 @@ const ACCESS_MODES = {
   },
 };
 
-export function signInPage(stage) {
+export function signInPage(stage, provider = null) {
   const second = stage === "second-factor";
   return `<div class="sign-in">
     <div class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><span>KVM Edge<small>Virtual network manager</small></span></div>
@@ -1171,6 +1171,7 @@ export function signInPage(stage) {
       </div>
       <div class="form-error" role="alert" hidden></div>
       <div class="config-actions">${second ? button("Start over", "sign-in-restart") : ""}<button class="button primary" type="submit">${second ? "Verify" : "Sign in"}</button></div>
+      ${!second && provider ? `<div class="provider-sign-in"><span>or</span>${button(`Sign in with ${esc(provider.label)}`, "oidc-signin")}</div>` : ""}
     </form>
   </div>`;
 }
@@ -1209,8 +1210,16 @@ function accountSection(session) {
       ${removable ? button("Remove my account", "delete-account", {}, "danger-text") : ""}
     </div>
   </section>
+  ${session.oidc ? `<section>
+    <h2>${esc(session.oidc.label)}</h2>
+    <p class="section-note">${session.linked
+      ? `Your account is linked to <strong>${esc(session.linked)}</strong> at ${esc(session.oidc.label)}, so you can sign in there instead of with your password. KVM Edge still asks for your authenticator code.`
+      : `Link your account to ${esc(session.oidc.label)} to sign in there instead of with your password. KVM Edge still asks for your authenticator code.`}</p>
+    <div class="section-actions">${session.linked ? button("Unlink", "oidc-unlink-own", {}, "danger-text") : button(`Link ${esc(session.oidc.label)}`, "oidc-link")}</div>
+  </section>` : ""}
   ${session.can?.users ? peopleSection(session) : ""}
   ${session.can?.users ? tokensSection() : ""}
+  ${session.can?.users ? providerSection() : ""}
   <section>
     <h2>Two-factor sign-in <span class="badge good">On</span></h2>
     <p class="section-note">Signing in needs your password and a code from your authenticator app, so a leaked password isn't enough.
@@ -1252,9 +1261,10 @@ export function peopleSection(session) {
   const when = seconds => seconds ? new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
   const rows = users.users.map(user => `<tr data-user="${esc(user.username)}">
       <td><strong>${esc(user.username)}</strong>${user.username === session.username ? ' <span class="badge">You</span>' : ""}</td>
-      <td>${esc(roleLabel(user.role))}</td>
+      <td>${esc(roleLabel(user.role))}${user.linked ? `<small class="hint">Signs in as ${esc(user.linked)}</small>` : ""}</td>
       <td>${user.createdBy ? `Invited by ${esc(user.createdBy)}` : "The first account"}${user.created ? `, ${esc(when(user.created))}` : ""}</td>
       <td class="row-actions">${button("Change role", "user-role", { username: user.username, role: user.role })}
+        ${user.linked ? button("Unlink", "oidc-unlink-user", { username: user.username }) : ""}
         ${user.username === session.username ? "" : button("Remove", "user-remove", { username: user.username }, "danger-text")}</td>
     </tr>`).join("");
   const invites = users.invites.map(invite => `<tr data-invite="${esc(invite.username)}">
@@ -1363,6 +1373,49 @@ export function invitePage(invite) {
       <div class="config-actions">${button("Cancel", "invite-leave")}<button class="button primary" type="submit">Continue</button></div>
     </form>
   </div>`;
+}
+
+// ---------- a sign-in provider (19f)
+
+export const PROVIDER_MESSAGES = {
+  code: ["Signed in with your provider. Now enter the code from your authenticator app.", false],
+  linked: ["Your account is linked. Next time you can sign in with your provider; KVM Edge still asks for your code.", false],
+  unknown: ["No KVM Edge account is linked to that sign-in. Sign in with your password, then link it under Remote access, or ask an owner for an invitation.", true],
+  expired: ["That sign-in took too long or was already used. Try again.", true],
+  browser: ["That sign-in was started in another browser. Try again here.", true],
+  refused: ["The provider didn't sign you in.", true],
+  taken: ["That provider sign-in is already linked to another account. Unlink it there first.", true],
+  throttled: ["Too many attempts. Try again in a few minutes.", true],
+  failed: ["Signing in with the provider didn't work. An owner can see why in the audit log.", true],
+};
+
+export function providerSection() {
+  const state = store.oidc;
+  if (!state) return '<section id="oidc"><h2>Sign-in provider</h2><p class="section-note">Loading…</p></section>';
+  if (state.error) return `<section id="oidc"><h2>Sign-in provider</h2><div class="callout warn">${esc(state.error)}</div></section>`;
+  const provider = state.provider;
+  return `<section id="oidc">
+    <h2>Sign-in provider ${provider ? '<span class="badge good">On</span>' : ""}</h2>
+    <p class="section-note">${provider
+      ? `People can sign in through <strong>${esc(provider.label)}</strong> (<code>${esc(provider.issuer)}</code>, client <code>${esc(provider.clientId)}</code>) instead of with their password, once they've linked it to their own account. KVM Edge still asks for their authenticator code, and their role is the one you chose here.`
+      : "Let people sign in through an OpenID Connect provider such as Authentik, Keycloak, Google or Entra ID, in place of their password. Each person links it to their own account; anyone else the provider lets in is refused."}</p>
+    <div class="section-actions">${button(provider ? "Change" : "Set up", "oidc-settings")}
+      ${provider ? button("Remove", "oidc-remove", {}, "danger-text") : ""}</div>
+  </section>`;
+}
+
+export function providerBody(state) {
+  const provider = state.provider || {};
+  return `<p class="wide">In the provider, make an OpenID Connect client for KVM Edge (the authorization code flow), and register
+      ${state.redirectUris.length === 1 ? "this redirect URI" : "these redirect URIs"}:</p>
+    <ul class="wide plain-list">${state.redirectUris.map(uri => `<li><code>${esc(uri)}</code></li>`).join("")}</ul>
+    ${field({ scope: "oidc", name: "issuer", label: "Issuer URL", value: provider.issuer || "", wide: true,
+      placeholder: "https://auth.example.com/application/o/kvm-edge", hint: "KVM Edge reads its settings from <code>/.well-known/openid-configuration</code> there." })}
+    ${field({ scope: "oidc", name: "clientId", label: "Client ID", value: provider.clientId || "", wide: true })}
+    ${field({ scope: "oidc", name: "clientSecret", label: "Client secret", type: "password", optional: true, wide: true,
+      hint: provider.hasSecret ? "Leave empty to keep the saved one." : "Leave empty for a public client, which uses PKCE alone." })}
+    ${field({ scope: "oidc", name: "label", label: "Shown as", value: provider.label || "", wide: true, placeholder: "Authentik", optional: true,
+      hint: "On the sign-in page: Sign in with …" })}`;
 }
 
 export function inviteLinkBody(answer) {

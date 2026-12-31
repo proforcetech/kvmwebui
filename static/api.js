@@ -4,6 +4,7 @@ export const store = {
   saved: null,      // { revision, config }
   users: null,      // /api/users, for owners: the accounts and invitations
   tokens: null,     // /api/tokens, for owners: API tokens, without their secrets
+  oidc: null,       // /api/oidc, for owners: the sign-in provider, without its client secret
   host: null,       // facts from /api/host
   warnings: [],     // non-blocking hints for the saved configuration
   dns: {},          // domain -> DNS check result
