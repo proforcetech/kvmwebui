@@ -22,6 +22,7 @@ import shlex
 import threading
 import time
 
+from . import containerdevices
 from .docker import IMAGE_ID, MAX_JOBS, DockerError, check_container, check_image, reach, split_reference
 from .stacks import Exposed, where
 from .tasks import EXCLUSIVE, Task
@@ -46,7 +47,7 @@ MAX_ENV = 64 * 1024
 # Besides the host's system directories: Docker's and libvirt's own data, and /var/run with Docker's socket.
 PRIVATE_TREES = ("/var/lib/docker", "/var/lib/containerd", "/var/lib/libvirt", "/var/run")
 SPEC_FIELDS = {"name", "image", "command", "env", "ports", "mounts", "network", "memoryMiB", "cpus", "restart", "health",
-               "start"}
+               "start", "devices", "gpus", "capAdd", "privileged"}
 NS = 1_000_000_000
 
 
@@ -329,8 +330,9 @@ def exposures(ports, network):
     return found
 
 
-def build(spec, networks):
-    """Docker's create body from a spec, checked: (name, body, ports, network)."""
+def build(spec, networks, hardware=None):
+    """Docker's create body from a spec, checked: (name, body, ports, network). hardware() gives
+    {"tree", "inventory", "runtimes"} for devices and GPUs, read only when the spec has them."""
     need(isinstance(spec, dict), "Describe the container as an object.")
     unknown = sorted(set(spec) - SPEC_FIELDS)
     need(not unknown, f"Unknown setting: {', '.join(unknown)}.")
@@ -368,6 +370,21 @@ def build(spec, networks):
     if cpus is not None:
         need(type(cpus) in (int, float) and 0.01 <= cpus <= 512, "Give the CPU limit as a number of CPUs, such as 1.5.")
         host["NanoCpus"] = round(cpus * NS)
+    devices, gpus = spec.get("devices") or [], spec.get("gpus")
+    if devices or gpus not in (None, "", 0):
+        need(hardware is not None, "Devices and GPUs are checked against the host's hardware, which isn't available here.")
+        context = hardware()
+        if devices:
+            host["Devices"] = containerdevices.check_devices(devices, context["tree"], context["inventory"],
+                                                             context.get("is_char", containerdevices.char_device))
+        requests = containerdevices.check_gpus(gpus, context["runtimes"])
+        if requests:
+            host["DeviceRequests"] = requests
+    capabilities = containerdevices.check_privileges(spec.get("capAdd") or [], spec.get("privileged", False))
+    if capabilities:
+        host["CapAdd"] = capabilities
+    if spec.get("privileged"):
+        host["Privileged"] = True
     body = {"Image": image, "Env": env, "Labels": {"kvm-edge.managed": "1"}, "HostConfig": host,
             "ExposedPorts": {f"{port['container']}/{port['protocol']}": {} for port in ports}}
     if argv:
@@ -380,17 +397,28 @@ def build(spec, networks):
     return name, body, ports, network
 
 
-def create(docker, spec, accepted):
-    """Create a container from a checked spec, and start it if asked."""
-    need(isinstance(accepted, list) and all(isinstance(item, str) for item in accepted),
-         "Say which public ports to accept, as a list of their keys.")
-    networks = {item.get("Name") for item in docker.request("GET", "/networks") or []}
-    name, body, ports, network = build(spec, networks)
-    start = spec.get("start", True)
-    need(type(start) is bool, "Say whether to start it, as true or false.")
+def unaccepted(body, ports, network, accepted):
+    """Refuse what makes the container reachable from other networks, or gives it more of the host, until accepted."""
     missing = [item for item in exposures(ports, network) if item["key"] not in set(accepted)]
     if missing:
         raise Exposed(missing, "This container")
+    host = body["HostConfig"]
+    missing = [item for item in containerdevices.elevations(host.get("Devices"), host.get("DeviceRequests"),
+                                                            host.get("CapAdd") or [], bool(host.get("Privileged")))
+               if item["key"] not in set(accepted)]
+    if missing:
+        raise containerdevices.Elevated(missing)
+
+
+def create(docker, spec, accepted, hardware=None):
+    """Create a container from a checked spec, and start it if asked."""
+    need(isinstance(accepted, list) and all(isinstance(item, str) for item in accepted),
+         "Say which public ports and privileges to accept, as a list of their keys.")
+    networks = {item.get("Name") for item in docker.request("GET", "/networks") or []}
+    name, body, ports, network = build(spec, networks, hardware)
+    start = spec.get("start", True)
+    need(type(start) is bool, "Say whether to start it, as true or false.")
+    unaccepted(body, ports, network, accepted)
     image = body["Image"]
     try:
         docker.request("GET", f"/images/{image}/json")
@@ -442,8 +470,6 @@ def lost_settings(found, image):
     image_labels = image_config.get("Labels") or {}
     lost = []
     checks = [
-        (host.get("Privileged"), "privileged mode"), (host.get("CapAdd"), "added capabilities"),
-        (host.get("Devices"), "host devices"), (host.get("DeviceRequests"), "GPUs"),
         (host.get("ExtraHosts"), "extra hosts"), (host.get("Dns"), "DNS servers"), (host.get("Sysctls"), "sysctls"),
         (host.get("SecurityOpt"), "security options"), (host.get("PidMode"), "the host's process namespace"),
         (host.get("IpcMode") not in (None, "", "private", "shareable"), "a shared IPC namespace"),
@@ -453,7 +479,7 @@ def lost_settings(found, image):
         (len((found.get("NetworkSettings") or {}).get("Networks") or {}) > 1, "networks beyond the first"),
         (any(name not in image_labels and name != "kvm-edge.managed" for name in config.get("Labels") or {}), "its labels"),
     ]
-    return [what for present, what in checks if present]
+    return containerdevices.spec_fields(host)[1] + [what for present, what in checks if present]
 
 
 def spec_of(found, image):
@@ -495,6 +521,7 @@ def spec_of(found, image):
         "memoryMiB": host["Memory"] // 1024 ** 2 if host.get("Memory") else None,
         "cpus": host["NanoCpus"] / NS if host.get("NanoCpus") else None,
         "restart": (host.get("RestartPolicy") or {}).get("Name") or "no", "health": health,
+        **containerdevices.spec_fields(host)[0],
     }
     return spec, lost_settings(found, image)
 
@@ -546,7 +573,7 @@ class Recreate(Task):
                 "started": round(self.started), "finished": round(self.finished) if self.finished else None}
 
 
-def recreate(docker, container_id, spec, accepted, pull, stopTimeout):
+def recreate(docker, container_id, spec, accepted, pull, stopTimeout, hardware=None):
     """Make a container again from a changed spec, or a newer image, in the background: the old one is stopped and kept
     as NAME.previous, the new one started and its health awaited, and the old one put back if it doesn't come up."""
     check_container(container_id)
@@ -558,12 +585,10 @@ def recreate(docker, container_id, spec, accepted, pull, stopTimeout):
     standalone(found, "change")
     old = (found.get("Name") or "").lstrip("/")
     networks = {item.get("Name") for item in docker.request("GET", "/networks") or []}
-    name, body, ports, network = build(spec, networks)
+    name, body, ports, network = build(spec, networks, hardware)
     need(not name.endswith(PREVIOUS), f"Names ending {PREVIOUS} are kept for the container a recreate replaces.")
     need(name == old or not by_name(docker, name), f"There's a container called {name} already.")
-    missing = [item for item in exposures(ports, network) if item["key"] not in set(accepted)]
-    if missing:
-        raise Exposed(missing, "This container")
+    unaccepted(body, ports, network, accepted)
     try:
         image = docker.request("GET", f"/images/{found.get('Image')}/json")
     except DockerError:
@@ -574,7 +599,7 @@ def recreate(docker, container_id, spec, accepted, pull, stopTimeout):
         return {key: value for key, value in created.items()
                 if key != "Cmd" or value != ((image or {}).get("Config") or {}).get("Cmd")}
     try:  # Unchanged, it's recreated only if pulling brings a newer image.
-        unchanged = effective(build(spec_of(found, image)[0], networks)[1]) == effective(body)
+        unchanged = effective(build(spec_of(found, image)[0], networks, hardware)[1]) == effective(body)
     except DockerError:
         unchanged = False
     need(pull or not unchanged, "Nothing changed. Tick Pull the image again to update it.")

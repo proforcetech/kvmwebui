@@ -810,6 +810,14 @@ When Docker is installed (Ubuntu's or Debian's `docker.io`, or Docker's own `doc
 - **Storage:** named volumes, host paths (`:ro` for read-only) and tmpfs. A host path has to exist, and the host's system directories, Docker's and libvirt's data, and `/var/run` with Docker's socket aren't offered.
 - **The rest:** environment variables, a network, memory and CPU limits, a health check, and a restart policy (unless stopped by hand, by default).
 
+- **Devices and privileges:**
+  - **Host devices:** character devices only. These are a GPU's `/dev/dri` nodes (Intel and AMD video acceleration), serial ports such as `/dev/serial/by-id/…`, cameras, sound, HID, I2C, GPIO, `/dev/net/tun` and raw USB devices.
+    - **Read-only or read-write:** never with mknod.
+    - **Shared with VMs:** each device is followed to the hardware behind it, and refused when a VM has that hardware (for example, a USB stick given to a VM) or the host needs it. A VM is refused, the same way, what a container has.
+    - **Disks:** never; give a disk to a VM, or bind its file system in as a path.
+  - **NVIDIA GPUs:** all of them, or a number, through Docker's device requests. Needs the NVIDIA Container Toolkit (`nvidia-container-toolkit`, then `sudo nvidia-ctk runtime configure --runtime=docker`).
+  - **Added capabilities** from a fixed list (such as `NET_ADMIN`), and **privileged mode:** each has to be accepted by name before it's saved, as a public port does, since anything that takes over the container gets them too.
+
 KVM Edge labels the containers it creates `kvm-edge.managed=1`.
 
 **Changing a container.** Docker can't change most settings of a container that exists, so KVM Edge makes it again. On a standalone container's page:

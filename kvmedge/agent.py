@@ -28,7 +28,7 @@ from xml.etree import ElementTree as ET
 from .applier import ApplyFailed, Applier, Blocked, Desired, docker_rules
 from .host import Host, HostError
 from .hostnet import HostNetError, HostNetwork
-from . import passthrough
+from . import containerdevices, passthrough
 from . import certlog, firewall
 from .console import Consoles
 from .snapshots import Snapshots
@@ -752,34 +752,54 @@ class Agent:
     def vm_host_disk(self, uuid, device, readOnly):
         self.need_vm(uuid, "give the VM a host disk", SHARED)
         with self.passthrough_lock:  # Two requests mustn't both find the same disk free.
-            return self.machines.host_disk_attach(uuid, device, readOnly, self.hardware())
+            return self.machines.host_disk_attach(uuid, device, readOnly, self.inventory())
+
+    def inventory(self):
+        """The hardware inventory, with what containers were given ("containers": {sysfs path or "nvidia": [names]}),
+        so a VM isn't given what a container has."""
+        found = self.hardware()
+        try:
+            listed = self.docker.request("GET", "/containers/json", {"all": "1"}, timeout=5) or []
+            inspected = [self.docker.request("GET", f"/containers/{item['Id']}/json", timeout=5) for item in listed[:500]]
+            found["containers"] = containerdevices.container_users(inspected, self.host_tree)
+        except Exception:  # No Docker, or it isn't answering: its containers aren't running either.
+            found["containers"] = {}
+        return found
+
+    def device_context(self):
+        try:
+            info = self.docker.request("GET", "/info", timeout=5) or {}
+        except Exception:
+            info = {}
+        return {"tree": self.host_tree, "inventory": self.hardware(), "runtimes": set(info.get("Runtimes") or {})}
 
     def vm_host_disk_choices(self, uuid):
         vm = self.machines.find(uuid)
-        return {"choices": passthrough.disk_choices(self.hardware(), vm["name"])}
+        return {"choices": passthrough.disk_choices(self.inventory(), vm["name"])}
 
     def vm_host_usb(self, uuid, device, byPort):
         self.need_vm(uuid, "give the VM a USB device", SHARED)
         with self.passthrough_lock:
-            return self.machines.host_usb_attach(uuid, device, byPort, self.hardware())
+            return self.machines.host_usb_attach(uuid, device, byPort, self.inventory())
 
     def vm_host_usb_choices(self, uuid):
         vm = self.machines.find(uuid)
-        return {"choices": passthrough.usb_choices(self.hardware(), vm["name"])}
+        return {"choices": passthrough.usb_choices(self.inventory(), vm["name"])}
 
     def vm_hostdev(self, uuid, action, key):
         self.need_vm(uuid, "change the VM's host devices", SHARED)
-        also = passthrough.pci_group_keys(self.hardware(), key) if isinstance(key, str) and key.startswith("hostdev:pci:") else []
+        pci = isinstance(key, str) and key.startswith("hostdev:pci:")
+        also = passthrough.pci_group_keys(self.hardware(), key) if pci else []
         return self.machines.hostdev(uuid, action, key, also)
 
     def vm_host_pci(self, uuid, device):
         self.need_vm(uuid, "give the VM a PCI device", SHARED)
         with self.passthrough_lock:
-            return self.machines.host_pci_attach(uuid, device, self.hardware())
+            return self.machines.host_pci_attach(uuid, device, self.inventory())
 
     def vm_host_pci_choices(self, uuid):
         vm = self.machines.find(uuid)
-        found = self.hardware()
+        found = self.inventory()
         return {"choices": passthrough.pci_choices(found, vm["name"]), "iommu": found.get("iommu")}
 
     def host_pci_reattach(self, device):
@@ -788,7 +808,7 @@ class Agent:
             if listed.returncode != 0:
                 raise VmError("libvirt didn't list the running VMs, so KVM Edge can't tell whether one has it.")
             running = {line.strip() for line in listed.stdout.splitlines() if line.strip()}
-            row, node = passthrough.check_reattach(self.hardware(), device, running)
+            row, node = passthrough.check_reattach(self.inventory(), device, running)
             self.machines.must(f"Couldn't give {device} back to the host", "nodedev-reattach", node)
         return {"device": device, "label": passthrough.pci_label(row)}
 
@@ -885,7 +905,8 @@ class Agent:
         return containers.inspect(self.docker, id, reveal=True)
 
     def docker_container_create(self, spec, public):
-        return containers.create(self.docker, spec, public)
+        with self.passthrough_lock:  # A container's devices are checked against VMs', as VMs' are against containers'.
+            return containers.create(self.docker, spec, public, self.device_context)
 
     def docker_container_spec(self, id):
         return containers.read_spec(self.docker, id)
@@ -894,7 +915,8 @@ class Agent:
         return containers.rename(self.docker, id, name)
 
     def docker_container_recreate(self, id, spec, public, pull, stopTimeout):
-        return containers.recreate(self.docker, id, spec, public, pull, stopTimeout)
+        with self.passthrough_lock:
+            return containers.recreate(self.docker, id, spec, public, pull, stopTimeout, self.device_context)
 
     def docker_container_rollback(self, id, stopTimeout):
         return containers.roll_back(self.docker, id, stopTimeout)

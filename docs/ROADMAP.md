@@ -2051,3 +2051,26 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - **SR-IOV virtual functions:** their creation and assignment aren't handled; they show as ordinary devices.
   - **ROM files and vendor quirks.**
   - **Binding devices to vfio-pci at boot.**
+
+## Phase 16f: Devices, GPUs and privileges for containers, sharing ownership with VMs (done)
+
+- **`kvmedge/containerdevices.py`:**
+  - **`check_devices`:**
+    - **Kinds:** character devices of known kinds only. Paths are resolved through links, so `/dev/serial/by-id/…` gives `/dev/ttyUSB0` inside.
+    - **Ownership:** each device is followed through its `/sys/class` entry (or, for raw USB, its bus and number) to the USB device and PCI devices behind it. It's refused when a VM has them, or when the host needs the USB device.
+    - **Permissions:** `r` or `rw`, never `m`.
+    - **Disks:** refused.
+  - **`check_gpus`:** NVIDIA device requests (`all` or a count), only when `docker info` lists the `nvidia` runtime.
+  - **`check_privileges` and `elevations`:** capabilities from a fixed list, and privileged mode, each accepted by key (`cap:NAME`, `privileged`) through `Elevated`, a kind of `Exposed`.
+  - **`container_users`:** what containers were given, by sysfs path or `nvidia`. The agent adds it to the inventory for VM passthrough, so USB and PCI checks refuse what a container has.
+  - **`spec_fields`:** a container's devices, GPUs, capabilities and privileged mode, read back into its spec. Edit, recreate and clone keep them; what can't be carried is still "lost".
+- **Container specs:** gain `devices`, `gpus`, `capAdd` and `privileged`. `build` reads the hardware only when devices or GPUs are given. The agent holds the passthrough lock across creating and recreating, as it does for VMs.
+- **UI:** a **Devices and privileges** section in the container dialog. The acceptance box for privileges says what they give.
+- **Tests:**
+  - **Unit:** free devices; a VM's USB stick (by its stable name too); a VM's GPU; raw USB devices; the host's USB disk; disks; paths outside /dev; duplicates; VMs refused what containers have; the NVIDIA runtime; capabilities; reading a spec back.
+  - **Browser:** a container refused a VM's serial port, then given another read-only with `NET_ADMIN`, once accepted.
+- **For 19c:** privileged mode and capabilities are marked `kind: "privilege"`, for roles to keep to admins.
+- **Not covered:**
+  - CDI device names;
+  - choosing particular NVIDIA GPUs by ID;
+  - devices in Compose stacks, whose files say what they need.

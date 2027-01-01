@@ -416,11 +416,14 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("Received", tooltip.inner_text())
         self.assertIn("Sent", tooltip.inner_text())
         # In the gap, it says so.
+        # Step back until the gap: a redraw while stepping (the page polls) can move the readout, so don't count steps.
         plot = self.page.locator('[data-chart="cpu"] .usage-plot')
-        plot.focus()
-        for _ in range(80):
-            plot.press("ArrowLeft")
-        self.assertIn("No sample", self.text('[data-chart="cpu"] .usage-tooltip'))
+        tooltip = self.page.locator('[data-chart="cpu"] .usage-tooltip')
+        for _ in range(240):
+            plot.press("ArrowLeft")  # The locator focuses the plot again if a redraw replaced it.
+            if "No sample" in tooltip.inner_text():
+                break
+        self.assertIn("No sample", tooltip.inner_text())
         # Another object and range.
         self.page.click('[data-usage="container:shop-db-1"] [data-action="usage-show"]')
         self.page.wait_for_selector('[data-usage="container:shop-db-1"].chosen')
@@ -634,6 +637,45 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#editor", "Line 1 of the ports")
         self.assertEqual(len(Engine.state["created"]), 1)
         self.assertEqual([error for error in self.errors if "409" not in error], [])  # Refused until accepted.
+
+    def test_a_container_given_a_serial_port_and_a_capability(self):
+        from kvmedge import hardware
+        from tests import fakehardware
+        from tests.test_docker_engine import Engine
+        self.with_docker()
+        root = Path(fakehardware.build(self.root / "hardware"))
+        build = fakehardware.Builder(root)
+        for name, usb in (("ttyACM0", "1-3/1-3:1.0/tty/ttyACM0"), ("ttyUSB0", "1-4/1-4:1.0/ttyUSB0/tty/ttyUSB0")):
+            build.file(f"/dev/{name}")
+            build.dir(f"/sys/devices/pci0000:00/0000:00:14.0/usb1/{usb}")
+            build.link(f"/sys/class/tty/{name}", f"/sys/devices/pci0000:00/0000:00:14.0/usb1/{usb}")
+        tree = hardware.Tree(root)
+        self.agent.hardware = lambda: hardware.gather(tree, lambda: fakehardware.DEFINITIONS)
+        self.agent.host_tree = tree
+        self.agent.device_context = lambda: {"tree": tree, "inventory": self.agent.hardware(), "runtimes": {"runc"},
+                                             "is_char": lambda path: True}
+        self.page.goto(f"{self.base}/#containers")
+        self.page.click('[data-action="docker-container-new"]')
+        self.page.fill("#f-ct-image", "nginx:1.27")
+        self.page.fill("#f-ct-name", "zigbee")
+        self.page.click("details.nested-options summary")
+        # The Zigbee stick VM home has can't go to a container as well.
+        self.page.fill("#f-ct-devices", "/dev/ttyUSB0")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#editor", "/dev/ttyUSB0 is a serial port on hardware home has")
+        self.page.fill("#f-ct-devices", "/dev/ttyACM0:ro")
+        self.page.fill("#f-ct-capAdd", "net_admin")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("[data-exposed]", "would have more of the host than a container normally does")
+        self.assertIn("the NET_ADMIN capability", self.text("[data-exposed]"))
+        self.page.check('[name="acceptExposed"]')
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Created and started zigbee.")
+        name, body = Engine.state["created"][-1]
+        self.assertEqual((name, body["HostConfig"]["Devices"], body["HostConfig"]["CapAdd"]),
+                         ("zigbee", [{"PathOnHost": "/dev/ttyACM0", "PathInContainer": "/dev/ttyACM0",
+                                      "CgroupPermissions": "r"}], ["NET_ADMIN"]))
+        self.assertEqual([error for error in self.errors if "409" not in error and "422" not in error], [])
 
     def test_a_container_is_edited_rolled_back_and_renamed(self):
         from kvmedge import containers
