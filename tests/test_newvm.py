@@ -326,6 +326,12 @@ class CreateTests(unittest.TestCase):
         self.assertEqual(root.find("devices/graphics/listen").get("type"), "socket")  # Never a network port.
         self.assertEqual(len(root.findall("devices/controller[@model='pcie-root-port']")), 8)
 
+    def test_the_q35_root_is_pci_controller_zero(self):
+        xml = domain_xml("web", 2, 2048, "bios", ("/i/web.qcow2", "qcow2"), [], "kvm-edge", "52:54:00:aa:bb:cc")
+        pci = [(c.get("index"), c.get("model")) for c in ET.fromstring(xml).findall("devices/controller[@type='pci']")]
+        self.assertEqual(pci[0], ("0", "pcie-root"))
+        self.assertEqual(pci[1:], [(str(index), "pcie-root-port") for index in range(1, 9)])
+
 
 if __name__ == "__main__":
     unittest.main()
