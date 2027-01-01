@@ -1827,3 +1827,30 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - IPv6 status probes;
   - a browser test.
 - **Left for later:** another DNS provider, `AAAA` records for remote access by address, and IPv6 allow lists for port forwards.
+
+## Phase 14i: Building images (done)
+
+- **`kvmedge/imagebuild.py`, `Builder`, through the agent's `docker-build`, `docker-build-info` and `docker-builder-create`:**
+  - **Contexts:**
+    - a stack's folder (its project directory, so a Git checkout too). The folder and Dockerfile resolve inside it.
+    - an archive the UI received through `POST /api/docker/build-context`, up to 1 GiB, kept in the shared upload directory. The agent opens it with `O_NOFOLLOW` as a plain file with one link, owned like the directory. `check_members` refuses absolute or `..` names, links out of the archive, hard links to missing members, and special files, and anything over 4 GiB or 100,000 entries. It then unpacks (with tarfile's `data` filter) into `builds/JOB`, 0700, deleted after the build and on recovery.
+  - **The command:**
+    - `docker buildx build --progress plain … --load|--push`, with `--platform` checked against `buildx inspect`.
+    - With memory or CPU limits, `DOCKER_BUILDKIT=0 docker build --memory … --cpu-quota …`, then `docker push`.
+    - Several platforms need a push and a non-`docker` driver. `docker-builder-create` makes `kvm-edge-multi` with the `docker-container` driver.
+    - It runs with the stacks' Docker client settings, which hold the registry logins.
+  - **The job:** an `image-build` task holding `image:TAG`, with up to 600 lines of output, a timeout (1–360 minutes), cancel, and recovery. Build arguments' values are masked in the echoed command.
+- **App:**
+  - routes `/api/docker/build`, `/build-info` and `/builder-create`, plus `/build-context` (octet-stream);
+  - upload checks shared with storage uploads (`upload_allowed`, `receive_upload`);
+  - the audit keeps everything but the build arguments.
+- **UI:**
+  - **Build image** on Images, with the source, folder, Dockerfile, name, arguments, platforms, push, pull, no-cache, limits and timeout;
+  - build jobs with their output and **Cancel**.
+- **Tests:**
+  - commands for BuildKit, limits and several platforms;
+  - every refusal, including archives that reach out;
+  - uploads that aren't plain files;
+  - failure, cancel and recovery;
+  - a browser test that uploads an archive and checks the audit.
+- **Left for later:** building straight from a Git URL, BuildKit secrets (`--secret`), and build cache export.

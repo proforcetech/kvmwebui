@@ -2,7 +2,7 @@
 // Every value from Docker passes through esc().
 
 import { esc, store } from "./api.js";
-import { button, field, heading, HOST_TARGET } from "./views.js";
+import { button, checkField, field, heading, HOST_TARGET, selectField } from "./views.js";
 import { formatBytes } from "./vms.js";
 
 const STATES = {
@@ -15,7 +15,8 @@ export function containerById(id) {
 }
 
 export function pullsRunning() {
-  return [...(store.docker?.jobs || []), ...(store.docker?.stackJobs || [])].some(job => job.state === "running");
+  return [...(store.docker?.jobs || []), ...(store.docker?.stackJobs || []), ...(store.docker?.buildJobs || [])]
+    .some(job => job.state === "running");
 }
 
 const STACK_ACTIONS = { up: "started", update: "updated", build: "built and started", pull: "images pulled", restart: "restarted",
@@ -333,6 +334,67 @@ function jobsPanel(docker) {
             : `<span class="badge bad">Failed</span> ${esc(job.error)}`}</li>`).join("")}</ul>`;
 }
 
+// Image builds: running, and those that ended in the last ten minutes, with their output.
+function buildJobsPanel(docker) {
+  const jobs = (docker.buildJobs || []).filter(recent);
+  if (!jobs.length) return "";
+  return `<ul class="docker-jobs stack-jobs">${jobs.map(job => {
+    const badge = job.state === "running" ? '<span class="badge neutral">Building</span>'
+      : job.state === "done" ? '<span class="badge good">Done</span>'
+        : job.state === "cancelled" ? '<span class="badge warning">Cancelled</span>' : '<span class="badge bad">Failed</span>';
+    const last = job.output.split("\n").at(-1);
+    return `<li><div><strong>${esc(job.tag)}</strong> from ${esc(job.source)} ${badge}
+        ${job.error ? `<small class="error-text">${esc(job.error)}</small>` : job.state === "running" ? `<small class="muted">${esc(last)}</small>`
+          : (job.notes || []).map(note => `<small class="muted">${esc(note)}</small>`).join(" ")}
+        ${job.cancellable ? `<button class="text-button remove" type="button" data-action="task-cancel" data-task="${esc(job.id)}">Cancel</button>` : ""}</div>
+      <details data-job-output="${esc(job.id)}"${job.state === "failed" || openOutputs.has(job.id) ? " open" : ""}><summary>Output</summary><pre class="container-logs stack-output">${esc(job.output) || "No output yet."}</pre></details></li>`;
+  }).join("")}</ul>`;
+}
+
+const PLATFORM_NAMES = { "linux/amd64": "x86-64", "linux/arm64": "64-bit Arm", "linux/arm/v7": "32-bit Arm (v7)",
+  "linux/arm/v6": "32-bit Arm (v6)", "linux/386": "32-bit x86", "linux/ppc64le": "POWER", "linux/s390x": "IBM Z",
+  "linux/riscv64": "RISC-V" };
+
+// The dialog for building an image: where its files come from, its name, and how to build it.
+export function buildBody(info, stacks) {
+  const managed = stacks.filter(stack => stack.managed).map(stack => stack.name);
+  const platforms = (info.platforms || []).filter(item => PLATFORM_NAMES[item.split("/").slice(0, 3).join("/")] || /^linux\//.test(item));
+  const area = (name, label, hint) => `<div class="field wide" data-field="${name}"><label for="f-build-${name}">${label}
+      <span class="optional">optional</span></label><textarea id="f-build-${name}" name="${name}" rows="3" spellcheck="false"
+      autocomplete="off" aria-describedby="f-build-${name}-hint f-build-${name}-msg"></textarea>
+    <small class="hint" id="f-build-${name}-hint">${hint}</small><small class="field-msg" id="f-build-${name}-msg" hidden></small></div>`;
+  const builder = !info.buildkit
+    ? '<p class="wide callout">BuildKit (docker buildx) isn\'t installed, so the classic builder builds, for this host\'s platform only. Install <code>docker-buildx</code> (or <code>docker-buildx-plugin</code>) for BuildKit.</p>'
+    : `<p class="wide dialog-note">BuildKit ${esc(info.version || "")} builds, with the ${esc(info.driver || "docker")} driver${info.builder ? ` (builder ${esc(info.builder)})` : ""}.
+        ${info.driver === "docker" ? `Several platforms at once need a builder of their own. ${button("Create one", "docker-builder-create", {}, "small")}` : ""}</p>`;
+  return `${selectField({ scope: "build", name: "stack", label: "Build from", wide: true, value: managed[0] || "",
+      options: [...managed.map(name => [name, `Stack ${name}'s folder`]), ["", "An archive from this computer"]] })}
+    <div class="field wide" data-field="file" data-build-upload${managed.length ? " hidden" : ""}><label for="f-build-file">Build context</label>
+      <input id="f-build-file" name="file" type="file" accept=".tar,.tar.gz,.tgz,.tar.xz,.tar.bz2,application/x-tar,application/gzip">
+      <small class="hint">A tar archive of the folder to build, up to 1 GiB: <code>tar czf app.tar.gz -C app .</code> It's unpacked into a folder only the agent can use, checked first, and deleted after the build.</small>
+      <small class="field-msg" id="f-build-file-msg" hidden></small></div>
+    ${field({ scope: "build", name: "folder", label: "Folder inside it", optional: true, placeholder: "app", maxlength: 255,
+      hint: "Where the build's files are, if not at the top." })}
+    ${field({ scope: "build", name: "dockerfile", label: "Dockerfile", optional: true, placeholder: "Dockerfile", maxlength: 255,
+      hint: "Its path inside that folder." })}
+    ${field({ scope: "build", name: "tag", label: "Image name", wide: true, placeholder: "myapp:1.0", maxlength: 255,
+      hint: "With a registry's address to push it there, such as <code>ghcr.io/owner/myapp:1.0</code>." })}
+    ${area("args", "Build arguments", "One per line: <code>VERSION=1.2</code>. They're kept in the image's history, so don't pass secrets this way.")}
+    ${builder}
+    ${info.buildkit && platforms.length ? `<fieldset class="wide plain build-platforms"><legend>Platforms <span class="optional">optional</span></legend>
+      ${platforms.map(item => `<label class="check-inline"><input type="checkbox" name="platform" value="${esc(item)}"> ${esc(PLATFORM_NAMES[item] || item)} <code>${esc(item)}</code></label>`).join("")}
+      <small class="hint">None chosen builds for this host. Several at once need a push to a registry.</small></fieldset>` : ""}
+    ${checkField({ scope: "build", name: "push", label: "Push it to its registry after building", hint: "Using the registry login kept under Registries, if there is one." })}
+    ${checkField({ scope: "build", name: "pull", label: "Pull newer base images first" })}
+    ${checkField({ scope: "build", name: "noCache", label: "Build every step again, without the cache" })}
+    ${field({ scope: "build", name: "memoryMb", label: "Memory limit", type: "number", optional: true, min: 64, max: 1048576,
+      after: '<span class="input-suffix">MiB</span>', hint: "With a memory or CPU limit, the classic builder builds: BuildKit can't limit one build." })}
+    ${field({ scope: "build", name: "cpus", label: "CPU limit", type: "number", optional: true, min: 0.1, max: 256, step: 0.1,
+      after: '<span class="input-suffix">CPUs</span>' })}
+    ${field({ scope: "build", name: "minutes", label: "Stop it after", type: "number", value: 60, min: 1, max: 360,
+      after: '<span class="input-suffix">minutes</span>' })}`;
+}
+
 function shortId(id) {
   return id.replace("sha256:", "").slice(0, 12);
 }
@@ -370,9 +432,9 @@ function imagesPanel(docker) {
   const tagged = docker.images.some(image => image.tags.length);
   return `<section class="panel"><div class="panel-head"><div><h2>Images</h2>
       <p>${esc(formatBytes(docker.images.reduce((total, image) => total + (image.size || 0), 0)))} in all. Layers images share are counted for each.</p></div>
-      <div class="heading-actions">${button("Pull image", "docker-pull", {}, "small")}
+      <div class="heading-actions">${button("Pull image", "docker-pull", {}, "small")}${button("Build image", "docker-build", {}, "small")}
         ${tagged ? button("Check for updates", "docker-image-updates", {}, "small") : ""}</div></div>
-    ${jobsPanel(docker)}
+    ${jobsPanel(docker)}${buildJobsPanel(docker)}
     <div class="table-wrap"><table><thead><tr><th scope="col">Image</th><th scope="col">Size</th><th scope="col">Used by</th>
       <th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>${rows || '<tr><td colspan="4">No images.</td></tr>'}</tbody></table></div>
