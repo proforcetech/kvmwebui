@@ -25,7 +25,7 @@ from xml.etree import ElementTree as ET
 from unittest import mock
 
 import app
-from kvmedge import model, storage, vms, volumes
+from kvmedge import auth, model, storage, vms, volumes
 from kvmedge.agent import Agent, AgentServer
 from kvmedge.applier import Applier
 from kvmedge.console import Consoles
@@ -213,6 +213,78 @@ class BrowserTests(unittest.TestCase):
         reply = self.agent.handle({"command": "vm-snapshot-create", "uuid": WEB, "name": name, "description": "",
                                    "memory": None, "quiesce": None})
         self.assertTrue(reply["ok"], reply)
+
+    def sign_in_page(self, page, username, password, secret, clock):
+        page.fill("#f-signin-username", username)
+        page.fill("#f-signin-password", password)
+        page.click('#sign-in-form [type="submit"]')
+        page.wait_for_selector('#sign-in-form[data-stage="code"]')
+        clock[0] += 30
+        page.fill("#f-signin-code", auth.totp_code(secret, int(clock[0] // 30)))
+        page.click('#sign-in-form [type="submit"]')
+        page.wait_for_selector("body:not(.signed-out) #view:not([aria-busy])")
+
+    def test_an_invited_viewer_is_refused_until_made_an_operator(self):
+        clock = [1_000_000.0]
+        self.ui.accounts.clock = lambda: clock[0]
+        owner_secret = auth.new_secret()
+        self.ui.accounts.create("admin", "correct horse battery", owner_secret, auth.totp_code(owner_secret, int(clock[0] // 30)))
+        self.page.goto(f"{self.base}/#access")
+        self.sign_in_page(self.page, "admin", "correct horse battery", owner_secret, clock)
+        self.page.wait_for_selector("table.people")
+        self.assertIn("Owner", self.text("#sidebar-foot"))
+        self.page.click('[data-action="user-invite"]')
+        self.page.fill("#f-invite-username", "vera")
+        self.page.select_option("#f-invite-role", "viewer")
+        self.page.click("#dialog-submit")
+        link = self.page.wait_for_selector(".invite-link").inner_text()
+        self.assertIn("#invite=", link)
+        self.page.click("#dialog-submit")
+        self.wait_for_text("table.people", "Invited")
+
+        # vera, in a browser of her own.
+        context = self.browser.new_context(viewport={"width": 1280, "height": 900}, bypass_csp=True)
+        self.addCleanup(context.close)
+        vera = context.new_page()
+        vera.set_default_timeout(10000)
+        vera.on("pageerror", lambda error: self.errors.append(str(error)))
+        vera.goto(link.strip())
+        vera.wait_for_selector("#invite-form")
+        self.assertIn("as vera, a Viewer", " ".join(vera.inner_text("#invite-form").split()))
+        vera.fill("#f-invite-password", "another long password")
+        vera.fill("#f-invite-confirm", "another long password")
+        vera.click('#invite-form [type="submit"]')
+        secret = vera.wait_for_selector(".totp-setup .secret").inner_text().replace(" ", "")
+        clock[0] += 30
+        vera.fill("#f-totp-code", auth.totp_code(secret, int(clock[0] // 30)))
+        vera.click("#dialog-submit")
+        vera.wait_for_selector(".recovery-codes")
+        vera.click("#dialog-submit")
+        vera.wait_for_selector("#role-note:not([hidden])")
+        self.assertIn("You're a Viewer", " ".join(vera.inner_text("#role-note").split()))
+        self.assertTrue(vera.is_hidden('nav a[data-page="audit"]'))
+        self.assertIn("vera", vera.inner_text("#sidebar-foot"))
+        self.assertNotIn("#invite=", vera.url)
+        vera.goto(f"{self.base}/#guests")
+        vera.click(f'[data-action="vm-power"][data-uuid="{WEB}"][data-power="start"]')
+        vera.wait_for_function("() => document.querySelector('#notice')?.innerText.includes(\"Viewer, which can't do that\")")
+        self.assertEqual(self.libvirt.domains[WEB]["state"], "shut off")
+
+        # The owner makes her an operator: she signs in again, and can start it.
+        self.page.reload()
+        self.page.wait_for_selector('tr[data-user="vera"]')
+        self.page.click('tr[data-user="vera"] [data-action="user-role"]')
+        self.page.select_option("#f-user-role", "operator")
+        self.page.click("#dialog-submit")
+        self.wait_for_text('tr[data-user="vera"]', "Operator")
+        vera.reload()
+        vera.wait_for_selector("#sign-in-form")
+        self.sign_in_page(vera, "vera", "another long password", secret, clock)
+        self.assertIn("You're an Operator", " ".join(vera.inner_text("#role-note").split()))
+        vera.goto(f"{self.base}/#guests")
+        vera.click(f'[data-action="vm-power"][data-uuid="{WEB}"][data-power="start"]')
+        vera.wait_for_function("() => document.querySelector('#notice')?.innerText.includes('Started web')")
+        self.assertEqual(self.errors, [])
 
     def test_every_page_opens_without_errors(self):
         self.page.goto(f"{self.base}/#overview")

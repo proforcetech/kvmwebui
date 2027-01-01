@@ -91,7 +91,8 @@ class Base(unittest.TestCase):
         for number in range(revision - 2, revision + 1):
             write(state / "revisions" / f"{number:08d}.json", json.dumps({**config(number), "savedAt": None}))
         write(state / "audit.jsonl", '{"action": "settings.save"}\n')
-        write(state / "auth.json", json.dumps({"username": "admin", "password": "hash", "totp": "SECRET"}))
+        write(state / "auth.json", json.dumps({"username": "admin", "password": {"scheme": "scrypt", "hash": "x"},
+                                               "totp": "SECRET"}))
         write(state / "dns-provider.json", json.dumps({"token": "cf-token"}))
         write(state / "uploads" / "big.iso.part", "partial")
         write(state / "router.json", "{}")

@@ -1197,15 +1197,19 @@ function accountSection(session) {
     </section>`;
   }
   const remoteOn = store.saved.config.access.mode !== "off";
+  // There's always an owner, so only an owner's can be the last account, which remote access needs.
+  const removable = !remoteOn || session.role !== "owner";
   return `<section>
     <h2>Sign-in</h2>
-    <p class="section-note">Signed in as <strong>${esc(session.username)}</strong>. Every visit needs this account, including through the SSH tunnel.</p>
+    <p class="section-note">Signed in as <strong>${esc(session.username)}</strong>, ${esc(roleLabel(session.role))}.
+      Every visit needs an account, including through the SSH tunnel.</p>
     <div class="section-actions">
       ${button("Change password", "change-password")}
       ${button("Sign out", "sign-out")}
-      ${remoteOn ? "" : button("Remove account", "delete-account", {}, "danger-text")}
+      ${removable ? button("Remove my account", "delete-account", {}, "danger-text") : ""}
     </div>
   </section>
+  ${session.can?.users ? peopleSection(session) : ""}
   <section>
     <h2>Two-factor sign-in <span class="badge good">On</span></h2>
     <p class="section-note">Signing in needs your password and a code from your authenticator app, so a leaked password isn't enough.
@@ -1213,6 +1217,95 @@ function accountSection(session) {
     ${session.recoveryLeft <= 2 ? '<div class="callout warn">You\'re running out of recovery codes. Make new ones and save them.</div>' : ""}
     <div class="section-actions">${button("New recovery codes", "recovery-codes")}${button("Move to a new phone", "totp-move")}</div>
   </section>`;
+}
+
+// ---------- several accounts (19c)
+
+export const ROLE_LABELS = { owner: "Owner", admin: "Admin", operator: "Operator", backup: "Backup operator", viewer: "Viewer" };
+const ROLE_DETAILS = {
+  owner: "Everything, and the accounts.",
+  admin: "Everything but the accounts.",
+  operator: "Starts, stops and restarts VMs, containers and stacks; opens VMs' consoles; takes snapshots.",
+  backup: "Takes, checks and cancels backups. Restores are for admins.",
+  viewer: "Sees what the pages show, without secrets. Changes nothing.",
+};
+// What a signed-in account that isn't an admin is told, at the top of every page.
+export const ROLE_NOTES = {
+  operator: "You're an Operator: you can start, stop and restart VMs, containers and stacks, open VMs' consoles, and take snapshots. Other changes need an admin.",
+  backup: "You're a Backup operator: you can take, check and cancel backups. Restores and other changes need an admin.",
+  viewer: "You're a Viewer: you can see what's here, but not change it.",
+};
+
+export function roleLabel(role) {
+  return ROLE_LABELS[role] || role || "";
+}
+
+export function roleOptions() {
+  return Object.entries(ROLE_LABELS).map(([id, label]) => [id, `${label}: ${ROLE_DETAILS[id]}`]);
+}
+
+export function peopleSection(session) {
+  const users = store.users;
+  if (!users) return '<section id="people"><h2>People</h2><p class="section-note">Loading the accounts…</p></section>';
+  if (users.error) return `<section id="people"><h2>People</h2><div class="callout warn">${esc(users.error)}</div></section>`;
+  const when = seconds => seconds ? new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+  const rows = users.users.map(user => `<tr data-user="${esc(user.username)}">
+      <td><strong>${esc(user.username)}</strong>${user.username === session.username ? ' <span class="badge">You</span>' : ""}</td>
+      <td>${esc(roleLabel(user.role))}</td>
+      <td>${user.createdBy ? `Invited by ${esc(user.createdBy)}` : "The first account"}${user.created ? `, ${esc(when(user.created))}` : ""}</td>
+      <td class="row-actions">${button("Change role", "user-role", { username: user.username, role: user.role })}
+        ${user.username === session.username ? "" : button("Remove", "user-remove", { username: user.username }, "danger-text")}</td>
+    </tr>`).join("");
+  const invites = users.invites.map(invite => `<tr data-invite="${esc(invite.username)}">
+      <td>${esc(invite.username)} <span class="badge warn">Invited</span></td>
+      <td>${esc(roleLabel(invite.role))}</td>
+      <td>Until ${esc(when(invite.expires))}${invite.by ? `, by ${esc(invite.by)}` : ""}</td>
+      <td class="row-actions">${button("Withdraw", "invite-withdraw", { id: invite.id, username: invite.username }, "danger-text")}</td>
+    </tr>`).join("");
+  return `<section id="people">
+    <h2>People</h2>
+    <p class="section-note">Each person signs in with their own account, password and authenticator app, so the audit log says who
+      did what. Their role decides what they can do; KVM Edge checks it for every request.</p>
+    <table class="hardware people">
+      <thead><tr><th>Account</th><th>Role</th><th>Since</th><th></th></tr></thead>
+      <tbody>${rows}${invites}</tbody>
+    </table>
+    <div class="section-actions">${button("Invite someone", "user-invite", {}, "primary")}</div>
+  </section>`;
+}
+
+export function invitePage(invite) {
+  const brand = '<div class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><span>KVM Edge<small>Virtual network manager</small></span></div>';
+  if (invite.error) {
+    return `<div class="sign-in">${brand}<div class="panel"><h1>Invitation</h1><div class="callout warn">${esc(invite.error)}</div>
+      <div class="config-actions">${button("Go to sign-in", "invite-leave")}</div></div></div>`;
+  }
+  return `<div class="sign-in">${brand}
+    <form id="invite-form" class="panel" novalidate>
+      <h1>Make your account</h1>
+      <p>You're invited to KVM Edge as <strong>${esc(invite.username)}</strong>, a${/^[AEIOU]/.test(invite.roleLabel) ? "n" : ""}
+        ${esc(invite.roleLabel)}: ${esc(ROLE_DETAILS[invite.role] || "")} Choose a password; next you'll set up an authenticator app.</p>
+      <div class="form-grid">
+        ${field({ scope: "invite", name: "username", label: "Username", value: invite.username, readonly: true, wide: true, autocomplete: "username" })}
+        ${field({ scope: "invite", name: "password", label: "Password", type: "password", wide: true, autocomplete: "new-password",
+          hint: "At least 10 characters. A few unrelated words work well." })}
+        ${field({ scope: "invite", name: "confirm", label: "Password again", type: "password", wide: true, autocomplete: "new-password" })}
+      </div>
+      <div class="form-error" role="alert" hidden></div>
+      <div class="config-actions">${button("Cancel", "invite-leave")}<button class="button primary" type="submit">Continue</button></div>
+    </form>
+  </div>`;
+}
+
+export function inviteLinkBody(answer) {
+  return `<div class="wide">
+    <p>Send this link to the person it's for, through a channel you trust. It works once, for three days, and makes the account
+      <strong>${esc(answer.username)}</strong>; they choose its password and set up its authenticator. It isn't shown again.</p>
+    <p><code class="secret invite-link">${esc(answer.link)}</code></p>
+    <p class="hint">The link uses the address you're on now. If they reach KVM Edge another way, keep the part from
+      <code>#invite=</code> on.</p>
+    ${button("Copy link", "copy-codes", { codes: answer.link })}
+  </div>`;
 }
 
 function accessHostnameHint(ingress) {

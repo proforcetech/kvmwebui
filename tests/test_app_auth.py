@@ -19,7 +19,9 @@ PASSWORD = "correct horse battery"
 REMOTE = "kvm.example.com"
 
 
-class AuthAppTests(unittest.TestCase):
+class AuthBase(unittest.TestCase):
+    """A UI server on a free port, and helpers to make accounts and sign in."""
+
     def setUp(self):
         self.handle = tempfile.TemporaryDirectory()
         self.root = Path(self.handle.name)
@@ -99,10 +101,12 @@ class AuthAppTests(unittest.TestCase):
         status, body = self.call("POST", "/api/session/verify", {"code": self.code()}, host=host)
         self.assertEqual(status, 200, body)
 
+
+class AuthAppTests(AuthBase):
     def test_without_an_account_only_local_requests_work(self):
         self.assertEqual(self.call("GET", "/api/session")[1], {
             "account": False, "signedIn": True, "stage": None, "remote": False, "viewOnly": False, "clientAddress": None,
-            "accessUrl": None})
+            "accessUrl": None, "role": "owner", "can": {"admin": True, "operate": True, "backUp": True, "users": True}})
         self.assertEqual(self.call("GET", "/api/config")[0], 200)
         status, body = self.save(self.remote_config())
         self.assertEqual(status, 422)
@@ -168,7 +172,7 @@ class AuthAppTests(unittest.TestCase):
         status, session = self.call("GET", "/api/session", cookie=False)
         self.assertEqual(session, {"account": True, "signedIn": False, "stage": None, "remote": False, "viewOnly": False,
                                    "clientAddress": None,
-                                   "accessUrl": None})  # No username before signing in.
+                                   "accessUrl": None, "role": None, "can": None})  # No username before signing in.
         self.assertEqual(self.call("POST", "/api/session/end", {})[0], 200)
         self.assertIsNone(self.cookie)
         self.assertEqual(self.call("GET", "/api/config")[0], 401)

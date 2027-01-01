@@ -34,7 +34,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from kvmedge import (agent as agent_protocol, audit as auditing, catalog, checks, configfile, discovery, dns, firewall, health,
                      qr, snapshots, storage, vms, websocket)
-from kvmedge import alerting, hostinfo, metrics, topology
+from kvmedge import alerting, hostinfo, metrics, roles, topology
 from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
 from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
@@ -73,6 +73,18 @@ VENDOR_FILES = {f"/vendor/novnc/{path.relative_to(VENDOR).as_posix()}": path
 RESTORE = re.compile(r"/api/revisions/([1-9][0-9]{0,8})/restore")
 SHELL_PATH = re.compile(r"/api/docker/containers/([0-9a-f]{12,64})/shell")
 VM_PATH = re.compile(r"/api/vms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([a-z-]+)")
+ARTIFACT_PATH = re.compile(r"/api/artifacts/[^/]+")
+
+
+def get_route(path):
+    """A GET path as GET_ROUTES and the role table name it: /api/vms/<uuid>/disks is /api/vms/{uuid}/disks."""
+    if VM_PATH.fullmatch(path):
+        return f"/api/vms/{{uuid}}/{VM_PATH.fullmatch(path).group(2)}"
+    if SHELL_PATH.fullmatch(path):
+        return "/api/docker/containers/{id}/shell"
+    if ARTIFACT_PATH.fullmatch(path):
+        return "/api/artifacts/{name}"
+    return path
 VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their defaults)
     "power": ("vm-power", {"action": None}),
     "guest": ("vm-guest", {"action": None}),
@@ -241,7 +253,8 @@ AGENT_ACTIONS = {  # path -> (agent command, takes a revision)
     "/api/rollback": ("rollback", False),
 }
 # Reachable without a signed-in session; each handler checks what it allows.
-OPEN_PATHS = {"/api/session", "/api/session/verify", "/api/session/end", "/api/account/begin", "/api/account"}
+OPEN_PATHS = {"/api/session", "/api/session/verify", "/api/session/end", "/api/account/begin", "/api/account",
+              "/api/invite/check", "/api/invite/begin", "/api/invite/accept"}
 COOKIE = "kvmedge_session"
 REPLIED = object()  # json_body already sent an error response.
 ACTING = threading.local()  # Who the request this thread answers is from, for the agent: {"actor", "request"}.
@@ -274,6 +287,13 @@ AUDITED = {
     "/api/account/totp/finish": audited("account.authenticator"),
     "/api/account/recovery": audited("account.recovery-codes"),
     "/api/account/delete": audited("account.delete"),
+    "/api/users/invite": audited("user.invite", "user", "username", keep=("role",)),
+    "/api/users/withdraw": audited("user.withdraw", "invitation", "id"),
+    "/api/users/role": audited("user.role", "user", "username", keep=("role",)),
+    "/api/users/remove": audited("user.remove", "user", "username"),
+    "/api/invite/check": None,
+    "/api/invite/begin": None,
+    "/api/invite/accept": audited("user.accept-invite", reply=("username",)),
     "/api/dns/provider": audited("dns.connect"),
     # Rendering only reads: the stack it's for is saved, and recorded, by stack.save.
     "/api/catalog/render": None,
@@ -451,6 +471,7 @@ FIELD_TYPES = {
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "stream": TEXT, "shell": TEXT, "user": TEXT, "server": TEXT, "username": TEXT, "password": TEXT, "repository": TEXT,
     "override": TEXT, "profiles": LIST, "older": NUMBER, "newer": NUMBER, "revision": NUMBER, "digest": TEXT,
+    "role": TEXT, "invite": TEXT,
     "ref": TEXT, "token": TEXT, "service": TEXT, "count": NUMBER, "volume": TEXT, "newName": TEXT, "confirm": TEXT,
     "commit": TEXT,
     "deploy": BOOL,
@@ -1200,13 +1221,37 @@ class Handler(BaseHTTPRequestHandler):
         # A scraper's token opens /metrics, and nothing else.
         if path == "/metrics" and method == "GET" and self.server.metrics_token.allows(self.headers.get("Authorization")):
             return True
-        if self.server.accounts.exists() and not self.session("full"):
+        if self.server.accounts.exists() and not self.role():
             self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in to continue.", "signIn": True})
+            return False
+        if method != "POST" and not self.allowed(f"GET {get_route(path)}" if method == "GET" else f"{method} {path}"):
             return False
         if self.remote and method != "GET" and self.view_only():
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Remote access is view only. Make changes through the SSH tunnel."})
             return False
         return True
+
+    def username(self):
+        """The signed-in account's name, or None."""
+        token = self.fresh_token if self.fresh_token is not None else self.token()
+        session = self.server.sessions.get(token)
+        return session.get("username") if session and session["stage"] == "full" else None
+
+    def role(self):
+        """The signed-in account's role; "owner" when there are no accounts (only the local address answers then).
+        None when signed out, or the account was removed."""
+        if not self.server.accounts.exists():
+            return "owner"
+        name = self.username()
+        return self.server.accounts.role(name) if name else None
+
+    def allowed(self, route, payload=None):
+        """Whether this account's role allows the route; if not, the refusal is sent."""
+        role = self.role()
+        if roles.permitted(role, route, payload):
+            return True
+        self.send_json(HTTPStatus.FORBIDDEN, {"error": roles.refusal(role), "role": role})
+        return False
 
     def view_only(self):
         """Whether the saved remote access policy refuses changes made through remote access."""
@@ -1298,14 +1343,13 @@ class Handler(BaseHTTPRequestHandler):
         answered, which is the SSH tunnel or someone on the host itself."""
         via = "remote" if self.remote else "local"
         address = self.client() if self.remote else None
-        account = self.server.accounts.summary()
-        if account is None:
+        if not self.server.accounts.exists():
             return {"kind": "local", "name": None, "via": via, "address": address, "session": None}
         # A session this request began counts: signing in, or making the account.
         token = self.fresh_token if self.fresh_token is not None else self.token()
         session = self.server.sessions.get(token)
-        if session and session["stage"] == "full":
-            return {"kind": "user", "name": account["username"], "via": via, "address": address,
+        if session and session["stage"] == "full" and session.get("username"):
+            return {"kind": "user", "name": session["username"], "via": via, "address": address,
                     "session": Sessions.key(token)[:12]}
         return {"kind": "visitor", "name": None, "via": via, "address": address, "session": None}
 
@@ -1461,7 +1505,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/session":
                 return self.send_json(HTTPStatus.OK, self.session_state())
             if path == "/api/config":
-                return self.send_json(HTTPStatus.OK, self.server.store.get())
+                saved = self.server.store.get()
+                if self.role() in roles.ADMINS:
+                    return self.send_json(HTTPStatus.OK, saved)
+                # Websites' password hashes are for admins.
+                return self.send_json(HTTPStatus.OK, {**saved, "config": configfile.export(saved)["config"]})
+            if path == "/api/users":
+                return self.send_json(HTTPStatus.OK, self.users_state())
             if path == "/api/host":
                 return self.send_json(HTTPStatus.OK, discovery.host_facts(refresh="refresh" in query))
             if path == "/api/dns":
@@ -1536,7 +1586,9 @@ class Handler(BaseHTTPRequestHandler):
                 saved = self.server.store.get()
                 return self.send_json(HTTPStatus.OK, self.server.status.get(saved["revision"], "refresh" in query))
             if path == "/api/deploy":
-                return self.send_json(HTTPStatus.OK, self.deploy_state(with_plan="plan" in query))
+                # The plan has the files applying writes, websites' password hashes among them: for admins.
+                plan = "plan" in query and self.role() in roles.ADMINS
+                return self.send_json(HTTPStatus.OK, self.deploy_state(with_plan=plan))
             if path == "/api/vms":
                 return self.send_json(HTTPStatus.OK, self.server.vms.get(refresh="refresh" in query))
             if path == "/api/docker":
@@ -1609,17 +1661,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
 
     def session_state(self):
-        account = self.server.accounts.summary()
+        accounts = self.server.accounts.exists()
         session = self.session()
-        signed_in = account is None or bool(session and session["stage"] == "full")
+        account = self.server.accounts.summary(session.get("username")) if session else None
+        signed_in = not accounts or bool(session and session["stage"] == "full" and account)
         try:
             url = access_url(self.server.store.get()["config"]["access"])
         except (OSError, ValueError, KeyError):
             url = None
         return {
-            "account": account is not None,
+            "account": accounts,
             "signedIn": signed_in,
-            "stage": "second-factor" if account and session and session["stage"] == "password" else None,
+            "stage": "second-factor" if accounts and session and session["stage"] == "password" else None,
+            "role": self.role() if signed_in else None, "can": roles.can(self.role()) if signed_in else None,
             "remote": self.remote,
             "viewOnly": self.remote and self.view_only(),
             "clientAddress": self.client() if self.remote else None,
@@ -1741,20 +1795,23 @@ class Handler(BaseHTTPRequestHandler):
             self.audit_begin("shell", shell.group(1))
         else:
             self.audit_begin(path)
+        route = f"vm:{vm.group(2)}" if vm else "restore" if restore else "shell" if shell else path
         try:
-            self.post(path, restore, vm, shell)
+            self.post(path, restore, vm, shell, route)
         finally:
             self.audit_end()
 
-    def post(self, path, restore, vm, shell):
-        if path == "/api/storage/upload":
-            return self.upload()
-        if path == "/api/docker/build-context":
-            return self.build_context()
+    def post(self, path, restore, vm, shell, route):
+        if path in ("/api/storage/upload", "/api/docker/build-context"):
+            if not self.allowed(route):
+                return None
+            return self.upload() if path == "/api/storage/upload" else self.build_context()
         payload = self.json_body()
         if payload is REPLIED:
             return
         self.audit_payload(payload)
+        if path not in OPEN_PATHS and not self.allowed(route, payload):
+            return None
         if path in AGENT_ACTIONS:
             return self.agent_action(path, payload)
         if vm and vm.group(2) == "console":
@@ -2325,12 +2382,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.throttled():
             return
         accounts = self.server.accounts
-        if not accounts.check_password(payload.get("username"), payload.get("password")):
+        username = accounts.check_password(payload.get("username"), payload.get("password"))
+        if not username:
             self.server.throttle.failed(self.client())
             return self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "That username or password isn't right."})
         # Every account has two-factor sign-in, so a password alone never signs in.
         self.server.sessions.revoke(self.token())
-        self.set_session(self.server.sessions.create("password", self.remote))
+        self.set_session(self.server.sessions.create("password", self.remote, username))
         self.send_json(HTTPStatus.OK, {"stage": "second-factor"})
 
     def verify(self, payload):
@@ -2339,14 +2397,15 @@ class Handler(BaseHTTPRequestHandler):
                                                            "signIn": True})
         if self.throttled():
             return
-        used = self.server.accounts.check_second_factor(str(payload.get("code", "")))
+        username = self.session("password").get("username")
+        used = self.server.accounts.check_second_factor(username, str(payload.get("code", "")))
         if not used:
             self.server.throttle.failed(self.client())
             return self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "That code isn't right. Enter the code your "
                                                            "authenticator app shows now, or a recovery code."})
         self.server.throttle.succeeded(self.client())
         self.set_session(self.server.sessions.promote(self.token(), self.remote))
-        left = self.server.accounts.summary()["recoveryLeft"]
+        left = self.server.accounts.summary(username)["recoveryLeft"]
         self.send_json(HTTPStatus.OK, {"signedIn": True, "usedRecovery": used == "recovery", "recoveryLeft": left})
 
     def sign_out(self, payload):
@@ -2381,7 +2440,7 @@ class Handler(BaseHTTPRequestHandler):
         codes = self.server.accounts.create(payload.get("username"), payload.get("password"),
                                             payload.get("secret"), str(payload.get("code", "")))
         self.server.sessions.revoke_all()
-        self.set_session(self.server.sessions.create("full", self.remote))
+        self.set_session(self.server.sessions.create("full", self.remote, payload.get("username").strip().lower()))
         self.send_json(HTTPStatus.OK, {**self.session_state_after(), "recoveryCodes": codes})
 
     @staticmethod
@@ -2391,58 +2450,135 @@ class Handler(BaseHTTPRequestHandler):
 
     def session_state_after(self):
         """Session state for the reply that also sets a new cookie."""
-        account = self.server.accounts.summary()
+        account = self.server.accounts.summary(self.username())
         return {"account": account is not None, "signedIn": True, "stage": None, "remote": self.remote,
+                "role": self.role(), "can": roles.can(self.role()),
                 **({"username": account["username"], "totp": account["totp"],
                     "recoveryLeft": account["recoveryLeft"]} if account else {})}
 
     def require_signed_in(self):
+        """The signed-in account's name."""
         if not self.server.accounts.exists():
             raise AuthError("Create an account first.")
+        name = self.username()
+        if not name:
+            raise AuthError("Sign in again.")
+        return name
 
     def change_password(self, payload):
-        self.require_signed_in()
+        name = self.require_signed_in()
         if payload.get("newPassword") != payload.get("confirm"):
             raise AuthError("The new passwords don't match.", "confirm")
-        self.server.accounts.change_password(payload.get("password"), payload.get("newPassword"))
+        self.server.accounts.change_password(name, payload.get("password"), payload.get("newPassword"))
         self.rotate_session()
         self.send_json(HTTPStatus.OK, self.session_state_after())
 
     def rotate_session(self):
-        """After a security change, sign out every other browser and renew this one's cookie."""
-        self.server.sessions.revoke_all()
-        self.set_session(self.server.sessions.create("full", self.remote))
+        """After a security change, sign this account out of every other browser and renew this one's cookie."""
+        name = self.username()
+        self.server.sessions.revoke_user(name)
+        self.set_session(self.server.sessions.create("full", self.remote, name))
 
     def start_new_phone(self, payload):
         """Step one of moving two-factor sign-in to a new phone: a new secret to scan."""
-        self.require_signed_in()
-        self.server.accounts.check_password_only(payload.get("password"))
+        name = self.require_signed_in()
+        self.server.accounts.check_password_only(name, payload.get("password"))
         secret = new_secret()
         self.session()["pendingSecret"] = secret
-        self.send_json(HTTPStatus.OK, self.totp_setup(secret, self.server.accounts.summary()["username"]))
+        self.send_json(HTTPStatus.OK, self.totp_setup(secret, name))
 
     def finish_new_phone(self, payload):
-        self.require_signed_in()
+        name = self.require_signed_in()
         session = self.session()
         if not session.get("pendingSecret"):
             raise AuthError("Start again.")
-        codes = self.server.accounts.replace_totp(session["pendingSecret"], str(payload.get("code", "")))
+        codes = self.server.accounts.replace_totp(name, session["pendingSecret"], str(payload.get("code", "")))
         self.rotate_session()
         self.send_json(HTTPStatus.OK, {**self.session_state_after(), "recoveryCodes": codes})
 
     def recovery_codes(self, payload):
-        self.require_signed_in()
-        codes = self.server.accounts.replace_recovery_codes(payload.get("password"))
+        name = self.require_signed_in()
+        codes = self.server.accounts.replace_recovery_codes(name, payload.get("password"))
         self.send_json(HTTPStatus.OK, {**self.session_state_after(), "recoveryCodes": codes})
 
     def delete_account(self, payload):
-        self.require_signed_in()
-        if self.server.store.get()["config"]["access"]["mode"] != "off":
+        name = self.require_signed_in()
+        last = len(self.server.accounts.users()["users"]) == 1
+        if last and self.server.store.get()["config"]["access"]["mode"] != "off":
             raise AuthError("Turn off remote access first, so KVM Edge isn't reachable without signing in.")
-        self.server.accounts.delete(payload.get("password"))
-        self.server.sessions.revoke_all()
+        self.server.accounts.delete(name, payload.get("password"))
+        if last:
+            self.server.sessions.revoke_all()
+            self.set_session(None)
+            return self.send_json(HTTPStatus.OK, {"account": False, "signedIn": True, "stage": None, "remote": self.remote})
+        self.server.sessions.revoke_user(name)
         self.set_session(None)
-        self.send_json(HTTPStatus.OK, {"account": False, "signedIn": True, "stage": None, "remote": self.remote})
+        self.send_json(HTTPStatus.OK, {"account": True, "signedIn": False, "stage": None, "remote": self.remote})
+
+    # ---------- other people's accounts (owners), and invitations
+
+    def users_state(self):
+        return {**self.server.accounts.users(), "roles": [{"id": role, "label": roles.LABELS[role]} for role in roles.ROLES],
+                "me": self.username()}
+
+    def user_invite(self, payload):
+        code, name = self.server.accounts.invite(self.username(), payload.get("username"), payload.get("role"))
+        self.send_json(HTTPStatus.OK, {**self.users_state(), "invite": code, "username": name,
+                                       "link": f"{self.origin()}/#invite={code}"})
+
+    def user_withdraw(self, payload):
+        self.server.accounts.withdraw(payload.get("id"))
+        self.send_json(HTTPStatus.OK, self.users_state())
+
+    def user_role(self, payload):
+        name = payload.get("username")
+        self.server.accounts.set_role(name, payload.get("role"))
+        # Their pages change with the role: they sign in again. One's own session stays.
+        self.server.sessions.revoke_user(name, keep=self.token() if name == self.username() else None)
+        self.send_json(HTTPStatus.OK, self.users_state())
+
+    def user_remove(self, payload):
+        name = payload.get("username")
+        if name == self.username():
+            raise AuthError("Delete your own account under Account instead.")
+        self.server.accounts.remove(name)
+        self.server.sessions.revoke_user(name)
+        self.send_json(HTTPStatus.OK, self.users_state())
+
+    def invite_check(self, payload):
+        if self.throttled():
+            return None
+        try:
+            found = self.server.accounts.invitation(payload.get("invite"))
+        except AuthError:
+            self.server.throttle.failed(self.client())
+            raise
+        self.send_json(HTTPStatus.OK, {**found, "roleLabel": roles.LABELS[found["role"]]})
+
+    def invite_begin(self, payload):
+        """Check the invitation and password, and hand out an authenticator secret to set up."""
+        if self.throttled():
+            return None
+        if payload.get("password") != payload.get("confirm"):
+            raise AuthError("The passwords don't match.", "confirm")
+        try:
+            found = self.server.accounts.invitation(payload.get("invite"))
+        except AuthError:
+            self.server.throttle.failed(self.client())
+            raise
+        self.server.accounts.check_new(found["username"], payload.get("password"))
+        self.send_json(HTTPStatus.OK, self.totp_setup(new_secret(), found["username"]))
+
+    def invite_accept(self, payload):
+        if self.throttled():
+            return None
+        if payload.get("password") != payload.get("confirm"):
+            raise AuthError("The passwords don't match.", "confirm")
+        name, codes = self.server.accounts.accept(payload.get("invite"), payload.get("password"), payload.get("secret"),
+                                                  str(payload.get("code", "")))
+        self.server.sessions.revoke(self.token())
+        self.set_session(self.server.sessions.create("full", self.remote, name))
+        self.send_json(HTTPStatus.OK, {**self.session_state_after(), "recoveryCodes": codes})
 
 
 ACCOUNT_ACTIONS = {  # path -> Handler method
@@ -2456,6 +2592,13 @@ ACCOUNT_ACTIONS = {  # path -> Handler method
     "/api/account/totp/finish": "finish_new_phone",
     "/api/account/recovery": "recovery_codes",
     "/api/account/delete": "delete_account",
+    "/api/users/invite": "user_invite",
+    "/api/users/withdraw": "user_withdraw",
+    "/api/users/role": "user_role",
+    "/api/users/remove": "user_remove",
+    "/api/invite/check": "invite_check",
+    "/api/invite/begin": "invite_begin",
+    "/api/invite/accept": "invite_accept",
 }
 
 
@@ -2491,6 +2634,7 @@ ROUTER_ACTIONS = {  # path -> Watcher method, each run now rather than when it's
 GET_ROUTES = {
     "/api/status": ("The agent's state, and what's applied", "status"),
     "/api/session": ("Whether this browser is signed in, and the account's state", "session"),
+    "/api/users": ("The accounts, their roles, and open invitations (owners)", "session"),
     "/api/config": ("The saved configuration and its revision", "config"),
     "/api/config/export": ("The configuration as a file (?hashes=1 keeps website password hashes)", "config"),
     "/api/revisions": ("Every saved revision, with what changed", "config"),
@@ -2571,8 +2715,8 @@ def reset_sign_in(state_dir):
         print(f"There's no sign-in account in {state_dir}.")
         return
     path.unlink()
-    print("The sign-in account was removed. KVM Edge now answers only on its local address, without sign-in,\n"
-          "until you create a new account. Restart the UI to end existing sessions:\n"
+    print("The sign-in accounts were removed. KVM Edge now answers only on its local address, without sign-in,\n"
+          "until you create a new owner account. Restart the UI to end existing sessions:\n"
           "    sudo systemctl restart kvm-edge-ui")
 
 
@@ -2584,7 +2728,7 @@ def main():
                         help="The apply agent's socket. Without an agent, the UI exports bundles instead.")
     parser.add_argument("--openapi", action="store_true", help="Print the API's OpenAPI description and exit.")
     parser.add_argument("--reset-sign-in", action="store_true",
-                        help="Remove the sign-in account (if you've lost your password or authenticator) and exit.")
+                        help="Remove every sign-in account (if the owners have lost their passwords or authenticators) and exit.")
     args = parser.parse_args()
     if args.openapi:
         print(json.dumps(openapi_document(), indent=2))

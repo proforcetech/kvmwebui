@@ -1,12 +1,12 @@
-"""Sign-in: one account with a password and an authenticator app, and browser sessions.
+"""Sign-in: accounts with a password and an authenticator app, their roles, and browser sessions.
 
 Until an account exists, KVM Edge only answers on its local address, as before.
 Once it does, every request needs a signed-in session, whether it arrives
 through an SSH tunnel or through Caddy for remote access.
 
-The account lives in auth.json in the UI's state directory (mode 0600): an
-scrypt password hash, the authenticator secret, and hashes of one-time
-recovery codes. It is never part of a saved revision or an exported bundle.
+The accounts live in auth.json in the UI's state directory (mode 0600): for
+each, its role, an scrypt password hash, the authenticator secret, and hashes
+of one-time recovery codes; and hashes of open invitations. It is never part of a saved revision or an exported bundle.
 Two-factor sign-in is part of every account: the account is only created once
 the authenticator app has produced a valid code, and it can be moved to a new
 phone but not turned off.
@@ -130,7 +130,24 @@ def new_recovery_codes():
 
 # ---------- the account file
 
+ROLES = ("owner", "admin", "operator", "backup", "viewer")
+INVITE_SECONDS = 72 * 3600
+MAX_USERS = 50
+MAX_INVITES = 20
+# Checked against when the username is unknown, so a wrong username takes as long as a wrong password.
+_NOBODY = hash_password(secrets.token_urlsafe(16))
+
+
+def hash_invite(code):
+    return hashlib.sha256(re.sub(r"\s", "", code or "").encode()).hexdigest()
+
+
 class Accounts:
+    """The accounts in auth.json: {"version": 2, "users": [...], "invites": [...]}. A file from before
+    several accounts (one account at the top level) is read as that account, its owner, and written back
+    in the new shape on the next change. Every account has two-factor sign-in; an account is only made once
+    its authenticator app has produced a valid code, by its own person, from an invitation."""
+
     def __init__(self, path, clock=time.time):
         self.path = Path(path)
         self.clock = clock
@@ -138,9 +155,12 @@ class Accounts:
 
     def load(self):
         try:
-            return json.loads(self.path.read_text())
+            data = json.loads(self.path.read_text())
         except FileNotFoundError:
             return None
+        if isinstance(data, dict) and "users" not in data and "username" in data:
+            data = {"version": 2, "users": [{**data, "role": "owner"}], "invites": []}  # One account, from before.
+        return data if data and data.get("users") else None
 
     def save(self, data):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -155,15 +175,40 @@ class Accounts:
         finally:
             Path(pending).unlink(missing_ok=True)
 
+    @staticmethod
+    def user(data, username):
+        if not data or not isinstance(username, str):
+            return None
+        return next((item for item in data["users"] if item["username"] == username), None)
+
+    def need_user(self, data, username):
+        found = self.user(data, username)
+        if found is None:
+            raise AuthError("That account doesn't exist any more. Sign in again.")
+        return found
+
     def exists(self):
         return self.load() is not None
 
-    def summary(self):
-        data = self.load()
-        if not data:
+    def summary(self, username):
+        found = self.user(self.load(), username)
+        if not found:
             return None
-        return {"username": data["username"], "totp": bool(data.get("totp")),
-                "recoveryLeft": len(data.get("recovery", []))}
+        return {"username": found["username"], "role": found.get("role", "owner"), "totp": bool(found.get("totp")),
+                "recoveryLeft": len(found.get("recovery", []))}
+
+    def role(self, username):
+        found = self.user(self.load(), username)
+        return found.get("role", "owner") if found else None
+
+    def users(self):
+        data = self.load() or {"users": [], "invites": []}
+        now = self.clock()
+        return {"users": [{"username": item["username"], "role": item.get("role", "owner"),
+                           "created": item.get("created"), "createdBy": item.get("createdBy")} for item in data["users"]],
+                "invites": [{"id": item["hash"][:12], "username": item["username"], "role": item["role"],
+                             "expires": item["expires"], "by": item.get("by")}
+                            for item in data.get("invites", []) if item["expires"] > now]}
 
     @staticmethod
     def check_new(username, password):
@@ -175,100 +220,205 @@ class Accounts:
         check_new_password(password, username)
         return username
 
+    def new_user(self, username, password, secret, code, role, by=None):
+        if not isinstance(secret, str) or not re.fullmatch(r"[A-Z2-7]{32}", secret):
+            raise AuthError("Start the setup again.")
+        step = match_totp(secret, code, self.clock())
+        if step is None:
+            raise AuthError(CODE_MISMATCH, "code")
+        codes = new_recovery_codes()
+        return {"username": username, "role": role, "password": hash_password(password),
+                "totp": {"secret": secret, "lastStep": step}, "recovery": [hash_recovery(item) for item in codes],
+                "created": int(self.clock()), "createdBy": by}, codes
+
     def create(self, username, password, secret, code):
-        """Create the account once its authenticator works. Returns the recovery codes."""
+        """The first account, its owner, once its authenticator works. Returns the recovery codes."""
         with self.lock:
             if self.exists():
                 raise AuthError("An account already exists.")
             username = self.check_new(username, password)
-            if not isinstance(secret, str) or not re.fullmatch(r"[A-Z2-7]{32}", secret):
-                raise AuthError("Start the setup again.")
-            step = match_totp(secret, code, self.clock())
-            if step is None:
-                raise AuthError(CODE_MISMATCH, "code")
-            codes = new_recovery_codes()
-            self.save({"username": username, "password": hash_password(password),
-                       "totp": {"secret": secret, "lastStep": step},
-                       "recovery": [hash_recovery(item) for item in codes]})
+            user, codes = self.new_user(username, password, secret, code, "owner")
+            self.save({"version": 2, "users": [user], "invites": []})
             return codes
 
     def check_password(self, username, password):
-        data = self.load()
-        if not data:
-            return False
-        matches = verify_password(data["password"], password)  # Always hash, so timing says nothing.
-        return matches and hmac.compare_digest((username or "").strip().lower().encode(), data["username"].encode())
+        """The account's username when the password is right, else None. A wrong username costs as much time."""
+        name = (username or "").strip().lower() if isinstance(username, str) else ""
+        found = self.user(self.load(), name)
+        matches = verify_password(found["password"] if found else _NOBODY, password)
+        return name if found and matches else None
 
     def ready(self):
         """Whether an account with two-factor sign-in exists, as remote access requires."""
         data = self.load()
-        return bool(data and data.get("totp"))
+        return bool(data and all(item.get("totp") for item in data["users"]))
 
-    def check_second_factor(self, code):
+    def check_second_factor(self, username, code):
         """'totp' or 'recovery' when the code is right (using it up), otherwise None."""
         with self.lock:
             data = self.load()
-            if not data or not data.get("totp"):
+            found = self.user(data, username)
+            if not found or not found.get("totp"):
                 return None
-            totp = data["totp"]
+            totp = found["totp"]
             step = match_totp(totp["secret"], code, self.clock(), totp.get("lastStep", -1))
             if step is not None:
                 totp["lastStep"] = step
                 self.save(data)
                 return "totp"
             hashed = hash_recovery(code)
-            for stored in data.get("recovery", []):
+            for stored in found.get("recovery", []):
                 if len(normalize_recovery(code)) == 8 and hmac.compare_digest(stored, hashed):
-                    data["recovery"].remove(stored)
+                    found["recovery"].remove(stored)
                     self.save(data)
                     return "recovery"
             return None
 
-    def require_password(self, data, password):
-        if not verify_password(data["password"], password):
+    def require_password(self, found, password):
+        if not verify_password(found["password"], password):
             raise AuthError("That password isn't right.", "password")
 
-    def change_password(self, current, new):
+    def change_password(self, username, current, new):
         with self.lock:
             data = self.load()
-            self.require_password(data, current)
+            found = self.need_user(data, username)
+            self.require_password(found, current)
             try:
-                check_new_password(new, data["username"])
+                check_new_password(new, username)
             except AuthError as error:
                 raise AuthError(str(error), "newPassword") from error
-            data["password"] = hash_password(new)
+            found["password"] = hash_password(new)
             self.save(data)
 
-    def check_password_only(self, password):
+    def check_password_only(self, username, password):
         with self.lock:
-            self.require_password(self.load(), password)
+            self.require_password(self.need_user(self.load(), username), password)
 
-    def replace_totp(self, secret, code):
+    def replace_totp(self, username, secret, code):
         """Move two-factor sign-in to a new authenticator. Returns new recovery codes."""
         with self.lock:
             data = self.load()
+            found = self.need_user(data, username)
             step = match_totp(secret, code, self.clock())
             if step is None:
                 raise AuthError(CODE_MISMATCH, "code")
             codes = new_recovery_codes()
-            data["totp"] = {"secret": secret, "lastStep": step}
-            data["recovery"] = [hash_recovery(item) for item in codes]
+            found["totp"] = {"secret": secret, "lastStep": step}
+            found["recovery"] = [hash_recovery(item) for item in codes]
             self.save(data)
             return codes
 
-    def replace_recovery_codes(self, password):
+    def replace_recovery_codes(self, username, password):
         with self.lock:
             data = self.load()
-            self.require_password(data, password)
+            found = self.need_user(data, username)
+            self.require_password(found, password)
             codes = new_recovery_codes()
-            data["recovery"] = [hash_recovery(item) for item in codes]
+            found["recovery"] = [hash_recovery(item) for item in codes]
             self.save(data)
             return codes
 
-    def delete(self, password):
+    @staticmethod
+    def owners(data):
+        return [item["username"] for item in data["users"] if item.get("role", "owner") == "owner"]
+
+    def delete(self, username, password):
+        """Delete one's own account. The last account goes with the file, turning sign-in off; the last owner
+        can't go while others remain."""
         with self.lock:
-            self.require_password(self.load(), password)
-            self.path.unlink()
+            data = self.load()
+            found = self.need_user(data, username)
+            self.require_password(found, password)
+            if len(data["users"]) == 1:
+                self.path.unlink()
+                return
+            if self.owners(data) == [username]:
+                raise AuthError("You're the only owner. Make another account an owner first, or remove the others.")
+            data["users"].remove(found)
+            self.save(data)
+
+    # ---------- managing others' accounts (owners only, checked by the caller)
+
+    def invite(self, by, username, role):
+        """An invitation for a new account: its code, shown once. The person it's for sets the password and
+        authenticator themselves."""
+        if role not in ROLES:
+            raise AuthError(f"Choose a role: {', '.join(ROLES)}.", "role")
+        name = (username or "").strip().lower() if isinstance(username, str) else ""
+        if not re.fullmatch(USERNAME, name, re.ASCII):
+            raise AuthError("Use lowercase letters, numbers, dots, hyphens, or underscores, starting with a letter.",
+                            "username")
+        with self.lock:
+            data = self.load()
+            now = self.clock()
+            data["invites"] = [item for item in data.get("invites", []) if item["expires"] > now and item["username"] != name]
+            if self.user(data, name):
+                raise AuthError(f"There's an account called {name} already.", "username")
+            if len(data["users"]) + len(data["invites"]) >= MAX_USERS or len(data["invites"]) >= MAX_INVITES:
+                raise AuthError("That's as many accounts and invitations as KVM Edge keeps.")
+            code = secrets.token_urlsafe(24)
+            data["invites"].append({"hash": hash_invite(code), "username": name, "role": role,
+                                    "expires": int(now + INVITE_SECONDS), "by": by})
+            self.save(data)
+            return code, name
+
+    def find_invite(self, data, code):
+        hashed = hash_invite(code if isinstance(code, str) else "")
+        now = self.clock()
+        return next((item for item in data.get("invites", [])
+                     if item["expires"] > now and hmac.compare_digest(item["hash"], hashed)), None)
+
+    def invitation(self, code):
+        """{username, role} of a valid invitation, or AuthError."""
+        found = self.find_invite(self.load() or {"invites": []}, code)
+        if not found:
+            raise AuthError("That invitation isn't valid: it was used, withdrawn or more than three days old. Ask for "
+                            "another.", "invite")
+        return {"username": found["username"], "role": found["role"]}
+
+    def accept(self, code, password, secret, totp):
+        """Make the invited account once its authenticator works. Returns (username, recovery codes)."""
+        with self.lock:
+            data = self.load()
+            found = self.find_invite(data or {"invites": []}, code)
+            if not found:
+                raise AuthError("That invitation isn't valid any more. Ask for another.", "invite")
+            check_new_password(password, found["username"])
+            user, codes = self.new_user(found["username"], password, secret, totp, found["role"], by=found.get("by"))
+            data["invites"].remove(found)
+            data["users"].append(user)
+            self.save(data)
+            return found["username"], codes
+
+    def withdraw(self, invite_id):
+        with self.lock:
+            data = self.load()
+            before = len(data.get("invites", []))
+            data["invites"] = [item for item in data.get("invites", [])
+                               if not (isinstance(invite_id, str) and item["hash"][:12] == invite_id)]
+            if len(data["invites"]) == before:
+                raise AuthError("That invitation was already used or withdrawn.")
+            self.save(data)
+
+    def set_role(self, username, role):
+        if role not in ROLES:
+            raise AuthError(f"Choose a role: {', '.join(ROLES)}.", "role")
+        with self.lock:
+            data = self.load()
+            found = self.need_user(data, username)
+            if found.get("role", "owner") == "owner" and role != "owner" and self.owners(data) == [username]:
+                raise AuthError(f"{username} is the only owner. Make another account an owner first.")
+            found["role"] = role
+            self.save(data)
+
+    def remove(self, username):
+        with self.lock:
+            data = self.load()
+            found = self.need_user(data, username)
+            if found.get("role", "owner") == "owner" and self.owners(data) == [username]:
+                raise AuthError(f"{username} is the only owner, and can't be removed.")
+            data["users"].remove(found)
+            self.save(data)
 
 
 # ---------- sessions
@@ -288,12 +438,12 @@ class Sessions:
     def key(token):
         return hashlib.sha256((token or "").encode()).hexdigest()
 
-    def create(self, stage, remote=False):
+    def create(self, stage, remote=False, username=None):
         token = secrets.token_urlsafe(32)
         now = self.clock()
         with self.lock:
             self.items[self.key(token)] = {"stage": stage, "created": now, "seen": now, "pendingSecret": None,
-                                           "remote": remote}
+                                           "remote": remote, "username": username}
         return token
 
     def limits(self, session):
@@ -323,8 +473,10 @@ class Sessions:
 
     def promote(self, token, remote=False):
         """A new token for a fully signed-in session; the old one stops working."""
+        with self.lock:
+            old = self.items.get(self.key(token)) or {}
         self.revoke(token)
-        return self.create("full", remote)
+        return self.create("full", remote, old.get("username"))
 
     def revoke(self, token):
         with self.lock:
@@ -334,6 +486,12 @@ class Sessions:
         with self.lock:
             kept = self.items.get(self.key(keep)) if keep else None
             self.items = {self.key(keep): kept} if kept else {}
+
+    def revoke_user(self, username, keep=None):
+        """Sign one account out everywhere, but for the session keep, if given."""
+        with self.lock:
+            self.items = {key: item for key, item in self.items.items()
+                          if item.get("username") != username or (keep and key == self.key(keep))}
 
 
 class Throttle:

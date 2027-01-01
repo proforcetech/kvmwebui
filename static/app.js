@@ -9,7 +9,7 @@ import {
   accessPage, behindRouter, changeList, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable,
   forwardsPage, guestsPage, heading, networkById, networkEditPage, networkOf, networkPage, outsideText, overview, pages,
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
-  totpSetupBody, upstreamVia, HOST_TARGET,
+  totpSetupBody, upstreamVia, HOST_TARGET, inviteLinkBody, invitePage, peopleSection, roleLabel, roleOptions, ROLE_NOTES,
 } from "./views.js";
 import {
   VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, hostDiskBody, hostPciBody, hostUsbBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
@@ -576,6 +576,159 @@ async function refreshSystem() {
 }
 
 // KVM Edge's own settings, as the agent sees them: the copies kept before updates, and the last export.
+let loadingUsers = false;
+
+async function refreshUsers() {
+  loadingUsers = true;
+  try {
+    store.users = await getJSON("/api/users");
+  } catch (error) {
+    store.users = { error: error.message };
+  } finally {
+    loadingUsers = false;
+  }
+  showPeople();
+}
+
+// Only the People section is drawn again: the rest of the page may have remote access settings being edited.
+function showPeople() {
+  const section = view.querySelector("#people");
+  if (section && store.session) section.outerHTML = peopleSection(store.session);
+}
+
+function usersChanged(answer, message) {
+  store.users = answer;
+  setNotice(message);
+  showPeople();
+}
+
+function inviteDialog() {
+  openDialog({
+    title: "Invite someone", submitLabel: "Make invitation link",
+    body: `<p class="wide">They get a link that makes their own account, with a password and authenticator app they set up. Choose
+        what they can do; you can change it later.</p>
+      ${field({ scope: "invite", name: "username", label: "Their username", wide: true,
+        hint: "Lowercase letters, numbers, dots, hyphens, or underscores, starting with a letter." })}
+      ${selectField({ scope: "invite", name: "role", label: "Role", options: roleOptions(), value: "viewer", wide: true })}`,
+    submit: async () => {
+      for (const message of dialogFields.querySelectorAll(".field-msg")) message.hidden = true;
+      try {
+        const answer = await sendJSON("/api/users/invite", "POST", {
+          username: value(dialogFields, "username"), role: dialogFields.querySelector('[name="role"]').value });
+        usersChanged(answer, `Invited ${answer.username}.`);
+        openDialog({ title: `The invitation for ${answer.username}`, submitLabel: "Done", body: inviteLinkBody(answer), submit: () => true });
+      } catch (error) {
+        accountFailure(dialogFields, dialogError, error);
+      }
+      return false;
+    },
+  });
+}
+
+function userRoleDialog(username, role) {
+  const self = username === store.session?.username;
+  openDialog({
+    title: `${username}'s role`, submitLabel: "Change role",
+    body: `<p class="wide">${self ? "You stay signed in, with the new role." : `${esc(username)} is signed out everywhere, and signs in again with the new role.`}</p>
+      ${selectField({ scope: "user", name: "role", label: "Role", options: roleOptions(), value: role, wide: true })}`,
+    submit: async () => {
+      const chosen = dialogFields.querySelector('[name="role"]').value;
+      try {
+        const answer = await sendJSON("/api/users/role", "POST", { username, role: chosen });
+        if (self) {
+          await load();
+          setNotice(`You're now ${roleLabel(chosen)}.`);
+        } else {
+          usersChanged(answer, `${username} is now ${roleLabel(chosen)}.`);
+        }
+        return true;
+      } catch (error) {
+        accountFailure(dialogFields, dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+function userRemoveDialog(username) {
+  openDialog({
+    title: `Remove ${username}?`, submitLabel: "Remove account", danger: true,
+    body: `<p class="wide">${esc(username)} is signed out everywhere and can't sign in again. The audit log keeps what they did.</p>`,
+    submit: async () => {
+      try {
+        usersChanged(await sendJSON("/api/users/remove", "POST", { username }), `Removed ${username}.`);
+        return true;
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
+}
+
+async function withdrawInvite(id, username) {
+  try {
+    usersChanged(await sendJSON("/api/users/withdraw", "POST", { id }), `Withdrew the invitation for ${username}.`);
+  } catch (error) {
+    showError(error);
+  }
+}
+
+// Accepting an invitation: the link's code, then a password, then the authenticator app.
+async function showInvite(code) {
+  document.body.classList.add("signed-out");
+  clearTimeout(statusTimer);
+  let invite;
+  try {
+    invite = { ...(await sendJSON("/api/invite/check", "POST", { invite: code })), code };
+  } catch (error) {
+    invite = { error: error.message };
+  }
+  view.innerHTML = invitePage(invite);
+  view.querySelector('input[name="password"]')?.focus();
+}
+
+function leaveInvite() {
+  history.replaceState(null, "", location.pathname + location.search);
+  load();
+}
+
+async function submitInvite(form) {
+  const box = form.querySelector(".form-error");
+  const submit = form.querySelector('[type="submit"]');
+  for (const message of form.querySelectorAll(".field-msg")) message.hidden = true;
+  box.hidden = true;
+  submit.disabled = true;
+  const code = decodeURIComponent(location.hash.slice("#invite=".length));
+  const password = name => form.querySelector(`[name="${name}"]`).value;
+  const details = { invite: code, password: password("password"), confirm: password("confirm") };
+  let setup;
+  try {
+    setup = await sendJSON("/api/invite/begin", "POST", details);
+  } catch (error) {
+    accountFailure(form, box, error);
+    return;
+  } finally {
+    if (submit.isConnected) submit.disabled = false;
+  }
+  openDialog({
+    title: "Set up two-factor sign-in", submitLabel: "Make my account", body: totpSetupBody(setup),
+    submit: async () => {
+      for (const item of dialogFields.querySelectorAll(".field-msg")) item.hidden = true;
+      try {
+        const result = await sendJSON("/api/invite/accept", "POST", { ...details, secret: setup.secret, code: value(dialogFields, "code") });
+        history.replaceState(null, "", location.pathname + location.search);
+        await load();
+        showRecoveryCodes(result.recoveryCodes);
+        setNotice(`Your account ${result.username} is ready. You're signed in.`);
+      } catch (error) {
+        accountFailure(dialogFields, dialogError, error);
+      }
+      return false;
+    },
+  });
+}
+
 async function refreshOwnCopies() {
   if (loadingOwnCopies) return;
   loadingOwnCopies = true;
@@ -3678,7 +3831,12 @@ function agentReady() {
 async function load() {
   view.setAttribute("aria-busy", "true");
   try {
+    if (location.hash.startsWith("#invite=")) {
+      await showInvite(decodeURIComponent(location.hash.slice("#invite=".length)));
+      return;
+    }
     store.session = await getJSON("/api/session");
+    store.users = null;
     if (!store.session.signedIn) {
       showSignIn(store.session.stage);
       return;
@@ -3922,6 +4080,13 @@ function render() {
             : page === "firewall" && pageArgument() === "all" ? `${pages[page]} / Everything`
               : page === "host" && pageArgument() && HOST_TABS[pageArgument()] ? `${pages[page]} / ${HOST_TABS[pageArgument()]}` : pages[page];
   $("#view-only").hidden = !store.session?.viewOnly;
+  const roleNote = ROLE_NOTES[store.session?.role];
+  $("#role-note").hidden = !roleNote;
+  $("#role-note").textContent = roleNote || "";
+  // The audit log and deployments are for admins: they hold who did what, and the files applying writes.
+  for (const link of document.querySelectorAll('[data-page="audit"], [data-page="deploy"]')) {
+    link.hidden = store.session?.can ? !store.session.can.admin : false;
+  }
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -3974,7 +4139,8 @@ function render() {
   if (page === "host" && !pageArgument() && !store.system) refreshSystem();
   if (page === "host" && !pageArgument() && !store.ownCopies) refreshOwnCopies();
   if (page === "host" && pageArgument() === "usage" && !usageTimer && !store.usageLoading) refreshUsage();
-  if (page === "host" && pageArgument() === "usage" && !store.metricsToken) {
+  if (page === "access" && store.session?.can?.users && !store.users && !loadingUsers) refreshUsers();
+  if (page === "host" && pageArgument() === "usage" && !store.metricsToken && store.session?.can?.admin !== false) {
     getJSON("/api/metrics/token").then(state => {
       store.metricsToken = state;
       if (onUsage() && !dialog.open && safeToRender()) render();
@@ -5743,7 +5909,7 @@ function renderSidebarFoot() {
     return;
   }
   foot.innerHTML = `<span class="mini-status${session.accessUrl ? " remote" : ""}"></span>
-    <div>${esc(session.username)}<small>${session.accessUrl ? "Remote access on" : "Through an SSH tunnel"}</small></div>
+    <div>${esc(session.username)}<small>${esc(roleLabel(session.role))} · ${session.accessUrl ? "Remote access on" : "Through an SSH tunnel"}</small></div>
     <button class="text-button" type="button" data-action="sign-out">Sign out</button>`;
 }
 
@@ -6316,6 +6482,11 @@ const actions = {
   "host-network-rollback": () => hostNetDecide("rollback"),
   "metrics-token": ({ change }) => metricsTokenDialog(change),
   "sign-out": signOut,
+  "user-invite": () => inviteDialog(),
+  "user-role": ({ username, role }) => userRoleDialog(username, role),
+  "user-remove": ({ username }) => userRemoveDialog(username),
+  "invite-withdraw": ({ id, username }) => withdrawInvite(id, username),
+  "invite-leave": () => leaveInvite(),
   "sign-in-restart": async () => {
     await sendJSON("/api/session/end", "POST", {}).catch(() => {});
     showSignIn(null);
@@ -6330,8 +6501,11 @@ const actions = {
   "delete-account": () => accountDialog({
     title: "Remove the account?", submitLabel: "Remove account", danger: true, path: "/api/account/delete",
     fields: [["password", "Password", "current-password"]],
-    intro: "KVM Edge goes back to answering only on its local address, without sign-in.",
-    done: () => setNotice("Account removed."),
+    intro: "You're signed out, and can't sign in with it again. If it's the only account, KVM Edge goes back to answering only on its local address, without sign-in.",
+    done: result => {
+      if (!result.signedIn) load();
+      setNotice("Your account is removed.");
+    },
   }),
   "totp-move": () => accountDialog({
     title: "Move to a new phone", submitLabel: "Continue", path: "/api/account/totp/start",
@@ -6603,6 +6777,11 @@ view.addEventListener("submit", async event => {
     submitSignIn(event.target);
     return;
   }
+  if (event.target.id === "invite-form") {
+    event.preventDefault();
+    submitInvite(event.target);
+    return;
+  }
   if (event.target.dataset.account === "create") {
     event.preventDefault();
     createAccount(event.target);
@@ -6666,6 +6845,10 @@ view.addEventListener("submit", async event => {
 });
 
 window.addEventListener("hashchange", () => {
+  if (location.hash.startsWith("#invite=")) {
+    load();
+    return;
+  }
   if (!store.saved) return;
   store.vmDefinitions = {};  // Read again when next asked for: the VM may have changed.
   store.containerDetail = null;  // Likewise a container's detail, with any values shown hidden again.

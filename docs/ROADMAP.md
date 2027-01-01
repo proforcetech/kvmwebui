@@ -2074,3 +2074,35 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - CDI device names;
   - choosing particular NVIDIA GPUs by ID;
   - devices in Compose stacks, whose files say what they need.
+
+## Phase 19c: Several accounts, with roles (done)
+
+- **`kvmedge/auth.py`:**
+  - **`Accounts`:** `auth.json` holds `{"version": 2, "users": [...], "invites": [...]}`.
+    - **Migration:** a file from before, with one account at the top level, reads as that account, as owner. It's written in the new shape on the next change.
+    - **Sign-in:** a wrong username costs as much time as a wrong password.
+    - **Invitations:** an owner names the account and its role and gets a link that works once, for 72 hours. Only its hash is kept. The invited person sets the password and authenticator; the account exists only once a code works, so every account has two-factor sign-in.
+    - **Owners:** there's always one. The last owner can't be removed, demoted, or delete their account while others remain.
+  - **`Sessions`:** each one records its account. Changing a password or authenticator signs out only that account's other browsers. A role change or removal signs that account out everywhere.
+- **`kvmedge/roles.py`:** roles are owner, admin, operator, backup operator and viewer.
+  - **The table:** each route is named the way the audit log names it, and listed under the lowest role that may use it. A route that isn't listed is for admins, so a new route starts closed.
+  - **Operators:** VM power, consoles, boot once and taking snapshots, plus container and stack start, stop and restart. Each action is checked: an operator can restart a container but not remove it.
+  - **Backup operators:** taking, checking and cancelling backups. Restores make or replace VMs and stacks, so they stay with admins.
+  - **Viewers:** the GETs the pages show, and POSTs that only read and say nothing secret.
+  - **Admins only:** Compose, changing VMs' definitions and devices, image builds, container shells, revealed environment values, exports, the audit log, the deployment plan, and the metrics token.
+- **`app.py`:**
+  - **Checking:** `begin` checks every GET, PUT and DELETE; `post` checks POSTs once their body is read, since some depend on the action. A removed account's session gets 401.
+  - **Secrets:** websites' password hashes are left out of `/api/config` for those who aren't admins, as an export leaves them out.
+  - **Routes:** `/api/users` and `/api/users/invite|withdraw|role|remove` (owners, audited), and `/api/invite/check|begin|accept` (open, throttled).
+- **`kvm-edge check`** reads both shapes of `auth.json`.
+- **UI:**
+  - **Account page:** shows the account's role. Owners get a **People** section to invite, change roles, remove accounts and withdraw invitations.
+  - **Invitations:** the link opens a page that makes the account.
+  - **Other roles:** a note at the top of every page says what the role can do. The audit log and deployments are hidden. Refused changes show the server's message.
+- **Tests:**
+  - **Unit:** the role table against every route; each role's allowed and refused requests through the server; hashes kept from viewers; role changes and removal signing out; always an owner; invitations' checks, expiry and withdrawal; migrating the old file.
+  - **Browser:** an owner invites a viewer, who sets up their own account in another browser and is refused a VM start, then is made an operator, signs in again and starts it.
+- **Not covered:**
+  - **Scoped project roles:** a role over some VMs or stacks only.
+  - **Cancelling tasks:** operators and backup operators can cancel any task, not only their own.
+  - **Hidden controls:** buttons for changes a role can't make are still shown, and refused when used.
