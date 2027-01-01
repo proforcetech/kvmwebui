@@ -457,6 +457,9 @@ The **Virtual machines** page also shows every VM libvirt runs on the host (`qem
 The page has:
 
 - **Power:** start, shut down, reboot, pause and resume, plus **Force reset** and **Force off**, which ask first because the guest loses anything it hasn't written to disk. Shutting down asks the guest operating system, which decides when. If the VM is still running after 30 seconds, the page offers **Force off**; a guest needs ACPI support or the QEMU guest agent to act on shutdown requests.
+- **Save and stop** writes the VM's memory to disk and stops it (libvirt's managed save). It shows as **Saved**, and **Resume** carries on where it was, after a host restart too. **Discard saved state** makes the next start boot afresh.
+- **Several VMs**, on the Virtual machines page, does one of start, shut down, reboot, save and stop, or force off to the VMs you tick. Each is asked on its own, so one that can't doesn't stop the rest.
+- **Start order** chooses which VMs start when the host boots, in what order, and how long to wait after each: a database before the application that needs it, say. KVM Edge's agent starts them once per boot, and turns off libvirt's own autostart for them, since that starts every VM at once. The dialog says how the last boot went.
 - **Guest**, while the VM runs, shows what the QEMU guest agent in it reports, read again every half minute:
   - its system and kernel, host name and time zone;
   - its addresses (useful for VMs on a bridge, which KVM Edge doesn't hand addresses to);

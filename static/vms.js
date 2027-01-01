@@ -35,8 +35,8 @@ function rate(bytes) {
 }
 
 export function stateBadge(vm) {
-  const [label, tone] = STATE_BADGES[vm.state] || STATE_BADGES.unknown;
-  return `<span class="badge ${tone}">${label}</span>${vm.restartNeeded
+  const [label, tone] = vm.savedState ? ["Saved", "warning"] : STATE_BADGES[vm.state] || STATE_BADGES.unknown;
+  return `<span class="badge ${tone}"${vm.savedState ? ' title="Its memory is saved on disk: starting it carries on where it was"' : ""}>${label}</span>${vm.restartNeeded
     ? ' <span class="badge warning" title="Some changes take effect when it\'s shut down and started again">Restart needed</span>' : ""}`;
 }
 
@@ -107,13 +107,17 @@ export function powerButtons(vm, compact = false) {
   switch (vm.state) {
     case "shut-off":
     case "crashed":
+      if (vm.savedState) {
+        return `${button("Resume", "vm-power", { ...data, power: "start" }, `primary ${small}`)}
+          ${compact ? "" : `<span class="power-more">${text("Discard saved state", "discard-save", " remove")}</span>`}`;
+      }
       return button("Start", "vm-power", { ...data, power: "start" }, `primary ${small}`);
     case "running":
       if (compact) return button("Shut down", "vm-power", { ...data, power: "shutdown" }, small);
       return `${button("Shut down", "vm-power", { ...data, power: "shutdown" })}
         ${button("Reboot", "vm-power", { ...data, power: "reboot" })}
         ${button("Pause", "vm-power", { ...data, power: "pause" })}
-        <span class="power-more">${text("Force reset", "reset", " remove")}${text("Force off", "forceoff", " remove")}</span>`;
+        <span class="power-more">${text("Save and stop", "save")}${text("Force reset", "reset", " remove")}${text("Force off", "forceoff", " remove")}</span>`;
     case "paused":
       return `${button("Resume", "vm-power", { ...data, power: "resume" }, `primary ${small}`)}
         ${compact ? "" : `<span class="power-more">${text("Force off", "forceoff", " remove")}</span>`}`;
@@ -247,6 +251,12 @@ function guestPanel(vm) {
     ${disks ? `<div class="guest-disks">${disks}</div>` : ""}</section>`;
 }
 
+function startsWithHost(vm) {
+  const at = (store.startOrder?.items || []).findIndex(item => item.uuid === vm.uuid);
+  if (at >= 0) return `Yes, ${at + 1}${["st", "nd", "rd"][at] || "th"} in <a href="#guests" data-action="vm-start-order">the start order</a>`;
+  return vm.autostart ? "Yes" : "No";
+}
+
 function settingsPanel(vm) {
   const edit = vm.persistent ? button("Edit", "vm-settings", { uuid: vm.uuid }, "small") : "";
   return `<section class="panel"><div class="panel-head"><div><h2>Settings</h2>
@@ -254,7 +264,7 @@ function settingsPanel(vm) {
     <dl class="details">
       <div><dt>vCPUs</dt><dd>${esc(vm.vcpus)}${pending(vm, "vcpus")}</dd></div>
       <div><dt>Memory</dt><dd>${esc(formatMemory(vm.memoryMiB))}${pending(vm, "memoryMiB", formatMemory)}</dd></div>
-      <div><dt>Start with the host</dt><dd>${vm.autostart ? "Yes" : "No"}</dd></div>
+      <div><dt>Start with the host</dt><dd>${startsWithHost(vm)}</dd></div>
       <div><dt>Firmware</dt><dd>${esc(vm.firmware)}</dd></div>
       ${vm.machine ? `<div><dt>Machine</dt><dd><code>${esc(vm.machine)}</code></dd></div>` : ""}
       <div><dt>UUID</dt><dd><code>${esc(vm.uuid)}</code></dd></div>
@@ -846,4 +856,40 @@ export function deleteBody(vm, disks, guests) {
     ${guests.length ? `<label class="check-row wide"><input type="checkbox" name="forget" checked>
       <span>Also remove its KVM Edge address${guests.length > 1 ? "es" : ""} (${guests.map(guest => `<code>${esc(guest.ip)}</code>`).join(", ")})${linked.length
         ? ` and ${esc(linked.join(", "))}` : ""}. You apply that from Deployments.</span></label>` : ""}`;
+}
+
+const MANY_ACTIONS = [["start", "Start"], ["shutdown", "Shut down"], ["reboot", "Reboot"], ["save", "Save and stop"],
+  ["forceoff", "Force off"]];
+
+export function manyBody(list) {
+  return `${`<div class="field wide"><label for="f-many-action">Do</label><select id="f-many-action" name="action">
+      ${MANY_ACTIONS.map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select></div>`}
+    <fieldset class="wide many-vms"><legend>To</legend>
+      ${list.map(vm => `<label><input type="checkbox" name="vm" value="${esc(vm.uuid)}"> <strong>${esc(vm.name)}</strong>
+        ${stateBadge(vm)}</label>`).join("")}</fieldset>
+    <p class="wide dialog-note">Each VM is asked on its own: one that can't do it doesn't stop the rest. Force off cuts their
+      power at once.</p>`;
+}
+
+// The start order: ticked VMs start at boot from the top, each after the one before and its wait.
+export function startOrderBody(list, order) {
+  const position = uuid => order.findIndex(item => item.uuid === uuid);
+  const sorted = [...list].sort((a, b) => {
+    const [x, y] = [position(a.uuid), position(b.uuid)];
+    return (x < 0 ? 999 : x) - (y < 0 ? 999 : y) || a.name.localeCompare(b.name);
+  });
+  return `<ol class="boot-list start-order wide" data-order-list>${sorted.map(vm => {
+    const item = order.find(entry => entry.uuid === vm.uuid);
+    return `<li data-order-item="${esc(vm.uuid)}">
+      <label><input type="checkbox" data-order-on${item ? " checked" : ""}> <strong>${esc(vm.name)}</strong>
+        ${vm.autostart && !item ? '<small class="muted">starts with libvirt\'s autostart</small>' : ""}</label>
+      <span class="start-order-wait"><label>then wait <input type="number" min="0" max="600" value="${esc(item?.delay ?? 0)}"
+        data-order-delay aria-label="Seconds to wait after ${esc(vm.name)} starts"> s</label>
+        <button class="text-button" type="button" data-action="order-move" data-uuid="${esc(vm.uuid)}" data-by="-1" aria-label="Earlier">↑</button>
+        <button class="text-button" type="button" data-action="order-move" data-uuid="${esc(vm.uuid)}" data-by="1" aria-label="Later">↓</button></span>
+    </li>`;
+  }).join("")}</ol>
+  <p class="wide dialog-note">When the host boots, KVM Edge starts the ticked VMs from the top, waiting after each as set:
+    a database before the application that needs it, say. libvirt's own autostart is turned off for them, since it would
+    start them all at once.</p>`;
 }

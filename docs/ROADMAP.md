@@ -1666,3 +1666,26 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - setting a guest user's password;
   - running commands in the guest (`guest-exec`), deliberately left out: it's arbitrary code in the VM;
   - showing guest-reported addresses in the VM list.
+
+## Phase 13i: Saved state, start order, several VMs at once (done)
+
+- **Managed save.**
+  - Two new power actions: `save` (`virsh managedsave`, from running or paused) and `discard-save` (`managedsave-remove`, when shut off).
+  - The VM list reads `virsh list --with-managed-save`. A shut-off VM with a saved state has `savedState`, shows as **Saved**, and offers **Resume** and **Discard saved state**.
+- **Several VMs (`vm-power-many`, uuids and action).** Up to 64 different VMs, each with its own lock check and its own result, so one failure doesn't stop the rest. Audited as `vm.power-many`.
+- **Start order (`kvmedge/startorder.py`).**
+  - The order is a list of up to 64 persistent VMs, each with a wait of 0–600 seconds. It's kept in the agent's `start-order.json`.
+  - Setting it turns off libvirt's autostart for those VMs. Turning autostart back on in a VM's settings takes it out of the order.
+  - When the agent starts, it compares the kernel's boot ID with the last one it recorded. Only on a new boot does it start the VMs, in a thread: it waits for libvirt (up to two minutes), starts each VM, and waits that VM's delay before the next. It skips VMs already running, and failures don't stop the rest. The results are kept as `lastRun`.
+  - `GET /api/vms/start-order` reads it; `POST` (`vm-start-order-set`) saves it, audited as `vm.start-order`.
+- **UI:**
+  - **Save and stop** among the power actions;
+  - **Several VMs** and **Start order** on the Virtual machines page;
+  - a VM's **Start with the host** row says where it is in the order.
+- **Tests:**
+  - setting the order, and its refusals;
+  - once per boot, in order with waits, and not again on an agent restart;
+  - failures and running VMs don't stop the rest;
+  - a damaged file;
+  - several VMs at once, and saved state;
+  - a browser test.

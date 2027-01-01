@@ -640,7 +640,8 @@ function emptyNetworkText(network) {
 
 export function guestsPage() {
   const { guests, networks } = store.saved.config;
-  const add = `${button("Add existing VM", "add-vm")}<a class="button primary" href="#guests/new"><span aria-hidden="true">+</span> New VM</a>`;
+  const many = store.vms?.vms?.length ? `${button("Several VMs", "vm-many")}${button("Start order", "vm-start-order")}` : "";
+  const add = `${many}${button("Add existing VM", "add-vm")}<a class="button primary" href="#guests/new"><span aria-hidden="true">+</span> New VM</a>`;
   if (networks.length === 1) {
     const cards = guests.map(vmCard).join("");
     return `${heading("Virtual machines", GUEST_DESCRIPTIONS[networks[0].type], guests.length ? add : "")}
