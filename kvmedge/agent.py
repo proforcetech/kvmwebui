@@ -49,7 +49,7 @@ from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
 from . import audit as auditing
 from .audit import Audit, AuditError
 from .previews import PREVIEWED, Changed, Previews
-from . import checks, selfbackup
+from . import checks, guest, selfbackup
 from .volumes import POOL_NAME
 
 
@@ -85,6 +85,8 @@ COMMANDS = {
     "own-copies": (),
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
+    "vm-guest-info": ("uuid",),
+    "vm-guest": ("uuid", "action"),
     "vm-settings": ("uuid", "name", "vcpus", "memoryMiB", "autostart"),
     "vm-delete": ("uuid", "disks"),
     "vm-disk-add": ("uuid", "pool", "name", "sizeGiB"),
@@ -295,6 +297,7 @@ class Agent:
         self.previews = Previews(self)
         run = lambda *command, **options: applier.host.run(*command, **options)  # noqa: E731
         self.machines = machines or Machines(run)
+        self.guest = guest.Guest(self.machines)
         self.storage = storage or Storage(run, Path(state_dir) / "uploads")
         self.creator = Creator(self.machines, self.storage)
         self.consoles = Consoles(self.machines)
@@ -582,6 +585,13 @@ class Agent:
     def vm_power(self, uuid, action):
         self.need_vm(uuid, "start or stop the VM", SHARED)
         return self.machines.power(uuid, action)
+
+    def vm_guest_info(self, uuid):
+        return self.guest.info(uuid)
+
+    def vm_guest(self, uuid, action):
+        self.need_vm(uuid, "ask the guest", SHARED)
+        return self.guest.act(uuid, action)
 
     def vm_settings(self, uuid, name, vcpus, memoryMiB, autostart):
         self.need_vm(uuid, "change the VM", SHARED)

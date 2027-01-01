@@ -272,6 +272,7 @@ class FakeLibvirt:
         self.no_live = set()  # subcommands a running VM can't take with --live
         self.version = "11.3.0"
         self.domcaps = None  # What `virsh domcapabilities` prints, if anything.
+        self.guest = {}  # The guest agent's answers: "info" (guestinfo), "addresses" (domifaddr), "freeze".
 
     def add(self, name, uuid, state="shut off", persistent=True, autostart=False, stats=None, **xml):
         definition = domain_xml(name, uuid, **xml)
@@ -466,6 +467,7 @@ class FakeLibvirt:
             self.frozen = getattr(self, "frozen", []) + [uuid]
             return Result(0) if domain.get("agent") else Result(1, stderr="error: Guest agent is not responding")
         if name == "domfsthaw":
+            self.guest["freeze"] = "thawed"
             return Result(0)
         if name == "backup-begin":
             # Copies each disk marked backup='yes' to its target, as QEMU's backup job would: all of it, or with
@@ -507,6 +509,15 @@ class FakeLibvirt:
             return Result(0, "Job type:         Completed\nOperation:        Backup\n" if "--completed" in flags
                           else "Job type:         None\n")
         if name == "domjobabort":
+            return Result(0)
+        if name == "guestinfo":
+            return Result(0, self.guest["info"]) if "info" in self.guest else Result(1, stderr="error: agent timeout")
+        if name == "domifaddr":
+            return Result(0, self.guest.get("addresses", ""))
+        if name == "qemu-agent-command":
+            assert plain[1:] == ['{"execute":"guest-fsfreeze-status"}', "5"], plain
+            return Result(0, json.dumps({"return": self.guest.get("freeze", "thawed")}))
+        if name == "domtime":
             return Result(0)
         transitions = {"start": "running", "shutdown": "shut off", "destroy": "shut off", "suspend": "paused",
                        "resume": "running", "dompmwakeup": "running", "reboot": None, "reset": None}

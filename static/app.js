@@ -2262,7 +2262,7 @@ function hardwareDialog({ uuid, title, body, submitLabel = "Save", danger = fals
 const DEVICE_WORDS = {
   video: "the video card", sound: "the sound card", rng: "the random number generator", watchdog: "the watchdog",
   tablet: "the tablet", serial: "the serial console", usb: "the USB controller", scsi: "the SCSI controller",
-  tpm: "the TPM", filesystem: "the shared folder",
+  tpm: "the TPM", filesystem: "the shared folder", agent: "the guest agent channel",
 };
 const DEVICE_CHOICES = {
   video: [["virtio", "virtio: fast, resizes with the window (best for Linux)"], ["vga", "VGA: works everywhere"],
@@ -2279,6 +2279,7 @@ const DEVICE_ADDS = [
   ["scsi", "SCSI controller (virtio)", "For disks on the SCSI bus: discard, and many disks."],
   ["tpm", "TPM", "A trusted platform module, emulated: Windows 11 and disk encryption want one. The VM must be shut off."],
   ["filesystem", "Shared folder", "A directory on this host the guest mounts with virtiofs. The VM must be shut off."],
+  ["agent", "Guest agent channel", "Lets the QEMU guest agent in the VM report its system and addresses, and freeze its disks for backups."],
 ];
 
 function deviceAddDialog(uuid) {
@@ -2559,6 +2560,21 @@ function firewallRemove(section, id) {
 }
 
 // ---------- snapshots
+
+// What a running VM's guest agent reports: read when its page shows, and again after half a minute.
+const loadingGuest = new Set();
+async function loadGuest(uuid) {
+  if (loadingGuest.has(uuid)) return;
+  loadingGuest.add(uuid);
+  try {
+    store.guestInfo[uuid] = { ...await getJSON(`/api/vms/${encodeURIComponent(uuid)}/guest`), readAt: Date.now() };
+  } catch (error) {
+    store.guestInfo[uuid] = { available: false, reason: error.message, readAt: Date.now() };
+  } finally {
+    loadingGuest.delete(uuid);
+  }
+  if (currentPage() === "guests" && pageArgument() === uuid && safeToRender()) render();
+}
 
 async function loadSnapshots(uuid) {
   if (loadingSnapshots.has(uuid) || !vmByUuid(uuid)) return;
@@ -3495,6 +3511,9 @@ function render() {
   else if (storageShown && !storageTimer) scheduleStorage();
   renderedVms = vmShape();
   if (page === "guests" && machine && machine !== NEW_VM && !onConsole && !store.snapshots[machine]) loadSnapshots(machine);
+  if (page === "guests" && machine && machine !== NEW_VM && !onConsole && !sub
+    && ["running", "paused", "shutting-down"].includes(vmByUuid(machine)?.state)
+    && Date.now() - (store.guestInfo[machine]?.readAt || 0) > 30_000) loadGuest(machine);
   if (containerId && containerId !== "stack" && !containerSub && store.docker?.available && store.containerDetail?.id !== containerId) {
     loadContainerDetail(containerId);
   }
@@ -4973,6 +4992,12 @@ const actions = {
   "vm-boot-once": ({ uuid }) => bootOnceDialog(uuid),
   "vm-firmware": ({ uuid }) => firmwareDialog(uuid),
   "vm-cpu": ({ uuid }) => cpuDialog(uuid),
+  "vm-guest": async ({ uuid, act }) => {
+    const answer = await sendVm(uuid, "guest", { action: act });
+    setNotice((answer.notes || []).join(" "));
+    delete store.guestInfo[uuid];
+    render();
+  },
   "vm-memory": ({ uuid }) => memoryDialog(uuid),
   "boot-move": ({ key, by }) => {
     const item = dialogFields.querySelector(`[data-boot-item="${CSS.escape(key)}"]`);

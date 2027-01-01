@@ -1634,3 +1634,35 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - live re-pinning of a running VM;
   - emulator and I/O thread pinning;
   - NUMA cells, hugepages and DIMM memory hot-plug.
+
+## Phase 13h: The guest agent (done)
+
+- **Reading (`kvmedge/guest.py`).** The agent's `vm-guest-info` (uuid) first checks the running definition's guest agent channel (`snapshots.guest_agent`). Only when it's connected does it ask:
+  - `virsh guestinfo` (with no flags, so libvirt skips what the guest agent can't answer): OS, kernel, host name, time zone, users, filesystems;
+  - `virsh domifaddr --source agent`: interfaces and addresses, without loopback;
+  - the freeze status, through `qemu-agent-command` with a fixed `guest-fsfreeze-status` and a 5-second timeout.
+
+  Lists are capped at 64 items. A guest that doesn't answer gets a problem line, not an error.
+- **Asking (`vm-guest`, uuid and action):**
+  - `shutdown` and `reboot` with `--mode agent`;
+  - `sync-time` (`domtime --sync`);
+  - `thaw` (`domfsthaw`).
+
+  Each needs a running VM with a connected agent, takes the VM's lock as shared, and is audited as `vm.guest`.
+- **The channel as a device.** `vmdevices` gains `agent`, which adds or removes `<channel type="unix"><target type="virtio" name="org.qemu.guest_agent.0"/>`.
+- **API:** `GET /api/vms/UUID/guest` (agent unavailable: `available: false` with the reason) and `POST /api/vms/UUID/guest`.
+- **UI.** A **Guest** panel on a running VM's Overview tab, read again every 30 seconds while shown. It has:
+  - the system, host name, addresses, time zone, users, and filesystem use with meters;
+  - a frozen-filesystems callout with **Thaw them**;
+  - shut down and reboot from inside, and setting the clock.
+
+  The device chooser lists the guest agent channel.
+- **Tests:**
+  - parsing `guestinfo` and `domifaddr`, including bounds;
+  - info for connected, disconnected and shut-off VMs, with no questions when the agent can't answer;
+  - each action and its refusals, and the channel device;
+  - a browser test.
+- **Left for later:**
+  - setting a guest user's password;
+  - running commands in the guest (`guest-exec`), deliberately left out: it's arbitrary code in the VM;
+  - showing guest-reported addresses in the VM list.

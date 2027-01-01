@@ -1431,6 +1431,28 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#view", "UEFI, Secure Boot on")
         self.assertEqual(self.errors, [])
 
+    def test_what_the_guest_agent_reports(self):
+        from tests.test_guest import ADDRESSES, AGENT, GUESTINFO
+        domain = self.libvirt.domains[WEB]
+        domain["state"] = "running"
+        domain["live"] = domain["xml"].replace("</devices>", f"{AGENT}</devices>")
+        self.libvirt.guest = {"info": GUESTINFO, "addresses": ADDRESSES, "freeze": "frozen"}
+        self.page.goto(f"{self.base}/#guests/{WEB}")
+        self.wait_for_text("#view", "Ubuntu 24.04.1 LTS")
+        view = self.text("#view")
+        for expected in ("192.168.120.10", "alice", "4.7 GiB of 18.6 GiB", "Its filesystems are frozen"):
+            self.assertIn(expected, view)
+        self.page.click('[data-action="vm-guest"][data-act="thaw"]')
+        self.wait_for_text("#notice", "web's filesystems are thawed")
+        self.page.wait_for_selector(".guest-frozen", state="detached")
+        self.page.click('[data-action="vm-guest"][data-act="sync-time"]')
+        self.wait_for_text("#notice", "web's clock is set from the host's.")
+        # Without the channel: offered as a device.
+        domain["live"] = domain["xml"]
+        self.page.reload()
+        self.page.wait_for_selector('[data-action="vm-device"][data-kind="agent"]')
+        self.assertEqual(self.errors, [])
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"

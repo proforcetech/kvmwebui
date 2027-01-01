@@ -204,6 +204,49 @@ function usagePanel(vm) {
     </div></section>`;
 }
 
+// What the guest says about itself through the QEMU guest agent, and what can be asked of it.
+function guestPanel(vm) {
+  const running = ["running", "paused", "shutting-down"].includes(vm.state);
+  const found = store.guestInfo[vm.uuid];
+  const head = (text, actions = "") => `<div class="panel-head"><div><h2>Guest</h2><p>${text}</p></div>${actions}</div>`;
+  if (!running) return "";
+  if (!found) return `<section class="panel">${head("Asking the guest agent…")}</section>`;
+  if (!found.available) return `<section class="panel">${head(esc(found.reason))}</section>`;
+  if (found.agent === null) {
+    return `<section class="panel">${head(`No guest agent channel. With one, and the agent installed in the guest, this shows its
+      system, addresses and disks, and backups freeze its filesystems.`,
+      vm.persistent ? `<div class="heading-actions">${button("Add the channel", "vm-device", { uuid: vm.uuid, kind: "agent", do: "add" }, "small")}</div>` : "")}</section>`;
+  }
+  if (found.agent !== "connected") {
+    return `<section class="panel">${head(`The guest agent isn't answering. Install and start it in the guest: <code>sudo apt install
+      qemu-guest-agent</code> on Debian or Ubuntu, or the VirtIO guest tools on Windows.`)}</section>`;
+  }
+  const act = (label, action, style = "small") => button(label, "vm-guest", { uuid: vm.uuid, act: action }, style);
+  const addresses = found.interfaces.flatMap(nic => nic.addresses.filter(item => !item.address.startsWith("fe80:"))
+    .map(item => `<code>${esc(item.address.split("/")[0])}</code> <small class="muted">${esc(nic.name)}</small>`));
+  const disks = found.filesystems.filter(item => item.totalBytes).map(item => {
+    const share = Math.round(item.usedBytes / item.totalBytes * 100);
+    return `<div class="guest-fs"><span><code>${esc(item.mountpoint)}</code> <small class="muted">${esc(item.type || "")}</small></span>
+      <span>${esc(formatBytes(item.usedBytes))} of ${esc(formatBytes(item.totalBytes))} (${share}%)</span>
+      <div class="meter${share >= 90 ? " full" : ""}" role="presentation"><i data-width="${share}"></i></div></div>`;
+  }).join("");
+  const users = found.users.map(user => esc(user.domain ? `${user.domain}\\${user.name}` : user.name));
+  return `<section class="panel">${head(found.problem ? esc(found.problem) : "As the QEMU guest agent reports it.",
+      `<div class="heading-actions">${act("Shut down from inside", "shutdown")}${act("Reboot from inside", "reboot")}</div>`)}
+    ${found.frozen ? `<div class="callout warn guest-frozen">Its filesystems are frozen: writes wait until they're thawed. A backup or
+      snapshot that stopped part-way can leave them so. ${act("Thaw them", "thaw")}</div>` : ""}
+    <dl class="details">
+      ${found.os ? `<div><dt>System</dt><dd>${esc(found.os.prettyName || found.os.name || found.os.id)}${found.os.kernel
+        ? ` <small class="muted">kernel ${esc(found.os.kernel)}</small>` : ""}</dd></div>` : ""}
+      ${found.hostname ? `<div><dt>Host name</dt><dd><code>${esc(found.hostname)}</code></dd></div>` : ""}
+      ${addresses.length ? `<div><dt>Addresses</dt><dd>${addresses.join("<br>")}</dd></div>` : ""}
+      ${found.timezone ? `<div><dt>Time zone</dt><dd>${esc(found.timezone.name || "")} <small class="muted">UTC${found.timezone.offset >= 0 ? "+" : "−"}${esc(Math.abs(found.timezone.offset / 3600))}</small>
+        ${act("Set its clock from the host", "sync-time")}</dd></div>` : ""}
+      <div><dt>Signed in</dt><dd>${users.length ? users.join(", ") : "Nobody"}</dd></div>
+    </dl>
+    ${disks ? `<div class="guest-disks">${disks}</div>` : ""}</section>`;
+}
+
 function settingsPanel(vm) {
   const edit = vm.persistent ? button("Edit", "vm-settings", { uuid: vm.uuid }, "small") : "";
   return `<section class="panel"><div class="panel-head"><div><h2>Settings</h2>
@@ -417,6 +460,7 @@ function deviceActions(vm, item) {
   if (kind === "rng") return act("Remove", "rng", "remove");
   if (kind === "watchdog") return `${act("Change", "watchdog", "change", { model: item.model || "" })} ${act("Remove", "watchdog", "remove")}`;
   if (kind === "input" && item.type === "tablet") return act("Remove", "tablet", "remove");
+  if (kind === "channel" && item.name === "org.qemu.guest_agent.0") return act("Remove", "agent", "remove");
   if (kind === "serial" && item.type === "pty") return act("Remove", "serial", "remove");
   if (kind === "controller" && item.type === "usb") return act("Change", "usb", "change", { model: item.model || "" });
   if (kind === "controller" && item.type === "scsi" && item.model === "virtio-scsi") return act("Remove", "scsi", "remove");
@@ -689,6 +733,7 @@ export function vmPage(uuid, tab = "") {
     <div class="vm-detail">
       ${usagePanel(vm)}
       ${settingsPanel(vm)}
+      ${guestPanel(vm)}
       ${summaryPanel(vm)}
       ${vm.persistent ? `<section class="panel danger-zone"><div class="panel-head"><div><h2>Delete this VM</h2>
         <p>${vm.state === "shut-off" || vm.state === "crashed" ? "Removes it from libvirt. You choose which of its disks go too."
