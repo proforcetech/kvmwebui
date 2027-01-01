@@ -865,3 +865,6 @@ table.people td.row-actions .button + .button { margin-left: 6px; }
 .invite-link { display: block; overflow-wrap: anywhere; user-select: all; }
 .token-scope { border: 0; padding: 0; margin: 8px 0 0; }
 .token-scope legend { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
+.provider-sign-in { display: flex; align-items: center; gap: 12px; margin-top: 16px; padding-top: 14px; border-top: 1px solid #e3e8f0; }
+.provider-sign-in .button { flex: 1; }
+.plain-list { margin: 0 0 8px; padding-left: 18px; }

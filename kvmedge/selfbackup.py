@@ -92,6 +92,8 @@ CATALOG = (
     ("revisions", "state", r"revisions/[0-9]{8}\.json", False),
     ("audit", "state", r"audit\.jsonl(\.1)?", False),
     ("account", "state", r"auth\.json", True),
+    ("account", "state", r"api-tokens\.json", True),  # 19d
+    ("account", "state", r"oidc\.json", True),  # 19f: the sign-in provider, with its client secret.
     ("cloudflare", "state", r"dns-provider\.json", True),
     ("audit", "agent", r"audit\.jsonl(\.1)?", False),
     ("backups", "agent", r"backups\.json", False),  # Its secrets are taken out, unless --secrets.
@@ -103,7 +105,8 @@ CATALOG = (
 SUBDIRECTORIES = {"state": ("revisions",), "agent": ("backup-keys", "docker-config"), "config": ("certs",)}
 SET_WORDS = {
     "config": "the configuration", "revisions": "its revisions", "audit": "the audit logs",
-    "account": "the sign-in account", "cloudflare": "the Cloudflare connection", "backups": "the backup settings",
+    "account": "the sign-in accounts, API tokens and sign-in provider", "cloudflare": "the Cloudflare connection",
+    "backups": "the backup settings",
     "backup-keys": "SFTP destinations' keys", "registries": "registry logins", "install": "the installer's choices",
     "certificates": "origin certificates and their keys",
 }
@@ -678,8 +681,8 @@ class SelfBackup:
         if include_secrets:
             self.say("It holds secrets too, encrypted with the passphrase: keep both safe, and apart.")
         else:
-            self.say("Secrets were left out: the sign-in account, Cloudflare token, backup passphrase, destinations' "
-                     "passwords and keys, alert passwords, registry logins and origin certificates. Add them with "
+            self.say("Secrets were left out: the sign-in accounts, API tokens and provider, Cloudflare token, backup passphrase, "
+                     "destinations' passwords and keys, alert passwords, registry logins and origin certificates. Add them with "
                      "--secrets.")
         self.say("Copy it somewhere off this host: an export kept only here is lost with the host.")
         return 0

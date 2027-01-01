@@ -195,7 +195,7 @@ class Accounts:
         if not found:
             return None
         return {"username": found["username"], "role": found.get("role", "owner"), "totp": bool(found.get("totp")),
-                "recoveryLeft": len(found.get("recovery", []))}
+                "recoveryLeft": len(found.get("recovery", [])), "linked": (found.get("oidc") or {}).get("display")}
 
     def role(self, username):
         found = self.user(self.load(), username)
@@ -205,7 +205,8 @@ class Accounts:
         data = self.load() or {"users": [], "invites": []}
         now = self.clock()
         return {"users": [{"username": item["username"], "role": item.get("role", "owner"),
-                           "created": item.get("created"), "createdBy": item.get("createdBy")} for item in data["users"]],
+                           "created": item.get("created"), "createdBy": item.get("createdBy"),
+                           "linked": (item.get("oidc") or {}).get("display")} for item in data["users"]],
                 "invites": [{"id": item["hash"][:12], "username": item["username"], "role": item["role"],
                              "expires": item["expires"], "by": item.get("by")}
                             for item in data.get("invites", []) if item["expires"] > now]}
@@ -335,6 +336,35 @@ class Accounts:
             if self.owners(data) == [username]:
                 raise AuthError("You're the only owner. Make another account an owner first, or remove the others.")
             data["users"].remove(found)
+            self.save(data)
+
+    # ---------- a sign-in provider's identity, linked to an account (19f)
+
+    def find_linked(self, issuer, subject):
+        """The account a provider's identity is linked to, or None."""
+        data = self.load()
+        for item in (data or {}).get("users", []):
+            link = item.get("oidc") or {}
+            if link.get("issuer") == issuer and isinstance(subject, str) and link.get("subject") == subject:
+                return item["username"]
+        return None
+
+    def link(self, username, issuer, subject, display):
+        with self.lock:
+            data = self.load()
+            found = self.need_user(data, username)
+            other = self.find_linked(issuer, subject)
+            if other and other != username:
+                raise AuthError(f"That sign-in is already linked to the account {other}. Unlink it there first.")
+            found["oidc"] = {"issuer": issuer, "subject": subject, "display": display, "linked": int(self.clock())}
+            self.save(data)
+
+    def unlink(self, username):
+        with self.lock:
+            data = self.load()
+            found = self.need_user(data, username)
+            if not found.pop("oidc", None):
+                raise AuthError(f"{username} has no linked sign-in.")
             self.save(data)
 
     # ---------- managing others' accounts (owners only, checked by the caller)

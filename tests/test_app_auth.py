@@ -106,7 +106,8 @@ class AuthAppTests(AuthBase):
     def test_without_an_account_only_local_requests_work(self):
         self.assertEqual(self.call("GET", "/api/session")[1], {
             "account": False, "signedIn": True, "stage": None, "remote": False, "viewOnly": False, "clientAddress": None,
-            "accessUrl": None, "role": "owner", "can": {"admin": True, "operate": True, "backUp": True, "users": True}})
+            "accessUrl": None, "role": "owner", "can": {"admin": True, "operate": True, "backUp": True, "users": True},
+            "oidc": None})
         self.assertEqual(self.call("GET", "/api/config")[0], 200)
         status, body = self.save(self.remote_config())
         self.assertEqual(status, 422)
@@ -172,7 +173,7 @@ class AuthAppTests(AuthBase):
         status, session = self.call("GET", "/api/session", cookie=False)
         self.assertEqual(session, {"account": True, "signedIn": False, "stage": None, "remote": False, "viewOnly": False,
                                    "clientAddress": None,
-                                   "accessUrl": None, "role": None, "can": None})  # No username before signing in.
+                                   "accessUrl": None, "role": None, "can": None, "oidc": None})  # No username before signing in.
         self.assertEqual(self.call("POST", "/api/session/end", {})[0], 200)
         self.assertIsNone(self.cookie)
         self.assertEqual(self.call("GET", "/api/config")[0], 401)

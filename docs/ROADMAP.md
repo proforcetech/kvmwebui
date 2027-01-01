@@ -2135,3 +2135,32 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - limiting a token to single containers, outside stacks;
   - limiting a token to an address range;
   - per-resource limits for accounts (only tokens have them).
+
+## Phase 19f: Sign-in through an OpenID Connect provider (done)
+
+Decided with the user: OIDC only, not LDAP. KVM Edge's own authenticator code is still asked for. Owners invite each person and choose their role; people link the provider to their own account, and identities no account is linked to are refused.
+
+- **`kvmedge/oidc.py`, standard library only:**
+  - **Settings:** checked against the provider's discovery document. The issuer must match, and the endpoints must use HTTPS, or HTTP to this host. They're kept in `oidc.json` (mode 0600), and the client secret is never sent back.
+  - **The flow:** authorization code with PKCE (S256), a nonce, and a state bound to the browser by a `SameSite=Lax` cookie scoped to `/api/oidc`. Pending sign-ins last 10 minutes and are used once.
+  - **The token request:** to the token endpoint, with `client_secret_basic` (or `client_secret_post`, or none for a public client). Redirects aren't followed, and answers are capped at 1 MiB.
+  - **The ID token:** its signature is checked even though it came straight from the token endpoint. That's RS256/384/512 against the provider's JWKS (RSA keys of 2048 bits or more, and the keys are fetched again once for an unknown `kid`), or HS256 with the client secret. Other algorithms are refused. Then `iss`, `aud` (and `azp` with several audiences), `exp` and `iat` (2 minutes' leeway), `nonce` and `sub`.
+- **`kvmedge/auth.py`:** accounts can link one provider identity (`issuer`, `subject`, `display`). An identity links to one account only.
+- **`app.py`:**
+  - **Owner routes:** `GET/POST /api/oidc` and `/api/oidc/remove`, and `/api/users/oidc-unlink`.
+  - **Everyone's routes:** `POST /api/oidc/start` (`signin`, or `link` for the signed-in account) and `/api/account/oidc/unlink`.
+  - **The callback:** `GET /api/oidc/callback` signs in to the code stage, or links, then redirects to `/?oidc=<code>`. The page explains the code, and arbitrary text never travels in the URL.
+  - **Records:** failures are throttled like passwords, and every outcome is audited as `session.provider` with what was tried.
+- **Self-backup:** exports keep `api-tokens.json` and `oidc.json` as secrets, with the accounts.
+- **UI:**
+  - **Sign-in page:** **Sign in with …**.
+  - **Remote access:** each person can link and unlink. Owners get a **Sign-in provider** section, with the redirect URIs to register, and can unlink people under People.
+- **Tests:**
+  - **The fake provider:** `tests/fakeoidc.py` serves discovery, JWKS, an authorize step and a token endpoint that checks PKCE and client authentication. It signs with an RSA-2048 key made in pure Python.
+  - **Unit:** settings checks; each way an ID token can be wrong (issuer, audience, azp, expiry, iat, nonce, subject, `alg: none`, an unknown key, a forged payload); linking then signing in and the code; unknown identities refused; the browser binding and single use; cancelling; one identity per account; unlinking; removal.
+  - **Browser:** an owner sets up the provider, links, signs out, signs in with it and the code, then a stranger the provider knows is refused.
+- **Not covered:**
+  - ES256 and EdDSA signatures;
+  - mapping provider groups to roles (declined);
+  - signing in with the provider alone, without KVM Edge's code (declined);
+  - LDAP (declined).
