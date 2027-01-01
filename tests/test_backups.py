@@ -255,6 +255,25 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(root.find("devices/interface/mac").get("address"), "52:54:00:00:00:01")
         self.assertIn("Replaced web's disks", " ".join(restore.notes))
 
+    def test_the_hosts_own_disks_are_left_out_and_never_restored_over(self):
+        host_disk = "<disk type='block' device='disk'><driver name='qemu' type='raw'/>" \
+                    "<source dev='/dev/disk/by-id/ata-WDC_WD40EFRX_WD-WCC7K0'/><target dev='vdb' bus='virtio'/></disk>"
+        xml = self.libvirt.domains[WEB]["xml"].replace("</devices>", host_disk + "</devices>")
+        found, skipped, hosts = self.backups.disks(WEB, xml)
+        self.assertEqual(([disk["target"] for disk in found], hosts), (["vda"], ["vdb"]))
+        # A backup taken before vda became a host disk isn't restored over it.
+        destination = self.ready()
+        job = self.backup(destination)
+        self.assertNotIn("host's own disks", " ".join(job.notes))
+        for key in ("xml", "live"):
+            self.libvirt.domains[WEB][key] = self.libvirt.domains[WEB][key].replace(
+                "<disk type='file' device='disk'><driver name='qemu' type='qcow2'/>"
+                f"<source file='{self.disk}'/>",
+                "<disk type='block' device='disk'><driver name='qemu' type='raw'/>"
+                "<source dev='/dev/disk/by-id/ata-WDC_WD40EFRX_WD-WCC7K0'/>")
+        with self.assertRaisesRegex(VmError, "vda is now one of the host's own disks, which a restore won't write over"):
+            self.backups.restore(destination, job.name, "", "default", "", True)
+
     def test_replacing_needs_a_shut_off_vm_with_plain_disks_nothing_depends_on(self):
         destination = self.ready()
         job = self.backup(destination)

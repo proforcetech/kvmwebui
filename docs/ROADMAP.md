@@ -1977,3 +1977,26 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - **Unit:** facts; spec refusals; taking over and rendering; apply, check and confirm; an immediate rollback when the route is lost; time-out and restart rollbacks; a refused generate; confirming waits for the check; the preview's warnings.
   - **Browser:** a bridge over a DHCP interface applied and kept, then a VLAN rolled back by hand.
 - **Not covered:** NetworkManager and ifupdown hosts (the README's manual steps stay), Wi-Fi, routes other than the default, and giving an interface back to the file it came from (it stays in KVM Edge's file).
+
+## Phase 16c: The host's disks and partitions, given to a VM (done)
+
+- **`kvmedge/passthrough.py`:** checks against the hardware inventory (16a), which follows mounts, swap and the LVM, RAID and dm-crypt volumes built on a device, and every VM's saved and running definitions.
+  - **Refused:**
+    - what the host uses, giving its main reason (the root filesystem before swap);
+    - what another VM has, counting the disk under a partition and the partitions of a disk, even read-only;
+    - anything, when libvirt doesn't list the VMs;
+    - disc drives;
+    - a device with no `/dev/disk/by-id` or by-path name.
+  - **Warned:** existing file systems, and LVM, RAID, LUKS, ZFS and bcache signatures that nothing uses yet.
+  - **`disk_choices`:** every disk and partition, with why each can't be given.
+- **`Machines.host_disk_attach`:** `attach-disk` by the stable name, as a block device, raw, `cache=none`, `io=native`, virtio, with the drive's serial (whole disks only), and read-only if asked. The agent holds a lock across the check and the attach.
+  - **Detach:** says a host device is left as it is.
+  - **Delete:** already refused anything that isn't a pool's volume.
+- **Backups:** a device node that isn't a pool's volume is left out, with a note. A restore over the VM refuses when a disk in the backup is now a host disk.
+- **API:**
+  - agent: `vm-host-disk` (uuid, device, readOnly) and `vm-host-disk-choices`;
+  - app: `POST /api/vms/<uuid>/host-disk` (audited `vm.host-disk`) and `GET /api/vms/<uuid>/host-disks`.
+- **UI:**
+  - **Add host disk** on the VM's Hardware tab: free devices to choose, the others disabled with the reason, warnings, and a read-only option.
+  - Host disks show as **Host disk**, without Grow or Move.
+- **Tests:** refusals over the fake host (root disk, /boot, LVM, a mounted USB disk, a VM's NVMe drive and its partition, a partition given to another VM, libvirt not answering, paths that aren't the host's disks); the attach flags; detach; delete; backups and restore; a browser test.

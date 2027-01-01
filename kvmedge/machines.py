@@ -529,6 +529,22 @@ class Machines:
         self.log(f"VM {vm['name']} ({uuid}): disk {target} = {path}")
         return {"vm": {"uuid": uuid, "name": vm["name"]}, "target": target, "notes": notes}
 
+    def host_disk_attach(self, uuid, device, readOnly, inventory):
+        """Give the VM a host disk or partition, by its stable name, when no one else has it (passthrough)."""
+        from . import passthrough
+        if type(readOnly) is not bool:
+            raise VmError("readOnly must be true or false.")
+        vm = self.editable(uuid)
+        entry, disk, path, warnings = passthrough.check_disk(inventory, device, vm["name"])
+        target = self.free_target(self.saved(vm)["disks"], "vd")
+        serial = passthrough.serial_of(entry, disk)
+        notes = self.change_device(vm, f"Couldn't give {entry['name']} to {vm['name']}", "attach-disk", uuid, path, target,
+                                   "--sourcetype", "block", "--driver", "qemu", "--subdriver", "raw", "--cache", "none",
+                                   "--io", "native", "--targetbus", "virtio", *(["--serial", serial] if serial else []),
+                                   *(["--mode", "readonly"] if readOnly else []))
+        self.log(f"VM {vm['name']} ({uuid}): host disk {path} as {target}{' read-only' if readOnly else ''}")
+        return {"vm": {"uuid": uuid, "name": vm["name"]}, "target": target, "device": path, "notes": warnings + notes}
+
     def disk(self, vm, target, devices=("disk",)):
         if not isinstance(target, str) or not DISK_TARGET.fullmatch(target):
             raise VmError("That isn't a disk's name, such as vda.")
@@ -678,6 +694,9 @@ class Machines:
         notes = self.change_device(vm, f"Couldn't detach {target}", "detach-disk", uuid, target)
         self.log(f"VM {vm['name']} ({uuid}): disk {target} detached")
         kept = disk["source"].get("path") or f"{disk['source'].get('pool')}/{disk['source'].get('volume')}"
+        if kept.startswith("/dev/") and self.virsh("vol-pool", kept).returncode != 0:
+            return {"vm": {"uuid": uuid, "name": vm["name"]},
+                    "notes": notes + [f"The host's {kept} is left as it is, free for the host or another VM."]}
         return {"vm": {"uuid": uuid, "name": vm["name"]},
                 "notes": notes + [f"The volume ({kept}) is kept; delete it from Storage if you no longer need it."]}
 

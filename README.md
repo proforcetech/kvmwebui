@@ -415,6 +415,24 @@ Each one says who has it:
 
 The agent reads this as root from sysfs, `/proc`, udev's records and `/dev/disk`, names PCI devices from `pci.ids` when it's installed, and adds addresses from `ip -j address`. **Check again** reads it afresh.
 
+#### Giving a VM one of the host's disks
+
+On a VM's Hardware tab, **Add host disk** gives it a whole disk or a partition, with nothing copied: the VM writes straight to it. Every disk and partition is listed, and the ones that can't be given say why.
+- **Refused:**
+  - **The host uses it:** it's mounted, swap, or under an LVM, RAID or encrypted volume, for example the root filesystem. This includes a disk with such a partition.
+  - **Another VM has it:** this includes the disk under a partition a VM has, and a partition of a disk a VM has. A disk goes to one VM at a time, even read-only.
+  - **libvirt doesn't answer:** nothing is called free.
+  - **No stable name:** `/dev/sdb` can be another disk after a reboot.
+- **How it's given:** by its `/dev/disk/by-id` name (or by-path), raw, with no host cache, and read-only if you choose.
+- **Warnings:** a file system already on it, which the VM gets as it is, and an LVM, RAID, LUKS or ZFS signature nothing uses yet, which the host could start using at boot while the VM writes to it.
+- **What leaves it alone:**
+  - KVM Edge never formats, partitions or wipes it.
+  - Deleting the VM never deletes it.
+  - Backups leave it out (back up what's on it from inside the guest).
+  - A restore won't write over it.
+  - Snapshots refuse a VM with a writable host disk.
+  - **Detach** gives it back as it was.
+
 ### Network map
 
 The Host page's **Network map** tab shows every network on the host in one place, and where they collide. It only reads: networks KVM Edge doesn't manage are shown as found, and never changed.

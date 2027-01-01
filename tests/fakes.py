@@ -578,6 +578,8 @@ class FakeLibvirt:
                 disk = ET.SubElement(root.find("devices"), "disk", type="block" if block else "file", device=device)
                 ET.SubElement(disk, "source", **({"dev": source} if block else {"file": source}))
                 ET.SubElement(disk, "target", dev=target, bus=rest[rest.index("--targetbus") + 1])
+                if "--mode" in rest and rest[rest.index("--mode") + 1] == "readonly" and device == "disk":
+                    ET.SubElement(disk, "readonly")
             return self.change_xml(domain, flags, attach)
         if name in ("attach-device", "detach-device"):
             with open(plain[1]) as source:
