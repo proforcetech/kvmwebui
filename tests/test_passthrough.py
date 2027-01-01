@@ -127,6 +127,62 @@ class UsbChecks(unittest.TestCase):
         self.assertIn("same kind of device", choices["1-3"]["refused"])
 
 
+class PciChecks(unittest.TestCase):
+    def setUp(self):
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        self.root = Path(fakehardware.build(handle.name))
+        self.tree = hardware.Tree(self.root)
+        self.inventory = hardware.gather(self.tree, lambda: fakehardware.DEFINITIONS)
+
+    def refused(self, address, vm="web", inventory=None):
+        with self.assertRaises(VmError) as caught:
+            passthrough.check_pci(inventory or self.inventory, address, vm)
+        return str(caught.exception)
+
+    def test_a_gpu_goes_with_its_iommu_group(self):
+        row, members, warnings = passthrough.check_pci(self.inventory, "0000:02:00.0", "web")
+        self.assertEqual([address for address, _ in members], ["0000:02:00.0", "0000:02:00.1"])
+        self.assertEqual(members[0][1], '<hostdev mode="subsystem" type="pci" managed="yes"><source>'
+                                        '<address domain="0x0000" bus="0x02" slot="0x00" function="0x0" /></source></hostdev>')
+        self.assertIn("Its IOMMU group goes with it: NVIDIA Corporation GA104 High Definition Audio Controller", warnings[0])
+        self.assertIn("A GPU may need its ROM", warnings[-1])
+        # A NIC the host has a driver for: it says the host loses it while the VM runs.
+        _row, _members, warnings = passthrough.check_pci(self.inventory, "0000:03:00.0", "web")
+        self.assertIn("uses the host's igb driver now", warnings[0])
+
+    def test_what_the_host_needs_and_what_vms_have_are_refused(self):
+        self.assertIn("The host needs Intel Corporation CoffeeLake-H GT2 [UHD Graphics 630] (0000:01:00.0): "
+                      "the host's console display.", self.refused("0000:01:00.0"))
+        # Its audio shares the group: the group goes whole, so it stays too.
+        self.assertIn("The host needs 0000:01:00.0, in the same IOMMU group: the host's console display. "
+                      "A group goes to a VM whole.", self.refused("0000:01:00.1"))
+        self.assertIn("controls sda (sda3: LVM volume vg0-root: the root filesystem", self.refused("0000:00:17.0"))
+        self.assertIn("runs eno1 (a port of br0, which carries the default route)", self.refused("0000:00:1f.6"))
+        self.assertIn("is a PCI bridge", self.refused("0000:00:01.0"))
+        self.assertIn("router already has Intel Corporation I211", self.refused("0000:04:00.0"))
+        # The NVMe controller of the disk db has as a block device.
+        self.assertIn("controls its disk nvme0n1, which db has", self.refused("0000:05:00.0"))
+        self.assertIn("Choose a PCI device by its address", self.refused("../../etc"))
+        self.assertIn("no PCI device at 0000:09:00.0", self.refused("0000:09:00.0"))
+
+    def test_without_the_iommu_or_libvirt_nothing_goes(self):
+        off = dict(self.inventory, iommu={"on": False, "hint": "Turn on VT-d."})
+        self.assertIn("The IOMMU is off, so no PCI device can be given to a VM safely. Turn on VT-d.",
+                      self.refused("0000:02:00.0", inventory=off))
+        unknown = dict(self.inventory, vmsKnown=False)
+        self.assertIn("libvirt didn't list the VMs", self.refused("0000:02:00.0", inventory=unknown))
+
+    def test_giving_back_a_device_left_on_vfio(self):
+        row, node = passthrough.check_reattach(self.inventory, "0000:02:00.0", running=set())
+        self.assertEqual(node, "pci_0000_02_00_0")
+        with self.assertRaisesRegex(VmError, "router is running with it"):
+            passthrough.check_reattach(self.inventory, "0000:04:00.0", running={"router"})
+        passthrough.check_reattach(self.inventory, "0000:04:00.0", running=set())  # router is shut off.
+        with self.assertRaisesRegex(VmError, "isn't on vfio-pci"):
+            passthrough.check_reattach(self.inventory, "0000:03:00.0", running=set())
+
+
 class Attaching(unittest.TestCase):
     def setUp(self):
         handle = tempfile.TemporaryDirectory()
@@ -176,6 +232,24 @@ class Attaching(unittest.TestCase):
                           if item["kind"] == "hostdev"])
         with self.assertRaisesRegex(VmError, "no such host device"):
             self.machines.hostdev(WEB, "remove", device["key"])
+
+    def test_a_pci_group_is_saved_for_the_next_start_and_removed_together(self):
+        inventory = hardware.gather(self.tree, lambda: fakehardware.DEFINITIONS)
+        self.libvirt.domains[WEB]["state"] = "running"
+        result = self.machines.host_pci_attach(WEB, "0000:02:00.0", inventory)
+        self.assertEqual(result["addresses"], ["0000:02:00.0", "0000:02:00.1"])
+        self.assertIn("gets it when it next starts", result["notes"][-1])
+        attaches = [command for command in self.libvirt.commands if command[:1] == ["attach-device"]]
+        self.assertEqual(len(attaches), 2)
+        self.assertTrue(all("--config" in command and "--live" not in command for command in attaches))
+        keys = [item["key"] for item in vms.parse_domain(self.libvirt.domains[WEB]["xml"])["devices"]
+                if item["kind"] == "hostdev"]
+        self.assertEqual(keys, ["hostdev:pci:0000:02:00.0", "hostdev:pci:0000:02:00.1"])
+        answer = self.machines.hostdev(WEB, "remove", "hostdev:pci:0000:02:00.0",
+                                       passthrough.pci_group_keys(inventory, "hostdev:pci:0000:02:00.0"))
+        self.assertIn("when the VM next stops", answer["notes"][0])
+        self.assertFalse([item for item in vms.parse_domain(self.libvirt.domains[WEB]["xml"])["devices"]
+                          if item["kind"] == "hostdev"])
 
     def test_a_vm_with_a_host_disk_isnt_deleted_with_it(self):
         inventory = hardware.gather(self.tree, lambda: fakehardware.DEFINITIONS)

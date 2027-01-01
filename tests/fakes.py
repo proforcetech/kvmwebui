@@ -344,6 +344,8 @@ class FakeLibvirt:
             return Result(1, stderr=f"error: Failed\nerror: {self.refuse[name]}")
         if name == "domcapabilities":
             return Result(0, self.domcaps) if self.domcaps else Result(1, stderr="error: no capabilities here")
+        if name == "nodedev-reattach":
+            return Result(0, f"Device {rest[0]} re-attached\n")
         if name == "blockjob":
             target = [word for word in rest if not word.startswith("--")][-1]
             return Result(0, self.blockjobs.get(target, f"No current block job for {target}"))

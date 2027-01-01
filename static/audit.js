@@ -46,7 +46,7 @@ const ACTIONS = {
   "stack.restore": "Restore a removed stack", "stack.delete-kept": "Delete a removed stack's kept files",
   "agent.maintenance": "Hold new tasks back, or let them start",
   "vm.create": "Create a VM", "vm.power": "Start or stop a VM", "vm.settings": "Change a VM's settings",
-  "vm.delete": "Delete a VM", "vm.disk-add": "Add a disk", "vm.disk-resize": "Resize a disk", "vm.disk-detach": "Detach a disk", "vm.host-disk": "Give a VM a host disk", "vm.host-usb": "Give a VM a USB device", "vm.hostdev": "Remove or reconnect a host device",
+  "vm.delete": "Delete a VM", "vm.disk-add": "Add a disk", "vm.disk-resize": "Resize a disk", "vm.disk-detach": "Detach a disk", "vm.host-disk": "Give a VM a host disk", "vm.host-usb": "Give a VM a USB device", "vm.host-pci": "Give a VM a PCI device", "host.pci-reattach": "Give a PCI device back to the host", "vm.hostdev": "Remove or reconnect a host device",
   "vm.disk-settings": "Change a disk's settings", "vm.cdrom": "Change a CD-ROM", "vm.cdrom-remove": "Remove a CD-ROM drive", "vm.boot": "Change the boot order", "vm.device": "Change a VM's device",
   "vm.nic-add": "Add a network card", "vm.nic-remove": "Remove a network card",
   "vm.nic-move": "Move a network card", "vm.nic-settings": "Change a network card's settings",

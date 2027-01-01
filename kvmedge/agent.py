@@ -122,6 +122,9 @@ COMMANDS = {
     "vm-host-usb": ("uuid", "device", "byPort"),
     "vm-host-usb-choices": ("uuid",),
     "vm-hostdev": ("uuid", "action", "key"),
+    "vm-host-pci": ("uuid", "device"),
+    "vm-host-pci-choices": ("uuid",),
+    "host-pci-reattach": ("device",),
     "vm-nic-add": ("uuid", "network"),
     "vm-nic-remove": ("uuid", "mac"),
     "vm-nic-move": ("uuid", "mac", "network"),
@@ -766,7 +769,28 @@ class Agent:
 
     def vm_hostdev(self, uuid, action, key):
         self.need_vm(uuid, "change the VM's host devices", SHARED)
-        return self.machines.hostdev(uuid, action, key)
+        also = passthrough.pci_group_keys(self.hardware(), key) if isinstance(key, str) and key.startswith("hostdev:pci:") else []
+        return self.machines.hostdev(uuid, action, key, also)
+
+    def vm_host_pci(self, uuid, device):
+        self.need_vm(uuid, "give the VM a PCI device", SHARED)
+        with self.passthrough_lock:
+            return self.machines.host_pci_attach(uuid, device, self.hardware())
+
+    def vm_host_pci_choices(self, uuid):
+        vm = self.machines.find(uuid)
+        found = self.hardware()
+        return {"choices": passthrough.pci_choices(found, vm["name"]), "iommu": found.get("iommu")}
+
+    def host_pci_reattach(self, device):
+        with self.passthrough_lock:
+            listed = self.machines.virsh("list", "--name")  # Running VMs only.
+            if listed.returncode != 0:
+                raise VmError("libvirt didn't list the running VMs, so KVM Edge can't tell whether one has it.")
+            running = {line.strip() for line in listed.stdout.splitlines() if line.strip()}
+            row, node = passthrough.check_reattach(self.hardware(), device, running)
+            self.machines.must(f"Couldn't give {device} back to the host", "nodedev-reattach", node)
+        return {"device": device, "label": passthrough.pci_label(row)}
 
     def vm_boot(self, uuid, order):
         self.need_vm(uuid, "change the boot order", SHARED)

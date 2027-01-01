@@ -2025,3 +2025,29 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - **Device rows:** Reconnect (running VMs) and Remove.
 - **Tests:** IDs or port; hubs; the host's USB disk; another VM's device; libvirt not answering; two alike; attach, reconnect and remove; a browser test with two identical keyboards.
 - **Not covered:** reattaching by itself when a device is plugged in again. That needs a udev rule calling the agent; Reconnect does it by hand.
+
+## Phase 16e: PCI devices, given to a VM through VFIO (done)
+
+- **`passthrough.check_pci`, `pci_choices` and `pci_warnings`**, against the hardware inventory:
+  - **Groups:** a device goes with every other device in its IOMMU group, bridges aside.
+  - **Refused:**
+    - **The IOMMU is off:** the reply carries the inventory's hint for turning it on.
+    - **libvirt doesn't list the VMs.**
+    - **Bridges.**
+    - **No IOMMU group.**
+    - **The host needs it, or a group member:** the boot display, the controllers of its disks, the interface carrying the default route.
+    - **It controls something a VM has:** a disk, interface or USB device behind it. Found from their sysfs paths, so a VM's NVMe disk keeps its controller.
+    - **Another VM has it, or a group member.**
+  - **Warned:** devices on a host driver now (libvirt moves them to vfio-pci when the VM starts), interfaces that are up, and GPUs.
+- **`Machines.host_pci_attach`:** a managed `<hostdev type='pci'>` for each group member, with `attach-device --config`, never live. If one fails, those already added are taken off.
+  - **Removing:** `Machines.hostdev` removes one together with its group peers (`pci_group_keys`), from the saved definition. A running VM keeps them until it stops.
+- **Recovery:** `host-pci-reattach` runs `virsh nodedev-reattach` for a device on vfio-pci that no running VM has. The README has the recovery steps.
+- **API:**
+  - agent: `vm-host-pci` (uuid, device), `vm-host-pci-choices` and `host-pci-reattach` (device);
+  - app: `POST /api/vms/<uuid>/host-pci`, `GET /api/vms/<uuid>/host-pci` and `POST /api/hardware/pci-reattach`, audited.
+- **UI:** Add PCI device on the VM's Hardware tab, and Give back to the host on vfio-pci rows of the Host page's Hardware tab.
+- **Tests:** a GPU with its audio; the boot display and the audio in its group; the controllers of the root disk and of the management interface; a bridge; another VM's NIC; the NVMe controller of a VM's disk; no IOMMU; libvirt not answering; reattach; saving for the next start and removing the group; a browser test.
+- **Not covered:**
+  - **SR-IOV virtual functions:** their creation and assignment aren't handled; they show as ordinary devices.
+  - **ROM files and vendor quirks.**
+  - **Binding devices to vfio-pci at boot.**

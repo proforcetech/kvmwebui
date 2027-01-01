@@ -1358,6 +1358,33 @@ class BrowserTests(unittest.TestCase):
         self.page.wait_for_selector('tr[data-device^="hostdev:usb"]', state="detached")
         self.assertEqual(self.errors, [])
 
+    def test_a_gpu_with_its_group_and_one_given_back_to_the_host(self):
+        from kvmedge import hardware
+        from tests import fakehardware
+        root = fakehardware.build(self.root / "hardware")
+        self.agent.hardware = lambda: hardware.gather(hardware.Tree(root), lambda: fakehardware.DEFINITIONS + [
+            (name, texts) for name, texts in self.agent.machines.definitions()])
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        self.page.click('[data-action="vm-host-pci"]')
+        self.wait_for_text("#editor", "the host's console display")
+        self.assertIn("controls its disk nvme0n1, which db has", self.text('[data-pci-choice="0000:05:00.0"]'))
+        self.assertTrue(self.page.is_disabled('[name="hostPci"][value="0000:01:00.0"]'))
+        self.assertIn("Its IOMMU group goes with it", self.text('[data-pci-choice="0000:02:00.0"]'))
+        self.page.check('[name="hostPci"][value="0000:02:00.0"]')
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "has NVIDIA Corporation GA104 [GeForce RTX 3070], with 0000:02:00.1.")
+        self.wait_for_text("#view", "0000:02:00.1")
+        # Removing one removes its group: they can't work apart.
+        self.page.click('tr[data-device="hostdev:pci:0000:02:00.1"] [data-do="remove"]')
+        self.wait_for_text("#notice", "The host has it back.")
+        self.page.wait_for_selector('tr[data-device^="hostdev:pci"]', state="detached")
+        # The GPU sits on vfio-pci with no VM: give it back to the host's own driver.
+        self.page.goto(f"{self.base}/#host/hardware")
+        self.page.click('[data-pci="0000:02:00.0"] [data-action="pci-reattach"]')
+        self.wait_for_text("#notice", "Gave NVIDIA Corporation GA104 [GeForce RTX 3070] back to the host's own driver.")
+        self.assertIn(["nodedev-reattach", "pci_0000_02_00_0"], self.libvirt.commands)
+        self.assertEqual(self.errors, [])
+
     def test_a_disks_settings(self):
         self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
         self.page.click('[data-action="vm-disk-settings"][data-target="vdb"]')
