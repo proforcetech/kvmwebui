@@ -840,6 +840,23 @@ Each shows what goes before anything does.
 
 These aren't deployments: the history's deployments are the stack's starts and updates.
 
+**The app catalog.** **App catalog**, beside **New stack**, starts an app from a template:
+- **Built in:** whoami (for checking a website), Uptime Kuma, Gitea with PostgreSQL, and WordPress with MariaDB. Each uses pinned image versions, keeps its data in named volumes, and publishes its port on 127.0.0.1 only.
+- **Using one:** **Use** asks for its settings: the stack's name, the port, passwords, and the hostname for a website.
+  - **Passwords** left empty are made for you.
+  - **Values go in the stack's .env**, readable by root only, and the compose file reads them as `${NAME}`, so they're never in the compose file itself.
+  - **Ports 80 and 443** are refused, since Caddy has them.
+  - **Next:** the compose file and .env open in the stack editor to check and change before anything is saved, with the usual checks. With a hostname, **Add a website** opens once it's saved, already filled in.
+- **Your own templates:** **Import a template** reads a `.kvm-edge-template.json` file. **Export** saves any template as one, to change or move to another host. Importing a newer version of one replaces it; built-in ones can't be replaced or removed. Removing a template doesn't touch stacks made from it.
+
+A template is JSON:
+- **`id`, `name`, `version`, `description` and `notes`.**
+- **`compose`:** the compose file.
+- **`parameters`:** each with a `name` in capitals, and a `type`: `text`, `port`, `secret`, `hostname`, `choice` or `number`. Some take `label`, `hint`, `default`, `choices`, `min`, `max`, `length` (for a secret) or `required`.
+- **`website`** (optional): the port and hostname parameters, and the service, a website is offered for.
+
+Every `$NAME` the compose file uses has to be a parameter: write `$$` for a literal `$`.
+
 **Stacks from a Git repository.** **From Git**, beside **New stack**, or **Deploy from Git** on a stack's page, takes the compose file from a repository:
 - **What to give:** an `https://` address, a branch or tag, the directory the compose file is in, and for a private repository a user name and a read-only token, kept encrypted.
 - **Review:** KVM Edge fetches the branch one commit deep and shows that commit: what it changes in the compose files, Compose's reading of them, and what it opens.

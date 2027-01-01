@@ -1854,3 +1854,32 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - failure, cancel and recovery;
   - a browser test that uploads an archive and checks the audit.
 - **Left for later:** building straight from a Git URL, BuildKit secrets (`--secret`), and build cache export.
+
+## Phase 15g: The app catalog (done)
+
+- **`kvmedge/catalog.py`:**
+  - **Built-in templates:** whoami, Uptime Kuma, Gitea + PostgreSQL, WordPress + MariaDB. Images are pinned, ports are `127.0.0.1:${HTTP_PORT}`, data lives in named volumes, and database passwords are parameters.
+  - **`check_template`:** the `kvm-edge-template/1` format, with known keys only. Parameter types are checked (text, port, secret, hostname, choice, number), and defaults pass their own checks. Every `$VAR` in the compose file must be a parameter (`$$` stays literal), and the website names a port parameter, a hostname parameter and a service.
+  - **`render`:**
+    - checks each value and writes a single-quoted `.env` (no quotes or control characters);
+    - generates secrets left empty (`secrets.token_urlsafe`) and reports which;
+    - refuses ports 80 and 443;
+    - normalizes hostnames with the model's check;
+    - prefixes the compose file with `# kvm-edge-catalog: ID VERSION` (`made_from`).
+  - **`Catalog`:** imported templates in the UI's `catalog.json` (0600, atomic writes), up to 100. A new version replaces the old one. Built-in ids can't be replaced or removed, and a hand-broken entry is skipped rather than failing the list.
+- **App routes, handled in the UI process (no agent command):**
+  - `GET /api/catalog` and `GET /api/catalog/export?id=` (a download);
+  - `POST /api/catalog/render` (read-only, not audited: the stack it makes is saved and audited as `stack.save`);
+  - `POST /api/catalog/import` and `POST /api/catalog/remove`, audited by id, name and version, without the compose file.
+- **UI:**
+  - **App catalog** beside New stack lists templates with Use, Export and Remove, and has an import field.
+  - **Use** asks for the parameters, then opens the stack editor prefilled, with a note on generated secrets and the template's notes.
+  - After saving, the website dialog opens with the hostname and port filled in.
+- **Tests:**
+  - built-ins are pinned and loopback-only;
+  - rendering and secret generation;
+  - every value and template refusal;
+  - import, replace, export and remove, including a broken file;
+  - the app routes with the audit;
+  - a browser test from the catalog to a saved stack and website.
+- **Left for later:** templates from a URL or Git repository with signatures, upgrading a stack to a newer template version (diffing its .env against the new parameters), and more built-in apps.
