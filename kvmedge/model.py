@@ -79,7 +79,7 @@ ACCESS_DEFAULTS = {"mode": "off", "hostname": "", "address": "", "port": 8443, "
 MAX_ALLOW_FROM = 32
 # The host's own firewall: off until turned on, then only what rules allow gets in.
 # VMs listed in restrictOutbound may only open the outgoing connections their rules allow.
-FIREWALL_DEFAULTS = {"hostInput": False, "restrictOutbound": []}
+FIREWALL_DEFAULTS = {"hostInput": False, "restrictOutbound": [], "logDrops": False}
 HOST_RULE_PROTOCOLS = ("tcp", "udp", "both")
 # Rules for VM traffic can also match every protocol, with no ports.
 VM_RULE_PROTOCOLS = ("any", "tcp", "udp", "both")
@@ -263,6 +263,7 @@ def upgrade(config):
     config.setdefault("firewall", {"hostInput": False})
     if isinstance(config["firewall"], dict):
         config["firewall"].setdefault("restrictOutbound", [])
+        config["firewall"].setdefault("logDrops", False)
     for section in ("hostRules", "vmRules", "networkRules"):
         config.setdefault(section, [])
     for section, key in (("networks", "subnet6"), ("guests", "ip6")):
@@ -860,6 +861,8 @@ def source_entry(text):
 def validate_host_rules(firewall, data, record_id, claim, problems):
     if type(firewall["hostInput"]) is not bool:
         problems.add("Choose on or off.", "firewall", None, "hostInput")
+    if type(firewall["logDrops"]) is not bool:
+        problems.add("Choose on or off.", "firewall", None, "logDrops")
     if len(data["hostRules"]) > MAX_HOST_RULES:
         problems.add(f"Keep to {MAX_HOST_RULES} firewall rules. A range or a subnet covers several.", "hostRules")
         return
@@ -1146,6 +1149,11 @@ def changes(before, after):
     if was_on != now_on:
         summary.append({"kind": "changed", "text": "Host firewall: "
                                                    f"{'on' if was_on else 'off'} → {'on' if now_on else 'off'}"})
+    was_logged = before.get("firewall", {}).get("logDrops", False)
+    now_logged = after.get("firewall", {}).get("logDrops", False)
+    if was_logged != now_logged:
+        summary.append({"kind": "changed", "text": "Logging connections the host firewall drops: "
+                                                   f"{'on' if was_logged else 'off'} → {'on' if now_logged else 'off'}"})
     was_kept = set(before.get("firewall", {}).get("restrictOutbound", []))
     now_kept = set(after.get("firewall", {}).get("restrictOutbound", []))
     for guest_id in sorted(now_kept - was_kept, key=lambda item: guest_label(after, item)):

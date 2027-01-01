@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 import re
 
+from .firewallview import DROP_PREFIX
 from .model import port_range
 
 
@@ -188,6 +189,8 @@ def host_table(data):
                          f"{COMMENT}access")
     for rule in data["hostRules"]:
         lines += sourced(rule["from"], l4(rule["protocol"], rule["ports"]), f"{COMMENT}{rule['id']}")
+    if data["firewall"].get("logDrops"):  # At most 10 a minute, so a scan can't flood the log.
+        lines.append(f'    limit rate 10/minute burst 20 packets log prefix "{DROP_PREFIX}" level info\n')
     lines.append(f'    counter drop comment "{COMMENT}dropped"\n')
     return (
         "# The host firewall: new connections to this host need a rule.\n"

@@ -271,6 +271,24 @@ class Host:
             if self.nft_table_exists([table]):
                 self.run("nft", "delete", "table", *table)
 
+    def nft_ruleset(self):
+        """Every nftables table on the host as JSON, or None when nft can't list them."""
+        result = self.run("nft", "-j", "list", "ruleset", check=False)
+        return result.stdout if result.returncode == 0 else None
+
+    def iptables_version(self):
+        if not shutil.which("iptables"):
+            return None
+        result = self.run("iptables", "-V", check=False)
+        return result.stdout if result.returncode == 0 else None
+
+    def kernel_log(self, lines=3000):
+        """The kernel's latest log lines, where the host firewall's logged drops are."""
+        if not shutil.which("journalctl"):
+            return None
+        result = self.run("journalctl", "-k", "-n", str(lines), "-o", "short-iso", "--no-pager", check=False)
+        return result.stdout if result.returncode == 0 else None
+
     def nft_listing(self, table):
         """One of KVM Edge's tables as JSON, for its rules' counters, or None when it isn't loaded."""
         result = self.run("nft", "-j", "list", "table", *table, check=False)

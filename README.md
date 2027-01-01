@@ -888,7 +888,20 @@ When the ingress address is a private one (`10.x`, `172.16–31.x`, `192.168.x`,
 
 ## Firewall
 
-The **Firewall** page has two tabs: **This host**, for the host's own ports, and **VM traffic**, for what VMs can connect to and what can connect to them. Every rule shows how many packets it has matched since the rules were loaded, refreshed every few seconds.
+The **Firewall** page has three tabs: **This host**, for the host's own ports; **VM traffic**, for what VMs can connect to and what can connect to them; and **Everything**. Every rule shows how many packets it has matched since the rules were loaded, refreshed every few seconds.
+
+**Everything** puts it all on one page:
+
+- **Saved, not applied yet:** firewall changes saved since the applied revision.
+- **KVM Edge's rules:** the host's, port forwards', VMs' and between networks', in one table with their packet counts.
+- **Containers:** how each one can be reached.
+  - Docker forwards published ports with its own rules, before this host's input firewall, so they're reachable unless published on `127.0.0.1`.
+  - A container on the host network uses the host's ports, and the host firewall applies to it.
+  - One with its own address (macvlan or ipvlan) is outside KVM Edge's firewall altogether.
+
+  Docker's firewall backend is shown too, with a warning when KVM Edge can't see or work with its rules: iptables-legacy, a missing `DOCKER-USER` chain, or Docker's nftables backend.
+- **Dropped connections:** with **Log drops** on, the host firewall writes up to 10 dropped connections a minute to the kernel log. The latest show here, with where they came from and the port they tried.
+- **Firewalls on this host:** every nftables table, with who most likely keeps it (libvirt, Docker, ufw, firewalld, or not known), its hooks, and whether it drops by default. KVM Edge only changes its own tables. A table that drops incoming connections by default is called out, since it can block what KVM Edge allows.
 
 ### This host
 

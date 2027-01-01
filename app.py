@@ -906,14 +906,34 @@ def tasks_state(agent):
         return {"available": False, "reason": str(error), "tasks": []}
 
 
-def firewall_state(agent):
-    """What the Firewall page shows beside the configuration: SSH, and each rule's counter."""
+FIREWALL_PARTS = ("firewall", "hostRules", "vmRules", "networkRules", "forwards")
+
+
+def firewall_changes(applied, saved):
+    """The firewall changes saved since the applied revision, as change lines. Everything else is
+    taken from what's saved, so only the firewall's parts can differ."""
+    before = upgrade(deepcopy(applied))
+    for key, value in saved.items():
+        if key not in FIREWALL_PARTS:
+            before[key] = value
+    return changes(before, saved)
+
+
+def firewall_state(server, inventory=False):
+    """What the Firewall page shows beside the configuration: SSH, each rule's counter, what's saved but
+    not applied, and with inventory, every table on the host and the logged drops."""
+    agent = server.agent
     ports, peers = ssh_sessions()
     state = {"sshPorts": ports, "sshClients": peers, "loaded": False, "vmLoaded": False, "counters": {},
-             "countersError": None}
+             "countersError": None, "pending": None}
     try:
         reply = agent.call("firewall-counters")
         state.update(loaded=reply["loaded"], vmLoaded=reply.get("vmLoaded", False), counters=reply["counters"])
+        applied = agent.call("status").get("applied")
+        if applied:
+            state["pending"] = firewall_changes(applied["config"], server.store.get()["config"])
+        if inventory:
+            state["inventory"] = agent.call("firewall-inventory")
     except (AgentUnavailable, AgentRefused) as error:
         state["countersError"] = str(error)
     return state
@@ -1307,7 +1327,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/dns/public":
                 return self.send_json(HTTPStatus.OK, self.public_dns_state(refresh="refresh" in query))
             if path == "/api/firewall":
-                return self.send_json(HTTPStatus.OK, firewall_state(self.server.agent))
+                return self.send_json(HTTPStatus.OK, firewall_state(self.server, inventory="inventory" in query))
             if path == "/api/router":
                 return self.send_json(HTTPStatus.OK, self.server.watcher.state())
             if path == "/api/health":

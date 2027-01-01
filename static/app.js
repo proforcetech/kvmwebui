@@ -2542,26 +2542,47 @@ function diskResizeDialog(uuid, target) {
 // ---------- the host firewall
 
 // SSH sessions and rule counters, read again every few seconds while the Firewall page is open.
+let inventoryTried = 0;
 async function refreshFirewall() {
   if (loadingFirewall) return;
   loadingFirewall = true;
   clearTimeout(firewallTimer);
   const first = !store.firewall;
   try {
-    store.firewall = await getJSON("/api/firewall");
+    // Every table on the host and the logged drops: read when the Everything tab opens, then every half minute.
+    const overview = currentPage() === "firewall" && pageArgument() === "all";
+    const deep = overview && Date.now() - inventoryTried > 30_000;
+    if (deep) inventoryTried = Date.now();  // Also when it fails, so a failure isn't retried at every render.
+    const found = await getJSON(`/api/firewall${deep ? "?inventory=1" : ""}`);
+    store.firewall = deep ? { ...found, inventoryAt: Date.now() }
+      : { ...found, inventory: store.firewall?.inventory, inventoryAt: store.firewall?.inventoryAt };
+    if (overview && !store.docker && !loadingDocker) refreshDocker().then(() => { if (currentPage() === "firewall" && safeToRender()) render(); });
   } catch {
     // Keep the last reading.
   } finally {
     loadingFirewall = false;
   }
   if (COUNTED.includes(currentPage())) {
-    if (first && safeToRender() && !dialog.open) render();
+    const overview = currentPage() === "firewall" && pageArgument() === "all";
+    if ((first || overview) && safeToRender() && !dialog.open) render();
     for (const element of view.querySelectorAll("[data-counter]")) {
       const shown = packets(element.dataset.counter);
       if (element.textContent !== shown) element.textContent = shown;
     }
   }
   firewallTimer = COUNTED.includes(currentPage()) && !document.hidden ? setTimeout(refreshFirewall, FIREWALL_EVERY) : null;
+}
+
+function firewallLogging(on) {
+  const config = structuredClone(store.saved.config);
+  config.firewall.logDrops = on === "true";
+  openDialog({
+    title: on === "true" ? "Log dropped connections?" : "Stop logging dropped connections?", submitLabel: on === "true" ? "Log drops" : "Stop logging",
+    body: `<p class="wide">${on === "true" ? "Once you apply it, the host firewall writes up to 10 dropped connections a minute to the kernel log, with where they came from and the port they tried. They show on this page."
+      : "Once you apply it, the host firewall stops writing dropped connections to the kernel log."}</p>`,
+    submit: () => submitDraft(dialogFields, { config, section: "firewall", ids: [], box: dialogError },
+      on === "true" ? "Turned on logging of dropped connections." : "Turned off logging of dropped connections."),
+  });
 }
 
 function firewallToggle(on) {
@@ -3614,6 +3635,7 @@ function render() {
             : containerId === "stack" && containerSub ? `${pages[page]} / Stacks / ${containerSub}`
             : containerId ? `${pages[page]} / ${containerById(containerId)?.name || store.containerDetail?.container?.name || "Container"}`
             : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic`
+            : page === "firewall" && pageArgument() === "all" ? `${pages[page]} / Everything`
               : page === "host" && pageArgument() && HOST_TABS[pageArgument()] ? `${pages[page]} / ${HOST_TABS[pageArgument()]}` : pages[page];
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
@@ -3708,7 +3730,8 @@ function render() {
     syncRouterFields(form);
     pageValidator.run();
   }
-  if (COUNTED.includes(page) && !firewallTimer && !loadingFirewall) refreshFirewall();
+  if (COUNTED.includes(page) && !loadingFirewall && (!firewallTimer
+    || (page === "firewall" && pageArgument() === "all" && Date.now() - inventoryTried > 30_000))) refreshFirewall();
   if (page === "deploy" && store.revisions === null && !loadingRevisions) loadRevisions();
   if (page === "deploy" && agentReady() && store.saved.revision && !store.deploy.plan && !store.deploy.planError
       && !store.deploy.pending && !loadingPlan) {
@@ -5104,6 +5127,7 @@ const actions = {
   "vm-reserve": ({ uuid, mac }) => reserveVm(uuid, mac),
   "vm-disk-add": ({ uuid }) => diskAddDialog(uuid),
   "fw-toggle": ({ on }) => firewallToggle(on),
+  "fw-log": ({ on }) => firewallLogging(on),
   "fw-rule": ({ id, protocol, port }) => firewallRuleDialog({ id, protocol, port }),
   "fw-rule-remove": ({ id }) => firewallRuleRemove(id),
   "fw-restrict": ({ id, on }) => firewallRestrict(id, on),

@@ -49,7 +49,7 @@ from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
 from . import audit as auditing
 from .audit import Audit, AuditError
 from .previews import PREVIEWED, Changed, Previews
-from . import checks, diskcopy, guest, selfbackup, startorder
+from . import checks, diskcopy, firewallview, guest, selfbackup, startorder
 from .volumes import POOL_NAME
 
 
@@ -69,6 +69,7 @@ COMMANDS = {
     "rollback": (),
     "certificates": ("names",),
     "firewall-counters": (),
+    "firewall-inventory": (),
     "capabilities": ("refresh",),
     "host-hardware": (),
     "host-disk-health": ("refresh",),
@@ -578,6 +579,18 @@ class Agent:
                 into["packets"] += counted["packets"]
                 into["bytes"] += counted["bytes"]
         return {"loaded": host is not None, "vmLoaded": vms is not None, "counters": total}
+
+    def firewall_inventory(self):
+        """Every nftables table on the host and who keeps it, how Docker filters, and the host firewall's logged drops."""
+        host = self.applier.host
+        try:
+            info = self.docker.request("GET", "/info", timeout=5)
+        except Exception:  # No Docker, or it isn't answering: nothing to say about it.
+            info = None
+        tables = firewallview.inventory(host.nft_ruleset())
+        return {"tables": tables, "tablesRead": tables is not None,
+                "docker": firewallview.docker_backend(info, host.iptables_version(), host.docker_chain_exists()),
+                "drops": firewallview.drops(host.kernel_log())}
 
     def certificates(self, names):
         """Why Caddy has no certificate for some hostnames, from its log. Only the

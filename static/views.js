@@ -1297,7 +1297,7 @@ export function formatTime(value) {
 
 const COMPONENTS = { system: "System", firewall: "Firewall", network: "Network", websites: "Websites" };
 
-function changeList(changes) {
+export function changeList(changes) {
   const marks = { added: "+", removed: "−", changed: "~" };
   return `<ul class="changes">${changes.map(change => `<li class="${change.kind}">
     <span aria-hidden="true">${marks[change.kind]}</span><span class="sr-only">${change.kind}:</span> ${esc(change.text)}</li>`).join("")}</ul>`;
