@@ -98,9 +98,10 @@ def from_cloudflare(address):
 def wanted(config):
     """[(name, [hostnames])] the configuration needs origin certificates for: each website
     behind Cloudflare's proxy, with its www name if it redirects one, and remote access."""
-    found = []
+    found, seen = [], set()
     for route in config.get("routes", []):
-        if route.get("cloudflareProxy"):
+        if route.get("cloudflareProxy") and route["domain"] not in seen:  # Once for a hostname with several routes.
+            seen.add(route["domain"])
             alias = www_alias(route["domain"]) if route.get("redirectWww") else None
             found.append((route["domain"], [route["domain"]] + ([alias] if alias else [])))
     access = config.get("access", {})

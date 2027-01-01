@@ -1618,6 +1618,34 @@ class BrowserTests(unittest.TestCase):
         self.assertFalse(self.ui.store.get()["config"]["firewall"]["logDrops"])
         self.assertEqual(self.errors, [])
 
+    def test_a_website_for_part_of_a_site_with_several_upstreams(self):
+        self.page.goto(f"{self.base}/#routes")
+        self.wait_for_text("#view", "app.example.com")
+        self.page.click('[data-action="edit-rule"][data-kind="routes"]')
+        self.page.click("#editor details.website-options:nth-of-type(2) summary")
+        self.page.fill("#f-svc-path", "/api/")
+        self.page.check("#f-svc-stripPath")
+        self.page.fill("#f-svc-targets", "host:9001")
+        self.page.select_option("#f-svc-lbPolicy", "least_conn")
+        self.page.fill("#f-svc-healthPath", "/healthz")
+        self.page.fill("#f-svc-headers", "X-Forwarded-Prefix: /api")
+        self.page.fill("#f-svc-headersDown", "X-Bad: a\"b")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#f-svc-headers-msg", "quotes")
+        self.page.fill("#f-svc-headersDown", "X-Served-By: {system.hostname}")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#notice", "Saved app.example.com.")
+        route = self.ui.store.get()["config"]["routes"][0]
+        self.assertEqual((route["path"], route["stripPath"], route["targets"], route["lbPolicy"], route["healthPath"]),
+                         ("/api", True, [{"guestId": "host", "targetPort": 9001}], "least_conn", "/healthz"))
+        self.assertEqual(route["headers"], [{"direction": "up", "name": "X-Forwarded-Prefix", "value": "/api"},
+                                            {"direction": "down", "name": "X-Served-By", "value": "{system.hostname}"}])
+        self.wait_for_text("#view", "2 upstreams")
+        view = self.text("#view")
+        for expected in ("/api", "Checked at /healthz", "2 headers", "Strips /api"):
+            self.assertIn(expected, view)
+        self.assertEqual([error for error in self.errors if "status of 422" not in error], [])  # The refused header.
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"

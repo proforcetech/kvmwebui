@@ -1778,3 +1778,29 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - pending changes limited to the firewall's parts;
   - a browser test.
 - **Left for later:** logging VM traffic drops, and per-container egress rules.
+
+## Phase 17e: Websites for parts of a site, with several upstreams (done)
+
+- **New route fields** (`ROUTE_DEFAULTS`; older routes get them on upgrade):
+  - `path` and `stripPath`;
+  - `targets`, up to 8 more upstreams (a VM or this host, and a port), shared by `lbPolicy`: `round_robin`, `least_conn`, `ip_hash`, `first` or `random`;
+  - `healthPath`;
+  - `headers`, up to 16, `up` or `down`;
+  - `container`, for a route to this host.
+- **Validation:**
+  - Paths are plain URL paths, with no `.`, `..` or `//` parts.
+  - A hostname and path pair is claimed once, so two routes for the whole site still clash.
+  - Routes for one hostname must agree on Cloudflare's proxy and the www redirect.
+  - Upstreams must exist, appear once, and stay off ports 80 and 443 on this host.
+  - Header names are letters, digits and hyphens. Values can't hold quotes, backslashes or control characters, and braces only around a placeholder.
+- **Caddyfile:** one site block per hostname.
+  - Each path gets a `handle` with a `path P P/*` matcher, longest first, and `uri strip_prefix` when stripped. The rest of the site is a final `handle`, or a 404.
+  - `reverse_proxy` lists every upstream, with `lb_policy`, `health_uri` with `health_interval 30s`, and quoted `header_up` and `header_down`.
+- **Status:** each upstream is probed, at the health path or the route's own path. `several()` combines the results: a warning while some answer, the worst result when none do. Removing a VM drops it from other websites' upstreams.
+- **UI:**
+  - A **Routing** section in the website dialog.
+  - On the Domain routes page: the path beside the hostname, tags for upstreams, health path, headers and stripping, and a link to the container.
+- **Tests:**
+  - rendering, ordering, validation, change lines, and origin certificates for shared hostnames;
+  - combining upstream health, and the probed path;
+  - a browser test.

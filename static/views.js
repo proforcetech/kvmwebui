@@ -352,6 +352,10 @@ function routeOptions(route) {
     route.basicAuth && `<span class="option-tag" title="Visitors sign in as ${esc(route.basicAuth.username)}">Password</span>`,
     route.upstreamHttps && '<span class="option-tag" title="Caddy connects to the VM over HTTPS">HTTPS to the VM</span>',
     route.cloudflareProxy && '<span class="option-tag" title="Through Cloudflare\'s proxy, with a Cloudflare origin certificate">Cloudflare proxy</span>',
+    route.targets?.length && `<span class="option-tag" title="Requests are shared: ${esc(route.lbPolicy.replace("_", " "))}">${route.targets.length + 1} upstreams</span>`,
+    route.healthPath && `<span class="option-tag" title="Caddy checks each upstream every 30 seconds">Checked at ${esc(route.healthPath)}</span>`,
+    route.headers?.length && `<span class="option-tag">${route.headers.length} header${route.headers.length === 1 ? "" : "s"}</span>`,
+    route.stripPath && route.path && `<span class="option-tag" title="The web server gets the path without ${esc(route.path)}">Strips ${esc(route.path)}</span>`,
   ].filter(Boolean);
   return tags.length ? `<span class="option-tags">${tags.join("")}</span>` : "";
 }
@@ -716,8 +720,8 @@ export function routesPage() {
   const rows = routes.map(route => {
     const result = dnsResult(route.domain);
     return `<tr>
-      <td><strong>${esc(route.domain)}</strong>${routeOptions(route)}${inlineWarnings("routes", route.id)}${routeNotes(route)}</td>
-      <td>${guestName(route.guestId)}</td>
+      <td><strong>${esc(route.domain)}</strong>${route.path ? `<span class="route-path">${esc(route.path)}</span>` : ""}${routeOptions(route)}${inlineWarnings("routes", route.id)}${routeNotes(route)}</td>
+      <td>${route.container ? `Container <a href="#containers/${esc(route.container)}">${esc(route.container)}</a>` : guestName(route.guestId)}</td>
       <td><code>${esc(route.targetPort)}</code></td>
       <td>${dnsBadge(route.domain)}${result && !["ok", "proxied"].includes(result.status) ? `<small class="dns-detail">${esc(result.message)}</small>` : ""}</td>
       <td>${liveBadge(live("routes", route.id)?.certificate) || '<span class="muted">—</span>'}</td>

@@ -38,6 +38,25 @@ def worst(*results):
     return max(results, key=lambda item: SEVERITY[item["status"]])
 
 
+def several(checked, guests):
+    """One website's upstream result from each of its upstreams' [(target, result)]. With one, that
+    one's result. With more, the site works while any answers, so it's a warning until none do."""
+    if len(checked) == 1:
+        return checked[0][1]
+    named = lambda target: (f"{guests[target['guestId']]['name']}:{target['targetPort']}"  # noqa: E731
+                            if target["guestId"] in guests else f"this host:{target['targetPort']}")
+    each = [{**value, "upstream": named(target)} for target, value in checked]
+    working = [item for item in each if item["status"] in ("ok", "neutral")]
+    failing = [item for item in each if item not in working]
+    if not failing:
+        return {**result("ok", f"All {len(each)} upstreams answer."), "upstreams": each}
+    text = "; ".join(f"{item['upstream']}: {item['message']}" for item in failing)
+    if any(item["status"] == "ok" for item in working):
+        return {**result("warning", f"{len(working)} of {len(each)} upstreams answer. {text}",
+                         label=f"{len(working)} of {len(each)} up"), "upstreams": each}
+    return {**worst(*each), "message": f"No upstream answers. {text}", "label": "None up", "upstreams": each}
+
+
 # ---------- probes (each returns quickly and never raises)
 
 def probe_tcp(ip, port, timeout=CONNECT_TIMEOUT):
@@ -53,8 +72,8 @@ def probe_tcp(ip, port, timeout=CONNECT_TIMEOUT):
         return "unreachable"
 
 
-def probe_http(ip, port, domain, https=False, timeout=CONNECT_TIMEOUT):
-    request = (f"HEAD / HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: KVM-Edge-status\r\n"
+def probe_http(ip, port, domain, https=False, path="/", timeout=CONNECT_TIMEOUT):
+    request = (f"HEAD {path} HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: KVM-Edge-status\r\n"
                "Connection: close\r\n\r\n").encode()
     try:
         with socket.create_connection((ip, port), timeout=timeout) as raw:
@@ -261,7 +280,8 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
 
     def first_port(guest):
         ports = [r["targetPort"] for r in config["forwards"] if r["guestId"] == guest["id"] and r["protocol"] == "tcp"]
-        ports += [r["targetPort"] for r in config["routes"] if r["guestId"] == guest["id"]]
+        ports += [target["targetPort"] for r in config["routes"] for target in [r, *r.get("targets", [])]
+                  if target["guestId"] == guest["id"]]
         return ports[0] if ports else 22  # Any port: the attempt alone makes the VM answer ARP.
 
     caddy_address = config["network"]["ingressAddress"] or "127.0.0.1"
@@ -280,10 +300,16 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
                 forwards[rule["id"]] = pool.submit(tcp, guest["ip"], rule["targetPort"])
         upstreams, certificates = {}, {}
         for route in config["routes"]:
-            guest = guests.get(route["guestId"])  # None for a service on this host.
-            upstreams[route["id"]] = (result("neutral", "The VM is shut off.", label="VM off") if guest and stopped(guest)
-                                      else pool.submit(http, guest["ip"] if guest else HOST_ADDRESS, route["targetPort"],
-                                                       route["domain"], route.get("upstreamHttps", False)))
+            # Its health path, or what Caddy sends it: the route's path, unless that's stripped.
+            asked = route.get("healthPath") or (route.get("path") if not route.get("stripPath") else "")
+            extra = {"path": asked} if asked else {}
+            checks = []
+            for target in [route, *route.get("targets", [])]:
+                guest = guests.get(target["guestId"])  # None for a service on this host.
+                checks.append((target, result("neutral", "The VM is shut off.", label="VM off") if guest and stopped(guest)
+                               else pool.submit(http, guest["ip"] if guest else HOST_ADDRESS, target["targetPort"],
+                                                route["domain"], route.get("upstreamHttps", False), **extra)))
+            upstreams[route["id"]] = checks
             if route.get("cloudflareProxy"):
                 certificates[route["id"]] = pool.submit(origin_certificate, caddy_address, route["domain"],
                                                         origin.get(route["domain"]))
@@ -306,7 +332,8 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
             forward_results[rule["id"]] = value if isinstance(value, dict) else forward_result({**rule, "ip": ip}, value)
         route_results = {}
         for route in config["routes"]:
-            upstream, cert = settle(upstreams[route["id"]]), settle(certificates[route["id"]])
+            upstream = several([(target, settle(value)) for target, value in upstreams[route["id"]]], guests)
+            cert = settle(certificates[route["id"]])
             route_results[route["id"]] = {**worst(upstream, cert), "upstream": upstream, "certificate": cert}
         caddy_status = settle(caddy_future) if caddy_future else None
         admin_open = settle(admin_future) if admin_future else False

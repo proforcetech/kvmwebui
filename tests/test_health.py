@@ -33,8 +33,8 @@ class FakeProbes:
         self.calls.append(("tcp", ip, port))
         return self.ports.get(port, "open")
 
-    def http(self, ip, port, domain, https=False):
-        self.calls.append(("http", ip, port, domain))
+    def http(self, ip, port, domain, https=False, path="/"):
+        self.calls.append(("http", ip, port, domain) + ((path,) if path != "/" else ()))
         return health.result("ok", "The web server answers (HTTP 200).")
 
     def certificate(self, address, domain):

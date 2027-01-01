@@ -434,6 +434,15 @@ To fill in settings and spot mistakes, the UI runs read-only commands as the use
      - **connect to the VM over HTTPS**, for web servers that only offer HTTPS, such as Proxmox or Cockpit. Caddy accepts the VM's own certificate, even a self-signed one: the connection stays on this host's network, so it's no weaker than the plain HTTP used otherwise.
      - **redirect the www name**: `www.example.com` redirects to `example.com`, or the other way round when the website is `www.example.com`. The other name needs its own DNS record, which the Domain routes page checks too.
      - **require a password** (HTTP basic authentication) before visitors reach the site. Caddy itself hashes the password with bcrypt (`caddy hash-password`), and only the hash is saved in revisions and the Caddyfile.
+
+     Under **Routing**, a website can also:
+     - **serve only part of the site**, such as `/api` and everything under it. Another website for the same hostname can take the rest; without one, the rest answers 404. The longest path wins. **Send it without the path** passes `/users` for `/api/users`. Websites for one hostname share its certificate, so they share the Cloudflare proxy and www redirect settings too.
+     - **share requests between more upstreams**, one per line as `VM name:port` or `host:port`: in turn, to the least busy, by visitor address (sticky), to the first that's up, or at random.
+     - **check a health path**, such as `/healthz`. Caddy asks each upstream every 30 seconds and stops sending visitors to one that fails. KVM Edge's own status checks ask for the same path (or the website's path), and report each upstream. A website with several upstreams is a warning while some answer, and a failure only when none do.
+     - **set headers** to the web server or to visitors, such as `X-Forwarded-Prefix: /api`. Caddy placeholders like `{remote_host}` work. Quotes, backslashes and line breaks are refused, so a value can't change the rest of the Caddyfile.
+     - **name the container behind it**, for a website on this host, so the Domain routes page links to it.
+
+     WebSocket connections need no setting: Caddy passes the upgrade through.
    - **SSH, Remote Desktop, Minecraft, WireGuard, or Other port**: forward an outside TCP or UDP port to a port on the VM. A free outside port is suggested; for example, a second SSH forward gets 2223 when 2222 is taken.
 4. **Watch for warnings.** Problems are flagged beside the field as you type. They include duplicate addresses, a port the host itself already listens on (such as forwarding 22 away from the host's SSH), an ingress address that isn't on the chosen interface, a subnet that overlaps an existing network, and a VM whose interface is attached to a different network. The Overview collects everything that needs attention.
 5. **Apply.** Open **Deployments**. It lists what changed since the last apply and exactly what will happen on the host, then applies it when you choose **Apply**. See [How applying works](#how-applying-works). Every save is a numbered revision with a summary of what changed, and **Restore** saves an earlier configuration as a new revision.
