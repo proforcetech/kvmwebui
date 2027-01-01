@@ -95,8 +95,11 @@ def domain_xml(name, vcpus, memory_mib, firmware, disk, cdroms, network, mac, gu
     sub(interface, "source", network=network)
     sub(interface, "model", type="e1000e" if windows else "virtio")
     sub(devices, "controller", type="usb", model="qemu-xhci", ports=15)
-    for _ in range(SPARE_PORTS):
-        sub(devices, "controller", type="pci", model="pcie-root-port")
+    # Every PCI controller has its index written out. Left to itself, some libvirt
+    # versions number the first root port 0, which only the q35 root may take.
+    sub(devices, "controller", type="pci", index=0, model="pcie-root")
+    for index in range(1, SPARE_PORTS + 1):
+        sub(devices, "controller", type="pci", index=index, model="pcie-root-port")
     serial = sub(devices, "serial", type="pty")
     sub(serial, "target", type="isa-serial", port=0)
     console = sub(devices, "console", type="pty")
