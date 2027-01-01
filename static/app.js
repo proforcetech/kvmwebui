@@ -3850,6 +3850,12 @@ function render() {
   if (page === "host" && !pageArgument() && !store.system) refreshSystem();
   if (page === "host" && !pageArgument() && !store.ownCopies) refreshOwnCopies();
   if (page === "host" && pageArgument() === "usage" && !usageTimer && !store.usageLoading) refreshUsage();
+  if (page === "host" && pageArgument() === "usage" && !store.metricsToken) {
+    getJSON("/api/metrics/token").then(state => {
+      store.metricsToken = state;
+      if (onUsage() && !dialog.open && safeToRender()) render();
+    }).catch(() => {});
+  }
   const storageShown = page === "storage" || machine === NEW_VM;
   if (storageShown && !store.storage && !storageTimer && !loadingStorage) refreshStorage();
   else if (storageShown && !storageTimer) scheduleStorage();
@@ -5094,6 +5100,39 @@ function dnsChangesDialog() {
   });
 }
 
+// A token for scraping /metrics: made and shown once, or revoked.
+function metricsTokenDialog(change) {
+  const making = change === "create";
+  openDialog({
+    title: making ? "Make a token for /metrics" : "Revoke the token?", submitLabel: making ? "Make it" : "Revoke",
+    danger: !making,
+    body: `<p class="wide">${making
+      ? `${store.metricsToken?.set ? "The token in use stops working. " : ""}The new one is shown once: put it in your scraper's settings.`
+      : "Scrapers using it are refused from now on."}</p><div class="wide" data-token-shown></div>`,
+    submit: async () => {
+      if (dialogFields.querySelector("#f-metrics-token")) return true;
+      try {
+        const answer = await sendJSON("/api/metrics/token", "POST", { action: change });
+        store.metricsToken = { set: answer.set, createdAt: answer.createdAt };
+        if (!making) {
+          setNotice("Revoked the token for /metrics.");
+          render();
+          return true;
+        }
+        dialogFields.querySelector("[data-token-shown]").innerHTML = `<div class="field"><label for="f-metrics-token">Token</label>
+          <input id="f-metrics-token" value="${esc(answer.token)}" readonly spellcheck="false" autocomplete="off"></div>`;
+        dialogFields.querySelector("#f-metrics-token").select();
+        dialogSubmit.textContent = "I've copied it";
+        render();
+        return false;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
 // ---------- the configuration as a file
 
 function configExportDialog() {
@@ -5978,6 +6017,7 @@ const actions = {
   "schedule-remove": ({ id }) => scheduleRemoveDialog(id),
   "schedule-run": ({ id }) => scheduleRun(id),
   "stacks-many": () => stacksManyDialog(),
+  "metrics-token": ({ change }) => metricsTokenDialog(change),
   "sign-out": signOut,
   "sign-in-restart": async () => {
     await sendJSON("/api/session/end", "POST", {}).catch(() => {});

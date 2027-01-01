@@ -1774,6 +1774,30 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.ui.store.get()["config"]["access"]["idleMinutes"], 45)
         self.assertEqual(self.errors, [])
 
+    def test_a_token_for_prometheus(self):
+        import urllib.request
+        self.seed_usage()
+        self.page.goto(f"{self.base}/#host/usage")
+        self.page.click('[data-action="metrics-token"][data-change="create"]')
+        self.page.click("#dialog-submit")
+        self.page.wait_for_selector("#f-metrics-token")
+        token = self.page.input_value("#f-metrics-token")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#view", "A token is set")
+
+        def scrape(bearer):
+            request = urllib.request.Request(f"{self.base}/metrics", headers={"Authorization": f"Bearer {bearer}"})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, response.read().decode()
+        status, text = scrape(token)
+        self.assertEqual(status, 200)
+        self.assertIn("kvm_edge_up", text)
+        self.page.click('[data-action="metrics-token"][data-change="revoke"]')
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#view", "No token yet.")
+        self.assertFalse(self.ui.metrics_token.allows(f"Bearer {token}"))
+        self.assertEqual(self.errors, [])
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"
