@@ -433,6 +433,22 @@ On a VM's Hardware tab, **Add host disk** gives it a whole disk or a partition, 
   - Snapshots refuse a VM with a writable host disk.
   - **Detach** gives it back as it was.
 
+#### Giving a VM a USB device
+
+**Add USB device** on a VM's Hardware tab lists what's plugged into the host.
+- **Refused:**
+  - **What the host needs:** hubs (give the devices behind them instead), and a USB disk the host has mounted.
+  - **Another VM has it:** a device goes to one VM at a time.
+  - **libvirt doesn't answer:** nothing is called free.
+- **Matching it:**
+  - **By its vendor and product IDs (the default):** it's found wherever it's plugged in.
+  - **Only in the port it's in now:** needed when two of the same device are plugged in, since their IDs don't say which. Then it isn't found if it's moved to another port.
+- **While the VM runs:**
+  - **Hotplug:** it's attached at once, and saved for the next start.
+  - **Unplugged:** the VM still starts without it, and its row says it's not plugged in.
+  - **Plugged in again:** choose **Reconnect**, or restart the VM.
+- **Remove** gives it back to the host.
+
 ### Network map
 
 The Host page's **Network map** tab shows every network on the host in one place, and where they collide. It only reads: networks KVM Edge doesn't manage are shown as found, and never changed.

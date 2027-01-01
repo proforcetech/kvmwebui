@@ -302,6 +302,22 @@ export function hostDiskBody(choices) {
       back as it is.</p>`;
 }
 
+// Choosing a USB device: by its IDs (wherever it's plugged in), or by the port it's in now.
+export function hostUsbBody(choices) {
+  const row = item => `<label class="choice-row${item.refused && item.refusedByPort ? " disabled" : ""}" data-usb="${esc(item.name)}">
+      <input type="radio" name="hostUsb" value="${esc(item.name)}" data-refused="${esc(item.refused || "")}"
+        data-refused-port="${esc(item.refusedByPort || "")}"${item.refused ? " disabled" : ""}>
+      <span><strong>${esc(item.label)}</strong> <small class="muted">${esc([`${item.vendorId}:${item.productId}`, item.kind,
+        item.bus && `port ${item.bus}-${item.device}`].filter(Boolean).join(" · "))}</small>
+        <small class="hint" data-reason>${esc(item.refused || "")}</small></span></label>`;
+  return `<fieldset class="wide host-disks"><legend>USB device</legend>${choices.map(row).join("")
+      || '<p class="muted">Nothing is plugged into the host\'s USB ports, apart from hubs.</p>'}</fieldset>
+    ${checkField({ scope: "usb", name: "byPort", label: "Only in the port it's in now",
+      hint: "Needed when two of the same device are plugged in. It isn't found again if it's moved to another port." })}
+    <p class="wide dialog-note">The host stops using the device while the VM has it. If it's unplugged, the VM still starts;
+      plug it in again and choose Reconnect, or restart the VM.</p>`;
+}
+
 // The VM page's tabs: #guests/<uuid>, then /hardware or /snapshots.
 export const VM_TABS = { "": "Overview", hardware: "Hardware", snapshots: "Snapshots and backups" };
 
@@ -488,6 +504,11 @@ function deviceActions(vm, item) {
     return `<button class="text-button remove" type="button" data-action="vm-clipboard" data-uuid="${esc(vm.uuid)}" data-enabled="false">Remove</button>`;
   }
   const kind = item.kind;
+  if (kind === "hostdev") {
+    const hostdev = (label, action) => `<button class="text-button${action === "remove" ? " remove" : ""}" type="button"
+      data-action="vm-hostdev" data-uuid="${esc(vm.uuid)}" data-do="${action}" data-key="${esc(item.key)}">${label}</button>`;
+    return `${item.type === "usb" && !off ? hostdev("Reconnect", "reconnect") : ""} ${hostdev("Remove", "remove")}`;
+  }
   if (kind === "video") return act("Change", "video", "change", { model: item.model || "" });
   if (kind === "sound") return `${act("Change", "sound", "change", { model: item.model || "" })} ${act("Remove", "sound", "remove")}`;
   if (kind === "rng") return act("Remove", "rng", "remove");
@@ -509,6 +530,7 @@ function hardwarePanel(vm) {
     ${off ? button("Start once from…", "vm-boot-once", { uuid: vm.uuid }, "small") : ""}
     ${button("Add disk", "vm-disk-add", { uuid: vm.uuid }, "small")}
     ${button("Add host disk", "vm-host-disk", { uuid: vm.uuid }, "small")}
+    ${button("Add USB device", "vm-host-usb", { uuid: vm.uuid }, "small")}
     ${off ? button("Add CD-ROM drive", "vm-cdrom", { uuid: vm.uuid, target: "" }, "small") : ""}
     ${button("Add interface", "vm-nic-add", { uuid: vm.uuid }, "small")}
     ${button("Add device", "vm-device-add", { uuid: vm.uuid }, "small")}` : "";

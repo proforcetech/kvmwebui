@@ -155,6 +155,7 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(vm["graphics"], ["vnc"])
         self.assertNotIn("secret", str(vm))
 
+    @mock.patch.object(vms, "USB_DEVICES", "/nonexistent/usb")  # Not this machine's devices.
     def test_every_device_is_listed(self):
         vm = vms.parse_domain(Q35_DEVICES)
         found = {item["key"]: (item["label"], item["detail"]) for item in vm["devices"]}
@@ -175,7 +176,7 @@ class ReadingTests(unittest.TestCase):
             "memballoon": ("Memory balloon", "virtio"),
             "rng:0": ("Random number generator", "virtio, from /dev/urandom"),
             "hostdev:pci:0000:03:00.0": ("Host PCI device", "0000:03:00.0"),
-            "hostdev:usb:vendor 0x046d, product 0xc52b": ("Host USB device", "vendor 0x046d, product 0xc52b"),
+            "hostdev:usb:046d:c52b": ("Host USB device", "046d:c52b, not plugged in"),
             "filesystem:shared": ("Shared folder", "/srv/share as shared (virtiofs)"),
         })
         self.assertEqual(vm["boot"], ["disk:vda", "nic:52:54:00:aa:bb:cc"])

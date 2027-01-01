@@ -77,6 +77,56 @@ class DiskChecks(unittest.TestCase):
         self.assertIn("LVM physical volume", " ".join(passthrough.warnings({"name": "sdx", "fsType": "LVM2_member"})))
 
 
+class UsbChecks(unittest.TestCase):
+    def setUp(self):
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        self.root = Path(fakehardware.build(handle.name))
+        self.tree = hardware.Tree(self.root)
+
+    def inventory(self, extra=()):
+        return hardware.gather(self.tree, lambda: fakehardware.DEFINITIONS + list(extra))
+
+    def second_keyboard(self):
+        xhci = "/sys/devices/pci0000:00/0000:00:14.0"
+        fakehardware.Builder(self.root).usb("1-5", xhci, "046d", "c31c", "00", "Logitech", "USB Keyboard", devnum=6,
+                                            interface_class="03")
+
+    def test_a_device_is_given_by_its_ids_or_its_port(self):
+        row, xml = passthrough.check_usb(self.inventory(), "1-3", "web", False)
+        self.assertEqual(row["product"], "USB Keyboard")
+        self.assertEqual(xml, "<hostdev mode=\"subsystem\" type=\"usb\" managed=\"yes\"><source startupPolicy=\"optional\">"
+                              "<vendor id=\"0x046d\" /><product id=\"0xc31c\" /></source></hostdev>")
+        _row, xml = passthrough.check_usb(self.inventory(), "1-3", "web", True)
+        self.assertIn('<address bus="1" device="4" />', xml)
+
+    def test_hubs_the_hosts_disks_and_other_vms_devices_are_refused(self):
+        def refused(name, vm="web", by_port=False, inventory=None):
+            with self.assertRaises(VmError) as caught:
+                passthrough.check_usb(inventory or self.inventory(), name, vm, by_port)
+            return str(caught.exception)
+        self.assertIn("a hub: give a VM the devices behind it instead", refused("1-1"))
+        self.assertIn("The host uses Seagate Backup Plus (1-2): holds sdc", refused("1-2"))
+        self.assertIn("home already has Silicon Labs CP2102 USB to UART Bridge (1-4): a device goes to one VM at a time",
+                      refused("1-4"))
+        self.assertIn("home already has", refused("1-4", vm="home"))
+        self.assertIn("Choose a USB device", refused("9-9"))
+        self.assertIn("byPort must be true or false", refused("1-3", by_port="yes"))
+        failing = hardware.gather(self.tree, lambda: (_ for _ in ()).throw(RuntimeError("down")))
+        self.assertIn("libvirt didn't list the VMs", refused("1-3", inventory=failing))
+
+    def test_two_of_the_same_device_are_told_apart_by_port(self):
+        self.second_keyboard()
+        inventory = self.inventory()
+        with self.assertRaisesRegex(VmError, "1-5 is the same kind of device, so its IDs don't say which"):
+            passthrough.check_usb(inventory, "1-3", "web", False)
+        _row, xml = passthrough.check_usb(inventory, "1-3", "web", True)
+        self.assertIn('<address bus="1" device="4" />', xml)
+        choices = {item["name"]: item for item in passthrough.usb_choices(inventory, "web")}
+        self.assertEqual((choices["1-3"]["twins"], choices["1-3"]["refusedByPort"]), (["1-5"], None))
+        self.assertIn("same kind of device", choices["1-3"]["refused"])
+
+
 class Attaching(unittest.TestCase):
     def setUp(self):
         handle = tempfile.TemporaryDirectory()
@@ -107,6 +157,25 @@ class Attaching(unittest.TestCase):
         with self.assertRaisesRegex(VmError, "readOnly must be true or false"):
             self.machines.host_disk_attach(WEB, "/dev/sdb", "yes", inventory)
         self.assertFalse([command for command in self.libvirt.commands if command[:1] == ["attach-disk"]])
+
+    def test_a_usb_device_is_given_removed_and_reconnected(self):
+        inventory = hardware.gather(self.tree, lambda: fakehardware.DEFINITIONS)
+        result = self.machines.host_usb_attach(WEB, "1-3", False, inventory)
+        self.assertEqual(result["label"], "Logitech USB Keyboard")
+        self.assertIn("comes back wherever it's plugged in", result["notes"][-1])
+        [device] = [item for item in vms.parse_domain(self.libvirt.domains[WEB]["xml"])["devices"] if item["kind"] == "hostdev"]
+        self.assertEqual(device["key"], "hostdev:usb:046d:c31c")
+        with self.assertRaisesRegex(VmError, "Only a USB device of a running VM can be reconnected"):
+            self.machines.hostdev(WEB, "reconnect", device["key"])
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.machines.hostdev(WEB, "reconnect", device["key"])
+        live = [command[0] for command in self.libvirt.commands if "--live" in command]
+        self.assertEqual(live[-2:], ["detach-device", "attach-device"])
+        self.machines.hostdev(WEB, "remove", device["key"])
+        self.assertFalse([item for item in vms.parse_domain(self.libvirt.domains[WEB]["xml"])["devices"]
+                          if item["kind"] == "hostdev"])
+        with self.assertRaisesRegex(VmError, "no such host device"):
+            self.machines.hostdev(WEB, "remove", device["key"])
 
     def test_a_vm_with_a_host_disk_isnt_deleted_with_it(self):
         inventory = hardware.gather(self.tree, lambda: fakehardware.DEFINITIONS)
