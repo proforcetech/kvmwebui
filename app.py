@@ -23,6 +23,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -31,8 +32,8 @@ from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from kvmedge import (agent as agent_protocol, audit as auditing, catalog, checks, discovery, dns, firewall, health, qr, snapshots,
-                     storage, vms, websocket)
+from kvmedge import (agent as agent_protocol, audit as auditing, catalog, checks, configfile, discovery, dns, firewall, health,
+                     qr, snapshots, storage, vms, websocket)
 from kvmedge import alerting, hostinfo, metrics, topology
 from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
@@ -44,6 +45,8 @@ from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, al
 from kvmedge.origincerts import from_cloudflare, old_caddy_message, wanted as origin_wanted
 from kvmedge.publicdns import OriginIssuer, ProviderError, PublicDns, Stale
 from kvmedge.catalog import Catalog, CatalogError
+from kvmedge.configfile import ConfigFileError
+from kvmedge.schedules import Schedules, ScheduleError
 from kvmedge.renderers import artifacts, render
 from kvmedge.store import StaleRevision, Store, UnknownRevision
 from kvmedge.watch import Watcher
@@ -265,6 +268,10 @@ AUDITED = {
     "/api/catalog/render": None,
     "/api/catalog/import": audited("catalog.import", "template", "template.id", "template.name", ("template.version",)),
     "/api/catalog/remove": audited("catalog.remove", "template", "id", "id"),
+    "/api/schedules": audited("schedules.save"),
+    "/api/schedules/run": audited("schedule.run-now", "schedule", "id", "id", reply=("outcome",)),
+    "/api/config/import/check": None,  # Only reads: what an import would change.
+    "/api/config/import": audited("config.import", "config", keep=("file.host", "file.revision"), reply=("revision",)),
     "/api/dns/provider/disconnect": audited("dns.disconnect"),
     "/api/dns/provider/follow": audited("dns.follow", keep=("follow",)),
     "/api/dns/public": audited("dns.update", keep=("changes",)),
@@ -864,6 +871,32 @@ def reachability(server):
     return found
 
 
+def schedule_actor(schedule):
+    return {"kind": "schedule", "name": schedule["name"] or f"schedule {schedule['id']}", "via": None, "address": None,
+            "session": None}
+
+
+def run_schedule(server, schedule):
+    """Do a scheduled action through the agent, as the schedule. Returns what happened, or raises with why not."""
+    ACTING.context = {"actor": schedule_actor(schedule), "request": f"schedule-{schedule['id']}"}
+    try:
+        if schedule["kind"] == "vm":
+            reply = server.agent.call("vm-power", uuid=schedule["target"], action=schedule["action"])
+            server.vms.cached = None  # The VM list shows the change at its next read.
+            return reply.get("message") or f"{schedule['action'].capitalize()}: {schedule['targetName']}."
+        server.agent.call("docker-stack-action", name=schedule["target"], action=schedule["action"])
+        return f"{schedule['targetName']}: started; its progress shows under Stacks."
+    finally:
+        ACTING.context = None
+
+
+def record_schedule(server, schedule, outcome, message):
+    server.audit.record("schedule.run", "ok" if outcome == "done" else "failed", schedule_actor(schedule),
+                        {"type": schedule["kind"], "id": schedule["target"], "name": schedule["targetName"]},
+                        error=None if outcome == "done" else message,
+                        details={"action": schedule["action"], "schedule": schedule["id"], "outcome": outcome})
+
+
 def send_alerts(agent, items, channels):
     """Send alerts in one message through the agent, which holds the webhook and email settings."""
     return agent.call("alert-send", items=items, channels=channels)["results"]
@@ -986,6 +1019,8 @@ def setup(server, state_dir, agent_socket):
     server.hash_password = caddy_hash_password
     server.public_dns = PublicDns(Path(state_dir) / "dns-provider.json")
     server.catalog = Catalog(Path(state_dir) / "catalog.json")
+    server.schedules = Schedules(Path(state_dir) / "schedules.json", run=lambda schedule: run_schedule(server, schedule),
+                                 record=lambda schedule, outcome, message: record_schedule(server, schedule, outcome, message))
     server.origin = OriginIssuer(server.public_dns, agent_for_origin(server))
     server.metrics = metrics.Metrics(Path(state_dir) / "metrics.json", vms=lambda: server.vms.recent(300)["vms"],
                                      domstats=lambda: vms.parse_domstats(discovery.virsh(
@@ -994,7 +1029,8 @@ def setup(server, state_dir, agent_socket):
                                      containers=lambda: container_usage(server.agent))
     server.alerting = alerting.Alerting(Path(state_dir) / "alerts.json", server.metrics.overview,
                                         health=lambda: health_state(server), reachability=lambda: reachability(server),
-                                        send=lambda items, channels: send_alerts(server.agent, items, channels))
+                                        send=lambda items, channels: send_alerts(server.agent, items, channels),
+                                        schedules=lambda: server.schedules.failures())
     server.watcher = Watcher(server.store, Path(state_dir) / "router.json",
                              applied=lambda: applied_config(server),
                              deploy=lambda before, revision: deploy_detected(server, before, revision),
@@ -1144,6 +1180,22 @@ class Handler(BaseHTTPRequestHandler):
             return str(ipaddress.ip_address(visitor[0].strip()))
         except ValueError:
             return None
+
+    def save_refusal(self, payload):
+        """Why a configuration can't be saved from this browser, as a reply, or None: remote access
+        without a sign-in account, or rules that would shut this browser or the SSH tunnel out."""
+        try:
+            remote_wanted = payload["config"]["access"]["mode"] != "off"
+        except (KeyError, TypeError):
+            remote_wanted = False
+        for message, section, field_name in (
+                (remote_wanted and not self.server.accounts.ready()
+                 and "Create a sign-in account, with two-factor sign-in, before turning on remote access.", "access", "mode"),
+                (self.lockout(payload), "access", "allowFrom"),
+                (firewall_lockout(payload), "firewall", "hostInput")):
+            if message:
+                return {"error": message, "errors": [{"section": section, "id": None, "field": field_name, "message": message}]}
+        return None
 
     def lockout(self, payload):
         """Why a configuration would shut out the browser saving it through remote
@@ -1367,6 +1419,10 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if path == "/api/dns/public":
                 return self.send_json(HTTPStatus.OK, self.public_dns_state(refresh="refresh" in query))
+            if path == "/api/schedules":
+                return self.send_json(HTTPStatus.OK, self.server.schedules.state())
+            if path == "/api/config/export":
+                return self.config_export("hashes" in query)
             if path == "/api/catalog":
                 return self.send_json(HTTPStatus.OK, {"templates": self.server.catalog.list()})
             if path == "/api/catalog/export":
@@ -1577,22 +1633,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if isinstance(payload, dict) and type(payload.get("revision")) is int:
             self.audit_event["details"]["base"] = payload["revision"]
-        try:
-            remote_wanted = payload["config"]["access"]["mode"] != "off"
-        except (KeyError, TypeError):
-            remote_wanted = False
-        if remote_wanted and not self.server.accounts.ready():
-            message = "Create a sign-in account, with two-factor sign-in, before turning on remote access."
-            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message, "errors": [
-                {"section": "access", "id": None, "field": "mode", "message": message}]})
-        message = self.lockout(payload)
-        if message:
-            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message, "errors": [
-                {"section": "access", "id": None, "field": "allowFrom", "message": message}]})
-        message = firewall_lockout(payload)
-        if message:
-            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": message, "errors": [
-                {"section": "firewall", "id": None, "field": "hostInput", "message": message}]})
+        refused = self.save_refusal(payload)
+        if refused:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, refused)
+
         def update():
             if isinstance(payload, dict):
                 with_hashed_passwords(payload.get("config"), self.server.hash_password)
@@ -1609,7 +1653,7 @@ class Handler(BaseHTTPRequestHandler):
         shell = SHELL_PATH.fullmatch(path)
         known = shell or (path in AGENT_ACTIONS or path in ACCOUNT_ACTIONS or path in DNS_ACTIONS or path in STORAGE_ACTIONS
                  or path in BACKUP_ACTIONS or path in DOCKER_ACTIONS or path in ROUTER_ACTIONS or path in HOST_ACTIONS
-                 or path in ALERT_ACTIONS or path in CATALOG_ACTIONS
+                 or path in ALERT_ACTIONS or path in LOCAL_ACTIONS
                  or path in ("/api/validate", "/api/vms/create", "/api/tasks/cancel", "/api/storage/upload",
                              "/api/docker/build-context", "/api/preview")
                  or restore or vm)
@@ -1682,13 +1726,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "field": error.field})
             except (OSError, ValueError) as error:
                 return self.storage_error(error)
-        if path in CATALOG_ACTIONS:
+        if path in LOCAL_ACTIONS:
             if not isinstance(payload, dict):
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send a JSON object."})
             try:
-                return getattr(self, CATALOG_ACTIONS[path])(payload)
-            except CatalogError as error:
+                return getattr(self, LOCAL_ACTIONS[path])(payload)
+            except (CatalogError, ScheduleError) as error:
                 return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error), "field": error.field})
+            except ConfigFileError as error:
+                return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error)})
             except OSError as error:
                 return self.storage_error(error)
         if path in DNS_ACTIONS:
@@ -2079,6 +2125,57 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- public DNS
 
+    # ---------- scheduled actions, and the configuration as a file
+
+    def schedules_save(self, payload):
+        self.send_json(HTTPStatus.OK, self.server.schedules.replace(payload.get("schedules")))
+
+    def schedule_run(self, payload):
+        self.send_json(HTTPStatus.OK, self.server.schedules.run_now(payload.get("id")))
+
+    def config_export(self, hashes):
+        saved = self.server.store.get()
+        exported = configfile.export(saved, hashes=hashes, host=socket.gethostname())
+        self.server.audit.record("config.export", "ok", self.actor(), {"type": "config", "id": None, "name": None},
+                                 request=self.request_id, details={"revision": saved["revision"], "passwordHashes": hashes})
+        body = (json.dumps(exported, indent=2) + "\n").encode()
+        self.respond(HTTPStatus.OK, body, "application/json",
+                     filename=f"{socket.gethostname()}-r{saved['revision']}.kvm-edge-config.json")
+
+    def imported(self, payload):
+        """(the current saved configuration, the one in the file), or None after answering with the problem."""
+        current = self.server.store.get()
+        config = configfile.restore(payload.get("file"), current["config"])
+        try:
+            validate(config)
+        except InvalidConfig as error:
+            self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {
+                "error": f"The file's configuration doesn't pass this host's checks: {error}", "errors": error.errors})
+            return None
+        return current, config
+
+    def config_import_check(self, payload):
+        found = self.imported(payload)
+        if found is None:
+            return None
+        current, config = found
+        file = payload["file"]
+        return self.send_json(HTTPStatus.OK, {
+            "changes": changes(current["config"], config), "revision": current["revision"],
+            "host": file.get("host") if isinstance(file.get("host"), str) else None,
+            "exportedAt": file.get("exportedAt") if isinstance(file.get("exportedAt"), str) else None})
+
+    def config_import(self, payload):
+        if type(payload.get("revision")) is not int:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Send the current revision."})
+        found = self.imported(payload)
+        if found is None:
+            return None
+        refused = self.save_refusal({"config": found[1]})
+        if refused:
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY, refused)
+        return self.save(lambda: self.server.store.commit(payload["revision"], found[1]))
+
     # ---------- the app catalog
 
     def catalog_render(self, payload):
@@ -2278,8 +2375,12 @@ ACCOUNT_ACTIONS = {  # path -> Handler method
 }
 
 
-CATALOG_ACTIONS = {  # path -> Handler method. The catalog lives in the UI: nothing here reaches the agent.
+LOCAL_ACTIONS = {  # path -> Handler method, for what the UI keeps itself: these don't call the agent directly.
     "/api/catalog/render": "catalog_render",
+    "/api/schedules": "schedules_save",
+    "/api/schedules/run": "schedule_run",
+    "/api/config/import/check": "config_import_check",
+    "/api/config/import": "config_import",
     "/api/catalog/import": "catalog_import",
     "/api/catalog/remove": "catalog_remove",
 }
@@ -2329,6 +2430,7 @@ def main():
         server.watcher.start()
         server.metrics.start()
         server.alerting.start()
+        server.schedules.start()
         print(f"KVM Edge listening on http://127.0.0.1:{server.server_port}", flush=True)
 
         def stopping(_signal, _frame):

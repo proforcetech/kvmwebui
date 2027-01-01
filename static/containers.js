@@ -90,7 +90,7 @@ function stacksPanel(docker) {
   }
   const busy = new Set((docker.stackJobs || []).filter(job => job.state === "running").map(job => job.stack));
   const jobs = (docker.stackJobs || []).filter(recent);
-  const add = `${button("App catalog", "catalog", {}, "small")}${button("From Git", "docker-stack-git", {}, "small")}${button("New stack", "docker-stack-new", {}, "small primary")}`;
+  const add = `${docker.stacks.length > 1 ? button("Several stacks", "stacks-many", {}, "small") : ""}${button("App catalog", "catalog", {}, "small")}${button("From Git", "docker-stack-git", {}, "small")}${button("New stack", "docker-stack-new", {}, "small primary")}`;
   return `<section class="panel"><div class="panel-head"><div><h2>Stacks</h2>
       <p>Groups of containers from a compose file KVM Edge keeps. Compose ${esc(docker.compose)}.</p></div>
       <div class="heading-actions">${add}</div></div>

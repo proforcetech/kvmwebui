@@ -533,12 +533,26 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(restore.state, "done", restore.error)
         self.assertEqual(throttled, [10_000_000, 10_000_000])  # 80 Mbit/s in bytes.
 
+    def test_a_signed_webhook_has_a_secret_shown_once(self):
+        hook = {"format": "json", "url": "https://hooks.example.com/kvm"}
+        made = self.backups.save_alerts({"webhook": {**hook, "signed": True}})["signingSecret"]
+        self.assertEqual(len(made), 64)
+        self.assertTrue(self.backups.state()["alerts"]["webhook"]["signed"])
+        self.assertNotIn(made, json.dumps(self.backups.state()))
+        kept = self.backups.save_alerts({"webhook": {"format": "json", "url": "", "signed": True}})
+        self.assertNotIn("signingSecret", kept)
+        self.assertEqual(self.backups.data["alerts"]["webhook"]["secret"], made)
+        again = self.backups.save_alerts({"webhook": {**hook, "signed": True, "newSecret": True}})["signingSecret"]
+        self.assertNotEqual(again, made)
+        self.backups.save_alerts({"webhook": hook})
+        self.assertNotIn("secret", self.backups.data["alerts"]["webhook"])
+
     def test_alerts_keep_their_secrets_in_the_agent(self):
         self.backups.save_alerts({"webhook": {"format": "slack", "url": "https://hooks.slack.com/services/T0/B0/secret"},
                                   "email": {"host": "smtp.example.com", "user": "me@example.com", "password": "app-password",
                                             "sender": "kvm@example.com", "to": "a@example.com"}})
         shown = self.backups.state()["alerts"]
-        self.assertEqual(shown["webhook"], {"format": "slack", "host": "hooks.slack.com"})
+        self.assertEqual(shown["webhook"], {"format": "slack", "host": "hooks.slack.com", "signed": False})
         self.assertTrue(shown["email"]["passwordSet"])
         self.assertNotIn("secret", json.dumps(shown))
         self.assertNotIn("app-password", json.dumps(shown))

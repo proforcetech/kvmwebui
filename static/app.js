@@ -6,7 +6,7 @@ import {
   normalizeMac, overlaps, parseCidr, randomMac, suggestIp6, toHostname, wwwAlias,
 } from "./net.js";
 import {
-  accessPage, behindRouter, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable,
+  accessPage, behindRouter, changeList, checkField, datalist, deployPage, dnsChangesBody, dnsPage, domainBody, drift, field, forwardable,
   forwardsPage, guestsPage, heading, networkById, networkEditPage, networkOf, networkPage, outsideText, overview, pages,
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
   totpSetupBody, upstreamVia, HOST_TARGET,
@@ -19,6 +19,7 @@ import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, rest
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
 import { HOST_TABS, chartIndexAt, chartReadout, hostPage } from "./host.js";
+import { actionScheduleBody, actionTargetBody, schedulesPage, stacksManyBody } from "./schedules.js";
 import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
 import { UNITS, alertsPage, thresholdBody, watchBody } from "./alerting.js";
@@ -2222,7 +2223,10 @@ function alertsDialog() {
     send: () => {
       const port = value(dialogFields, "port");
       return sendBackups("alerts", { alerts: {
-        webhook: checked(dialogFields, "webhookOn") ? { format: value(dialogFields, "format"), url: value(dialogFields, "url") } : null,
+        webhook: checked(dialogFields, "webhookOn") ? {
+          format: value(dialogFields, "format"), url: value(dialogFields, "url"),
+          signed: checked(dialogFields, "signed"), newSecret: checked(dialogFields, "newSecret"),
+        } : null,
         email: checked(dialogFields, "emailOn") ? {
           host: value(dialogFields, "host"), security: value(dialogFields, "security"), port: port ? Number(port) : null,
           user: value(dialogFields, "user"), password: dialogFields.querySelector('[name="password"]').value,
@@ -2233,7 +2237,23 @@ function alertsDialog() {
     },
     done: answer => (answer.backups.alerts.webhook || answer.backups.alerts.email
       ? "Saved the alerts. Send a test to check them." : "No webhook or email: alerts aren't sent."),
+    after: answer => answer.signingSecret && signingSecretDialog(answer.signingSecret),
   });
+}
+
+// A webhook's new signing secret, shown this once.
+function signingSecretDialog(secret) {
+  openDialog({
+    title: "The webhook's signing secret", submitLabel: "I've copied it",
+    body: `<p class="wide">Set your receiver up with this secret now: it isn't shown again. Making a new one replaces it.</p>
+      <div class="field wide"><label for="f-sig-secret">Secret</label>
+        <input id="f-sig-secret" value="${esc(secret)}" readonly spellcheck="false" autocomplete="off"></div>
+      <p class="wide dialog-note">To check a message, compute the HMAC-SHA256 of the <code>X-KVM-Edge-Timestamp</code> header,
+        a dot and the request body with this secret, compare it with <code>X-KVM-Edge-Signature</code> (after
+        <code>sha256=</code>), and refuse a timestamp more than five minutes old.</p>`,
+    submit: () => true,
+  });
+  dialogFields.querySelector("#f-sig-secret").select();
 }
 
 function workDirDialog() {
@@ -3795,6 +3815,7 @@ function render() {
     tasks: tasksPage,
     audit: auditPage,
     alerts: alertsPage,
+    schedules: schedulesPage,
     backups: () => backupsPage(pageArgument()),
     containers: () => containersPage(pageArgument()),
   };
@@ -3852,6 +3873,11 @@ function render() {
   if (page === "tasks" && !tasksTimer && !loadingTasks) refreshTasks();
   if (page === "audit" && !store.audit && !loadingAudit) refreshAudit();
   if (page === "alerts" && !store.alerts && !loadingAlerts) refreshAlerts();
+  if (page === "schedules") {
+    if (!store.schedules && !loadingSchedules) refreshSchedules();
+    if (!store.vms && !loadingVms) refreshVms();
+    if (!store.docker && !loadingDocker) refreshDocker();
+  }
   if (page === "alerts" && !store.backups && !loadingBackups) refreshBackups();
   showAlertCount();
   if (page === "host" && !store.health && !loadingHealth) refreshHealth();
@@ -5068,6 +5094,179 @@ function dnsChangesDialog() {
   });
 }
 
+// ---------- the configuration as a file
+
+function configExportDialog() {
+  openDialog({
+    title: "Export the configuration", submitLabel: "Download",
+    body: `<p class="wide">A JSON file of revision ${store.saved.revision}: networks, port forwards, websites, DNS records,
+        firewall rules and remote-access settings. Import it here or on another KVM Edge host. Accounts, tokens, and backup
+        and alert settings are never in it: <code>sudo kvm-edge export</code> makes an encrypted backup of everything.</p>
+      ${checkField({ scope: "exp", name: "hashes", label: "Include website passwords' hashes",
+        hint: "Without them, an import keeps this host's passwords for the same websites, or is refused. With them, keep the file as you would a password." })}`,
+    submit: () => {
+      const link = document.createElement("a");
+      link.href = `/api/config/export${checked(dialogFields, "hashes") ? "?hashes=1" : ""}`;
+      link.download = "";
+      document.body.append(link);
+      link.click();
+      link.remove();
+      return true;
+    },
+  });
+}
+
+function configImportDialog() {
+  let file = null;
+  let found = null;
+  openDialog({
+    title: "Import a configuration", submitLabel: "Check it",
+    body: `<p class="wide">Choose a <code>.kvm-edge-config.json</code> file exported from KVM Edge. What it changes is shown
+        first, then it's saved as the next revision. Nothing on the host changes until you apply it.</p>
+      <div class="field wide"><label for="f-imp-file">File</label>
+        <input id="f-imp-file" name="file" type="file" accept=".json,application/json"></div>
+      <div class="wide" data-import-changes></div>`,
+    submit: async () => {
+      try {
+        if (!found) {
+          const chosen = dialogFields.querySelector('[name="file"]').files[0];
+          if (!chosen) throw new Error("Choose the file.");
+          try {
+            file = JSON.parse(await chosen.text());
+          } catch {
+            throw new Error("That file isn't JSON.");
+          }
+          found = await sendJSON("/api/config/import/check", "POST", { file });
+          dialogFields.querySelector("[data-import-changes]").innerHTML = `<h3>What it changes${found.host
+            ? ` <small class="muted">from ${esc(found.host)}${found.exportedAt ? `, ${esc(formatTime(found.exportedAt))}` : ""}</small>` : ""}</h3>
+            ${found.changes.length ? changeList(found.changes) : "<p>Nothing: it's the same as what's saved.</p>"}`;
+          dialogFields.querySelector('[name="file"]').disabled = true;
+          dialogError.hidden = true;
+          dialogSubmit.textContent = "Import";
+          return false;
+        }
+        const saved = await sendJSON("/api/config/import", "POST", { file, revision: found.revision });
+        applySaved(saved, `Imported the configuration as revision ${saved.revision}.`);
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+}
+
+// ---------- scheduled actions
+
+let loadingSchedules = false;
+async function refreshSchedules() {
+  loadingSchedules = true;
+  try {
+    store.schedules = await getJSON("/api/schedules");
+  } catch (error) {
+    showError(error);
+  } finally {
+    loadingSchedules = false;
+  }
+  if (currentPage() === "schedules" && !dialog.open && safeToRender()) render();
+}
+
+const SCHEDULE_KEYS = ["id", "name", "enabled", "kind", "target", "targetName", "action", "days", "time"];
+const scheduleFields = item => Object.fromEntries(SCHEDULE_KEYS.map(key => [key, item[key]]));
+
+async function saveSchedules(list, message) {
+  try {
+    store.schedules = await sendJSON("/api/schedules", "POST", { schedules: list });
+  } catch (error) {
+    failure(dialogError, error, false);
+    return false;
+  }
+  setNotice(message);
+  render();
+  return true;
+}
+
+function actionScheduleDialog(id = null) {
+  if (!store.schedules) return;
+  const item = id ? store.schedules.schedules.find(entry => entry.id === id) : null;
+  openDialog({
+    title: item ? "Change the schedule" : "Add a schedule", submitLabel: "Save",
+    body: actionScheduleBody(item),
+    submit: () => {
+      const target = dialogFields.querySelector('[name="target"]');
+      if (!target) {
+        failure(dialogError, new Error("There's nothing of that kind to schedule."), false);
+        return false;
+      }
+      const entry = {
+        ...(item ? { id: item.id } : {}), kind: value(dialogFields, "kind"), target: target.value,
+        targetName: (target.selectedOptions[0]?.textContent || target.value).replace(/ \(not found now\)$/, ""),
+        action: value(dialogFields, "action"), time: value(dialogFields, "time"),
+        days: [...dialogFields.querySelectorAll('[name="day"]:checked')].map(box => Number(box.value)),
+        name: value(dialogFields, "name"), enabled: checked(dialogFields, "enabled"),
+      };
+      const list = store.schedules.schedules.map(scheduleFields);
+      const index = item ? list.findIndex(other => other.id === item.id) : -1;
+      if (index >= 0) list[index] = entry;
+      else list.push(entry);
+      return saveSchedules(list, item ? "Saved the schedule." : "Added the schedule. It runs from its next time on.");
+    },
+  });
+  active.context.freeText = true;
+  dialogFields.querySelector('[name="kind"]').addEventListener("change", event => {
+    dialogFields.querySelector("[data-schedule-target]").innerHTML = actionTargetBody(event.target.value);
+  });
+}
+
+function scheduleRemoveDialog(id) {
+  const item = store.schedules?.schedules.find(entry => entry.id === id);
+  if (!item) return;
+  openDialog({
+    title: "Remove the schedule?", submitLabel: "Remove", danger: true,
+    body: `<p class="wide">${esc(item.name || item.summary)} won't run again.</p>`,
+    submit: () => saveSchedules(store.schedules.schedules.filter(entry => entry.id !== id).map(scheduleFields), "Removed the schedule."),
+  });
+}
+
+async function scheduleRun(id) {
+  try {
+    const answer = await sendJSON("/api/schedules/run", "POST", { id });
+    store.schedules = answer;
+    render();
+    setNotice(answer.message, answer.outcome !== "done");
+  } catch (error) {
+    showError(error);
+  }
+}
+
+// One action for several stacks: each is its own job.
+function stacksManyDialog() {
+  const stacks = store.docker?.stacks || [];
+  openDialog({
+    title: "Several stacks", submitLabel: "Go", body: stacksManyBody(stacks),
+    submit: async () => {
+      const names = [...dialogFields.querySelectorAll('[name="stack"]:checked')].map(box => box.value);
+      if (!names.length) {
+        failure(dialogError, new Error("Tick at least one stack."), false);
+        return false;
+      }
+      const action = value(dialogFields, "action");
+      const failed = [];
+      for (const name of names) {
+        try {
+          await sendDocker("stack-action", { name, action });
+        } catch (error) {
+          failed.push(`${name}: ${error.message}`);
+        }
+      }
+      setNotice([`Started for ${names.length - failed.length} of ${names.length}; their progress shows under Stacks.`, ...failed].join(" "),
+        failed.length > 0);
+      refreshDocker();
+      return true;
+    },
+  });
+}
+
 function restoreDialog(revision) {
   openDialog({
     title: `Restore revision ${revision}?`,
@@ -5773,6 +5972,12 @@ const actions = {
     render();
   },
   restore: ({ revision }) => restoreDialog(Number(revision)),
+  "config-export": () => configExportDialog(),
+  "config-import": () => configImportDialog(),
+  "schedule-edit": ({ id }) => actionScheduleDialog(id || null),
+  "schedule-remove": ({ id }) => scheduleRemoveDialog(id),
+  "schedule-run": ({ id }) => scheduleRun(id),
+  "stacks-many": () => stacksManyDialog(),
   "sign-out": signOut,
   "sign-in-restart": async () => {
     await sendJSON("/api/session/end", "POST", {}).catch(() => {});

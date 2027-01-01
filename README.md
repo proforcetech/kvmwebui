@@ -262,6 +262,7 @@ The **Alerts** page sends a message when something on this host needs you, and a
 
 - **Health checks:** the checks on the Host page, such as the agent, disk space, disk health and KVM Edge's own files. By default only problems alert; warnings can too, or neither.
 - **Reachability:** VMs, port forwards and sites that stop answering, as the Overview checks them. They're checked every five minutes, and alert after two failed checks in a row, so one lost probe isn't an outage. Caddy not running counts too.
+- **[Scheduled actions](#scheduled-actions)** that failed or were skipped, until the next run works. These alert unless health checks are off.
 - **Thresholds on [usage](#usage):** CPU, memory, disk or network of the host, a VM, a container, every VM or every container. Each has a level and a number of minutes, such as "CPU of every VM above 90% for 10 minutes". An alert waits until the level is passed at that many checks in a row. CPU and memory are percentages; disk (read and written together) and network (received and sent together) are in MiB/s.
 
 How alerts behave:
@@ -270,12 +271,29 @@ How alerts behave:
 - **Where they go:** the webhook and email set up under **Where alerts go**, which are the same as for [backup alerts](#backups) (Slack or Mattermost, Discord, ntfy, plain JSON, or SMTP email). The agent keeps them and does the sending, so the web UI never sees a webhook's URL or the mail password.
   - A message that can't be sent is tried again after 1, 5, 15 and 60 minutes, then given up. The agent sends at most 60 messages an hour.
   - With no webhook or email set up, alerts are still tracked on the page.
+  - **Sign each message**, for a receiver of your own, adds two headers: `X-KVM-Edge-Timestamp` (Unix seconds), and `X-KVM-Edge-Signature`, which is `sha256=` and the HMAC-SHA256 of the timestamp, a dot and the request body. The secret is made on the host and shown once when signing is turned on or **Make a new signing secret** is chosen. Check the signature with it, and refuse timestamps more than five minutes old.
 - **Silences and maintenance:**
   - **Silence all for** an hour, 4 hours or a day; or **Silence 1 day** on one alert.
   - While a silence lasts, or maintenance is on (as while `kvm-edge update --wait` lets work finish), alerts are still tracked, but none is sent as firing. One still firing when it ends is sent then. One that went away in the meantime never is. An alert sent before the silence still sends its resolution.
 - **What happened** lists the last events: alerts firing and resolving, messages sent or not, silences and setting changes.
 
 The settings and the alerts' state are kept in `alerts.json` in the web UI's state directory, so a restart doesn't send them again. Without the agent, alerts can't be sent; they wait, and go out when it's back, up to the last retry.
+
+## Scheduled actions
+
+**Scheduled actions**, in the menu, starts, stops or restarts a VM or a stack at set times:
+- **What they can do:** a VM can be started, shut down or rebooted. A stack can be started, stopped, restarted, or updated (pull its images, then start).
+- **When:** a time of day, and the days of the week it's on, in the host's time zone.
+- **Nothing else runs:** only those actions can be scheduled. No command or script of anyone's choosing ever runs.
+- **How they run:** the web UI checks every 30 seconds and asks the agent for each action, as you would. The agent checks the request again, and the audit log records it with the schedule as the actor.
+- **Timing:**
+  - A schedule that's added or changed runs from its next time on.
+  - One that came due while the web UI wasn't running is run when it starts, if that's within 15 minutes. Later than that, it's skipped and marked missed, so a VM doesn't start hours late.
+- **Results:** the page lists each schedule's next run and what the last one did. **Run now** tries it at once.
+- **Alerts:** a schedule that fails or is skipped is an [alert](#alerts), until it next runs.
+- **Storage:** schedules are kept in `schedules.json` in the web UI's state directory.
+
+Backups have their own schedules, under [Backups](#backups).
 
 ## Audit log
 
@@ -449,6 +467,8 @@ To fill in settings and spot mistakes, the UI runs read-only commands as the use
    - **SSH, Remote Desktop, Minecraft, WireGuard, or Other port**: forward an outside TCP or UDP port to a port on the VM. A free outside port is suggested; for example, a second SSH forward gets 2223 when 2222 is taken.
 4. **Watch for warnings.** Problems are flagged beside the field as you type. They include duplicate addresses, a port the host itself already listens on (such as forwarding 22 away from the host's SSH), an ingress address that isn't on the chosen interface, a subnet that overlaps an existing network, and a VM whose interface is attached to a different network. The Overview collects everything that needs attention.
 5. **Apply.** Open **Deployments**. It lists what changed since the last apply and exactly what will happen on the host, then applies it when you choose **Apply**. See [How applying works](#how-applying-works). Every save is a numbered revision with a summary of what changed, and **Restore** saves an earlier configuration as a new revision.
+   - **Export** under **Revision history** downloads the configuration as JSON: networks, VMs' addresses, port forwards, websites, DNS records, firewall rules and remote-access settings. Keep it in Git, or set up another host from it. Website passwords' hashes are left out unless you ask for them. Accounts, tokens, and backup and alert settings are never in it: `sudo kvm-edge export` is the encrypted backup of everything.
+   - **Import** reads such a file, checks it as any change is checked, and shows what it changes. Only then is it saved, as the next revision, to apply as usual. A website whose hash was left out keeps this host's password when this host has the same website and user; otherwise the import is refused, rather than leave that website open. Exports and imports are in the audit log.
 
 With an upstream router, forward TCP 80 and 443 to the KVM Edge host for Caddy, plus any ports you forward to VMs. Removing a VM also removes its port forwards and websites, after you confirm.
 
@@ -470,7 +490,7 @@ The page has:
 
 - **Power:** start, shut down, reboot, pause and resume, plus **Force reset** and **Force off**, which ask first because the guest loses anything it hasn't written to disk. Shutting down asks the guest operating system, which decides when. If the VM is still running after 30 seconds, the page offers **Force off**; a guest needs ACPI support or the QEMU guest agent to act on shutdown requests.
 - **Save and stop** writes the VM's memory to disk and stops it (libvirt's managed save). It shows as **Saved**, and **Resume** carries on where it was, after a host restart too. **Discard saved state** makes the next start boot afresh.
-- **Several VMs**, on the Virtual machines page, does one of start, shut down, reboot, save and stop, or force off to the VMs you tick. Each is asked on its own, so one that can't doesn't stop the rest.
+- **Several VMs**, on the Virtual machines page, does one of start, shut down, reboot, save and stop, or force off to the VMs you tick. Each is asked on its own, so one that can't doesn't stop the rest. **Several stacks**, under Stacks, does the same for stacks: start, stop, restart, update or pull images, each as its own job.
 - **Start order** chooses which VMs start when the host boots, in what order, and how long to wait after each: a database before the application that needs it, say. KVM Edge's agent starts them once per boot, and turns off libvirt's own autostart for them, since that starts every VM at once. The dialog says how the last boot went.
 - **Guest**, while the VM runs, shows what the QEMU guest agent in it reports, read again every half minute:
   - its system and kernel, host name and time zone;
