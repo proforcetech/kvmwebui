@@ -1720,3 +1720,34 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - live block migration (`virsh blockcopy`) of a running VM's disk;
   - copying into LVM or other non-directory pools (with 16g);
   - downloading a volume through the browser.
+
+## Phase 16g: LVM and SMB pools, pool lifecycle, provisioning (done)
+
+- **LVM (`kvmedge/poolkinds.py`, `pool-create` kind `lvm` with `group`).**
+  - It adopts an existing volume group with `pool-define-as NAME logical --source-name GROUP --target /dev/GROUP`, and never runs `pool-build`.
+  - **`pool-sources`** lists groups (from `vgs` and `lvs`), each marked unusable when:
+    - any of its volumes is mounted or swapped on (`/proc/self/mounts`, `/proc/swaps`, compared by real device);
+    - any volume is open (`lv_attr`) without a VM using it;
+    - it has thin volumes.
+  - Volumes in it:
+    - new ones are raw and named without an extension;
+    - `vm-disk-add` attaches them with `--sourcetype block`;
+    - deleting one that something has open or mounted is refused;
+    - removing the pool says its volumes stay in the group.
+- **SMB (kind `smb`, with `host`, `export` as the share, `username`, `password` and `domain`).**
+  - The share name is checked (no `.`/`..` components). Credentials with control characters are refused.
+  - The credentials go to `/etc/kvm-edge/smb/NAME.credentials` (0600, in a 0700 directory) and are removed with the pool.
+  - The pool is defined from XML: a `netfs` pool with `cifs` format, and libvirt's `fs:mount_opts` for `credentials=` (or `guest`), `nobrl`, file and dir modes, and uid/gid for `libvirt-qemu`/`kvm` when they exist.
+  - A share that doesn't mount leaves no pool and no credentials file. The password is never in libvirt's definition or the audit log.
+- **Lifecycle:** `pool-stop` (refused while a running VM uses the pool) and `pool-refresh`, each audited.
+- **Provisioning:** each pool reports `provisioned`, the total size of its non-ISO volumes. The UI shows what they could grow to, and the share of the pool when overcommitted.
+- **Copies into LVM:** `volume-copy`, `vm-disk-move` and `vm-clone` make a logical volume of the disk's size, then run `qemu-img convert -n` into it. A failure deletes the volume, also after a restart. Disks moved into one become block disks. Logical volumes are accepted as copy sources, by their `/dev/GROUP/NAME` path.
+- **Tests:**
+  - which groups are offered;
+  - adopting one formats nothing;
+  - LVM volumes and their guards;
+  - SMB with a password, guest access, refusals, and a share that won't mount;
+  - stop, rescan, provisioning;
+  - copies and moves into LVM;
+  - a browser test.
+- **Left for later:** iSCSI, ZFS and Ceph pools, and whole-disk (`disk`) pools, which would partition a disk.

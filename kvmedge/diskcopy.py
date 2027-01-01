@@ -96,24 +96,38 @@ class DiskCopy:
     def pool_dirs(self):
         return [os.path.realpath(path) for path in self.storage.pool_paths().values() if path.startswith("/")]
 
+    def volume_groups(self):
+        """/dev/GROUP of each LVM pool, whose volumes are links to block devices."""
+        found = []
+        for name, path in self.storage.pool_paths().items():
+            result = self.storage.virsh("pool-dumpxml", name)
+            try:
+                if result.returncode == 0 and ET.fromstring(result.stdout).get("type") == "logical":
+                    found.append(os.path.normpath(path))
+            except ET.ParseError:
+                continue
+        return found
+
     def inspect(self, path):
         """{format, virtualSize, chain}, having checked every file the image refers to."""
-        dirs = self.pool_dirs()
+        dirs, groups = self.pool_dirs(), self.volume_groups()
         chain, current, given, top = [], path, None, None
         label = os.path.basename(path)
         while current:
             if len(chain) >= MAX_CHAIN:
                 raise VmError(f"{label}'s backing files are nested more than {MAX_CHAIN} deep.")
             real = os.path.realpath(current) if current.startswith("/") else None
-            if not real or not any(under(real, tree) and real != tree for tree in dirs):
+            # A logical volume is /dev/GROUP/NAME, a link to /dev/dm-N: it's in the pool by its own name.
+            logical = bool(real) and os.path.dirname(os.path.normpath(current)) in groups
+            if not real or not (logical or any(under(real, tree) and real != tree for tree in dirs)):
                 raise VmError(f"{label} refers to {current}, which isn't a file in a storage pool. KVM Edge only "
                               "copies images whose files are all in pools.")
             try:
                 info = os.stat(real)
             except OSError:
                 raise VmError(f"{label} refers to {current}, which isn't there.") from None
-            if not stat.S_ISREG(info.st_mode):
-                raise VmError(f"{current} isn't a plain file, so KVM Edge doesn't copy it.")
+            if not (stat.S_ISBLK(info.st_mode) if logical else stat.S_ISREG(info.st_mode)):
+                raise VmError(f"{current} isn't a plain file or a logical volume, so KVM Edge doesn't copy it.")
             found = json.loads(self.qemu_img("info", "--output", "json", "-U", *(["-f", given] if given else []), real))
             kind = found.get("format")
             if kind not in SOURCE_FORMATS:
@@ -165,10 +179,10 @@ class DiskCopy:
     def disk_path(self, disk):
         """A disk element's file, whether it names the file or a pool volume."""
         source = disk.find("source")
-        if source is None or disk.get("type") not in ("file", "volume"):
+        if source is None or disk.get("type") not in ("file", "block", "volume"):
             return None
-        if disk.get("type") == "file":
-            return source.get("file")
+        if disk.get("type") in ("file", "block"):
+            return source.get("file") or source.get("dev")
         if source.get("pool") and source.get("volume"):
             self.storage.pool(source.get("pool"))
             return self.storage.volume_path(source.get("pool"), source.get("volume"))
@@ -198,6 +212,26 @@ class DiskCopy:
         threading.Thread(target=self.finish, args=(job, work), daemon=True, name="disk-copy").start()
         return {"task": job.summary(), "notes": ["It's on the Tasks page until it's done."]}
 
+    def recover(self, record):
+        """recover(), and the logical volumes a copy had made."""
+        note = recover(record)
+        removed = False
+        for item in (record.get("recovery") or {}).get("volumes") or []:
+            if isinstance(item, list) and len(item) == 2 and all(isinstance(part, str) for part in item):
+                removed = self.storage.virsh("vol-delete", "--pool", item[0], item[1]).returncode == 0 or removed
+        return note or ("The part-made copy was removed." if removed else None)
+
+    def destination(self, pool, name, out):
+        """Where a copy goes: a new file in a directory pool, or a new logical volume in an LVM pool."""
+        if self.storage.pool(pool)["type"] == "logical":
+            if out != "raw":
+                raise VmError("Volumes in an LVM pool are raw: choose raw.")
+            if self.storage.volume_path(pool, name):
+                raise VmError(f"{pool} already has a volume called {name}.")
+            return {"pool": pool, "name": name, "block": True, "final": None, "partial": None}
+        final, partial = self.storage.target(pool, name)
+        return {"pool": pool, "name": name, "block": False, "final": final, "partial": partial}
+
     def finish(self, job, work):
         try:
             work(job)
@@ -205,16 +239,28 @@ class DiskCopy:
             self.storage.tasks.finish(job, "done")
             self.log(f"{job.title}: done")
         except Exception as error:  # Reported in the task list; the thread must not die silently.
-            recover({"recovery": job.recovery})
+            self.recover({"recovery": job.recovery})
             cancelled = job.cancelled.is_set()
             self.storage.tasks.finish(job, "cancelled" if cancelled else "failed", "Cancelled." if cancelled else str(error))
             self.log(f"{job.title}: {job.state}: {job.error}")
 
-    def convert(self, job, path, kind, out, partial, final, pool):
-        """qemu-img convert into partial, reading its progress, then the copy takes its name."""
+    def convert(self, job, path, kind, out, destination, size):
+        """qemu-img convert into a part-file, reading its progress, then the copy takes its name. Into an LVM
+        pool, a logical volume of the disk's size is made first, and written in place."""
         if job.cancelled.is_set():
             raise VmError("Cancelled.")
-        process = self.popen([self.tool, "convert", "-p", "-f", kind, "-O", out, path, partial],
+        pool = destination["pool"]
+        if destination["block"]:
+            self.storage.must(f"Couldn't make {destination['name']} in {pool}", "vol-create-as", pool, destination["name"],
+                              f"{max(1, -(-size // GIB))}G")
+            job.recovery.setdefault("volumes", []).append([pool, destination["name"]])
+            self.storage.tasks.remember(job, volumes=list(job.recovery["volumes"]))
+            destination["final"] = self.storage.volume_path(pool, destination["name"])
+            arguments = ["-n", path, destination["final"]]  # -n: write into the volume that's there.
+        else:
+            arguments = [path, destination["partial"]]
+        final, partial = destination["final"], destination["partial"]
+        process = self.popen([self.tool, "convert", "-p", "-f", kind, "-O", out, *arguments],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         job.process = process
         start = job.done
@@ -232,6 +278,9 @@ class DiskCopy:
             raise VmError("Cancelled.")
         if process.returncode != 0:
             raise VmError(f"qemu-img couldn't copy {os.path.basename(path)}: {error.splitlines()[-1] if error else 'it failed'}")
+        job.recovery["left"] = max(1, job.recovery.get("left", 1) - 1)
+        if destination["block"]:
+            return
         if os.path.lexists(final):
             raise VmError(f"{pool} gained a file called {os.path.basename(final)} meanwhile.")
         os.chmod(partial, 0o600)
@@ -239,7 +288,6 @@ class DiskCopy:
         job.recovery["made"].append(final)
         self.storage.tasks.remember(job, made=list(job.recovery["made"]))
         self.storage.virsh("pool-refresh", pool)
-        job.recovery["left"] = max(1, job.recovery.get("left", 1) - 1)
 
     # ---------- what the agent offers
 
@@ -249,7 +297,7 @@ class DiskCopy:
         return format
 
     def copy(self, pool, name, toPool, toName, format):
-        """Copy a volume into a directory pool, converting it to qcow2 or raw: bringing in a disk
+        """Copy a volume into a directory or LVM pool, converting it to qcow2 or raw: bringing in a disk
         from VMware, VirtualBox or Hyper-V, or keeping a copy on another pool."""
         self.need_tool()
         out = self.output_format(format)
@@ -257,7 +305,7 @@ class DiskCopy:
         path = self.storage.volume_path(pool, name)
         if not path:
             raise VmError(f"{pool} has no volume called {name}.")
-        final, partial = self.storage.target(toPool, toName)
+        destination = self.destination(toPool, toName, out)
         running = self.running_users(path)
         if running:
             raise VmError(f"{', '.join(running)} {'are' if len(running) > 1 else 'is'} running from {name}, so a copy "
@@ -270,7 +318,8 @@ class DiskCopy:
                       resource={"type": "volume", "id": f"{toPool}/{toName}", "name": toName})
         job.phase = f"Copying {name}" + (f" from {image['format']} to {out}" if image["format"] != out else "")
         self.log(f"Copying {pool}/{name} ({image['format']}) to {toPool}/{toName} ({out})")
-        return self.start(job, lambda job: self.convert(job, path, image["format"], out, partial, final, toPool), [partial])
+        return self.start(job, lambda job: self.convert(job, path, image["format"], out, destination, image["virtualSize"]),
+                          [destination["partial"]] if destination["partial"] else [])
 
     def shut_off(self, uuid, doing):
         vm = self.machines.find(uuid)
@@ -297,12 +346,12 @@ class DiskCopy:
         return None
 
     @staticmethod
-    def point_at(disk, path, out):
-        disk.set("type", "file")
+    def point_at(disk, path, out, block=False):
+        disk.set("type", "block" if block else "file")
         source = disk.find("source")
         for attribute in list(source.attrib):
             del source.attrib[attribute]
-        source.set("file", path)
+        source.set("dev" if block else "file", path)
         for child in disk.findall("backingStore"):
             disk.remove(child)
         driver = disk.find("driver")
@@ -329,7 +378,7 @@ class DiskCopy:
             raise VmError(f"{target} isn't a file disk, so KVM Edge can't move it.")
         old_pool = self.pool_of(path, target)
         old_name = os.path.basename(path)
-        final, partial = self.storage.target(pool, name)
+        destination = self.destination(pool, name, out)
         image = self.inspect(path)
         self.space({pool: self.required(path, image["format"], out, image["virtualSize"])})
         job = DiskJob(f"Move {vm['name']}'s disk {target} to {pool}",
@@ -339,14 +388,15 @@ class DiskCopy:
         job.phase = f"Copying {target} to {pool}"
 
         def work(job):
-            self.convert(job, path, image["format"], out, partial, final, pool)
+            self.convert(job, path, image["format"], out, destination, image["virtualSize"])
+            final = destination["final"]
             job.phase = f"Pointing {vm['name']} at the copy"
             if self.machines.find(uuid)["state"] not in INACTIVE:
                 raise VmError(f"{vm['name']} was started meanwhile, so it still uses {target} where it was.")
             current = self.definition(vm)
-            self.point_at(self.disk_by_target(current, target), final, out)
+            self.point_at(self.disk_by_target(current, target), final, out, destination["block"])
             self.machines.define(vm, ET.tostring(current, encoding="unicode"))
-            self.storage.tasks.remember(job, made=[])  # The VM uses the copy now: it stays.
+            self.storage.tasks.remember(job, made=[], volumes=[])  # The VM uses the copy now: it stays.
             self.log(f"VM {vm['name']} ({uuid}): disk {target} moved from {path} to {final}")
             if not removeOld:
                 job.notes.append(f"The disk where it was, {old_pool}/{old_name}, is kept. Delete it once {vm['name']} "
@@ -364,7 +414,7 @@ class DiskCopy:
                              else f"Couldn't delete {old_pool}/{old_name}: {libvirt_message(result)}")
 
         self.log(f"Moving VM {vm['name']}'s disk {target} to {pool}/{name} ({out})")
-        return self.start(job, work, [partial])
+        return self.start(job, work, [destination["partial"]] if destination["partial"] else [])
 
     def clone(self, uuid, name):
         """A new VM like a shut-off one, with copies of its disks, a new UUID and new MAC addresses."""
@@ -390,14 +440,17 @@ class DiskCopy:
             if device != "disk" or not path:
                 raise VmError(f"{vm['name']}'s {target} isn't a file disk, so KVM Edge can't copy it.")
             pool = self.pool_of(path, target)
-            self.storage.pool(pool, directory=True)
             image = self.inspect(path)
-            out = image["format"] if image["format"] in TARGET_FORMATS else "qcow2"
-            final, partial = self.storage.target(pool, f"{name}-{target}.{out}")
+            if self.storage.pool(pool)["type"] == "logical":
+                out, copy_name = "raw", f"{name}-{target}"  # Beside it, as another logical volume.
+            else:
+                out = image["format"] if image["format"] in TARGET_FORMATS else "qcow2"
+                copy_name = f"{name}-{target}.{out}"
+            destination = self.destination(pool, copy_name, out)
             plans.append({"disk": disk, "target": target, "path": path, "format": image["format"], "out": out,
-                          "final": final, "partial": partial, "pool": pool})
+                          "destination": destination, "size": image["virtualSize"]})
             needs[pool] = needs.get(pool, 0) + self.required(path, image["format"], out, image["virtualSize"])
-            locks.update({f"pool:{pool}": SHARED, f"file:{pool}/{os.path.basename(final)}": EXCLUSIVE,
+            locks.update({f"pool:{pool}": SHARED, f"file:{pool}/{copy_name}": EXCLUSIVE,
                           f"file:{pool}/{os.path.basename(path)}": SHARED})
         self.space(needs)
         nvram = root.find("os/nvram")
@@ -419,8 +472,8 @@ class DiskCopy:
         def work(job):
             for index, plan in enumerate(plans):
                 job.phase = f"Copying {plan['target']} ({index + 1} of {len(plans)})"
-                self.convert(job, plan["path"], plan["format"], plan["out"], plan["partial"], plan["final"], plan["pool"])
-                self.point_at(plan["disk"], plan["final"], plan["out"])
+                self.convert(job, plan["path"], plan["format"], plan["out"], plan["destination"], plan["size"])
+                self.point_at(plan["disk"], plan["destination"]["final"], plan["out"], plan["destination"]["block"])
             job.phase = f"Defining {name}"
             if nvram_copy:
                 descriptor = os.open(nvram_copy[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -432,7 +485,7 @@ class DiskCopy:
                                             lambda path: self.machines.virsh("define", path))
             if result.returncode != 0:
                 raise VmError(f"libvirt refused the clone: {libvirt_message(result)}")
-            self.storage.tasks.remember(job, made=[])
+            self.storage.tasks.remember(job, made=[], volumes=[])
             job.notes.append(f"{name} has new MAC addresses, so its own addresses. Inside, it's still a copy of "
                              f"{vm['name']}: the same host name, machine ID and SSH host keys. Change them before both "
                              "run on the same network.")
@@ -442,4 +495,4 @@ class DiskCopy:
             self.log(f"VM {vm['name']} ({uuid}) cloned as {name}")
 
         self.log(f"Cloning VM {vm['name']} as {name}: {len(plans)} disk{'s' if len(plans) != 1 else ''}")
-        return self.start(job, work, [plan["partial"] for plan in plans])
+        return self.start(job, work, [plan["destination"]["partial"] for plan in plans if plan["destination"]["partial"]])

@@ -546,6 +546,16 @@ The **Storage** page shows libvirt's storage pools with their free space, and ea
 - **A directory on this host**, such as a second disk mounted at `/srv/vms`. An existing directory is used as it is, and the disk images and ISOs already in it show up as volumes, ready to attach to VMs; a new directory is created inside an existing one. Since a pool's files can be deleted or given to a VM, KVM Edge refuses directories that would expose the system's own files, also after following links: `/`, `/etc`, `/usr`, `/boot`, `/root`, `/run`, `/tmp` and the like, KVM Edge's state, `/var` outside `/var/lib/libvirt`, libvirt's own `/var/lib/libvirt/qemu`, a home directory itself (use a directory inside it), hidden directories, and directories inside or around another pool.
 - **An NFS share**, which libvirt mounts itself, now and whenever the host starts, by default at `/var/lib/libvirt/pools/NAME`. The host needs an NFS client (`sudo apt install nfs-common`), and the server has to let it read and write as root (`no_root_squash`) or as libvirt's `libvirt-qemu` user. A pool that doesn't start, because the share can't be mounted, say, isn't kept.
 
+- **An SMB (Windows or Samba) share**, mounted like an NFS share, by default at `/var/lib/libvirt/pools/NAME`.
+  - The host needs `cifs-utils`.
+  - Give a user name and password, or leave them empty for guest access. The agent keeps them in a file only root can read (`/etc/kvm-edge/smb/NAME.credentials`), never in libvirt's pool settings. Removing the pool deletes the file.
+  - The share is mounted for libvirt's `libvirt-qemu` user, so that account on the server needs read and write access. It's mounted with `nobrl`, which qemu's image locks need over SMB.
+- **An LVM volume group** that already exists. KVM Edge never formats or partitions anything for it. Its logical volumes show up as volumes, and new disks in it are raw logical volumes, attached as block devices.
+  - A group is only offered while the host doesn't use any of its volumes: mounted, swapped on, or open for anything but a VM. A group with thin volumes isn't offered either.
+  - Give VMs a volume group of their own, so the host's own volumes can't be deleted or attached from the Storage page. Deleting a volume someone has open is refused.
+
+Each running pool has **Rescan**, which looks again for files or volumes added outside KVM Edge, and **Stop**, when no running VM uses it. Thin-provisioned disks use less than their size, so a pool's bar also says what its volumes could grow to, and how far past the pool's size that is when they're overcommitted.
+
 **Remove** on a pool no VM uses stops libvirt using it (and unmounts an NFS share), but never deletes its files: add the pool again to get them back. A stopped pool has a **Start** button.
 
 - **Download** has the host fetch a file over HTTPS from a public address, up to 64 GiB. Redirects must stay on HTTPS, and every address the download connects to must be a public one, after DNS and after any redirect: the agent runs as root on your network, so a link can't make it fetch from this host, your LAN, or a cloud provider's metadata address. Paste the file's SHA-256 from the download page and KVM Edge deletes the file if it doesn't match.
@@ -554,7 +564,7 @@ The **Storage** page shows libvirt's storage pools with their free space, and ea
 
 **Copying, converting, moving and cloning disks** each run as a task on the Tasks page, with `qemu-img` (`sudo apt install qemu-utils`):
 
-- **Copy**, beside a volume, copies it into a directory pool as qcow2 or raw. This also brings in disks from other hypervisors: upload or download a VMware (`.vmdk`), VirtualBox (`.vdi`) or Hyper-V (`.vhdx`, `.vhd`) disk, then copy it to qcow2.
+- **Copy**, beside a volume, copies it into a directory pool as qcow2 or raw, or into an LVM pool as a raw logical volume of the disk's size. This also brings in disks from other hypervisors: upload or download a VMware (`.vmdk`), VirtualBox (`.vdi`) or Hyper-V (`.vhdx`, `.vhd`) disk, then copy it to qcow2.
   - Backing files are folded in, so the copy stands on its own.
   - The pool must have room for it, as `qemu-img measure` works it out.
   - A disk a running VM uses isn't copied, since the copy wouldn't be consistent.

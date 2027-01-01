@@ -72,6 +72,8 @@ def parse_pool(text):
         "path": root.findtext("target/path"),
         "sourceHost": root.find("source/host").get("name") if root.find("source/host") is not None else None,
         "sourcePath": root.find("source/dir").get("path") if root.find("source/dir") is not None else None,
+        "sourceFormat": root.find("source/format").get("type") if root.find("source/format") is not None else None,
+        "sourceName": root.findtext("source/name"),  # An LVM pool's volume group.
         "capacity": to_bytes(root.find("capacity")),
         "allocation": to_bytes(root.find("allocation")),
         "available": to_bytes(root.find("available")),
@@ -159,6 +161,8 @@ def gather(vms, virsh=discovery.virsh):
             volume["usedBy"] = used.get(volume["path"], []) + used.get(f"{pool['name']}/{volume['name']}", [])
             volume["baseOf"] = bases.get(volume["path"], [])
         pool["volumes"].sort(key=lambda volume: volume["name"].lower())
+        # What its disks could grow to, thin-provisioned: more than the pool holds is overcommitted.
+        pool["provisioned"] = sum(volume["capacity"] or 0 for volume in pool["volumes"] if not volume["iso"])
     pools.sort(key=lambda pool: pool["name"].lower())
     return {"available": True, "pools": pools, "standard": STANDARD_POOLS, "catalog": catalog(pools)}
 

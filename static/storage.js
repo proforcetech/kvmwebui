@@ -17,6 +17,11 @@ export function directoryPools() {
 }
 
 function poolKind(pool) {
+  if (pool.type === "netfs" && pool.sourceFormat === "cifs") {
+    return `SMB share${pool.sourceHost ? ` <code>//${esc(pool.sourceHost)}/${esc(pool.sourcePath || "")}</code>` : ""}${pool.path
+      ? ` mounted at <code>${esc(pool.path)}</code>` : ""}`;
+  }
+  if (pool.type === "logical") return `LVM volume group <code>${esc(pool.sourceName || pool.path || "")}</code>`;
   if (pool.type === "netfs") {
     return `NFS share${pool.sourceHost ? ` <code>${esc(pool.sourceHost)}:${esc(pool.sourcePath || "/")}</code>` : ""}${pool.path
       ? ` mounted at <code>${esc(pool.path)}</code>` : ""}`;
@@ -110,13 +115,16 @@ function poolPanel(pool) {
       ${button("Upload", "storage-upload", { pool: pool.name }, "small")}` : ""}
       ${button("New volume", "volume-new", { pool: pool.name }, "small")}`
     : button("Start", "pool-start", { name: pool.name }, "small primary")}
+    ${pool.active ? `<button class="text-button" type="button" data-action="pool-refresh" data-name="${esc(pool.name)}"
+      title="Look again for files or volumes added outside KVM Edge">Rescan</button>
+      <button class="text-button" type="button" data-action="pool-stop" data-name="${esc(pool.name)}">Stop</button>` : ""}
     ${used ? "" : `<button class="text-button remove" type="button" data-action="pool-remove" data-name="${esc(pool.name)}">Remove</button>`}`;
   return `<section class="panel pool">
     <div class="panel-head"><div><h2>${esc(pool.name)} ${pool.active ? "" : '<span class="badge warning">Stopped</span>'}</h2>
       <p>${poolKind(pool)}${pool.autostart ? "" : " · doesn't start with the host"}</p></div>
       <div class="heading-actions">${actions}</div></div>
     ${pool.capacity ? `<div class="pool-space">${meter(pool.allocation, pool.capacity)}
-      <small>${esc(formatBytes(pool.available))} free of ${esc(formatBytes(pool.capacity))}</small></div>` : ""}
+      <small>${esc(formatBytes(pool.available))} free of ${esc(formatBytes(pool.capacity))}${provisioned(pool)}</small></div>` : ""}
     ${pool.active ? `<div class="table-wrap"><table><thead><tr><th scope="col">Volume</th><th scope="col">Size</th>
       <th scope="col">Format</th><th scope="col">Used by</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
       <tbody>${pool.volumes.map(volume => volumeRow(pool, volume)).join("")
@@ -125,6 +133,14 @@ function poolPanel(pool) {
           class="muted">None match the filter.</td></tr>` : ""}</tbody></table></div>`
       : `<p class="muted-pad">Start it to see its volumes.${pool.type === "netfs" ? " Starting mounts the share, so the NFS server must be reachable." : ""}</p>`}
   </section>`;
+}
+
+// Thin-provisioned disks hold less than their size: what they could all grow to, against the pool.
+function provisioned(pool) {
+  if (!pool.provisioned || pool.provisioned <= pool.allocation) return "";
+  const over = pool.provisioned > pool.capacity;
+  return ` · <span class="${over ? "provision-over" : ""}" title="The size of all its volumes together, if each filled up">volumes
+    could grow to ${esc(formatBytes(pool.provisioned))}${over ? `, ${Math.round(pool.provisioned / pool.capacity * 100)}% of the pool` : ""}</span>`;
 }
 
 const lower = text => text.charAt(0).toLowerCase() + text.slice(1);
@@ -165,13 +181,27 @@ export function storagePage() {
 
 // ---------- dialogs' contents
 
-export function poolBody(field, selectField) {
+export function poolBody(field, selectField, sources = null) {
   // NFS is still offered when this host's support isn't known; only a known lack holds it back.
   const nfs = !lacks("storage.nfs");
+  const groups = sources?.lvm?.groups || [];
+  const usable = groups.filter(group => group.usable);
+  const smb = sources?.smb?.available !== false;
   return `${selectField({ scope: "pool", name: "kind", label: "Where", wide: true, value: "dir",
-      options: [["dir", "A directory on this host"], ...(nfs ? [["netfs", "An NFS share"]] : [])],
-      hint: nfs ? "A directory can be on any disk mounted on this host. libvirt mounts NFS shares itself, and again when the host starts."
+      options: [["dir", "A directory on this host"], ...(nfs ? [["netfs", "An NFS share"]] : []), ...(smb ? [["smb", "An SMB (Windows) share"]] : []),
+        ...(usable.length ? [["lvm", "An LVM volume group"]] : [])],
+      hint: nfs ? "A directory can be on any disk mounted on this host. libvirt mounts NFS and SMB shares itself, and again when the host starts."
         : `A directory can be on any disk mounted on this host. NFS shares aren't offered: ${esc(feature("storage.nfs").reason)}` })}
+    ${selectField({ scope: "pool", name: "group", label: "Volume group", wide: true, value: usable[0]?.name,
+      options: usable.map(group => [group.name, `${group.name} · ${formatBytes(group.free)} free of ${formatBytes(group.size)}`]),
+      hint: "An existing group, used as it is: nothing is formatted. Its logical volumes show up as volumes." })}
+    ${groups.some(group => !group.usable) ? `<p class="wide dialog-note" data-field="groups-unusable">Not offered: ${groups.filter(group => !group.usable)
+      .map(group => `<strong>${esc(group.name)}</strong>: ${esc(group.reason)}`).join(" ")}</p>` : ""}
+    ${field({ scope: "pool", name: "share", label: "Share", placeholder: "vms", hint: "Its name on the server, optionally with a folder: vms/kvm." })}
+    ${field({ scope: "pool", name: "username", label: "User name", optional: true, maxlength: 256, hint: "Empty for guest access." })}
+    ${field({ scope: "pool", name: "password", label: "Password", type: "password", optional: true, maxlength: 256,
+      hint: "Kept by the agent in a file only root can read, not in libvirt's settings." })}
+    ${field({ scope: "pool", name: "domain", label: "Domain or workgroup", optional: true, maxlength: 64 })}
     ${field({ scope: "pool", name: "name", label: "Pool name", placeholder: "vms", maxlength: 64,
       hint: "Letters, numbers, dots, hyphens, underscores." })}
     ${field({ scope: "pool", name: "path", label: "Directory", placeholder: "/srv/vms", wide: true, maxlength: 255,
@@ -184,12 +214,22 @@ export function poolBody(field, selectField) {
     <p class="wide dialog-note">KVM Edge never deletes a pool's files: removing a pool only stops libvirt using it.</p>`;
 }
 
+const POOL_FIELDS = {
+  dir: ["path"], netfs: ["host", "export", "mount"], smb: ["host", "share", "username", "password", "domain", "mount"],
+  lvm: ["group", "groups-unusable"],
+};
+const POOL_REQUIRED = ["path", "host", "export", "share", "group"];
+
 export function showPoolKind(root) {
-  const netfs = root.querySelector('[name="kind"]').value === "netfs";
-  for (const name of ["host", "export", "mount"]) root.querySelector(`[data-field="${name}"]`).hidden = !netfs;
-  root.querySelector('[data-field="path"]').hidden = netfs;
-  for (const name of ["path", "host", "export"]) {
-    root.querySelector(`[name="${name}"]`).toggleAttribute("data-required", !root.querySelector(`[data-field="${name}"]`).hidden);
+  const kind = root.querySelector('[name="kind"]').value;
+  for (const name of new Set(Object.values(POOL_FIELDS).flat())) {
+    const item = root.querySelector(`[data-field="${name}"]`);
+    if (item) item.hidden = !POOL_FIELDS[kind].includes(name);
+  }
+  const server = root.querySelector('[data-field="host"] label');
+  if (server) server.textContent = kind === "smb" ? "SMB server" : "NFS server";
+  for (const name of POOL_REQUIRED) {
+    root.querySelector(`[name="${name}"]`)?.toggleAttribute("data-required", !root.querySelector(`[data-field="${name}"]`).hidden);
   }
 }
 
@@ -226,17 +266,18 @@ export function uploadBody(pool, selectField) {
 }
 
 export function volumeBody(pool, field, selectField) {
+  const logical = poolByName(pool)?.type === "logical";
   return `${selectField({ scope: "vol", name: "pool", label: "Pool", value: pool,
       options: (store.storage?.pools || []).filter(item => item.active).map(item => [item.name, item.name]) })}
-    ${selectField({ scope: "vol", name: "format", label: "Format", value: "qcow2",
-      options: [["qcow2", "qcow2 (grows as it fills)"], ["raw", "raw (full size at once)"]] })}
+    ${selectField({ scope: "vol", name: "format", label: "Format", value: logical ? "raw" : "qcow2",
+      options: logical ? [["raw", "raw: a logical volume"]] : [["qcow2", "qcow2 (grows as it fills)"], ["raw", "raw (full size at once)"]] })}
     ${field({ scope: "vol", name: "volume", label: "Name", wide: true, placeholder: "data.qcow2" })}
     ${field({ scope: "vol", name: "size", label: "Size, GiB", type: "number", value: 20, min: 1, max: 65536 })}`;
 }
 
-// Pools a copy can go into: running directory pools.
+// Pools a copy can go into: running directory and LVM pools.
 export function copyPools() {
-  return (store.storage?.pools || []).filter(pool => pool.active && ["dir", "netfs"].includes(pool.type));
+  return (store.storage?.pools || []).filter(pool => pool.active && ["dir", "netfs", "logical"].includes(pool.type));
 }
 
 // web.vmdk -> web.qcow2, as the agent names copies in another format.

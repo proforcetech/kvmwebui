@@ -118,8 +118,11 @@ COMMANDS = {
     "vm-snapshot-delete": ("uuid", "name"),
     "vm-create": ("name", "vcpus", "memoryMiB", "firmware", "disk", "install", "network", "mac", "autostart", "start"),
     # Storage. Downloads and uploads run in the background; storage-jobs follows them.
-    "pool-create": ("name", "kind", "path", "host", "export"),
+    "pool-create": ("name", "kind", "path", "host", "export", "group", "username", "password", "domain"),
     "pool-start": ("name",),
+    "pool-stop": ("name",),
+    "pool-refresh": ("name",),
+    "pool-sources": (),
     "pool-remove": ("name",),
     "volume-create": ("pool", "name", "sizeGiB", "format"),
     "volume-delete": ("pool", "name"),
@@ -322,11 +325,13 @@ class Agent:
         for owner in (self.storage, self.backups, self.docker, self.stacks):
             owner.tasks = self.tasks
         self.disk_copy = diskcopy.DiskCopy(self.storage, self.machines)
+        self.tasks.recovering("disk-copy", lambda record: self.disk_copy.recover(record))
+        self.storage.smb_dir = Path(applier.origin_dir).parent / "smb"  # Beside KVM Edge's other configuration.
         for kind, recover in (("download", self.storage.recover), ("upload", self.storage.recover),
                               ("backup", self.backups.recover), ("restore", self.backups.recover),
                               ("pull", self.docker.recover), ("stack", self.stacks.recover),
                               ("recreate", lambda record: containers.recover(self.docker, record)),
-                              ("snapshot-delete", Snapshots.recover), ("disk-copy", diskcopy.recover)):
+                              ("snapshot-delete", Snapshots.recover)):
             self.tasks.recovering(kind, recover)
         self.capability_report = capabilities or Capabilities(lambda: gather_capabilities(
             docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
@@ -728,11 +733,20 @@ class Agent:
     def storage_cloud_image(self, image):
         return self.storage.cloud_image(image)
 
-    def pool_create(self, name, kind, path, host, export):
-        return self.storage.pool_create(name, kind, path, host, export)
+    def pool_create(self, name, kind, path, host, export, group, username, password, domain):
+        return self.storage.pool_create(name, kind, path, host, export, group, username, password, domain)
 
     def pool_start(self, name):
         return self.storage.pool_start(name)
+
+    def pool_stop(self, name):
+        return self.storage.pool_stop(name)
+
+    def pool_refresh(self, name):
+        return self.storage.pool_refresh(name)
+
+    def pool_sources(self):
+        return self.storage.pool_sources()
 
     def pool_remove(self, name):
         return self.storage.pool_remove(name)
