@@ -1431,6 +1431,37 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_text("#view", "UEFI, Secure Boot on")
         self.assertEqual(self.errors, [])
 
+    def test_cpu_and_memory(self):
+        self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
+                                "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"
+                                "</domainCapabilities>")
+        self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
+        defined = lambda: vms.parse_domain(self.libvirt.domains[WEB]["xml"])  # noqa: E731
+        self.page.click('[data-action="vm-cpu"]')
+        self.assertTrue(self.page.locator('[data-cpu-part="custom"]').is_hidden())
+        self.page.select_option("#f-cpu-mode", "host-model")
+        self.page.fill("#f-cpu-max", "4")
+        self.page.select_option("#f-cpu-layout", "manual")
+        self.page.fill("#f-cpu-cores", "2")
+        self.page.fill("#f-cpu-threads", "2")
+        self.page.fill("#f-cpu-cpuset", "0-3")
+        self.page.check("#f-cpu-pin")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Saved web's CPU settings.")
+        cpu = defined()["cpu"]
+        self.assertEqual((cpu["mode"], cpu["topology"]["threads"], cpu["pinned"]), ("host-model", 2, ["0", "1", "2", "3"]))
+        self.wait_for_text("#view", "Each vCPU pinned: 0, 1, 2, 3")
+        # Memory: a ceiling above what it starts with, and free pages back to the host.
+        self.page.click('[data-action="vm-memory"]')
+        self.page.fill("#f-mem-max", "4")
+        self.page.check("#f-mem-fpr")
+        self.page.click("#editor button[type=submit]")
+        self.wait_for_text("#notice", "Saved web's memory settings.")
+        self.assertEqual((defined()["maxMemoryMiB"], defined()["freePageReporting"]), (4096, True))
+        self.wait_for_text("#view", "2 GiB up to 4 GiB while it runs")
+        self.assertIn("On, free memory goes back to the host", self.text("#view"))
+        self.assertEqual(self.errors, [])
+
     def test_adding_changing_and_removing_other_devices(self):
         self.page.goto(f"{self.base}/#guests/{WEB}/hardware")
         defined = lambda: ET.fromstring(self.libvirt.domains[WEB]["xml"])

@@ -595,6 +595,67 @@ class HardwareTests(unittest.TestCase):
         with self.assertRaisesRegex(VmError, "Shut down web"):
             self.machines.firmware(WEB, "uefi", False, "keep")
 
+    def test_cpu_model_topology_ceiling_and_pinning(self):
+        self.libvirt.domcaps = (
+            "<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
+            "<mode name='host-model' supported='yes'><model fallback='forbid'>Skylake-Client</model></mode>"
+            "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model><model usable='no'>EPYC</model>"
+            "</mode></cpu></domainCapabilities>")
+        self.machines.settings(WEB, None, 2, None, None)
+        result = self.machines.cpu(WEB, "custom", "Haswell", {"sockets": 1, "cores": 2, "threads": 2}, 4, "", False)
+        saved = self.saved()
+        self.assertEqual((saved["vcpus"], saved["maxVcpus"]), (2, 4))
+        self.assertEqual((saved["cpu"]["mode"], saved["cpu"]["model"]), ("custom", "Haswell"))
+        self.assertEqual(saved["cpu"]["topology"], {"sockets": 1, "dies": 1, "cores": 2, "threads": 2})
+        self.assertIn("raise the count up to 4", result["notes"][0])
+        # A count up to the ceiling keeps it, and so does the topology.
+        self.machines.settings(WEB, None, 3, None, None)
+        self.assertEqual((self.saved()["vcpus"], self.saved()["maxVcpus"]), (3, 4))
+        self.assertEqual(self.saved()["cpu"]["topology"]["cores"], 2)
+        # Pinned, each vCPU to its own host CPU; then a plain set.
+        self.machines.cpu(WEB, "host-passthrough", None, None, 4, "2-5", True)
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        self.assertEqual([pin.get("cpuset") for pin in root.findall("cputune/vcpupin")], ["2", "3", "4", "5"])
+        self.assertEqual((root.find("cpu").get("mode"), root.find("cpu/model"), root.find("cpu/topology")),
+                         ("host-passthrough", None, None))
+        self.machines.cpu(WEB, "host-model", None, None, 4, "0-1", False)
+        root = ET.fromstring(self.libvirt.domains[WEB]["xml"])
+        self.assertIsNone(root.find("cputune"))
+        self.assertEqual(root.find("vcpu").get("cpuset"), "0-1")
+        self.assertEqual(vms.cpu_words(self.saved()["cpu"]), "a copy of the host's CPU model, on host CPUs 0-1")
+        for arguments, message in [
+                (("custom", "EPYC", None, 4, "", False), "can't run the CPU model EPYC"),
+                (("custom", None, None, 4, "", False), "Choose a CPU model"),
+                (("turbo", None, None, 4, "", False), "Choose the host's CPU"),
+                (("host-model", None, None, 2, "", False), "Lower the vCPU count first"),
+                (("host-model", None, None, 9, "", False), "to 8"),
+                (("host-model", None, {"sockets": 1, "cores": 3, "threads": 1}, 4, "", False), "must equal"),
+                (("host-model", None, None, 4, "1-9", False), "from 0 to 7"),
+                (("host-model", None, None, 4, "a", False), "numbers and ranges"),
+                (("host-model", None, None, 4, "0-2", True), "at least 4 host CPUs")]:
+            with self.subTest(arguments), self.assertRaisesRegex(VmError, message):
+                self.machines.cpu(WEB, *arguments)
+
+    def test_memory_ceiling_balloon_and_free_page_reporting(self):
+        self.machines.settings(WEB, None, None, 2048, None)
+        self.machines.memory(WEB, 4096, True, True)
+        saved = self.saved()
+        self.assertEqual((saved["memoryMiB"], saved["maxMemoryMiB"], saved["balloon"], saved["freePageReporting"]),
+                         (2048, 4096, "virtio", True))
+        self.machines.settings(WEB, None, None, 3072, None)  # Up to the ceiling, which stays.
+        self.assertEqual((self.saved()["memoryMiB"], self.saved()["maxMemoryMiB"]), (3072, 4096))
+        self.machines.settings(WEB, None, None, 6144, None)  # Past it: both, as before.
+        self.assertEqual((self.saved()["memoryMiB"], self.saved()["maxMemoryMiB"]), (6144, 6144))
+        self.machines.memory(WEB, 6144, False, False)
+        self.assertEqual(self.saved()["balloon"], "none")
+        for arguments, message in [((8192, False, False), "turn it on"), ((6144, False, True), "through the balloon"),
+                                   ((1024, True, False), "Lower its memory first"), ((99999, True, False), "16384"),
+                                   ((6144, "yes", False), "on or off")]:
+            with self.subTest(arguments), self.assertRaisesRegex(VmError, message):
+                self.machines.memory(WEB, *arguments)
+        self.libvirt.domains[WEB]["state"] = "running"
+        self.assertIn("when it's shut down and started again", self.machines.memory(WEB, 8192, True, False)["notes"][0])
+
     def test_secure_boot_needs_q35_and_nvram_outside_libvirts_directory_stays(self):
         self.libvirt.domains[WEB]["xml"] = self.libvirt.domains[WEB]["xml"].replace("pc-q35-9.2", "pc-i440fx-9.2")
         with self.assertRaisesRegex(VmError, "needs a q35 machine"):

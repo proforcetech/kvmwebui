@@ -12,7 +12,7 @@ import {
   totpSetupBody, upstreamVia, HOST_TARGET,
 } from "./views.js";
 import {
-  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, firmwareBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
+  VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, firmwareBody, cpuBody, memoryBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
 } from "./vms.js";
 import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.js";
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
@@ -2823,6 +2823,46 @@ function firmwareDialog(uuid) {
   syncFirmware(vm);
 }
 
+function cpuDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  hardwareDialog({
+    uuid, title: `${vm.name}'s CPU`, submitLabel: "Save",
+    body: cpuBody(vm, store.capabilities?.cpu || {}, store.vms?.host?.cpus || vm.maxVcpus),
+    request: () => {
+      const mode = value(dialogFields, "mode");
+      const number = name => Number(value(dialogFields, name));
+      const manual = !vm.fixedLayout?.vcpus && !vm.cpu?.numa && value(dialogFields, "layout") === "manual";
+      return ["cpu", { mode, model: mode === "custom" ? value(dialogFields, "model") : null, maxVcpus: number("maxVcpus"),
+        topology: manual ? { sockets: number("sockets"), cores: number("cores"), threads: number("threads") }
+          : (vm.fixedLayout?.vcpus || vm.cpu?.numa) ? vm.cpu?.topology && { ...vm.cpu.topology } : null,
+        cpuset: value(dialogFields, "cpuset"), pin: checked(dialogFields, "pin") }];
+    },
+    done: () => `Saved ${vm.name}'s CPU settings.`,
+  });
+  active.context.cpu = true;
+}
+
+function syncCpu() {
+  const mode = dialogFields.querySelector('[name="mode"]')?.value;
+  const layout = dialogFields.querySelector('[name="layout"]')?.value;
+  for (const part of dialogFields.querySelectorAll("[data-cpu-part]")) {
+    part.hidden = part.dataset.cpuPart === "custom" ? mode !== "custom" : layout !== "manual";
+  }
+}
+
+function memoryDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  hardwareDialog({
+    uuid, title: `${vm.name}'s memory`, submitLabel: "Save",
+    body: memoryBody(vm, store.vms?.host?.memoryMiB),
+    request: () => ["memory", { maxMemoryMiB: Math.round(Number(value(dialogFields, "maxMemory")) * 1024),
+      balloon: checked(dialogFields, "balloon"), freePageReporting: checked(dialogFields, "freePageReporting") }],
+    done: () => `Saved ${vm.name}'s memory settings.`,
+  });
+}
+
 // The firmware dialog's warning shows once the firmware differs from what the system was installed with.
 function syncFirmware(vm) {
   const firmware = dialogFields.querySelector('[name="firmware"]');
@@ -4932,6 +4972,8 @@ const actions = {
   "vm-boot-order": ({ uuid }) => bootOrderDialog(uuid),
   "vm-boot-once": ({ uuid }) => bootOnceDialog(uuid),
   "vm-firmware": ({ uuid }) => firmwareDialog(uuid),
+  "vm-cpu": ({ uuid }) => cpuDialog(uuid),
+  "vm-memory": ({ uuid }) => memoryDialog(uuid),
   "boot-move": ({ key, by }) => {
     const item = dialogFields.querySelector(`[data-boot-item="${CSS.escape(key)}"]`);
     const other = Number(by) < 0 ? item?.previousElementSibling : item?.nextElementSibling;
@@ -5450,6 +5492,7 @@ dialogFields.addEventListener("change", event => {
   }
   if (active?.context?.schedule && ["all", "frequency"].includes(event.target.name)) showScheduleFields();
   if (active?.context?.alerts && ["webhookOn", "emailOn"].includes(event.target.name)) showAlertFields(dialogFields);
+  if (active?.context?.cpu && ["mode", "layout"].includes(event.target.name)) syncCpu();
   if (active?.context?.alertRule && event.target.name === "metric") {
     dialogFields.querySelector("[data-unit]").textContent = UNITS[event.target.value];
   }

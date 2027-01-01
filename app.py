@@ -86,6 +86,8 @@ VM_ACTIONS = {  # path ending -> (agent command, the request's fields with their
     "clipboard": ("vm-clipboard", {"enabled": None}),
     "boot-once": ("vm-boot-once", {"key": None}),
     "firmware": ("vm-firmware", {"firmware": None, "secureBoot": False, "machine": "keep"}),
+    "cpu": ("vm-cpu", {"mode": None, "model": None, "topology": None, "maxVcpus": None, "cpuset": "", "pin": False}),
+    "memory": ("vm-memory", {"maxMemoryMiB": None, "balloon": True, "freePageReporting": False}),
     "nic-settings": ("vm-nic-settings", {"mac": None, "model": None, "link": "up", "newMac": None, "inboundMbps": None,
                                          "outboundMbps": None, "mtu": None}),
     "snapshot-create": ("vm-snapshot-create", {"name": None, "description": "", "memory": None, "quiesce": None}),
@@ -368,6 +370,8 @@ VM_AUDITED = {
     "nic-add": ("network",), "nic-remove": ("mac",), "nic-move": ("mac", "network"),
     "nic-settings": ("mac", "model", "link", "newMac", "inboundMbps", "outboundMbps", "mtu"), "clipboard": ("enabled",),
     "boot-once": ("key",), "firmware": ("firmware", "secureBoot", "machine"), "device": ("kind", "action", "settings"),
+    "cpu": ("mode", "model", "topology", "maxVcpus", "cpuset", "pin"),
+    "memory": ("maxMemoryMiB", "balloon", "freePageReporting"),
     "snapshot-create": ("name", "memory", "quiesce"), "snapshot-revert": ("name",), "snapshot-delete": ("name",),
     "console": ("kind",),
 }
@@ -396,6 +400,8 @@ FIELD_TYPES = {
     "subnet": TEXT, "gateway": TEXT, "container": TEXT, "address": TEXT, "aliases": LIST,
     "disks": LIST, "order": LIST, "public": LIST, "uuids": LIST, "stacks": LIST, "volumeNames": LIST, "binds": LIST,
     "dumps": LIST,
+    "mode": TEXT, "cpuset": TEXT, "maxVcpus": NUMBER, "maxMemoryMiB": NUMBER, "pin": BOOL, "balloon": BOOL,
+    "freePageReporting": BOOL, "topology": OBJECT,
     "alerts": OBJECT, "disk": OBJECT, "install": OBJECT, "schedule": OBJECT, "spec": OBJECT, "ports": OBJECT,
     "destination": TEXT + OBJECT,  # A destination's ID, or its settings when saving one.
 }

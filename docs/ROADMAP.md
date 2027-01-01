@@ -1603,3 +1603,34 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - per-alert channels and severities;
   - alerts on a storage pool's growth, temperatures, certificates nearing expiry (the health checks cover what they cover);
   - a maintenance switch in the UI. Silences do that job for alerts.
+
+## Phase 13d: CPU model, topology, pinning and memory ceilings (done)
+
+- **Reading.** `parse_domain` gains:
+  - `cpu`: mode, model, topology, `cpuset`, per-vCPU pins, and whether NUMA cells are set out;
+  - `balloon` and `freePageReporting`.
+
+  Pending changes list the CPU (`cpu_words`), the balloon, and a vCPU or memory maximum, but only when a maximum above the count is involved, so a plain count change isn't listed twice.
+- **What the host offers.** `parse_domcaps` reads the CPU modes: whether host-passthrough works, the host-model's name, and the usable custom models. The capability report passes them to the UI as `cpu`.
+- **`vm-cpu`** (uuid, mode, model, topology, maxVcpus, cpuset, pin):
+  - **mode:** host-passthrough (`check="none" migratable="on"`), host-model, or a custom model (`match="exact"`, `fallback="forbid"`), which must be one libvirt lists as usable;
+  - **maxVcpus:** from the current count to the host's CPUs, written as `<vcpu current>`;
+  - **topology:** sockets × cores × threads, which must equal the maximum; automatic removes it;
+  - **cpuset:** a CPU list within the host's CPUs. With `pin`, each vCPU gets its own CPU from it (`<cputune><vcpupin>`), and other `cputune` settings stay.
+
+  A `<vcpus>` element or NUMA cells keep the count and topology as they are. The changes are saved in the definition, for the next start.
+- **`vm-memory`** (uuid, maxMemoryMiB, balloon, freePageReporting):
+  - `<memory>` becomes the maximum, and `<currentMemory>` stays what the VM starts with;
+  - a maximum above the start, or free page reporting, needs the balloon;
+  - the balloon off is `<memballoon model="none"/>`;
+  - an existing `<maxMemory>` (DIMM hot-plug) still caps it.
+- **Settings keep a ceiling.** A vCPU or memory count up to a higher maximum only changes `current`/`currentMemory`, and the topology stays. Past the maximum, both move together, as before. Running VMs still take a count up to the ceiling live (`setvcpus --live`, `setmem --live`).
+- **UI.** A **CPU and memory** panel on the Hardware tab, with **Change CPU** (model choices from the host, a manual topology, host CPUs and pinning) and **Change memory** dialogs.
+- **Tests:**
+  - domcaps CPU parsing, CPU and memory commands with their refusals, ceilings kept by the settings, and pending changes;
+  - a browser test.
+- **Left for later:**
+  - CPU feature flags;
+  - live re-pinning of a running VM;
+  - emulator and I/O thread pinning;
+  - NUMA cells, hugepages and DIMM memory hot-plug.
