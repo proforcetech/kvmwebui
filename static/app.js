@@ -18,7 +18,7 @@ import { NEW_VM, imageStatus, networkNote, newVmPage, reserves } from "./newvm.j
 import { firewallPage, hostFirewallOn, networkRuleBody, packets, portRange, restricted, ruleBody, sshAllowed, sshPorts,
   trafficText, turnOnBody, vmRuleBody } from "./firewall.js";
 import { CONSOLE, ConsoleSession, consoleHeading, consoleKey, consoleLive, consolePage } from "./console.js";
-import { HOST_TABS, chartIndexAt, chartReadout, hostPage } from "./host.js";
+import { HOST_TABS, chartIndexAt, chartReadout, hostNetDeviceBody, hostNetDraft, hostPage } from "./host.js";
 import { actionScheduleBody, actionTargetBody, schedulesPage, stacksManyBody } from "./schedules.js";
 import { tasksActive, tasksPage } from "./tasks.js";
 import { auditPage, auditQuery } from "./audit.js";
@@ -3879,6 +3879,7 @@ function render() {
   if (page === "tasks" && !tasksTimer && !loadingTasks) refreshTasks();
   if (page === "audit" && !store.audit && !loadingAudit) refreshAudit();
   if (page === "alerts" && !store.alerts && !loadingAlerts) refreshAlerts();
+  if (page === "host" && pageArgument() === "interfaces" && !store.hostNetwork && !loadingHostNet) refreshHostNetwork();
   if (page === "schedules") {
     if (!store.schedules && !loadingSchedules) refreshSchedules();
     if (!store.vms && !loadingVms) refreshVms();
@@ -5100,6 +5101,163 @@ function dnsChangesDialog() {
   });
 }
 
+// ---------- the host's bridges, VLANs and bonds
+
+let loadingHostNet = false;
+let hostNetTimer = null;
+async function refreshHostNetwork() {
+  loadingHostNet = true;
+  clearTimeout(hostNetTimer);
+  try {
+    store.hostNetwork = await getJSON("/api/host/network");
+  } catch (error) {
+    // While a change is waiting, a lost connection is expected: keep trying, the rollback needs nothing from here.
+    if (!store.hostNetwork?.pending) showError(error);
+  } finally {
+    loadingHostNet = false;
+  }
+  const onTab = currentPage() === "host" && pageArgument() === "interfaces";
+  if (onTab && !dialog.open && safeToRender()) render();
+  if (store.hostNetwork?.pending && !document.hidden) hostNetTimer = setTimeout(refreshHostNetwork, 2000);
+}
+
+const HOST_NET_KINDS = ["bridges", "bonds", "vlans"];
+
+function changeHostNet(change) {
+  const draft = structuredClone(hostNetDraft());
+  change(draft);
+  store.hostNetDraft = draft;
+  render();
+}
+
+function hostNetDeviceDialog(kind, name = null) {
+  const draft = hostNetDraft();
+  const entry = name ? draft[kind].find(item => item.name === name) : null;
+  const live = Object.fromEntries(store.hostNetwork.interfaces.map(item => [item.name, item]));
+  const labels = { bridges: "bridge", bonds: "bond", vlans: "VLAN" };
+  openDialog({
+    title: entry ? `Change ${name}` : `Add a ${labels[kind]}`, submitLabel: entry ? "Change" : "Add",
+    body: hostNetDeviceBody(kind, entry),
+    submit: () => {
+      const members = kind === "vlans" ? [value(dialogFields, "link")]
+        : [...dialogFields.querySelectorAll('[name="member"]:checked')].map(box => box.value);
+      const made = {
+        name: value(dialogFields, "deviceName"), dhcp4: checked(dialogFields, "dhcp4"), dhcp6: checked(dialogFields, "dhcp6"),
+        addresses: lines(dialogFields, "addresses"), gateway4: value(dialogFields, "gateway4") || null,
+        gateway6: value(dialogFields, "gateway6") || null,
+        nameservers: value(dialogFields, "nameservers").split(",").map(item => item.trim()).filter(Boolean),
+      };
+      if (kind === "vlans") Object.assign(made, { id: Number(value(dialogFields, "vlanId")), link: members[0] });
+      else made.interfaces = members;
+      if (kind === "bonds") made.mode = value(dialogFields, "mode");
+      if (kind === "bridges") {
+        made.stp = entry?.stp || false;
+        made.mac = checked(dialogFields, "keepMac") && members[0] && live[members[0]]?.mac ? live[members[0]].mac : null;
+      }
+      if (!made.name) {
+        failure(dialogError, new Error("Name it."), false);
+        return false;
+      }
+      changeHostNet(next => {
+        // Interfaces set up elsewhere, or with addresses of their own, are taken over by choosing them.
+        for (const member of members) {
+          const item = live[member];
+          const taken = next.adopted.some(other => other.name === member);
+          if (item?.physical && !taken && (store.hostNetwork.definedIn[member] || item.addresses.length)) {
+            next.adopted.push({ name: member, mac: item.mac, dhcp4: false, dhcp6: false, addresses: [], gateway4: null,
+              gateway6: null, nameservers: [] });
+          }
+        }
+        const index = next[kind].findIndex(item => item.name === name);
+        if (index >= 0) next[kind][index] = made;
+        else next[kind].push(made);
+      });
+      setNotice("Changed in the draft: review and apply it when it's ready.");
+      return true;
+    },
+  });
+  active.context.freeText = true;
+  // Choosing an interface with addresses brings them, while the device has none yet.
+  dialogFields.addEventListener("change", event => {
+    const item = live[event.target.value];
+    if (!event.target.checked && event.target.name !== "link") return;
+    if (!item?.addresses.length || checked(dialogFields, "dhcp4") || lines(dialogFields, "addresses").length) return;
+    if (item.dynamic) {
+      dialogFields.querySelector('[name="dhcp4"]').checked = true;
+    } else {
+      dialogFields.querySelector('[name="addresses"]').value = item.addresses.filter(address => !address.includes(":")).join("\n");
+      const route = store.hostNetwork.routes["4"];
+      if (route?.dev === item.name && route.via) dialogFields.querySelector('[name="gateway4"]').value = route.via;
+    }
+  });
+}
+
+function hostNetRemove(kind, name) {
+  const draft = hostNetDraft();
+  const entry = draft[kind].find(item => item.name === name);
+  const users = HOST_NET_KINDS.flatMap(other => draft[other]).filter(item => item.name !== name
+    && ((item.interfaces || []).includes(name) || item.link === name));
+  if (users.length) {
+    setNotice(`${users.map(item => item.name).join(", ")} ${users.length === 1 ? "uses" : "use"} ${name}: change ${users.length === 1 ? "it" : "them"} first.`, true);
+    return;
+  }
+  changeHostNet(next => {
+    next[kind] = next[kind].filter(item => item.name !== name);
+    // A taken-over interface in it gets its addresses back.
+    const back = next.adopted.find(item => (entry.interfaces || []).includes(item.name));
+    if (back) Object.assign(back, { dhcp4: entry.dhcp4, dhcp6: entry.dhcp6, addresses: entry.addresses, gateway4: entry.gateway4,
+      gateway6: entry.gateway6, nameservers: entry.nameservers });
+  });
+  setNotice(`Removed ${name} from the draft: review and apply it when it's ready.`);
+}
+
+async function hostNetReview() {
+  let found;
+  try {
+    found = (await sendJSON("/api/host/network/preview", "POST", { spec: hostNetDraft() })).preview;
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  const limits = store.hostNetwork.confirm;
+  openDialog({
+    title: "Apply this to the host's network?", submitLabel: "Apply", danger: found.warnings.length > 0,
+    body: `<div class="wide"><h3>What changes</h3><ul>${found.changes.map(change => `<li>${esc(change)}</li>`).join("")}</ul></div>
+      ${found.warnings.length ? `<div class="wide callout warn"><ul>${found.warnings.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>` : ""}
+      <details class="wide"><summary>The file it writes</summary><pre class="code-block">${esc(found.yaml)}</pre></details>
+      ${field({ scope: "hn", name: "confirmSeconds", label: "Roll back unless kept within (seconds)", type: "number",
+        value: limits.default, min: limits.min, max: limits.max,
+        hint: "Keep it once you've checked SSH and this page still work. If the change cuts you off, wait: it's undone by itself." })}`,
+    submit: async () => {
+      try {
+        const answer = await sendJSON("/api/host/network/apply", "POST", {
+          spec: hostNetDraft(), confirmSeconds: Number(value(dialogFields, "confirmSeconds")) });
+        store.hostNetwork = { available: true, ...answer.network };
+        store.hostNetDraft = null;
+        render();
+        setNotice("Applied: check that you can still reach the host, then keep it.");
+        refreshHostNetwork();
+        return true;
+      } catch (error) {
+        failure(dialogError, error, false);
+        return false;
+      }
+    },
+  });
+  wideDialog();
+}
+
+async function hostNetDecide(decision) {
+  try {
+    const answer = await sendJSON(`/api/host/network/${decision}`, "POST", {});
+    store.hostNetwork = { available: true, ...answer.network };
+    render();
+    setNotice(decision === "confirm" ? "Kept the host network change." : store.hostNetwork.last?.message || "Rolled back.");
+  } catch (error) {
+    showError(error);
+  }
+}
+
 // A token for scraping /metrics: made and shown once, or revoked.
 function metricsTokenDialog(change) {
   const making = change === "create";
@@ -6017,6 +6175,16 @@ const actions = {
   "schedule-remove": ({ id }) => scheduleRemoveDialog(id),
   "schedule-run": ({ id }) => scheduleRun(id),
   "stacks-many": () => stacksManyDialog(),
+  "host-network-refresh": () => refreshHostNetwork(),
+  "host-net-edit": ({ kind, name }) => hostNetDeviceDialog(kind, name || null),
+  "host-net-remove": ({ kind, name }) => hostNetRemove(kind, name),
+  "host-net-review": () => hostNetReview(),
+  "host-net-discard": () => {
+    store.hostNetDraft = null;
+    render();
+  },
+  "host-network-confirm": () => hostNetDecide("confirm"),
+  "host-network-rollback": () => hostNetDecide("rollback"),
   "metrics-token": ({ change }) => metricsTokenDialog(change),
   "sign-out": signOut,
   "sign-in-restart": async () => {

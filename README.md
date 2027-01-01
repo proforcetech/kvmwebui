@@ -1099,7 +1099,26 @@ Remote access can also be limited to IPv6 addresses and subnets. Public DNS reco
 
 ### Bridged networks
 
-A bridged network needs a bridge on the host that contains its wired LAN interface. KVM Edge doesn't create it, because moving the host's address onto a bridge can cut off your SSH session, and how it's configured depends on the host's network manager. Network settings lists the bridges it finds, with the interfaces in each.
+A bridged network needs a bridge on the host that contains its wired LAN interface. Network settings lists the bridges it finds, with the interfaces in each.
+
+**With netplan** (Ubuntu, or Debian with `netplan.io`), **Host → Bridges and VLANs** sets up bridges, VLANs and bonds:
+- **What KVM Edge owns:** its own file, `/etc/netplan/90-kvm-edge.yaml`. Other netplan files are left alone.
+- **Taking over an interface:** choosing an interface another file sets up, such as `eno1` in `50-cloud-init.yaml`, takes it over.
+  - Its definition there is removed (`netplan set ethernets.eno1=null`), and it's set up in KVM Edge's file by its MAC address.
+  - Its addresses come with it, DHCP or fixed, onto the bridge.
+  - The bridge keeps the interface's MAC address, so DHCP gives it the same address.
+- **Building it up:** changes are a draft until **Review and apply**, which shows what changes, warns about addresses that go away (and the SSH connections to them), and shows the file it writes.
+- **Applying:**
+  1. Every netplan file is copied first, to the agent's state and to `/var/lib/kvm-edge-agent/netplan-backups/`.
+  2. `netplan generate` checks the file. If it refuses, nothing changes.
+  3. `netplan apply` applies it.
+- **Rolling back:**
+  - **At once:** if within 30 seconds the host has no default route (and had one), or lacks an address the change asks for.
+  - **Unless kept:** choose **Keep it** within the time you chose (two minutes by default; 30 seconds to 10 minutes), once you've checked SSH and the page still work, in a new connection if you can. Otherwise, as when the change cut off the tunnel, it's rolled back by itself, and also if the agent restarts first.
+- **Bridged networks:** a bridge one of them uses can't be removed until that network moves.
+- **Cloud images:** cloud-init may write its netplan file again on the next boot. Turn its network configuration off first (`/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg` with `network: {config: disabled}`).
+
+To do it by hand instead, or on a host without netplan:
 
 Wi-Fi interfaces can't join a bridge. Many hosting providers drop traffic from MAC addresses they don't know, so check whether yours needs a virtual MAC for each VM.
 

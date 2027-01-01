@@ -1942,3 +1942,38 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - a Prometheus scrape configuration and Grafana queries.
 - **UI:** Metrics for Prometheus on Host → Usage, with Make a token (shown once), Make a new token and Revoke.
 - **Left for later:** typed response schemas, per-user API tokens (19d, after 19c's roles), and counters with Prometheus' `_total` semantics.
+
+## Phase 17c: The host's bridges, VLANs and bonds through netplan, with a timed rollback (done)
+
+- **`kvmedge/hostnet.py` (in the agent):**
+  - **Facts:** interfaces from `ip -j -d link` and `addr` (physical when `/sys/class/net/X/device` exists), default routes, and which netplan files name each interface (a key search; netplan isn't parsed).
+  - **Ownership:** KVM Edge's own `/etc/netplan/90-kvm-edge.yaml` is written from a JSON description kept in its first line.
+  - **`check_spec`:**
+    - names (15 characters) that don't collide with interfaces KVM Edge doesn't own;
+    - members that exist, are used once, and have no addresses of their own;
+    - an interface named in another file only when taken over;
+    - bond modes and VLAN IDs;
+    - addresses with prefixes, gateways inside a fixed address's network, and one gateway per family;
+    - a bridge used by a bridged network is never removed.
+  - **Taking over:** `netplan set ethernets.NAME=null` removes the interface from the file that had it. KVM Edge's file then matches it by MAC with `set-name`.
+  - **Apply:**
+    1. snapshot every file, into state and `netplan-backups/`;
+    2. write the file (0600) and run `netplan generate`; if that fails, put the files back, and nothing changed;
+    3. run `netplan apply` and delete removed devices;
+    4. a 30 s health watch (a default route if there was one, the fixed addresses, an IPv4 lease for DHCP) rolls back at once on failure;
+    5. a confirm timer (30–600 s, 120 by default) rolls back if it isn't kept.
+  - **Recovery:** agent start rolls back an unconfirmed change. A rollback puts the files back, deletes the devices it made and runs `netplan apply`, audited when the agent decides it.
+  - **Agent commands:** `host-network`, `host-network-preview`, `-apply`, `-confirm` and `-rollback`.
+- **systemd:** the agent's unit has `ReadWritePaths=-/etc/netplan`, since `ProtectSystem=full` makes /etc read-only otherwise.
+- **App:**
+  - `GET /api/host/network`;
+  - `POST /api/host/network/preview|apply|confirm|rollback`, with apply, confirm and rollback audited.
+- **UI: Host → Bridges and VLANs:**
+  - **Lists:** interfaces, what sets each up, and the default route.
+  - **Editing:** KVM Edge's bridges, VLANs and bonds are edited as a draft. Choosing an interface set up elsewhere takes it over and brings its addressing (DHCP, or fixed with the gateway). A bridge keeps the first interface's MAC by default.
+  - **Applying:** Review and apply shows the changes, warnings about addresses that go away, and the file.
+  - **While a change waits:** a countdown with Keep it and Roll back now, polled every 2 s, and the last result.
+- **Tests:**
+  - **Unit:** facts; spec refusals; taking over and rendering; apply, check and confirm; an immediate rollback when the route is lost; time-out and restart rollbacks; a refused generate; confirming waits for the check; the preview's warnings.
+  - **Browser:** a bridge over a DHCP interface applied and kept, then a VLAN rolled back by hand.
+- **Not covered:** NetworkManager and ifupdown hosts (the README's manual steps stay), Wi-Fi, routes other than the default, and giving an interface back to the file it came from (it stays in KVM Edge's file).

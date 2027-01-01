@@ -21,6 +21,8 @@ PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=full
 ReadWritePaths=/etc/kvm-edge
+# The host network page writes netplan files; the - lets hosts without netplan start the agent.
+ReadWritePaths=-/etc/netplan
 
 [Install]
 WantedBy=multi-user.target

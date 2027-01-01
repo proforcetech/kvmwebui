@@ -1798,6 +1798,51 @@ class BrowserTests(unittest.TestCase):
         self.assertFalse(self.ui.metrics_token.allows(f"Bearer {token}"))
         self.assertEqual(self.errors, [])
 
+    def test_a_host_bridge_is_applied_kept_and_rolled_back(self):
+        from kvmedge import hostnet
+        from tests.test_hostnet import FakeHost, bridged
+        host = FakeHost(self.root / "netroot")
+        host.applied = bridged
+        self.agent.hostnet = hostnet.HostNetwork(self.root / "agent" / "hostnet.json", host.run, root=host.root,
+                                                 sleep=lambda _: None, health_seconds=0, spawn=lambda target: target(),
+                                                 audit=self.agent.host_network_audit, log=lambda _: None)
+        self.addCleanup(self.agent.hostnet.disarm)
+        self.page.goto(f"{self.base}/#host/interfaces")
+        self.wait_for_text("#view", "50-cloud-init.yaml")
+        self.page.click('[data-action="host-net-edit"][data-kind="bridges"]')
+        self.page.fill("#f-hn-deviceName", "br0")
+        self.page.check('[name="member"][value="eno1"]')
+        self.assertTrue(self.page.is_checked("#f-hn-dhcp4"))  # eno1's address came by DHCP.
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#view", "Not applied yet.")
+        self.page.click('[data-action="host-net-review"]')
+        self.wait_for_text("#editor", "Bridge br0 added")
+        self.assertIn("eno1 taken over", self.text("#editor"))
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#view", "Keep this change?")
+        self.assertTrue((host.root / "etc/netplan" / hostnet.OWN_FILE).exists())
+        self.page.click('[data-action="host-network-confirm"]')
+        self.wait_for_text("#notice", "Kept the host network change.")
+        self.wait_for_text("#view", "br0")
+        # A VLAN, then rolled back by hand: the files go back as they were.
+        before = (host.root / "etc/netplan" / hostnet.OWN_FILE).read_text()
+        self.page.click('[data-action="host-net-edit"][data-kind="vlans"]')
+        self.page.fill("#f-hn-deviceName", "vlan20")
+        self.page.fill("#f-hn-vlanId", "20")
+        self.page.select_option("#f-hn-link", "eno2")
+        self.page.click("#dialog-submit")
+        self.page.click('[data-action="host-net-review"]')
+        self.wait_for_text("#editor", "VLAN vlan20 added")
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#view", "Keep this change?")
+        self.page.click('[data-action="host-network-rollback"]')
+        self.wait_for_text("#notice", "Rolled back the host network change because you asked to roll back.")
+        self.assertEqual((host.root / "etc/netplan" / hostnet.OWN_FILE).read_text(), before)
+        audit = [json.loads(line)["action"] for line in (self.root / "ui" / "audit.jsonl").read_text().splitlines()]
+        for action in ("host.network-apply", "host.network-confirm", "host.network-rollback"):
+            self.assertIn(action, audit)
+        self.assertEqual(self.errors, [])
+
     def test_cpu_and_memory(self):
         self.libvirt.domcaps = ("<domainCapabilities><cpu><mode name='host-passthrough' supported='yes'/>"
                                 "<mode name='custom' supported='yes'><model usable='yes'>Haswell</model></mode></cpu>"
