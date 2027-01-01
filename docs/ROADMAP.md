@@ -1804,3 +1804,26 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - rendering, ordering, validation, change lines, and origin certificates for shared hostnames;
   - combining upstream health, and the probed path;
   - a browser test.
+
+## Phase 17f: IPv6 for websites, website names inside networks, DNS providers, remote session policy (done)
+
+- **Public IPv6** (`network.publicAddress6`, a global address or empty).
+  - `dns.classify` checks `AAAA` records against it. A missing record is partial, and a wrong or extra one is a mismatch. Without the address, any `AAAA` record is flagged.
+  - `publicdns.plan` creates, repoints and removes `AAAA` records the way it does `A` records (`point()`). Without the address, only `AAAA` records KVM Edge made are removed. Following a new IPv4 address only touches `A` records.
+  - `health.check` probes each website's certificate at the address, but only when it's on one of this host's interfaces (discovery now lists global IPv6 addresses). A failure is a warning.
+- **DNS providers:** `Provider` describes what a client must do, and `PROVIDERS` maps the name saved with the token to its client. `connect(token, provider)` saves that name. Cloudflare is still the only provider.
+- **Website names inside a network** (`networks[].websiteNames`, off by default).
+  - `internal_dns` adds websites' hostnames, and remote access by hostname, at the gateway, plus the IPv6 gateway with an IPv6 subnet. Hostnames behind Cloudflare's proxy are left out.
+  - It needs a NAT, routed or isolated network with a domain.
+- **Remote access policy** (`access.idleMinutes` 5–720, `access.maxHours` 1–168, `access.viewOnly`).
+  - Sessions record whether they signed in remotely. `Sessions.remote_limits` reads the saved policy at each request, capped at the tunnel's limits.
+  - View-only access refuses every remote request other than `GET`, except signing in and out. The session state reports it, and the UI shows a banner.
+- **Tests:**
+  - validation, upgrade and change lines;
+  - network XML;
+  - `AAAA` checks and plans, apply and follow;
+  - the provider registry;
+  - remote session limits and view-only access through the app;
+  - IPv6 status probes;
+  - a browser test.
+- **Left for later:** another DNS provider, `AAAA` records for remote access by address, and IPv6 allow lists for port forwards.

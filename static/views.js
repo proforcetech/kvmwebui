@@ -336,7 +336,7 @@ function routeNotes(route) {
   const result = live("routes", route.id);
   // An old Caddy is explained once, at the top of the page: the badge says enough here.
   const certificate = result?.certificate?.label === "Caddy too old" ? null : result?.certificate;
-  return result ? liveNote(result.upstream) + liveNote(certificate) : "";
+  return result ? liveNote(result.upstream) + liveNote(certificate) + liveNote(result.ipv6) : "";
 }
 
 // The redirect name a website also answers on, if it has one.
@@ -862,7 +862,9 @@ function internalSection(network) {
 
 export function domainBody(network) {
   return `${field({ scope: "dns", name: "domain", label: "Domain for VM names", value: network.domain, placeholder: "internal", optional: true, wide: true,
-    hint: "VMs find each other as <code>name.internal</code>, and can leave out the domain. Use a name that isn't on the internet: <code>internal</code> is reserved for this. Give each network its own, such as <code>lab.internal</code>. Leave empty to turn VM names off." })}`;
+    hint: "VMs find each other as <code>name.internal</code>, and can leave out the domain. Use a name that isn't on the internet: <code>internal</code> is reserved for this. Give each network its own, such as <code>lab.internal</code>. Leave empty to turn VM names off." })}
+    ${checkField({ scope: "dns", name: "websiteNames", label: "Also answer for your websites", checked: network.websiteNames,
+      hint: `VMs here get this host's address on the network (<code>${esc(network.gateway)}</code>) for each website's hostname, so they reach the websites directly instead of through the public address. Websites behind Cloudflare's proxy are left to public DNS: their certificate is only for Cloudflare.` })}`;
 }
 
 function recordTable(records, domain, empty) {
@@ -984,6 +986,10 @@ export function ingressFields(scope, ingress) {
       </div>
       ${field({ scope, name: "publicAddress", label: "Public IPv4 address", value: ingress.publicAddress, optional: true, wide: true,
         readonly: auto, hint: publicHint(behind, auto) })}
+      ${field({ scope, name: "publicAddress6", label: "Public IPv6 address", value: ingress.publicAddress6 || "", optional: true, wide: true,
+        list: "addresses6", placeholder: "2001:db8::10", maxlength: 45,
+        hint: "This host's own IPv6 address, if it has one the internet can reach. Websites then get <code>AAAA</code> records too, and IPv6 visitors connect directly. IPv6 has no router port forwarding: allow ports 80 and 443 in any firewall in front of this host." })}
+      ${datalist("addresses6", (store.host?.interfaces || []).flatMap(item => (item.addresses6 || []).map(address => address.split("/")[0])))}
       <div class="router-only" data-router${behind ? "" : " hidden"}>
         ${checkField({ scope, name: "upnp", label: "Forward ports on the router automatically (UPnP)", checked: ingress.upnp,
           hint: "When you apply, KVM Edge asks the router to forward your port forwards and websites to this host, and removes them when you delete them. The router needs UPnP turned on in its settings." })}
@@ -1256,6 +1262,13 @@ export function accessPage() {
               ${field({ scope: "access", name: "allowFrom", label: "Allow only from", value: access.allowFrom.join(", "),
                 placeholder: "203.0.113.7, 198.51.100.0/24", optional: true, wide: true, only: "hostname address", maxlength: 800,
                 hint: allowFromHint(session) })}
+              ${field({ scope: "access", name: "idleMinutes", label: "Sign out when idle for", type: "number", value: access.idleMinutes ?? 720,
+                min: 5, max: 720, only: "hostname address", after: '<span class="input-suffix">minutes</span>',
+                hint: "For sessions signed in through remote access. The SSH tunnel keeps 12 hours." })}
+              ${field({ scope: "access", name: "maxHours", label: "Sign in again after", type: "number", value: access.maxHours ?? 168,
+                min: 1, max: 168, only: "hostname address", after: '<span class="input-suffix">hours</span>', hint: "However active the session is." })}
+              ${checkField({ scope: "access", name: "viewOnly", label: "View only", checked: access.viewOnly, only: "hostname address",
+                hint: "Remote access can look but not change anything, open consoles or shells. Make changes, and turn this off, through the SSH tunnel." })}
             </div>
             <div class="form-error" role="alert" hidden></div>
             <div class="section-actions"><button class="button primary" type="submit">Save remote access</button></div>

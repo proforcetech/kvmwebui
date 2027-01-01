@@ -280,17 +280,30 @@ class Sessions:
         self.clock = clock
         self.lock = threading.Lock()
         self.items = {}
+        # (idle, most) seconds for sessions signed in through remote access, read at each request
+        # so a new policy applies to sessions already open. Never longer than the defaults.
+        self.remote_limits = lambda: (SESSION_IDLE, SESSION_MAX)
 
     @staticmethod
     def key(token):
         return hashlib.sha256((token or "").encode()).hexdigest()
 
-    def create(self, stage):
+    def create(self, stage, remote=False):
         token = secrets.token_urlsafe(32)
         now = self.clock()
         with self.lock:
-            self.items[self.key(token)] = {"stage": stage, "created": now, "seen": now, "pendingSecret": None}
+            self.items[self.key(token)] = {"stage": stage, "created": now, "seen": now, "pendingSecret": None,
+                                           "remote": remote}
         return token
+
+    def limits(self, session):
+        if not session.get("remote"):
+            return SESSION_IDLE, SESSION_MAX
+        try:
+            idle, most = self.remote_limits()
+        except (OSError, ValueError, KeyError, TypeError):
+            idle, most = SESSION_IDLE, SESSION_MAX
+        return min(idle, SESSION_IDLE), min(most, SESSION_MAX)
 
     def get(self, token):
         if not token:
@@ -300,17 +313,18 @@ class Sessions:
             session = self.items.get(self.key(token))
             if not session:
                 return None
-            limit = SECOND_FACTOR_SECONDS if session["stage"] == "password" else SESSION_IDLE
-            if now - session["seen"] > limit or now - session["created"] > SESSION_MAX:
+            idle, most = self.limits(session)
+            limit = SECOND_FACTOR_SECONDS if session["stage"] == "password" else idle
+            if now - session["seen"] > limit or now - session["created"] > most:
                 del self.items[self.key(token)]
                 return None
             session["seen"] = now
             return session
 
-    def promote(self, token):
+    def promote(self, token, remote=False):
         """A new token for a fully signed-in session; the old one stops working."""
         self.revoke(token)
-        return self.create("full")
+        return self.create("full", remote)
 
     def revoke(self, token):
         with self.lock:

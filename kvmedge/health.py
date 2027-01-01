@@ -38,6 +38,32 @@ def worst(*results):
     return max(results, key=lambda item: SEVERITY[item["status"]])
 
 
+def ipv6_checks(config, facts, pool, certificate):
+    """{route id: a certificate check at this host's public IPv6 address}, for websites not behind
+    Cloudflare's proxy. Only when the address is this host's own, so a mistyped one isn't asked."""
+    address = config["network"].get("publicAddress6")
+    if not address:
+        return {}
+    own = {item.split("/")[0] for interface in facts.get("interfaces", []) for item in interface.get("addresses6", [])}
+    if facts.get("available") and address not in own:
+        missing = result("warning", f"{address} isn't one of this host's addresses, so IPv6 visitors can't reach "
+                                    "it here. Check the public IPv6 address in Network settings.", label="IPv6 address")
+        return {route["id"]: missing for route in config["routes"] if not route.get("cloudflareProxy")}
+    if address not in own:
+        return {}  # Interfaces unknown: nothing to say either way.
+    return {route["id"]: pool.submit(certificate, address, route["domain"])
+            for route in config["routes"] if not route.get("cloudflareProxy")}
+
+
+def over_ipv6(value, address):
+    """A website's certificate check at the IPv6 address, as a warning at worst: IPv4 still works."""
+    if value.get("status") == "ok":
+        return result("ok", f"Answers over IPv6 at {address}.", label="IPv6")
+    if value.get("label") == "IPv6 address":
+        return value
+    return result("warning", f"Over IPv6 at {address}: {value.get('message', '')}", label="IPv6")
+
+
 def several(checked, guests):
     """One website's upstream result from each of its upstreams' [(target, result)]. With one, that
     one's result. With more, the site works while any answers, so it's a warning until none do."""
@@ -315,6 +341,7 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
                                                         origin.get(route["domain"]))
             else:
                 certificates[route["id"]] = pool.submit(certificate, caddy_address, route["domain"])
+        ipv6 = ipv6_checks(config, facts, pool, certificate)
         uses_caddy = bool(config["routes"]) or config["access"]["mode"] != "off"
         caddy_future = pool.submit(caddy) if config["routes"] else None
         admin_future = pool.submit(caddy_admin) if uses_caddy else None
@@ -335,6 +362,10 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
             upstream = several([(target, settle(value)) for target, value in upstreams[route["id"]]], guests)
             cert = settle(certificates[route["id"]])
             route_results[route["id"]] = {**worst(upstream, cert), "upstream": upstream, "certificate": cert}
+            if route["id"] in ipv6:
+                over6 = over_ipv6(settle(ipv6[route["id"]]), config["network"]["publicAddress6"])
+                route_results[route["id"]] = {**worst(upstream, cert, over6), "upstream": upstream, "certificate": cert,
+                                              "ipv6": over6}
         caddy_status = settle(caddy_future) if caddy_future else None
         admin_open = settle(admin_future) if admin_future else False
 
@@ -355,14 +386,16 @@ def check(config, facts, *, tcp=probe_tcp, http=probe_http, certificate=probe_ce
         if route["guestId"] in silent and upstream.get("label") in unanswered:
             upstream = result("warning", "Can't check the web server: the VM itself isn't answering.",
                               label="VM not answering")
-            route_results[route["id"]] = {**worst(upstream, cert), "upstream": upstream, "certificate": cert}
+            route_results[route["id"]] = {**route_results[route["id"]], **worst(upstream, cert), "upstream": upstream,
+                                          "certificate": cert}
     # A direct check gets a handshake from old Caddy; Cloudflare doesn't, so don't call it ready.
     old_caddy = old_caddy_message(facts.get("caddyVersion"))
     for route in config["routes"] if old_caddy else []:
         if route.get("cloudflareProxy"):
             upstream = route_results[route["id"]]["upstream"]
             cert = result("bad", old_caddy, label="Caddy too old")
-            route_results[route["id"]] = {**worst(upstream, cert), "upstream": upstream, "certificate": cert}
+            route_results[route["id"]] = {**route_results[route["id"]], **worst(upstream, cert), "upstream": upstream,
+                                          "certificate": cert}
     services = {}
     if caddy_status is not None:
         services["caddy"] = {

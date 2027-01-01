@@ -404,7 +404,7 @@ class AppTests(unittest.TestCase):
         self.server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         app.setup(self.server, root / "ui", root / "missing.sock")
         self.cloud = FakeCloudflare()
-        self.server.public_dns.client = self.cloud.client
+        self.server.public_dns.providers["cloudflare"] = self.cloud.client
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         quiet = mock.patch.object(app.Handler, "log_message")
         quiet.start()

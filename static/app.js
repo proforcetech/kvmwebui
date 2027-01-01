@@ -3637,6 +3637,7 @@ function render() {
             : page === "firewall" && pageArgument() === "vms" ? `${pages[page]} / VM traffic`
             : page === "firewall" && pageArgument() === "all" ? `${pages[page]} / Everything`
               : page === "host" && pageArgument() && HOST_TABS[pageArgument()] ? `${pages[page]} / ${HOST_TABS[pageArgument()]}` : pages[page];
+  $("#view-only").hidden = !store.session?.viewOnly;
   renderRevisionChip();
   document.querySelectorAll("[data-page]").forEach(link => {
     if (link.dataset.page === page) link.setAttribute("aria-current", "page");
@@ -3912,7 +3913,7 @@ function withEntries(section, entries, replacing = []) {
 }
 
 const NETWORK_KEYS = ["name", "type", "inbound", "bridge", "subnet", "gateway", "domain", "subnet6"];
-const INGRESS_KEYS = ["wanInterface", "ingressAddress", "publicAddress"];
+const INGRESS_KEYS = ["wanInterface", "ingressAddress", "publicAddress", "publicAddress6"];
 const INGRESS_SWITCHES = ["publicAddressAuto", "upnp"];
 
 // The ingress settings in a form, on top of the saved ones.
@@ -4010,6 +4011,7 @@ function accessDraft(form) {
     port: number(form, "port"),
     allowFrom: value(form, "allowFrom").split(/[\s,]+/).filter(Boolean),
     cloudflareProxy: checked(form, "cloudflareProxy"),
+    idleMinutes: number(form, "idleMinutes"), maxHours: number(form, "maxHours"), viewOnly: checked(form, "viewOnly"),
   };
   return { config: { ...store.saved.config, access }, section: "access", ids: [], box: form.querySelector(".form-error") };
 }
@@ -4028,7 +4030,7 @@ function suggestNetwork(config) {
   const domains = new Set(config.networks.map(network => network.domain));
   return {
     id: newId(), name, type: "nat", inbound: "open", bridge, subnet, gateway: firstHost(subnet),
-    domain: domains.has("internal") ? `${name}.internal` : "internal", subnet6: "",
+    domain: domains.has("internal") ? `${name}.internal` : "internal", subnet6: "", websiteNames: false,
   };
 }
 
@@ -4809,8 +4811,9 @@ function domainDialog(networkId) {
     context: { record: true },  // Keep the dialog from tidying the domain like a website hostname.
     build: () => {
       const domain = normalizeDomain(value(dialogFields, "domain"));
+      const websiteNames = checked(dialogFields, "websiteNames");
       const config = structuredClone(store.saved.config);
-      config.networks = config.networks.map(item => item.id === networkId ? { ...item, domain } : item);
+      config.networks = config.networks.map(item => item.id === networkId ? { ...item, domain, websiteNames } : item);
       return { config, section: "networks", ids: [networkId], box: dialogError, domain };
     },
     message: draft => draft.domain ? `VMs${several() ? ` on ${network.name}` : ""} will be named name.${draft.domain}.` : "VM names turned off.",
