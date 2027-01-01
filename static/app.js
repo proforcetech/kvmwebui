@@ -33,7 +33,7 @@ import {
   scheduleBody, showDestinationKind, S3_PROVIDERS,
 } from "./backups.js";
 import {
-  directoryPools, downloadBody, isoVolumes, poolBody, poolByName, runningJobs, showPoolKind, spareVolumes, storagePage, uploadBody, volumeBody,
+  copyBody, copyName, copyPools, directoryPools, downloadBody, isoVolumes, poolBody, poolByName, runningJobs, showPoolKind, spareVolumes, storagePage, uploadBody, volumeBody,
   volumeFilter, volumeShown,
 } from "./storage.js";
 
@@ -2282,6 +2282,71 @@ function poolRemoveDialog(name) {
       and you can add it again later.</p>`,
     send: () => sendStorage("/api/storage/pools/remove", { name }),
     done: answer => [`Removed pool ${name}.`, ...answer.notes].join(" "),
+  });
+}
+
+// Copying a volume, maybe converting it; moving a VM's disk; cloning a VM. Each runs as a task.
+async function needPools() {
+  if (!store.storage) await refreshStorage();
+  if (!copyPools().length) {
+    showError(new Error("There's no running directory pool to copy into. Add one on the Storage page."));
+    return false;
+  }
+  return true;
+}
+
+function copyForm(format) {
+  const sync = () => {
+    const chosen = value(dialogFields, "format");
+    const name = dialogFields.querySelector('[name="toName"]');
+    if (name && /\.(qcow2|raw)$/i.test(name.value)) name.value = copyName(name.value, chosen);
+  };
+  dialogFields.querySelector('[name="format"]')?.addEventListener("change", sync);
+  return format;
+}
+
+async function volumeCopyDialog(pool, name, format) {
+  if (!await needPools()) return;
+  storageDialog({
+    title: `Copy ${name}`, submitLabel: "Copy",
+    body: copyBody({ name, pool, format, selectField, field, checkField }),
+    send: () => sendStorage("/api/storage/volumes/copy", {
+      pool, name, toPool: value(dialogFields, "toPool"), toName: value(dialogFields, "toName"), format: value(dialogFields, "format"),
+    }),
+    done: answer => [`Copying ${name}.`, ...(answer.notes || [])].join(" "),
+  });
+  copyForm(format);
+}
+
+async function diskMoveDialog(uuid, target) {
+  const vm = vmByUuid(uuid);
+  const disk = vm?.disks.find(item => item.target === target);
+  if (!disk || !await needPools()) return;
+  const file = (disk.source.path || disk.source.volume || target).split("/").pop();
+  const here = store.storage.pools.find(pool => disk.source.path?.startsWith(`${pool.path}/`))?.name;
+  const other = copyPools().find(pool => pool.name !== here)?.name || here;
+  hardwareDialog({
+    uuid, title: `Move ${target} of ${vm.name}`, submitLabel: "Move",
+    body: `${copyBody({ name: file, pool: other, format: disk.format, selectField, field, checkField, removable: true })}
+      <p class="wide dialog-note">${esc(vm.name)} stays shut off while its disk is copied, then uses the copy.</p>`,
+    request: () => ["disk-move", { target, pool: value(dialogFields, "toPool"), name: value(dialogFields, "toName"),
+      format: value(dialogFields, "format"), removeOld: dialogFields.querySelector('[name="removeOld"]').checked }],
+    done: () => `Moving ${target} of ${vm.name}.`,
+  });
+  copyForm(disk.format);
+}
+
+function cloneDialog(uuid) {
+  const vm = vmByUuid(uuid);
+  if (!vm) return;
+  hardwareDialog({
+    uuid, title: `Clone ${vm.name}`, submitLabel: "Clone",
+    body: `${field({ scope: "clone", name: "name", label: "Name of the clone", value: `${vm.name}-copy`, maxlength: 64, wide: true })}
+      <p class="wide dialog-note">A new VM with the same settings and full copies of its disks, beside them in their pools.
+        It gets a new UUID and new MAC addresses; CD-ROMs and read-only disks are shared, and its cloud-init seed is left
+        out. Inside, it's still a copy: the same host name, machine ID and SSH host keys.</p>`,
+    request: () => ["clone", { name: value(dialogFields, "name") }],
+    done: () => `Cloning ${vm.name}.`,
   });
 }
 
@@ -5036,6 +5101,9 @@ const actions = {
   "snapshot-revert": ({ uuid, name }) => snapshotRevertDialog(uuid, name),
   "snapshot-delete": ({ uuid, name }) => snapshotDeleteDialog(uuid, name),
   "vm-disk-resize": ({ uuid, target }) => diskResizeDialog(uuid, target),
+  "vm-disk-move": ({ uuid, target }) => diskMoveDialog(uuid, target),
+  "vm-clone": ({ uuid }) => cloneDialog(uuid),
+  "volume-copy": ({ pool, name, format }) => volumeCopyDialog(pool, name, format),
   "vm-disk-detach": ({ uuid, target }) => diskDetachDialog(uuid, target),
   "vm-cdrom": ({ uuid, target }) => cdromDialog(uuid, target),
   "vm-disk-settings": ({ uuid, target }) => diskSettingsDialog(uuid, target),

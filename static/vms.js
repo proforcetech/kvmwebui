@@ -542,8 +542,10 @@ function diskActions(vm, disk) {
       ${off ? `<button class="text-button remove" type="button" data-action="vm-cdrom-remove" ${data}>Remove</button>` : ""}`;
   }
   if (disk.device !== "disk") return "";
+  const off = vm.state === "shut-off" || vm.state === "crashed";
   return `<button class="text-button" type="button" data-action="vm-disk-settings" ${data}>Settings</button>
     <button class="text-button" type="button" data-action="vm-disk-resize" ${data}>Grow</button>
+    ${off && !vm.savedState && (disk.source.path || disk.source.volume) ? `<button class="text-button" type="button" data-action="vm-disk-move" ${data}>Move</button>` : ""}
     <button class="text-button remove" type="button" data-action="vm-disk-detach" ${data}>Detach</button>`;
 }
 
@@ -745,6 +747,9 @@ export function vmPage(uuid, tab = "") {
       ${settingsPanel(vm)}
       ${guestPanel(vm)}
       ${summaryPanel(vm)}
+      ${vm.persistent && (vm.state === "shut-off" || vm.state === "crashed") && !vm.savedState ? `<section class="panel"><div class="panel-head">
+        <div><h2>Clone</h2><p>A new VM with its settings and copies of its disks.</p></div>
+        ${button("Clone", "vm-clone", { uuid: vm.uuid }, "small")}</div></section>` : ""}
       ${vm.persistent ? `<section class="panel danger-zone"><div class="panel-head"><div><h2>Delete this VM</h2>
         <p>${vm.state === "shut-off" || vm.state === "crashed" ? "Removes it from libvirt. You choose which of its disks go too."
           : "Shut it down first."}</p></div>

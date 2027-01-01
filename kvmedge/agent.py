@@ -49,7 +49,7 @@ from .tasks import EXCLUSIVE, SHARED, TaskError, Tasks
 from . import audit as auditing
 from .audit import Audit, AuditError
 from .previews import PREVIEWED, Changed, Previews
-from . import checks, guest, selfbackup, startorder
+from . import checks, diskcopy, guest, selfbackup, startorder
 from .volumes import POOL_NAME
 
 
@@ -86,6 +86,8 @@ COMMANDS = {
     # Virtual machines, acted on at once rather than through revisions.
     "vm-power": ("uuid", "action"),
     "vm-guest-info": ("uuid",),
+    "vm-disk-move": ("uuid", "target", "pool", "name", "format", "removeOld"),
+    "vm-clone": ("uuid", "name"),
     "vm-power-many": ("uuids", "action"),
     "vm-start-order": (),
     "vm-start-order-set": ("items",),
@@ -125,6 +127,7 @@ COMMANDS = {
     "storage-import": ("upload", "pool", "name"),
     "storage-jobs": (),
     "volume-checksum": ("pool", "name"),
+    "volume-copy": ("pool", "name", "toPool", "toName", "format"),
     "storage-cancel": ("job",),
     "storage-cloud-image": ("image",),
     # Backups. Making and restoring them run one at a time in the background.
@@ -318,11 +321,12 @@ class Agent:
         # One registry for every module's tasks, so they can't race each other.
         for owner in (self.storage, self.backups, self.docker, self.stacks):
             owner.tasks = self.tasks
+        self.disk_copy = diskcopy.DiskCopy(self.storage, self.machines)
         for kind, recover in (("download", self.storage.recover), ("upload", self.storage.recover),
                               ("backup", self.backups.recover), ("restore", self.backups.recover),
                               ("pull", self.docker.recover), ("stack", self.stacks.recover),
                               ("recreate", lambda record: containers.recover(self.docker, record)),
-                              ("snapshot-delete", Snapshots.recover)):
+                              ("snapshot-delete", Snapshots.recover), ("disk-copy", diskcopy.recover)):
             self.tasks.recovering(kind, recover)
         self.capability_report = capabilities or Capabilities(lambda: gather_capabilities(
             docker=self.docker_version, compose=lambda: (self.stacks.compose() or (None, None))[1]))
@@ -590,6 +594,17 @@ class Agent:
     def vm_power(self, uuid, action):
         self.need_vm(uuid, "start or stop the VM", SHARED)
         return self.machines.power(uuid, action)
+
+    def volume_copy(self, pool, name, toPool, toName, format):
+        return self.disk_copy.copy(pool, name, toPool, toName, format)
+
+    def vm_disk_move(self, uuid, target, pool, name, format, removeOld):
+        self.need_vm(uuid, "move its disk")
+        return self.disk_copy.move(uuid, target, pool, name, format, removeOld)
+
+    def vm_clone(self, uuid, name):
+        self.need_vm(uuid, "clone it", SHARED)
+        return self.disk_copy.clone(uuid, name)
 
     def vm_power_many(self, uuids, action):
         return self.machines.power_many(uuids, action, lambda uuid: self.need_vm(uuid, "start or stop the VM", SHARED))
