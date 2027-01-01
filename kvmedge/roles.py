@@ -26,7 +26,8 @@ ADMINS = ("owner", "admin")
 OWN = {"/api/session", "/api/session/verify", "/api/session/end", "/api/account/password", "/api/account/totp/start",
        "/api/account/totp/finish", "/api/account/recovery", "/api/account/delete", "GET /api/session"}
 # Owners only: the other accounts.
-OWNERS = {"/api/users/invite", "/api/users/withdraw", "/api/users/role", "/api/users/remove", "GET /api/users"}
+OWNERS = {"/api/users/invite", "/api/users/withdraw", "/api/users/role", "/api/users/remove", "GET /api/users",
+          "/api/tokens", "/api/tokens/rotate", "/api/tokens/revoke", "GET /api/tokens"}
 
 # What a viewer reads. GETs that aren't here are for admins.
 VIEW = {
@@ -87,3 +88,55 @@ def can(role):
 
 def refusal(role):
     return f"Your account is a{'n' if LABELS.get(role, 'x')[0] in 'AEIOU' else ''} {LABELS.get(role, role)}, which can't do that."
+
+
+# ---------- API tokens limited to some VMs and stacks (19d)
+
+# What a limited token may ask for besides requests about its own VMs and stacks: lists, answered with only those.
+SCOPED_LISTS = {"GET /api/vms", "GET /api/docker"}
+SCOPE_REFUSAL = "This token is limited to some VMs and stacks, and that request isn't only about them."
+
+
+def in_scope(scope, route, uuid=None, payload=None):
+    """Whether a token limited to scope ({"vms", "stacks"}; None for no limit) may make this request.
+    uuid is the VM a /api/vms/<uuid>/... path names."""
+    if scope is None:
+        return True
+    vms, stacks = set(scope.get("vms", ())), set(scope.get("stacks", ()))
+    body = payload if isinstance(payload, dict) else {}
+
+    def only(items, allowed):
+        return isinstance(items, list) and bool(items) and all(isinstance(item, str) and item in allowed for item in items)
+
+    if route in SCOPED_LISTS:
+        return True
+    if route.startswith("vm:") or route.startswith("GET /api/vms/{uuid}/"):
+        return uuid in vms
+    if route in ("/api/vms/power-many", "/api/backups/run"):
+        return only(body.get("uuids"), vms)
+    if route == "/api/backups/run-stacks":
+        return only(body.get("stacks"), stacks)
+    if route.startswith("/api/docker/stack"):
+        return isinstance(body.get("name"), str) and body["name"] in stacks
+    return False
+
+
+def scoped_reply(scope, body):
+    """A reply with only what a limited token may see: its VMs, and its stacks and their containers."""
+    if scope is None or not isinstance(body, dict):
+        return body
+    vms, stacks = set(scope.get("vms", ())), set(scope.get("stacks", ()))
+    body = dict(body)
+    if isinstance(body.get("vms"), list):
+        body["vms"] = [vm for vm in body["vms"] if isinstance(vm, dict) and vm.get("uuid") in vms]
+    if isinstance(body.get("docker"), dict):
+        docker = dict(body["docker"])
+        for key, value in docker.items():
+            if key == "containers" and isinstance(value, list):
+                docker[key] = [item for item in value if isinstance(item, dict) and item.get("project") in stacks]
+            elif key == "stacks" and isinstance(value, list):
+                docker[key] = [item for item in value if isinstance(item, dict) and item.get("name") in stacks]
+            elif isinstance(value, (list, dict)):
+                docker[key] = type(value)()  # Images, networks, volumes, registries: not the token's.
+        body["docker"] = docker
+    return body

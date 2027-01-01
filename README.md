@@ -226,6 +226,8 @@ The first account is the **owner**. Under Remote access, an owner can **Invite s
 
 KVM Edge checks the role for every request, not just which buttons it shows. Anything that can run code as root on the host is for admins: Compose files, VM definitions and devices, image builds, container shells and privileged containers. Changing someone's role or removing them signs them out everywhere. There's always an owner: make someone else an owner before stepping down.
 
+**API tokens** are for scripts and services. Under **Remote access → API tokens**, an owner makes a token with a role. It can also be limited to some VMs and stacks: it then reaches only those, and lists show only those. The token is shown once, and only a hash of it is kept. Rotating it gives a new secret, and the old one can keep working for a while so whatever uses it can switch. The audit log names the token, and the list shows when and from where each was last used. See [the API guide](docs/API.md#reaching-it).
+
 **Locked out?** If someone else is an owner, they can remove your account and invite you again. If you're the only owner and you lose your password, or your phone and your recovery codes, remove every account on the host and restart the UI:
 
 ```sh
@@ -233,7 +235,7 @@ sudo -u kvm-edge python3 /opt/kvm-edge/app.py --state-dir /var/lib/kvm-edge --re
 sudo systemctl restart kvm-edge-ui
 ```
 
-KVM Edge then answers only through the tunnel again, without sign-in, until you create a new owner account and invite the others again. Remote access stays configured but refuses every request in the meantime.
+This removes the API tokens too. KVM Edge then answers only through the tunnel again, without sign-in, until you create a new owner account and invite the others again. Remote access stays configured but refuses every request in the meantime.
 
 ## Live status
 

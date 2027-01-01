@@ -10,6 +10,7 @@ import {
   forwardsPage, guestsPage, heading, networkById, networkEditPage, networkOf, networkPage, outsideText, overview, pages,
   problemLabel, publicHint, routerPanel, routesPage, recoveryCodesBody, selectField, setupPage, several, signInPage,
   totpSetupBody, upstreamVia, HOST_TARGET, inviteLinkBody, invitePage, peopleSection, roleLabel, roleOptions, ROLE_NOTES,
+  tokenCreateBody, tokenShownBody, tokensSection,
 } from "./views.js";
 import {
   VM_TABS, bootDevices, bootKeys, bootOrderBody, deleteBody, diskSettingsBody, hostDiskBody, hostPciBody, hostUsbBody, firmwareBody, cpuBody, memoryBody, manyBody, startOrderBody, nicSettingsBody, formatBytes, formatTime, guestsOf, settingsBody, usageValue, vmByUuid, vmPage, vmShape,
@@ -600,6 +601,98 @@ function usersChanged(answer, message) {
   store.users = answer;
   setNotice(message);
   showPeople();
+}
+
+let loadingTokens = false;
+
+async function refreshTokens() {
+  loadingTokens = true;
+  try {
+    store.tokens = await getJSON("/api/tokens");
+  } catch (error) {
+    store.tokens = { error: error.message };
+  } finally {
+    loadingTokens = false;
+  }
+  showTokens();
+}
+
+function showTokens() {
+  const section = view.querySelector("#api-tokens");
+  if (section) section.outerHTML = tokensSection();
+}
+
+function tokenShown(answer, name, message) {
+  store.tokens = answer;
+  showTokens();
+  setNotice(message);
+  openDialog({ title: `The token ${name}`, submitLabel: "Done", body: tokenShownBody(answer.token, name, location.origin),
+    submit: () => true });
+}
+
+async function tokenCreateDialog() {
+  // What it could be limited to: read now, as this page doesn't otherwise list them.
+  const [machines, docker] = await Promise.allSettled([getJSON("/api/vms"), getJSON("/api/docker")]);
+  const vmChoices = machines.status === "fulfilled" ? (machines.value.vms || []).map(vm => [vm.uuid, vm.name]) : [];
+  const stackChoices = docker.status === "fulfilled"
+    ? (docker.value.docker?.stacks || []).map(stack => [stack.name, stack.name]) : [];
+  openDialog({
+    title: "Make an API token", submitLabel: "Make token", body: tokenCreateBody(vmChoices, stackChoices),
+    submit: async () => {
+      for (const message of dialogFields.querySelectorAll(".field-msg")) message.hidden = true;
+      const ticked = kind => [...dialogFields.querySelectorAll(`[name="scope-${kind}"]:checked`)].map(input => input.value);
+      const scope = { vms: ticked("vms"), stacks: ticked("stacks") };
+      const days = dialogFields.querySelector('[name="days"]').value;
+      const name = value(dialogFields, "name");
+      try {
+        const answer = await sendJSON("/api/tokens", "POST", {
+          name, role: dialogFields.querySelector('[name="role"]').value, days: days ? Number(days) : null,
+          scope: scope.vms.length || scope.stacks.length ? scope : null });
+        tokenShown(answer, answer.created.name, `Made the token ${answer.created.name}.`);
+      } catch (error) {
+        accountFailure(dialogFields, dialogError, error);
+      }
+      return false;
+    },
+  });
+}
+
+function tokenRotateDialog(id, name) {
+  openDialog({
+    title: `Rotate ${name}?`, submitLabel: "Rotate",
+    body: `<p class="wide">The token gets a new secret. Whatever uses it needs the new one.</p>
+      ${selectField({ scope: "rotate", name: "graceMinutes", label: "The old secret", value: "60", wide: true,
+        options: [["0", "Stops working now"], ["60", "Works for another hour"], ["1440", "Works for another day"],
+          ["10080", "Works for another week"]] })}`,
+    submit: async () => {
+      try {
+        const answer = await sendJSON("/api/tokens/rotate", "POST", {
+          id, graceMinutes: Number(dialogFields.querySelector('[name="graceMinutes"]').value) });
+        tokenShown(answer, name, `Rotated ${name}.`);
+      } catch (error) {
+        failure(dialogError, error);
+      }
+      return false;
+    },
+  });
+}
+
+function tokenRevokeDialog(id, name) {
+  openDialog({
+    title: `Revoke ${name}?`, submitLabel: "Revoke", danger: true,
+    body: `<p class="wide">Whatever uses it is refused from now on. The audit log keeps what it did.</p>`,
+    submit: async () => {
+      try {
+        store.tokens = await sendJSON("/api/tokens/revoke", "POST", { id });
+        showTokens();
+        setNotice(`Revoked ${name}.`);
+        return true;
+      } catch (error) {
+        failure(dialogError, error);
+        return false;
+      }
+    },
+  });
 }
 
 function inviteDialog() {
@@ -3837,6 +3930,7 @@ async function load() {
     }
     store.session = await getJSON("/api/session");
     store.users = null;
+    store.tokens = null;
     if (!store.session.signedIn) {
       showSignIn(store.session.stage);
       return;
@@ -4140,6 +4234,7 @@ function render() {
   if (page === "host" && !pageArgument() && !store.ownCopies) refreshOwnCopies();
   if (page === "host" && pageArgument() === "usage" && !usageTimer && !store.usageLoading) refreshUsage();
   if (page === "access" && store.session?.can?.users && !store.users && !loadingUsers) refreshUsers();
+  if (page === "access" && store.session?.can?.users && !store.tokens && !loadingTokens) refreshTokens();
   if (page === "host" && pageArgument() === "usage" && !store.metricsToken && store.session?.can?.admin !== false) {
     getJSON("/api/metrics/token").then(state => {
       store.metricsToken = state;
@@ -6483,6 +6578,9 @@ const actions = {
   "metrics-token": ({ change }) => metricsTokenDialog(change),
   "sign-out": signOut,
   "user-invite": () => inviteDialog(),
+  "token-create": () => tokenCreateDialog(),
+  "token-rotate": ({ id, name }) => tokenRotateDialog(id, name),
+  "token-revoke": ({ id, name }) => tokenRevokeDialog(id, name),
   "user-role": ({ username, role }) => userRoleDialog(username, role),
   "user-remove": ({ username }) => userRemoveDialog(username),
   "invite-withdraw": ({ id, username }) => withdrawInvite(id, username),

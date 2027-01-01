@@ -39,6 +39,7 @@ from kvmedge.audit import Audit, AuditError
 from kvmedge.previews import PREVIEWED
 from kvmedge.reviews import SECONDS as REVIEW_SECONDS, Reviews
 from kvmedge.tickets import Busy, Tickets
+from kvmedge.apitokens import ApiTokens
 from kvmedge.auth import Accounts, AuthError, Sessions, Throttle, new_secret, totp_uri
 from kvmedge.model import (BCRYPT_HASH, InvalidConfig, TOP_LEVEL, access_url, allowed, changes, fields, new_site_passwords,
                            take_site_passwords, upgrade, validate, website_names)
@@ -291,6 +292,9 @@ AUDITED = {
     "/api/users/withdraw": audited("user.withdraw", "invitation", "id"),
     "/api/users/role": audited("user.role", "user", "username", keep=("role",)),
     "/api/users/remove": audited("user.remove", "user", "username"),
+    "/api/tokens": audited("token.create", "token", name="name", keep=("role", "scope", "days"), reply=("created",)),
+    "/api/tokens/rotate": audited("token.rotate", "token", "id", keep=("graceMinutes",)),
+    "/api/tokens/revoke": audited("token.revoke", "token", "id"),
     "/api/invite/check": None,
     "/api/invite/begin": None,
     "/api/invite/accept": audited("user.accept-invite", reply=("username",)),
@@ -471,7 +475,7 @@ FIELD_TYPES = {
     "target": TEXT, "upload": TEXT, "url": TEXT, "vmName": TEXT, "what": TEXT, "workDir": TEXT,
     "stream": TEXT, "shell": TEXT, "user": TEXT, "server": TEXT, "username": TEXT, "password": TEXT, "repository": TEXT,
     "override": TEXT, "profiles": LIST, "older": NUMBER, "newer": NUMBER, "revision": NUMBER, "digest": TEXT,
-    "role": TEXT, "invite": TEXT,
+    "role": TEXT, "invite": TEXT, "scope": OBJECT, "days": NUMBER, "graceMinutes": NUMBER,
     "ref": TEXT, "token": TEXT, "service": TEXT, "count": NUMBER, "volume": TEXT, "newName": TEXT, "confirm": TEXT,
     "commit": TEXT,
     "deploy": BOOL,
@@ -1092,6 +1096,7 @@ def setup(server, state_dir, agent_socket):
     server.public_dns = PublicDns(Path(state_dir) / "dns-provider.json")
     server.catalog = Catalog(Path(state_dir) / "catalog.json")
     server.metrics_token = MetricsToken(Path(state_dir) / "metrics-token.json")
+    server.api_tokens = ApiTokens(Path(state_dir) / "api-tokens.json")
     server.scraped = {}  # What /metrics read from the agent lately: {"at", "health", "applied"}.
     server.schedules = Schedules(Path(state_dir) / "schedules.json", run=lambda schedule: run_schedule(server, schedule),
                                  record=lambda schedule, outcome, message: record_schedule(server, schedule, outcome, message))
@@ -1174,6 +1179,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_json(self, status, data):
+        if getattr(self, "api_token", None) and status < 400:
+            data = roles.scoped_reply(self.api_token["scope"], data)  # A limited token sees only its VMs and stacks.
         if status >= 400 and isinstance(data, dict) and getattr(self, "request_id", None):
             data = {**data, "requestId": self.request_id}  # So the problem can be found in the audit log.
         event = getattr(self, "audit_event", None)
@@ -1195,6 +1202,7 @@ class Handler(BaseHTTPRequestHandler):
         self.audit_event = None
         self.replied = None
         self.fresh_token = None
+        self.api_token = None
         ACTING.context = None
         hosts = self.headers.get_all("Host", [])
         if len(hosts) != 1:
@@ -1221,18 +1229,36 @@ class Handler(BaseHTTPRequestHandler):
         # A scraper's token opens /metrics, and nothing else.
         if path == "/metrics" and method == "GET" and self.server.metrics_token.allows(self.headers.get("Authorization")):
             return True
+        # A script's API token, in place of signing in. Tokens are only made, and only count, once there are accounts.
+        bearer = self.headers.get("Authorization", "")
+        if bearer.startswith("Bearer ") and self.server.accounts.exists():
+            if self.throttled():
+                return False
+            self.api_token = self.server.api_tokens.check(bearer, self.client())
+            if not self.api_token:
+                self.server.throttle.failed(self.client())
+                self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "That API token isn't valid: it's wrong, expired or revoked."})
+                return False
         if self.server.accounts.exists() and not self.role():
             self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in to continue.", "signIn": True})
             return False
-        if method != "POST" and not self.allowed(f"GET {get_route(path)}" if method == "GET" else f"{method} {path}"):
+        if method != "POST" and not self.allowed(f"GET {get_route(path)}" if method == "GET" else f"{method} {path}",
+                                                 uuid=self.path_uuid(path)):
             return False
         if self.remote and method != "GET" and self.view_only():
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Remote access is view only. Make changes through the SSH tunnel."})
             return False
         return True
 
+    @staticmethod
+    def path_uuid(path):
+        found = VM_PATH.fullmatch(path)
+        return found.group(1) if found else None
+
     def username(self):
-        """The signed-in account's name, or None."""
+        """The signed-in account's name, or None. An API token has none."""
+        if self.api_token:
+            return None
         token = self.fresh_token if self.fresh_token is not None else self.token()
         session = self.server.sessions.get(token)
         return session.get("username") if session and session["stage"] == "full" else None
@@ -1242,16 +1268,24 @@ class Handler(BaseHTTPRequestHandler):
         None when signed out, or the account was removed."""
         if not self.server.accounts.exists():
             return "owner"
+        if self.api_token:
+            return self.api_token["role"]
         name = self.username()
         return self.server.accounts.role(name) if name else None
 
-    def allowed(self, route, payload=None):
-        """Whether this account's role allows the route; if not, the refusal is sent."""
+    def allowed(self, route, payload=None, uuid=None):
+        """Whether this account's or token's role, and a token's limits, allow the route; if not, the refusal is sent."""
         role = self.role()
-        if roles.permitted(role, route, payload):
-            return True
-        self.send_json(HTTPStatus.FORBIDDEN, {"error": roles.refusal(role), "role": role})
-        return False
+        if self.api_token and route in roles.OWN:
+            self.send_json(HTTPStatus.FORBIDDEN, {"error": "API tokens can't use the account pages. Sign in instead."})
+            return False
+        if not roles.permitted(role, route, payload):
+            self.send_json(HTTPStatus.FORBIDDEN, {"error": roles.refusal(role), "role": role})
+            return False
+        if self.api_token and not roles.in_scope(self.api_token["scope"], route, uuid, payload):
+            self.send_json(HTTPStatus.FORBIDDEN, {"error": roles.SCOPE_REFUSAL})
+            return False
+        return True
 
     def view_only(self):
         """Whether the saved remote access policy refuses changes made through remote access."""
@@ -1345,6 +1379,9 @@ class Handler(BaseHTTPRequestHandler):
         address = self.client() if self.remote else None
         if not self.server.accounts.exists():
             return {"kind": "local", "name": None, "via": via, "address": address, "session": None}
+        if self.api_token:
+            return {"kind": "token", "name": self.api_token["name"], "via": via, "address": address,
+                    "session": self.api_token["id"]}
         # A session this request began counts: signing in, or making the account.
         token = self.fresh_token if self.fresh_token is not None else self.token()
         session = self.server.sessions.get(token)
@@ -1512,6 +1549,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(HTTPStatus.OK, {**saved, "config": configfile.export(saved)["config"]})
             if path == "/api/users":
                 return self.send_json(HTTPStatus.OK, self.users_state())
+            if path == "/api/tokens":
+                return self.send_json(HTTPStatus.OK, self.tokens_state())
             if path == "/api/host":
                 return self.send_json(HTTPStatus.OK, discovery.host_facts(refresh="refresh" in query))
             if path == "/api/dns":
@@ -1723,7 +1762,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def json_body(self):
         """Check a write request and return its JSON payload, or REPLIED after an error reply."""
-        if self.headers.get_all("Origin") != [self.origin()]:
+        # A browser can't send another site's Authorization header, so a token's requests needn't come from this origin.
+        if not self.api_token and self.headers.get_all("Origin") != [self.origin()]:
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Configuration writes require the UI's own origin."})
             return REPLIED
         if self.headers.get_content_type() != "application/json":
@@ -1810,7 +1850,7 @@ class Handler(BaseHTTPRequestHandler):
         if payload is REPLIED:
             return
         self.audit_payload(payload)
-        if path not in OPEN_PATHS and not self.allowed(route, payload):
+        if path not in OPEN_PATHS and not self.allowed(route, payload, uuid=vm.group(1) if vm else None):
             return None
         if path in AGENT_ACTIONS:
             return self.agent_action(path, payload)
@@ -2054,6 +2094,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def session_key(self):
         """Who a console ticket belongs to: the signed-in session, or "" with no accounts."""
+        if self.api_token:
+            return f"token:{self.api_token['id']}"
         return Sessions.key(self.token()) if self.server.accounts.exists() else ""
 
     def open_console(self, uuid, payload):
@@ -2545,6 +2587,23 @@ class Handler(BaseHTTPRequestHandler):
         self.server.sessions.revoke_user(name)
         self.send_json(HTTPStatus.OK, self.users_state())
 
+    def tokens_state(self):
+        return {"tokens": self.server.api_tokens.list(), "roles": [{"id": role, "label": roles.LABELS[role]}
+                                                                   for role in roles.ROLES if role != "owner"]}
+
+    def token_create(self, payload):
+        token, item = self.server.api_tokens.create(self.username(), payload.get("name"), payload.get("role"),
+                                                    payload.get("scope"), payload.get("days"))
+        self.send_json(HTTPStatus.OK, {**self.tokens_state(), "token": token, "created": item})
+
+    def token_rotate(self, payload):
+        token, item = self.server.api_tokens.rotate(payload.get("id"), payload.get("graceMinutes", 0))
+        self.send_json(HTTPStatus.OK, {**self.tokens_state(), "token": token, "rotated": item})
+
+    def token_revoke(self, payload):
+        self.server.api_tokens.revoke(payload.get("id"))
+        self.send_json(HTTPStatus.OK, self.tokens_state())
+
     def invite_check(self, payload):
         if self.throttled():
             return None
@@ -2596,6 +2655,9 @@ ACCOUNT_ACTIONS = {  # path -> Handler method
     "/api/users/withdraw": "user_withdraw",
     "/api/users/role": "user_role",
     "/api/users/remove": "user_remove",
+    "/api/tokens": "token_create",
+    "/api/tokens/rotate": "token_rotate",
+    "/api/tokens/revoke": "token_revoke",
     "/api/invite/check": "invite_check",
     "/api/invite/begin": "invite_begin",
     "/api/invite/accept": "invite_accept",
@@ -2635,6 +2697,7 @@ GET_ROUTES = {
     "/api/status": ("The agent's state, and what's applied", "status"),
     "/api/session": ("Whether this browser is signed in, and the account's state", "session"),
     "/api/users": ("The accounts, their roles, and open invitations (owners)", "session"),
+    "/api/tokens": ("API tokens: their roles, limits, expiry and last use, never their secrets (owners)", "session"),
     "/api/config": ("The saved configuration and its revision", "config"),
     "/api/config/export": ("The configuration as a file (?hashes=1 keeps website password hashes)", "config"),
     "/api/revisions": ("Every saved revision, with what changed", "config"),
@@ -2715,6 +2778,8 @@ def reset_sign_in(state_dir):
         print(f"There's no sign-in account in {state_dir}.")
         return
     path.unlink()
+    # The owners' API tokens go too, so they don't come back to life with the next account.
+    (Path(state_dir) / "api-tokens.json").unlink(missing_ok=True)
     print("The sign-in accounts were removed. KVM Edge now answers only on its local address, without sign-in,\n"
           "until you create a new owner account. Restart the UI to end existing sessions:\n"
           "    sudo systemctl restart kvm-edge-ui")

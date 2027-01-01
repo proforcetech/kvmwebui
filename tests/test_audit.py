@@ -500,3 +500,25 @@ class SignInAuditTests(Server):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActionAndResourceFilters(unittest.TestCase):
+    def test_by_action_family_and_by_resource(self):
+        from kvmedge import audit
+        power = {"action": "vm.power", "resource": {"type": "vm", "id": "6f1c", "name": "web"}, "actor": {}}
+        stack = {"action": "stack.save", "resource": {"type": "stack", "id": "web", "name": None}, "actor": {}}
+        vmish = {"action": "vmx.thing", "resource": None, "actor": {}}
+        events = [power, stack, vmish]
+
+        def found(**filters):
+            checked = audit.check_filters(filters)
+            return [event["action"] for event in events if audit.matches(event, checked)]
+
+        self.assertEqual(found(action="vm"), ["vm.power"])
+        self.assertEqual(found(action="vm."), ["vm.power"])
+        self.assertEqual(found(action="VM.Power"), ["vm.power"])
+        self.assertEqual(found(action="vm.pow"), [])
+        self.assertEqual(found(resource="web"), ["vm.power", "stack.save"])
+        self.assertEqual(found(resource="stack"), ["stack.save"])
+        self.assertEqual(found(resource="we"), [])
+        self.assertEqual(found(action="vm", resource="web"), ["vm.power"])

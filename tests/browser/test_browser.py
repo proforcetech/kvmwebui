@@ -21,6 +21,8 @@ import threading
 import time
 import unittest
 import unittest.mock
+import urllib.error
+import urllib.request
 from xml.etree import ElementTree as ET
 from unittest import mock
 
@@ -284,6 +286,50 @@ class BrowserTests(unittest.TestCase):
         vera.goto(f"{self.base}/#guests")
         vera.click(f'[data-action="vm-power"][data-uuid="{WEB}"][data-power="start"]')
         vera.wait_for_function("() => document.querySelector('#notice')?.innerText.includes('Started web')")
+        self.assertEqual(self.errors, [])
+
+    def api(self, token, path):
+        request = urllib.request.Request(f"{self.base}{path}", headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, json.loads(error.read())
+
+    def test_a_token_limited_to_one_vm_rotated_and_revoked(self):
+        self.libvirt.add("db", "99999999-2222-3333-4444-555555555555")
+        clock = [1_000_000.0]
+        self.ui.accounts.clock = lambda: clock[0]
+        secret = auth.new_secret()
+        self.ui.accounts.create("admin", "correct horse battery", secret, auth.totp_code(secret, int(clock[0] // 30)))
+        self.page.goto(f"{self.base}/#access")
+        self.sign_in_page(self.page, "admin", "correct horse battery", secret, clock)
+        self.wait_for_text("#api-tokens", "No tokens yet")
+        self.page.click('[data-action="token-create"]')
+        self.page.fill("#f-token-name", "web-bot")
+        self.page.select_option("#f-token-role", "operator")
+        self.page.click(".nested-options summary")
+        self.page.check(f'[name="scope-vms"][value="{WEB}"]')
+        self.page.click("#dialog-submit")
+        token = self.page.wait_for_selector(".invite-link").inner_text().strip()
+        self.page.click("#dialog-submit")
+        self.wait_for_text('tr[data-token="web-bot"]', "Only 1 VM")
+        status, body = self.api(token, "/api/vms")
+        self.assertEqual((status, [vm["name"] for vm in body["vms"]]), (200, ["web"]))
+        self.assertEqual(self.api(token, "/api/status")[0], 403)
+        self.page.click('tr[data-token="web-bot"] [data-action="token-rotate"]')
+        self.page.select_option("#f-rotate-graceMinutes", "0")
+        self.page.click("#dialog-submit")
+        rotated = self.page.wait_for_selector(".invite-link").inner_text().strip()
+        self.page.click("#dialog-submit")
+        self.assertEqual(self.api(token, "/api/vms")[0], 401)
+        self.assertEqual(self.api(rotated, "/api/vms")[0], 200)
+        self.wait_for_text('tr[data-token="web-bot"]', "local")  # Last used.
+        self.page.click('tr[data-token="web-bot"] [data-action="token-revoke"]')
+        self.page.click("#dialog-submit")
+        self.wait_for_text("#api-tokens", "No tokens yet")
+        self.assertEqual(self.api(rotated, "/api/vms")[0], 401)
         self.assertEqual(self.errors, [])
 
     def test_every_page_opens_without_errors(self):

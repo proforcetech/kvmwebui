@@ -12,6 +12,9 @@ const ACTIONS = {
   "account.create": "Create the sign-in account", "account.password": "Change the password",
   "account.authenticator-start": "Start moving two-factor sign-in", "account.authenticator": "Move two-factor sign-in to a new phone",
   "account.recovery-codes": "Make new recovery codes", "account.delete": "Delete the sign-in account",
+  "user.invite": "Invite someone", "user.withdraw": "Withdraw an invitation", "user.role": "Change someone's role",
+  "user.remove": "Remove someone's account", "user.accept-invite": "Make an invited account",
+  "token.create": "Make an API token", "token.rotate": "Rotate an API token", "token.revoke": "Revoke an API token",
   "dns.connect": "Connect the DNS provider", "dns.disconnect": "Disconnect the DNS provider",
   "dns.follow": "Change following the public address", "dns.update": "Update public DNS records",
   "certificate.renew": "Renew an origin certificate",
@@ -69,7 +72,7 @@ const TYPES = { vm: "VM", config: "Revision", pool: "Pool", volume: "Volume", de
   schedule: "Schedule", backup: "Backup", container: "Container", stack: "Stack", image: "Image", task: "Task",
   hostname: "Hostname" };
 
-export const AUDIT_FILTERS = ["q", "outcome", "actor", "since", "until"];
+export const AUDIT_FILTERS = ["q", "outcome", "actor", "action", "resource", "since", "until"];
 
 // Who did it, in words. The local address is the SSH tunnel, or someone on the host itself.
 export function actorLabel(actor) {
@@ -77,6 +80,7 @@ export function actorLabel(actor) {
   const via = actor.via === "remote" ? `remote access${actor.address ? `, ${actor.address}` : ""}`
     : actor.via === "local" ? "SSH tunnel or on the host" : "";
   if (actor.kind === "user") return `${actor.name}${via ? ` (${via})` : ""}`;
+  if (actor.kind === "token") return `API token ${actor.name || ""}${via ? ` (${via})` : ""}`;
   if (actor.kind === "local") return "Local address (SSH tunnel or on the host)";
   if (actor.kind === "visitor") return `Not signed in${via ? ` (${via})` : ""}`;
   if (actor.kind === "schedule") return `Schedule ${actor.name || ""}`.trim();
@@ -133,7 +137,11 @@ function filtersForm(filters) {
     <div class="field"><label for="audit-q">Search</label>
       <input id="audit-q" name="q" type="search" value="${value("q")}" placeholder="VM name, action, address…" spellcheck="false"></div>
     <div class="field"><label for="audit-actor">Who</label>
-      <input id="audit-actor" name="actor" value="${value("actor")}" placeholder="A username, or user, local, schedule…" spellcheck="false"></div>
+      <input id="audit-actor" name="actor" value="${value("actor")}" placeholder="A username or token, or user, token, local…" spellcheck="false"></div>
+    <div class="field"><label for="audit-action">Action</label>
+      <input id="audit-action" name="action" value="${value("action")}" placeholder="vm, or vm.power…" spellcheck="false"></div>
+    <div class="field"><label for="audit-resource">On</label>
+      <input id="audit-resource" name="resource" value="${value("resource")}" placeholder="A VM's name or ID, or vm, stack…" spellcheck="false"></div>
     <div class="field"><label for="audit-outcome">Result</label>
       <select id="audit-outcome" name="outcome">${outcomes.map(([option, text]) =>
         `<option value="${option}"${option === (filters.outcome || "") ? " selected" : ""}>${text}</option>`).join("")}</select></div>

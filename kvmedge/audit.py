@@ -34,7 +34,7 @@ MAX_BYTES = 2 * 1024 * 1024
 SHOWN = 200
 MOST = 10_000  # The most events one export holds.
 OUTCOMES = ("ok", "refused", "denied", "failed", "done", "cancelled", "interrupted")
-ACTORS = ("user", "local", "visitor", "schedule", "agent")
+ACTORS = ("user", "token", "local", "visitor", "schedule", "agent")
 AGENT = {"kind": "agent", "name": None, "via": None, "address": None, "session": None}
 REDACTED = "[redacted]"
 TEXT = 300  # The longest string an event keeps.
@@ -47,7 +47,7 @@ PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|$)",
 USERINFO = re.compile(r"(?P<scheme>[a-z][a-z0-9+.-]*://)[^/@\s]+@", re.IGNORECASE)
 QUERY = re.compile(r"(?P<url>[a-z][a-z0-9+.-]*://[^\s?#]+)\?[^\s#]*", re.IGNORECASE)
 CURSOR = re.compile(r"[0-9TZ:.-]{20,30}/[0-9a-f]{16}")
-FILTERS = ("q", "outcome", "actor", "since", "until")
+FILTERS = ("q", "outcome", "actor", "action", "resource", "since", "until")
 
 
 class AuditError(ValueError):
@@ -156,6 +156,17 @@ def matches(event, filters, before=None):
         who = event.get("actor") or {}
         wanted = filters["actor"].lower()
         if wanted not in (str(who.get("kind")).lower(), str(who.get("name") or "").lower()):
+            return False
+    if filters.get("action"):
+        # "vm" or "vm." finds vm.power, vm.settings…; "vm.power" finds only that.
+        wanted = filters["action"].lower().rstrip(".")
+        action = str(event.get("action") or "").lower()
+        if action != wanted and not action.startswith(f"{wanted}."):
+            return False
+    if filters.get("resource"):
+        # A type ("vm"), an ID or a name, whole.
+        where = event.get("resource") or {}
+        if filters["resource"].lower() not in (str(where.get(key) or "").lower() for key in ("type", "id", "name")):
             return False
     if filters.get("q"):
         haystack = text_of(event)

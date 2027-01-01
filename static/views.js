@@ -1210,6 +1210,7 @@ function accountSection(session) {
     </div>
   </section>
   ${session.can?.users ? peopleSection(session) : ""}
+  ${session.can?.users ? tokensSection() : ""}
   <section>
     <h2>Two-factor sign-in <span class="badge good">On</span></h2>
     <p class="section-note">Signing in needs your password and a code from your authenticator app, so a leaked password isn't enough.
@@ -1272,6 +1273,73 @@ export function peopleSection(session) {
     </table>
     <div class="section-actions">${button("Invite someone", "user-invite", {}, "primary")}</div>
   </section>`;
+}
+
+// ---------- API tokens (19d)
+
+function when(seconds) {
+  return seconds ? new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+}
+
+function scopeText(scope) {
+  if (!scope) return "Everything its role allows";
+  const parts = [];
+  if (scope.vms.length) parts.push(`${scope.vms.length} VM${scope.vms.length === 1 ? "" : "s"}`);
+  if (scope.stacks.length) parts.push(`stack${scope.stacks.length === 1 ? "" : "s"} ${scope.stacks.join(", ")}`);
+  return `Only ${parts.join(" and ")}`;
+}
+
+export function tokensSection() {
+  const tokens = store.tokens;
+  if (!tokens) return '<section id="api-tokens"><h2>API tokens</h2><p class="section-note">Loading the tokens…</p></section>';
+  if (tokens.error) return `<section id="api-tokens"><h2>API tokens</h2><div class="callout warn">${esc(tokens.error)}</div></section>`;
+  const now = Date.now() / 1000;
+  const rows = tokens.tokens.map(token => `<tr data-token="${esc(token.name)}">
+      <td><strong>${esc(token.name)}</strong>${token.expires && token.expires <= now ? ' <span class="badge bad">Expired</span>' : ""}
+        ${token.graceUntil && token.graceUntil > now ? ` <span class="badge warn">Old secret works until ${esc(when(token.graceUntil))}</span>` : ""}</td>
+      <td>${esc(roleLabel(token.role))}<small class="hint">${esc(scopeText(token.scope))}</small></td>
+      <td>${token.lastUsed ? `${esc(when(token.lastUsed))}${token.lastAddress ? `, ${esc(token.lastAddress)}` : ""}` : "Never"}</td>
+      <td>${token.expires ? esc(when(token.expires)) : "Never"}</td>
+      <td class="row-actions">${button("Rotate", "token-rotate", { id: token.id, name: token.name })}
+        ${button("Revoke", "token-revoke", { id: token.id, name: token.name }, "danger-text")}</td>
+    </tr>`).join("");
+  return `<section id="api-tokens">
+    <h2>API tokens</h2>
+    <p class="section-note">For scripts and services: send <code>Authorization: Bearer &lt;token&gt;</code> with each request to the
+      <a href="/api/openapi.json">API</a>. Each token has a role, like an account, and can be limited to some VMs and stacks. The audit log
+      names the token. Tokens can't manage accounts or other tokens.</p>
+    ${tokens.tokens.length ? `<table class="hardware people">
+      <thead><tr><th>Token</th><th>Role</th><th>Last used</th><th>Expires</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>` : '<p class="section-note">No tokens yet.</p>'}
+    <div class="section-actions">${button("Make a token", "token-create")}</div>
+  </section>`;
+}
+
+export function tokenCreateBody(vmsList, stacks) {
+  const roles = roleOptions().filter(([id]) => id !== "owner");
+  const checks = (kind, items) => items.length
+    ? items.map(([id, label]) => `<label class="choice-row"><input type="checkbox" name="scope-${kind}" value="${esc(id)}"> ${esc(label)}</label>`).join("")
+    : `<p class="hint">No ${kind === "vms" ? "VMs" : "stacks"}.</p>`;
+  return `${field({ scope: "token", name: "name", label: "Name", wide: true, placeholder: "backup-script",
+      hint: "What uses it, so you know which to revoke." })}
+    ${selectField({ scope: "token", name: "role", label: "Role", options: roles, value: "viewer", wide: true })}
+    ${selectField({ scope: "token", name: "days", label: "Expires", value: "90", wide: true,
+      options: [["30", "After 30 days"], ["90", "After 90 days"], ["365", "After a year"], ["", "Never"]] })}
+    <details class="nested-options wide"><summary>Limit it to some VMs and stacks</summary>
+      <p class="hint">A limited token can only ask about, and act on, what you tick here. Lists it reads show only those.</p>
+      <fieldset class="token-scope"><legend>VMs</legend>${checks("vms", vmsList)}</fieldset>
+      <fieldset class="token-scope"><legend>Stacks</legend>${checks("stacks", stacks)}</fieldset>
+    </details>`;
+}
+
+export function tokenShownBody(token, name, origin) {
+  return `<div class="wide">
+    <p>This is the token <strong>${esc(name)}</strong>. Copy it now: it isn't shown again. Keep it like a password.</p>
+    <p><code class="secret invite-link">${esc(token)}</code></p>
+    <p class="hint">For example: <code>curl -H "Authorization: Bearer $TOKEN" ${esc(origin)}/api/vms</code></p>
+    ${button("Copy token", "copy-codes", { codes: token })}
+  </div>`;
 }
 
 export function invitePage(invite) {

@@ -2106,3 +2106,32 @@ First of the container items in [FEATURE_EXPANSION.md](FEATURE_EXPANSION.md#firs
   - **Scoped project roles:** a role over some VMs or stacks only.
   - **Cancelling tasks:** operators and backup operators can cancel any task, not only their own.
   - **Hidden controls:** buttons for changes a role can't make are still shown, and refused when used.
+
+## Phase 19d: API tokens, limited to some VMs and stacks, and more audit filters (done)
+
+- **`kvmedge/apitokens.py`:** tokens look like `kvme_<id>_<secret>` and are kept in `api-tokens.json` (mode 0600).
+  - **Stored:** only a SHA-256 of the secret, which has 256 random bits, so a fast hash is enough.
+  - **Each token has:** a name, a role (admin, operator, backup operator or viewer, never owner), an optional limit to some VMs (by UUID) and stacks (by name), and an optional expiry of 1 to 3650 days.
+  - **Rotating:** gives a new secret. The old one can keep working for up to 7 days.
+  - **Revoking:** removes the token.
+  - **Last use:** when and from where it was last used, saved at most once a minute unless the address changes.
+- **`kvmedge/roles.py`:**
+  - **`in_scope`:** a limited token may make requests about its own VMs (`/api/vms/<uuid>/…`, power-many, backups) and stacks (stack routes, stack backups). It may also read `GET /api/vms` and `GET /api/docker`. Anything else is refused.
+  - **`scoped_reply`:** filters every reply to a limited token to its VMs, and its stacks and their containers. That covers the Docker state changes reply with. Images, networks, volumes and registries are left out.
+- **`app.py`:**
+  - **Checking:** `Authorization: Bearer` is checked in `begin`, once accounts exist. Wrong tokens are throttled like passwords.
+  - **What a token is:** it acts with its role and limits. It can't use the account pages or manage accounts and tokens.
+  - **Origin:** token writes don't need an `Origin` header.
+  - **Records:** console tickets belong to the token. The audit actor is `{"kind": "token", "name", "session": <token id>}`.
+  - **Routes:** `GET /api/tokens` and `POST /api/tokens`, `/api/tokens/rotate` and `/api/tokens/revoke` (owners, audited, never the secret). `--reset-sign-in` removes the tokens too.
+- **Audit log:** new filters, `action` (a family such as `vm`, or one action such as `vm.power`) and `resource` (a type, ID or name, whole). They're in the filter form, and exports take them as well.
+- **UI:**
+  - **API tokens section:** for owners, under Remote access. Make a token with a role, expiry and optional limits, shown once with a curl example. Rotate it with a choice of grace period, or revoke it.
+  - **Audit log:** tokens are named as such.
+- **Tests:**
+  - **Unit:** the file and its hashing, expiry, rotation grace, revocation and validation; scope decisions and reply filtering. Through the server: role checks for tokens, no Origin needed, audit records and filters, wrong and revoked tokens throttled, a limited token's lists and refusals, the reset.
+  - **Browser:** an owner makes a token limited to one VM, a script sees only that VM, then the token is rotated with no grace and revoked.
+- **Not covered:**
+  - limiting a token to single containers, outside stacks;
+  - limiting a token to an address range;
+  - per-resource limits for accounts (only tokens have them).
